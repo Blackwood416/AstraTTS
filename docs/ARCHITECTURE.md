@@ -1,0 +1,146 @@
+# AstraTTS 架构设计与技术演进规范
+
+本文档详尽记录 AstraTTS 的核心架构设计、历史演进脉络、V1/V2 双引擎设计机制以及面向后续 GPT-SoVITS (GSV) 新版本的技术路线。
+
+---
+
+## 一、项目背景与演进脉络
+
+AstraTTS 是一个基于 C# (.NET 10) 与 ONNX Runtime 的高性能、跨平台（Windows / macOS / Linux）本地语音合成（TTS）引擎，核心算法面向 GPT-SoVITS 深度定制。
+
+在历史演进过程中，AstraTTS 经历了从**“黑盒模板注入”**到**“原生端到端 ONNX”**的技术蜕变：
+
+```
+                 【V1 引擎 (历史过渡方案)】
+                 目标：GSV v2ProPlus 权重
+                 依赖：Genie-TTS 预编译黑盒 ONNX 模板
+                 机制：Python 脚本将 .ckpt/.pth 权重张量灌入固定模板
+                                │
+                                ▼ （痛点：上游微调即报废、无法深度调优与解耦）
+                 【V2 引擎 (当前原生闭环方案)】
+                 目标：GSV v2ProPlus 权重
+                 目标：彻底摆脱 Genie-TTS 模板依赖
+                 机制：7 个模型原生从 PyTorch 定义导出为解耦 ONNX 计算图
+                                │
+                                ▼ （面向未来：扩散流匹配与 48kHz）
+                 【V3/V5 引擎 (前沿规划方案)】
+                 目标：GSV v3 / v4 / v5 (Flow Matching + 现代高保真声码器)
+                 机制：ODE 求解器解耦 + 原生流匹配端到端推理
+```
+
+---
+
+## 二、双引擎架构对比与技术剖析
+
+### 1. V1 引擎：Genie-TTS 架构方案
+
+- **设计背景**：早期为快速跑通 C# 推理，参考并引入了 Genie-TTS 的推理流水线。
+- **模型构成（5 个预置模板）**：
+  1. `prompt_encoder_fp32.onnx`：提取参考音频的高级风格特征 $ge$ 与 $ge_{\text{advanced}}$；
+  2. `t2s_encoder_fp32.onnx`：文本与语义前向编码；
+  3. `t2s_first_stage_decoder_fp32.onnx`：GPT 首 token 解码；
+  4. `t2s_stage_decoder_fp32.onnx`：GPT 后续自回归解码循环；
+  5. `vits_fp32.onnx`：声码器波形还原。
+- **局限性**：
+  - **空壳依赖**：必须依赖 `tools/converter/templates/` 下预先编译好的 5 个 ONNX 壳；转换脚本 `v1_converter.py` 只是做权重键值重映射与替换；
+  - **结构僵化**：无法适配网络超参调整（例如层数、注意力头数变化）；
+  - **缺乏说话人原生解耦**：说话人特征通过固定维度映射，无法原生无缝接入 ERes2NetV2 说话人识别模型。
+
+---
+
+### 2. V2 引擎：v2ProPlus 原生解耦 ONNX 架构方案
+
+- **设计目标**：实现从 PyTorch 源码级别真正原生导出 ONNX，消除一切黑盒模板依赖。
+- **核心计算图拓扑（7 个原生解耦模型）**：
+
+```
+【文本前端】
+ 输入文本 ──▶ MixedLanguageG2P ──▶ Phone IDs
+                 │
+                 ├──▶ RobertaFeatureExtractor (roberta.onnx) ──▶ BERT 特征 [L, 1024]
+                 └──▶ ssl.onnx (HuBERT 16k) ──────────────────▶ SSL 特征 [1, 768, T]
+                                                                    │
+                                                                    ▼
+                                                            vq_encoder.onnx ──▶ Prompt Codes [1, T_ssl]
+
+【自回归语义解码 (GPT)】
+ (BERT + Phone IDs + Prompt Codes) ──▶ gpt_encoder.onnx ──▶ 初始 Top-K 候选 & 初始 KV Cache
+                                            │
+                                            ▼
+                                ┌──▶ gpt_step.onnx (动态步进自回归解码循环)
+                                │        │
+                                │        ├──▶ 更新 KV Cache [Layers, 1, MaxLen, HeadDim]
+                                └────────┴──▶ 生成下一个 Token Code，直至终止符或达到最大长度
+
+【说话人表征与声学合成 (SoVITS)】
+ 参考音频 (16k) ──▶ sv.onnx (ERes2NetV2) ─────────────────────▶ sv_emb [20480] (说话人身份)
+ 参考音频 (32k) ──▶ 短时傅里叶变换 (STFT) ─────────────────────▶ 线性参考梅尔谱 [1, 1025, T_spec]
+                                                                    │
+ 生成的目标 Codes + 参考梅尔谱 + sv_emb ──▶ sovits.onnx ─────────▶ 目标语音波形 (32kHz PCM)
+```
+
+- **V2 各子模型职责契约**：
+  | 模型文件 | 作用 | 核心输入 | 核心输出 |
+  | :--- | :--- | :--- | :--- |
+  | `ssl.onnx` | HuBERT 特征抽取 | `audio_16k` [1, T] | `ssl_content` [1, 768, T/320] |
+  | `bert.onnx` | 汉英多语上下文表征 | `input_ids` [1, L] | `bert_feature` [L, 1024] |
+  | `vq_encoder.onnx`| 语义离散量化 | `ssl_content` [1, 768, T_ssl] | `codes` [1, T_ssl] (long) |
+  | `gpt_encoder.onnx`| GPT 前置条件编码 | 文本特征 + prompt_codes | `topk_values`, `topk_indices` |
+  | `gpt_step.onnx` | 单步自回归 KV 步进 | 当前 token + 历史 KV Cache | 新 token 预测 + 更新后 KV Cache |
+  | `sv.onnx` | ERes2NetV2 说话人识别 | `audio_16k` [1, T] | `sv_emb` [20480] |
+  | `sovits.onnx` | VITS 声码器合成 | 预测 codes + 参考谱 + sv_emb | 32kHz 原始音频波形 float32 [T_wav] |
+
+---
+
+## 三、前端文本与发音处理流水线 (Frontend G2P)
+
+AstraTTS 自主实现了高精度、工业级多语种混合发音前端：
+
+```
+输入文本 (含混合语言与标签)
+   │
+   ▼
+TaggedTextParser (解析 {zh ...}、[ja]、{ph ...} 原生音素标签)
+   │
+   ▼
+SplitByLanguage (语种切分与边界识别)
+   ├── 汉字判定：紧邻平假名判定为日文汉字；无语法粘连时维持中文判定
+   ├── 片假名判定：作为独立外来词，不回溯侵蚀外部中文谓词与语气词
+   └── 语言限制：校验当前允许语种（如 ["zh", "en", "ja"]），超限即拦截
+   │
+   ▼
+具体语言 G2P 引擎调度
+   ├── ChineseG2P (jieba 分词 + 词性标注 + 多音字消歧 + 连续变调 + 儿化音处理)
+   ├── EnglishG2P (CMUDict + 感知器词性标注 + WordSegment 复合词切分 + Neural G2P)
+   └── JapaneseG2P (OpenJTalk 词典解析 + 实例优先自定义词典覆盖)
+   │
+   ▼
+音素映射与对齐：生成统一 Symbols Phone IDs，并构建 Word2Ph 映射序列
+```
+
+---
+
+## 四、运行时与硬件加速策略
+
+1. **跨平台硬件加速适配**：
+   - **Windows**：首选 `Microsoft.ML.OnnxRuntime.DirectML`，利用 DirectX 12 广泛兼容 AMD / NVIDIA / Intel 显卡；针对不支持的算子或会话自动回退 CPU。
+   - **macOS**：纯 CPU 推理针对 Apple Silicon 性能核（P-Core）进行线程拓扑亲和优化，开启 `session.intra_op.allow_spinning=1` 压制调度抖动。
+   - **Linux**：标准 ONNX Runtime CPU 架构，支持 Docker 容器化一键部署。
+2. **内存与会话复用（Session Management）**：
+   - 基础特征模型（HuBERT、BERT、SV）在多并发会话中采用只读共享机制（`ReuseMemory=True`）；
+   - 自回归解码会话（`gpt_step`）每个并发推理实例独占私有 KV Cache 缓冲区，杜绝跨句数据竞争。
+
+---
+
+## 五、面向 GPT-SoVITS 新版本 (v3/v4/v5) 的演进路线
+
+上游新版 GSV 转向了**扩散流匹配（Flow Matching / CFM）+ 48kHz 现代声码器**，AstraTTS 计划通过以下步骤实现无缝升级：
+
+1. **ODE 求解器解耦架构**：
+   - 将流匹配积分过程解耦为单步速度场预测模型 `cfm_step.onnx`；
+   - 由 C# 引擎调度 Euler / Midpoint 积分器，步数可配置（如 4 步快速合成 vs 16 步高保真合成），兼顾低延迟流式与极高音质。
+2. **纯原生 ONNX 导出流水线**：
+   - 彻底废除任何模板硬编码，完全基于 PyTorch 源码直接导出端到端 ONNX；
+   - 建立自动化音质验证机制（通过 `tools/audio_qa.py` 比对 PyTorch 与 ONNX 的梅尔频谱图，要求余弦相似度 > 0.99）。
+3. **接口策略抽象**：
+   - 抽象通用声学模型接口（`IAcousticDecoder`），实现 VITS 解码器（V1/V2）与 CFM 扩散解码器（V3/V5）的双向热插拔。
