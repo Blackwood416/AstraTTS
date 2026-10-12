@@ -1,4 +1,4 @@
-﻿using AstraTTS.Core.Core;
+using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Utils;
 using System.Diagnostics;
@@ -104,6 +104,7 @@ namespace AstraTTS.CLI
                             ShowUsage();
                             return;
 
+                        case "-l":
                         case "-L":
                         case "--langs":
                             if (value == null)
