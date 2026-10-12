@@ -301,6 +301,15 @@ namespace AstraTTS.Core.Frontend.G2P
             return false;
         }
 
+        private static bool ContainsHiragana(string text)
+        {
+            foreach (char c in text)
+            {
+                if (c >= 0x3040 && c <= 0x309F) return true;
+            }
+            return false;
+        }
+
         private List<(string segment, Language lang)> SplitByLanguage(string text, Language? preference = null)
         {
             var result = new List<(string, Language)>();
@@ -345,34 +354,48 @@ namespace AstraTTS.Core.Frontend.G2P
                 {
                     Language detected = Language.Chinese; // 默认中文
                     if (preference == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
-                        detected = Language.Japanese;
-                    else
                     {
-                        // 改进的上下文检测：检查前后是否有日语假名 (跳过标点和空格)
+                        detected = Language.Japanese;
+                    }
+                    else if (!_allowedLanguages.Contains(Language.Chinese) && _allowedLanguages.Contains(Language.Japanese))
+                    {
+                        // 未允许中文但允许日文时，汉字归属为日文汉字
+                        detected = Language.Japanese;
+                    }
+                    else if (_allowedLanguages.Contains(Language.Japanese))
+                    {
+                        // 判定是否具备明确的日文语法上下文
                         bool hasJaContext = false;
 
-                        // 向上搜索最近的正文语种
-                        for (int j = i - 1; j >= 0; j--)
+                        // 1. 如果前面紧邻日文假名片段
+                        if (i > 0 && segments[i - 1].lang == Language.Japanese)
                         {
-                            if (segments[j].lang == Language.Japanese) { hasJaContext = true; break; }
-                            // 如果遇到明确的其他语种，则停止搜索（除非它是标点/空格）
-                            if (segments[j].lang == Language.Han || segments[j].lang == Language.Chinese || segments[j].lang == Language.English) break;
-                        }
-
-                        if (!hasJaContext)
-                        {
-                            // 向下搜索
-                            for (int j = i + 1; j < segments.Count; j++)
+                            var prev = segments[i - 1].text;
+                            if (ContainsHiragana(prev))
                             {
-                                if (segments[j].lang == Language.Japanese) { hasJaContext = true; break; }
-                                if (segments[j].lang == Language.Han || segments[j].lang == Language.Chinese || segments[j].lang == Language.English) break;
+                                hasJaContext = true;
+                            }
+                            else if (seg.text.Length <= 2 && i > 1 && segments[i - 2].lang == Language.Japanese && ContainsHiragana(segments[i - 2].text))
+                            {
+                                hasJaContext = true;
                             }
                         }
 
-                        // 兜底策略：如果整个输入包含假名，且由于标点切分导致局部探测失败，则倾向于日语
-                        bool textHasKana = ContainsJapaneseKana(text);
+                        // 2. 如果后面紧邻日文假名片段
+                        if (!hasJaContext && i + 1 < segments.Count && segments[i + 1].lang == Language.Japanese)
+                        {
+                            var next = segments[i + 1].text;
+                            if (ContainsHiragana(next))
+                            {
+                                hasJaContext = true;
+                            }
+                            else if (seg.text.Length <= 2 && i + 2 < segments.Count && segments[i + 2].lang == Language.Japanese && ContainsHiragana(segments[i + 2].text))
+                            {
+                                hasJaContext = true;
+                            }
+                        }
 
-                        if ((hasJaContext || textHasKana) && _allowedLanguages.Contains(Language.Japanese))
+                        if (hasJaContext)
                             detected = Language.Japanese;
                         else
                             detected = Language.Chinese;

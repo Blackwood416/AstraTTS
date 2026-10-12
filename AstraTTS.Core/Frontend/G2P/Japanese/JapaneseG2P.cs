@@ -109,14 +109,8 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
 
             var normalized = JapaneseTextNormalizer.Normalize(text);
 
-            // 1. 检查缓存
-            lock (_lock)
-            {
-                if (_cache.TryGetValue(normalized, out var cached)) return cached;
-            }
-
-            // 2. 检查自定义词典 (精确匹配)
-            if (_customDict.TryGetValue(normalized, out var customPhones))
+            // 1. 检查自定义词典 (精确匹配，优先于缓存)
+            if (_customDict.TryGetValue(normalized, out var customPhones) || _customDict.TryGetValue(text, out customPhones))
             {
                 var customResult = new G2PResult
                 {
@@ -126,6 +120,12 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                     Word2Ph = Enumerable.Repeat(1, customPhones.Length).ToArray()
                 };
                 return customResult;
+            }
+
+            // 2. 检查缓存
+            lock (_lock)
+            {
+                if (_cache.TryGetValue(normalized, out var cached)) return cached;
             }
 
             // 3. 获取 HTS 标签

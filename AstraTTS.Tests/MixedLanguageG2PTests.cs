@@ -342,5 +342,21 @@ namespace AstraTTS.Tests
             // but punctuation should.
             Assert.Contains(".", res.Phones); // Ending period
         }
+        [Fact]
+        public void TestIssue5_ChineseJapaneseMixedWithKanaDoesNotTurnWholeSentenceToJapanese()
+        {
+            if (_japanese == null) return;
+
+            var res = _mixed.Process("今天天气真好，我们去吃ラーメン吧。");
+            var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
+
+            Assert.Contains(segments, s => s.Text.Contains("今天天气真好") && s.Language == PhoneLanguage.Chinese);
+            Assert.Contains(segments, s => s.Text.Contains("ラーメン") && s.Language == PhoneLanguage.Japanese);
+            Assert.Contains(segments, s => s.Text.Contains("吧") && s.Language == PhoneLanguage.Chinese);
+
+            Assert.NotNull(res.LanguageTags);
+            Assert.Contains(PhoneLanguage.Chinese, res.LanguageTags!);
+            Assert.Contains(PhoneLanguage.Japanese, res.LanguageTags!);
+        }
     }
 }

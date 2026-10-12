@@ -137,3 +137,5 @@ venv/
 
 /releases/
 /publish-mac-arm64/
+
+test_outputs/
