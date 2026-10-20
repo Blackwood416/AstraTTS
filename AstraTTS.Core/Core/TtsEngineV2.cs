@@ -35,6 +35,7 @@ namespace AstraTTS.Core.Core
         private float[]? _svEmb;
 
         private TTSConfig? _config;
+        private V2ModelConfig? _modelConfig;
 
         public int SamplingRate => _engine.SamplingRate;
 
@@ -56,10 +57,10 @@ namespace AstraTTS.Core.Core
                 var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
                 if (File.Exists(modelConfigPath))
                 {
-                    var modelConfig = V2ModelConfig.Load(modelConfigPath);
-                    if (modelConfig.SymbolToId != null)
+                    _modelConfig = V2ModelConfig.Load(modelConfigPath);
+                    if (_modelConfig.SymbolToId != null)
                     {
-                        Symbols.LoadDynamicSymbols(modelConfig.SymbolToId);
+                        Symbols.LoadDynamicSymbols(_modelConfig.SymbolToId);
                     }
                 }
 
@@ -113,6 +114,7 @@ namespace AstraTTS.Core.Core
             _englishG2p = other._englishG2p;
             _japaneseG2p = other._japaneseG2p;
             _mixedG2p = other._mixedG2p;
+            _modelConfig = other._modelConfig;
             _config = other._config;
         }
 
@@ -155,12 +157,15 @@ namespace AstraTTS.Core.Core
             }
 
             float[] audio16k = AudioHelper.ReadWav(refPath, 16000);
-            float[] audio32k = AudioHelper.ReadWav(refPath, _engine.SamplingRate);
+            float[] audioRef = AudioHelper.ReadWav(refPath, _engine.SamplingRate);
 
             // 提取特征
             var sslContent = _engine.ExtractSSL(audio16k);
             _promptCodes = _engine.EncodeVQ(sslContent);
-            _referSpec = ComputeSpectrogram(audio32k, _engine.SamplingRate);
+            _referSpec = ComputeSpectrogram(audioRef, _engine.SamplingRate,
+                fftSize: _modelConfig?.Data?.FilterLength ?? 2048,
+                hopLength: _modelConfig?.Data?.HopLength ?? (_engine.SamplingRate == 48000 ? 512 : 640),
+                winLength: _modelConfig?.Data?.WinLength ?? 2048);
 
             // Pro 版本处理说话人嵌入
             if (_engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
@@ -235,7 +240,9 @@ namespace AstraTTS.Core.Core
                     _referSpec,
                     _svEmb,
                     options.NoiseScale,
-                    options.Speed
+                    options.Speed,
+                    options.SampleSteps,
+                    options.CfgRate
                 );
 
                 return new TtsResult
@@ -300,11 +307,8 @@ namespace AstraTTS.Core.Core
 
         #region Helpers (Migrated from Program_V2)
 
-        private static float[,] ComputeSpectrogram(float[] audio, int sampleRate)
+        private static float[,] ComputeSpectrogram(float[] audio, int sampleRate, int fftSize = 2048, int hopLength = 640, int winLength = 2048)
         {
-            int fftSize = 2048;
-            int hopLength = 640;
-            int winLength = 2048;
             int numBins = fftSize / 2 + 1;
             int padSize = (fftSize - hopLength) / 2;
             var paddedAudio = new float[audio.Length + padSize * 2];

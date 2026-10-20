@@ -40,6 +40,8 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _gptStepSession;   // gpt_step.onnx
         private InferenceSession? _sovitsSession;    // sovits.onnx
         private InferenceSession? _svSession;        // sv.onnx (ERes2NetV2, V2ProPlus)
+        private InferenceSession? _cfmStepSession;   // cfm_step.onnx (V5 Flow Matching)
+        private InferenceSession? _vocoderSession;   // vocoder_48k.onnx / vocoder.onnx (V5 48kHz Vocoder)
 
         // ============================================================
         // 模型配置
@@ -49,6 +51,7 @@ namespace AstraTTS.Core.Core
         private int[] _kvCacheShape = { 24, 1, 2000, 512 }; // 从模型动态获取
         private string _modelVersion = "v2";
         private bool _isProVersion = false;
+        private bool _isV5 = false;
 
         // ============================================================
         // 随机采样器
@@ -58,9 +61,10 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 属性
         // ============================================================
-        public int SamplingRate => _modelConfig?.Data?.SamplingRate ?? 32000;
+        public int SamplingRate => _modelConfig?.Data?.SamplingRate ?? (_isV5 ? 48000 : 32000);
         public string ModelVersion => _modelVersion;
-        public bool IsLoaded => _sslSession != null && _sovitsSession != null;
+        public bool IsV5 => _isV5;
+        public bool IsLoaded => _sslSession != null && (_sovitsSession != null || (_cfmStepSession != null && _vocoderSession != null));
 
         // ============================================================
         // Session 配置
@@ -170,8 +174,9 @@ namespace AstraTTS.Core.Core
             _maxKvLen = _modelConfig.ExportOptions?.MaxLen ?? 1000;
             _modelVersion = _modelConfig.Model?.Version ?? "v2";
             _isProVersion = _modelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase);
+            _isV5 = _modelVersion.Contains("v5", StringComparison.OrdinalIgnoreCase) || (_modelConfig.Data?.SamplingRate == 48000);
 
-            Console.WriteLine($"[V2] 模型版本: {_modelVersion}, KV-Cache 最大长度: {_maxKvLen}");
+            Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // 并行加载所有模型
             var tasks = new List<Action>
@@ -181,10 +186,36 @@ namespace AstraTTS.Core.Core
                 () => _vqEncoderSession = new InferenceSession(Path.Combine(modelDir, "vq_encoder.onnx"), options),
                 () => _gptEncoderSession = new InferenceSession(Path.Combine(modelDir, "gpt_encoder.onnx"), options),
                 () => _gptStepSession = new InferenceSession(Path.Combine(modelDir, "gpt_step.onnx"), options),
-                () => _sovitsSession = new InferenceSession(Path.Combine(modelDir, "sovits.onnx"), options),
             };
 
+            var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
+            if (File.Exists(sovitsPath))
+            {
+                tasks.Add(() => _sovitsSession = new InferenceSession(sovitsPath, options));
+            }
+
+            var cfmPath = Path.Combine(modelDir, "cfm_step.onnx");
+            if (File.Exists(cfmPath))
+            {
+                tasks.Add(() => _cfmStepSession = new InferenceSession(cfmPath, options));
+            }
+
+            var vocoderPath = Path.Combine(modelDir, "vocoder_48k.onnx");
+            if (!File.Exists(vocoderPath))
+            {
+                vocoderPath = Path.Combine(modelDir, "vocoder.onnx");
+            }
+            if (File.Exists(vocoderPath))
+            {
+                tasks.Add(() => _vocoderSession = new InferenceSession(vocoderPath, options));
+            }
+
             Parallel.Invoke(tasks.ToArray());
+
+            if (_sovitsSession != null)
+                Console.WriteLine("[V2] SoVITS 模型已加载");
+            if (_cfmStepSession != null && _vocoderSession != null)
+                Console.WriteLine("[V2] V5 条件流匹配 (CFM) 与 48kHz 声码器模型已加载");
 
             // 加载 SV 模型 (V2ProPlus 需要)
             if (_isProVersion)
@@ -240,11 +271,14 @@ namespace AstraTTS.Core.Core
             _gptStepSession = other._gptStepSession;
             _sovitsSession = other._sovitsSession;
             _svSession = other._svSession;
+            _cfmStepSession = other._cfmStepSession;
+            _vocoderSession = other._vocoderSession;
             _modelConfig = other._modelConfig;
             _maxKvLen = other._maxKvLen;
             _kvCacheShape = other._kvCacheShape;
             _modelVersion = other._modelVersion;
             _isProVersion = other._isProVersion;
+            _isV5 = other._isV5;
             _config = other._config;
             IsShared = true;
         }
@@ -687,7 +721,7 @@ namespace AstraTTS.Core.Core
                             var tokensForVocoder = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
                             if (tokensForVocoder.Length > 0)
                             {
-                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed);
+                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
                                 {
@@ -863,15 +897,21 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // SoVITS 音频合成
         // ============================================================
-        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f)
+        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null)
         {
-            if (_sovitsSession == null) throw new InvalidOperationException("SoVITS 未加载");
-
             if (Math.Abs(speed - 1.0f) > 0.01f)
             {
                 DebugLog($"执行语义 Token 插值变速: {speed}x");
                 predSemantic = StretchSemanticTokens(predSemantic, speed);
             }
+
+            // 若存在解耦的 V5 CFM 步进与声码器，优先执行 ODE 积分流程
+            if (_isV5 && _cfmStepSession != null && _vocoderSession != null)
+            {
+                return RunCfmOde(predSemantic, textSeq, referSpec, svEmb, sampleSteps, cfgRate);
+            }
+
+            if (_sovitsSession == null) throw new InvalidOperationException("SoVITS 模型未加载 (或 V5 CFM/Vocoder 缺失)");
 
             int specDim = referSpec.GetLength(0);
             int specLen = referSpec.GetLength(1);
@@ -889,15 +929,141 @@ namespace AstraTTS.Core.Core
                 inputs.Add(NamedOnnxValue.CreateFromTensor("speed", new DenseTensor<float>(new[] { 1.0f }, new[] { 1 })));
             }
 
+            if (_sovitsSession.InputMetadata.ContainsKey("sample_steps"))
+            {
+                int steps = sampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps ?? _config?.Inference?.SampleSteps ?? 4;
+                inputs.Add(NamedOnnxValue.CreateFromTensor("sample_steps", new DenseTensor<int>(new[] { steps }, new[] { 1 })));
+            }
+
+            if (_sovitsSession.InputMetadata.ContainsKey("cfg_rate"))
+            {
+                float cfg = cfgRate ?? _modelConfig?.ExportOptions?.CfgRate ?? _config?.Inference?.CfgRate ?? 0.0f;
+                inputs.Add(NamedOnnxValue.CreateFromTensor("cfg_rate", new DenseTensor<float>(new[] { cfg }, new[] { 1 })));
+            }
+
             if (_sovitsSession.InputMetadata.ContainsKey("sv_emb"))
             {
-                const int svEmbDim = 20480;
+                var inputMeta = _sovitsSession.InputMetadata["sv_emb"];
+                int svEmbDim = (inputMeta.Dimensions.Length >= 2 && inputMeta.Dimensions[1] > 0) ? inputMeta.Dimensions[1] : 20480;
                 var emb = (svEmb != null && svEmb.Length == svEmbDim) ? svEmb : new float[svEmbDim];
                 inputs.Add(NamedOnnxValue.CreateFromTensor("sv_emb", new DenseTensor<float>(emb, new[] { 1, svEmbDim })));
             }
 
             using var results = _sovitsSession.Run(inputs);
             return results.First().AsTensor<float>().ToArray();
+        }
+
+        /// <summary>
+        /// 执行 V5 条件流匹配 (CFM) 的 Euler ODE 数值积分并由 48kHz 声码器还原为波形
+        /// </summary>
+        public float[] RunCfmOde(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, int? sampleSteps = null, float? cfgRate = null)
+        {
+            if (_cfmStepSession == null || _vocoderSession == null)
+                throw new InvalidOperationException("CFM step 或 48kHz 声码器模型未加载");
+
+            int steps = sampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps ?? _config?.Inference?.SampleSteps ?? 4;
+            float cfg = cfgRate ?? _modelConfig?.ExportOptions?.CfgRate ?? _config?.Inference?.CfgRate ?? 0.0f;
+
+            int nMels = _modelConfig?.Data?.NMelChannels ?? 100;
+            // 25Hz semantic -> 48kHz / hop(512) ~= 93.75Hz (~3.75 frames per semantic token)
+            int melLen = (int)Math.Max(16, Math.Round(predSemantic.Length * 3.75f));
+
+            DebugLog($"[V5] 运行 CFM ODE 积分: steps={steps}, cfg={cfg}, melLen={melLen}, nMels={nMels}");
+
+            // 1. 初始化标准正态高斯噪声 x_0 ~ N(0, I)
+            float[] currentMel = GenerateGaussianNoise(1 * nMels * melLen);
+            float dt = 1.0f / steps;
+
+            int promptLen = referSpec.GetLength(1);
+            int specDim = referSpec.GetLength(0);
+
+            // 获取 spk_emb 维度
+            int spkEmbDim = 512;
+            if (_cfmStepSession.InputMetadata.ContainsKey("spk_emb"))
+            {
+                var dims = _cfmStepSession.InputMetadata["spk_emb"].Dimensions;
+                if (dims.Length >= 2 && dims[1] > 0) spkEmbDim = dims[1];
+            }
+            float[] spk = (svEmb != null && svEmb.Length >= spkEmbDim) ? svEmb[..spkEmbDim] : new float[spkEmbDim];
+
+            // 2. Euler 积分步进循环
+            for (int step = 0; step < steps; step++)
+            {
+                float t = step * dt;
+                var stepInputs = new List<NamedOnnxValue>
+                {
+                    NamedOnnxValue.CreateFromTensor("x", new DenseTensor<float>(currentMel, new[] { 1, nMels, melLen })),
+                    NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
+                };
+
+                if (_cfmStepSession.InputMetadata.ContainsKey("semantic"))
+                {
+                    var semDims = _cfmStepSession.InputMetadata["semantic"].Dimensions;
+                    if (semDims.Length == 3)
+                        stepInputs.Add(NamedOnnxValue.CreateFromTensor("semantic", new DenseTensor<long>(predSemantic, new[] { 1, 1, predSemantic.Length })));
+                    else
+                        stepInputs.Add(NamedOnnxValue.CreateFromTensor("semantic", new DenseTensor<long>(predSemantic, new[] { 1, predSemantic.Length })));
+                }
+
+                if (_cfmStepSession.InputMetadata.ContainsKey("prompt_mel"))
+                {
+                    // 裁剪或适配 prompt mel 通道
+                    int promptChannels = Math.Min(specDim, nMels);
+                    float[] promptData = new float[1 * nMels * promptLen];
+                    for (int c = 0; c < promptChannels; c++)
+                    {
+                        for (int p = 0; p < promptLen; p++)
+                        {
+                            promptData[c * promptLen + p] = referSpec[c, p];
+                        }
+                    }
+                    stepInputs.Add(NamedOnnxValue.CreateFromTensor("prompt_mel", new DenseTensor<float>(promptData, new[] { 1, nMels, promptLen })));
+                }
+
+                if (_cfmStepSession.InputMetadata.ContainsKey("spk_emb"))
+                {
+                    stepInputs.Add(NamedOnnxValue.CreateFromTensor("spk_emb", new DenseTensor<float>(spk, new[] { 1, spkEmbDim })));
+                }
+
+                using var stepResults = _cfmStepSession.Run(stepInputs);
+                var vTensor = stepResults.First().AsTensor<float>();
+                float[] velocity = vTensor.ToArray();
+
+                // 欧拉步进: x_{t+dt} = x_t + dt * v_t
+                int updateLen = Math.Min(currentMel.Length, velocity.Length);
+                for (int i = 0; i < updateLen; i++)
+                {
+                    currentMel[i] += dt * velocity[i];
+                }
+            }
+
+            // 3. 神经声码器解码目标梅尔谱生成 48kHz 音频波形
+            DebugLog("[V5] 声码器解码生成 48kHz 波形...");
+            var vocoderInputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(currentMel, new[] { 1, nMels, melLen }))
+            };
+
+            using var vocoderResults = _vocoderSession.Run(vocoderInputs);
+            return vocoderResults.First().AsTensor<float>().ToArray();
+        }
+
+        private float[] GenerateGaussianNoise(int length)
+        {
+            var noise = new float[length];
+            for (int i = 0; i < length; i += 2)
+            {
+                double u1 = 1.0 - _random.NextDouble();
+                double u2 = 1.0 - _random.NextDouble();
+                double randStdNormal = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Sin(2.0 * Math.PI * u2);
+                noise[i] = (float)randStdNormal;
+                if (i + 1 < length)
+                {
+                    double randStdNormal2 = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
+                    noise[i + 1] = (float)randStdNormal2;
+                }
+            }
+            return noise;
         }
 
         // ============================================================
@@ -998,6 +1164,8 @@ namespace AstraTTS.Core.Core
             _gptStepSession?.Dispose();
             _sovitsSession?.Dispose();
             _svSession?.Dispose();
+            _cfmStepSession?.Dispose();
+            _vocoderSession?.Dispose();
         }
     }
 }

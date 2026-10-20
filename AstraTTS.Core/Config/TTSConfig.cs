@@ -340,6 +340,16 @@ namespace AstraTTS.Core.Config
             /// 标点/其它最小预期 Token 系数 (默认 0.5)。
             /// </summary>
             public float MinTokenMultiplierOther { get; set; } = 0.5f;
+
+            /// <summary>
+            /// V5 条件流匹配 (CFM) ODE 积分步数 (默认 4 步)。
+            /// </summary>
+            public int SampleSteps { get; set; } = 4;
+
+            /// <summary>
+            /// V5 条件流匹配 (CFM) CFG 系数 (默认 0.0)。
+            /// </summary>
+            public float CfgRate { get; set; } = 0.0f;
         }
 
         // ============================================================

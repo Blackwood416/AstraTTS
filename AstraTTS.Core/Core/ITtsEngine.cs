@@ -136,6 +136,16 @@ namespace AstraTTS.Core.Core
         public List<string>? Languages { get; set; }
 
         /// <summary>
+        /// V5 条件流匹配 (CFM) ODE 积分步数 (默认 4 步)。
+        /// </summary>
+        public int? SampleSteps { get; set; }
+
+        /// <summary>
+        /// V5 无分类器引导 (CFG) 系数 (默认 0.0)。
+        /// </summary>
+        public float? CfgRate { get; set; }
+
+        /// <summary>
         /// 默认配置。
         /// </summary>
         public static TtsOptions Default => new TtsOptions();

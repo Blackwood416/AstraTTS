@@ -38,6 +38,9 @@ namespace AstraTTS.Core.Config
         public int FilterLength { get; set; } = 2048;
         public int HopLength { get; set; } = 640;
         public int WinLength { get; set; } = 2048;
+        public int NMelChannels { get; set; } = 128;
+        public float? MelFmin { get; set; } = 0.0f;
+        public float? MelFmax { get; set; }
         public int NSpeakers { get; set; } = 300;
     }
 
@@ -57,6 +60,9 @@ namespace AstraTTS.Core.Config
     {
         public int MaxLen { get; set; } = 1000;
         public int OpsetVersion { get; set; } = 17;
+        public int SampleSteps { get; set; } = 4;
+        public float CfgRate { get; set; } = 0.0f;
+        public string? ExportMode { get; set; }
         public string Target { get; set; } = "directml";
     }
 }
