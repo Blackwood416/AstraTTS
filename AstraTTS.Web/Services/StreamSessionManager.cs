@@ -15,6 +15,12 @@ namespace AstraTTS.Web.Services
         public int StreamingChunkSize { get; set; }
         public int? G2PPriorityMode { get; set; }
         public List<string>? Languages { get; set; }
+
+        /// <summary>V5 条件流匹配 Euler 步数（v1/v2 忽略）。</summary>
+        public int? SampleSteps { get; set; }
+
+        /// <summary>V5 CFG 系数（v1/v2 忽略）。</summary>
+        public float? CfgRate { get; set; }
         public DateTime CreatedAt { get; set; }
         public bool IsCompleted { get; set; }
         public CancellationTokenSource CancellationTokenSource { get; set; } = new();
@@ -26,7 +32,8 @@ namespace AstraTTS.Web.Services
 
         public string CreateSession(string text, string? avatarId, string? referenceId,
             float speed, float noiseScale, float temperature, int topK,
-            int streamingChunkSize, int? priorityMode, List<string>? languages)
+            int streamingChunkSize, int? priorityMode, List<string>? languages,
+            int? sampleSteps = null, float? cfgRate = null)
         {
             var sessionId = Guid.NewGuid().ToString("N");
             var session = new StreamSession
@@ -42,6 +49,8 @@ namespace AstraTTS.Web.Services
                 StreamingChunkSize = streamingChunkSize,
                 G2PPriorityMode = priorityMode,
                 Languages = languages,
+                SampleSteps = sampleSteps,
+                CfgRate = cfgRate,
                 CreatedAt = DateTime.UtcNow,
                 IsCompleted = false
             };

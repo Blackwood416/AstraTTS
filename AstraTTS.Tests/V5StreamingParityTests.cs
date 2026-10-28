@@ -1,0 +1,197 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using Xunit;
+
+namespace AstraTTS.Tests
+{
+    /// <summary>
+    /// V5 流式合成（<see cref="V5StreamingSynthesizer"/>，对应上游
+    /// <c>TTS_infer_pack/streaming.py::stream_v5_windows</c>）数值对齐测试。
+    ///
+    /// fixture 由 <c>tools/v5_make_stream_fixture.py</c> 生成，其算法实现
+    /// <c>tools/v5_stream_ref.py</c> 已被 <c>tools/verify_v5_streaming.py</c> 证明与上游
+    /// PyTorch 逐样本一致（int16 maxdiff = 0）。这里验证 C# 侧的窗口推进、滚动历史、
+    /// 声码器重算裁剪、交叉淡化、EOS 冲刷与噪声消耗顺序与之一致。
+    ///
+    /// 依赖真实权重，通过环境变量开启：
+    ///   ASTRATTS_V5_MODELS          = resources/models_v2/v5turbo
+    ///   ASTRATTS_V5_STREAM_FIXTURE  = test_models/v5_stream_fixture
+    /// </summary>
+    public class V5StreamingParityTests
+    {
+        private static readonly string ProjectDir =
+            Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
+
+        private static string? ResolveDir(string envName, string fallback)
+        {
+            var env = Environment.GetEnvironmentVariable(envName);
+            if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) return env;
+            var path = Path.Combine(ProjectDir, fallback);
+            return Directory.Exists(path) ? path : null;
+        }
+
+        private static float[] ReadF32(string path)
+        {
+            var bytes = File.ReadAllBytes(path);
+            var arr = new float[bytes.Length / 4];
+            Buffer.BlockCopy(bytes, 0, arr, 0, arr.Length * 4);
+            return arr;
+        }
+
+        private static long[] ReadI64(string path)
+        {
+            var bytes = File.ReadAllBytes(path);
+            var arr = new long[bytes.Length / 8];
+            Buffer.BlockCopy(bytes, 0, arr, 0, arr.Length * 8);
+            return arr;
+        }
+
+        [SkippableFact]
+        public void V5Streaming_MatchesReferencePipeline_Exact()
+        {
+            var modelsDir = ResolveDir("ASTRATTS_V5_MODELS", Path.Combine("resources", "models_v2", "v5turbo"));
+            var fixtureDir = ResolveDir("ASTRATTS_V5_STREAM_FIXTURE", Path.Combine("test_models", "v5_stream_fixture"));
+            Skip.If(modelsDir == null, "未找到 V5 模型目录，跳过流式数值对齐测试");
+            Skip.If(fixtureDir == null, "未找到流式 fixture，先运行 tools/v5_make_stream_fixture.py");
+
+            var manifestPath = Path.Combine(fixtureDir!, "manifest.json");
+            Skip.If(!File.Exists(manifestPath), "fixture manifest 缺失");
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            var root = doc.RootElement;
+            int steps = root.GetProperty("steps").GetInt32();
+            float cfg = root.GetProperty("cfg").GetSingle();
+            var window = root.GetProperty("window");
+            var files = root.GetProperty("files");
+
+            string F(string name) => Path.Combine(fixtureDir!,
+                files.GetProperty(name).GetProperty("file").GetString()!);
+
+            var promptSemantic = ReadI64(F("prompt_semantic"));
+            var promptPhones = ReadI64(F("prompt_phones"));
+            var referSpec = ReadF32(F("refer_spec"));
+            var referMel = ReadF32(F("refer_mel"));
+            var targetPhones = ReadI64(F("target_phones"));
+            var tokens = ReadI64(F("tokens"));
+            var pushLengths = ReadI64(F("push_lengths"));
+            var expectedAudio = ReadF32(F("expected_audio"));
+
+            int referSpecLen = files.GetProperty("refer_spec").GetProperty("shape")[2].GetInt32();
+            int referMelLen = files.GetProperty("refer_mel").GetProperty("shape")[2].GetInt32();
+            var expectedBlockLengths = root.GetProperty("block_lengths").EnumerateArray()
+                .Select(e => e.GetInt32()).ToArray();
+            var noiseFiles = root.GetProperty("noise_files").EnumerateArray()
+                .Select(e => e.GetString()!).ToArray();
+            var noises = noiseFiles.Select(n => ReadF32(Path.Combine(fixtureDir!, n))).ToList();
+
+            var config = new TTSConfig { IntraOpNumThreads = 0, InterOpNumThreads = 0, GraphOptimizationLevel = 1 };
+            var engine = new InferenceEngineV2();
+            try
+            {
+                engine.LoadModels(modelsDir!, config);
+                Assert.True(engine.IsV5, "模型应被识别为 V5");
+                engine.SetV5Prompt(promptSemantic, promptPhones, referSpec, referSpecLen, referMel, referMelLen);
+
+                // ---- 诊断：先对齐 encp，再对齐整条流式链路 ----
+                if (files.TryGetProperty("fea_ref", out _))
+                {
+                    var expRef = ReadF32(F("fea_ref"));
+                    var expTodo = ReadF32(F("fea_todo"));
+                    var (fRef, fRefFrames, fTodo, fTodoFrames, _) = engine.RunV5Encp(
+                        promptSemantic, promptPhones, tokens, targetPhones, referSpec, referSpecLen);
+                    Console.WriteLine($"[V5StreamParity] fea_ref={fRefFrames} (expect {expRef.Length / 512}), " +
+                                      $"fea_todo={fTodoFrames} (expect {expTodo.Length / 512})");
+                    Assert.Equal(expRef.Length, fRef.Length);
+                    Assert.Equal(expTodo.Length, fTodo.Length);
+                    double refD = 0;
+                    for (int i = 0; i < expRef.Length; i++) refD = Math.Max(refD, Math.Abs(fRef[i] - expRef[i]));
+                    double todoD = 0;
+                    for (int i = 0; i < expTodo.Length; i++) todoD = Math.Max(todoD, Math.Abs(fTodo[i] - expTodo[i]));
+                    Console.WriteLine($"[V5StreamParity] encp maxdiff: fea_ref={refD:E3} fea_todo={todoD:E3}");
+                }
+
+                var options = new V5StreamOptions
+                {
+                    CoreFrames = window.GetProperty("core").GetInt32(),
+                    LookaheadFrames = window.GetProperty("future").GetInt32(),
+                    HoldbackFrames = window.GetProperty("holdback").GetInt32(),
+                    OverlapFrames = window.GetProperty("overlap").GetInt32(),
+                    LeftContextFrames = window.GetProperty("left_context").GetInt32(),
+                    SampleSteps = steps,
+                    CfgRate = cfg
+                };
+                var synth = engine.CreateV5Streaming(targetPhones, options);
+
+                int noiseCursor = 0;
+                engine.NoiseSource = length =>
+                {
+                    Assert.True(noiseCursor < noises.Count,
+                        $"噪声消费次数 {noiseCursor} 超过 fixture 的 {noises.Count} 次");
+                    var n = noises[noiseCursor];
+                    Assert.Equal(length, n.Length);
+                    noiseCursor++;
+                    return n;
+                };
+
+                var blocks = new List<float[]>();
+                for (int i = 0; i < pushLengths.Length; i++)
+                {
+                    var slice = new long[pushLengths[i]];
+                    Array.Copy(tokens, slice, slice.Length);
+                    bool finished = i == pushLengths.Length - 1;
+                    foreach (var b in synth.Push(slice, finished))
+                        if (b.Length > 0) blocks.Add(b);
+                }
+
+                Assert.Equal(noises.Count, noiseCursor);
+                Assert.Equal(expectedBlockLengths, blocks.Select(b => b.Length).ToArray());
+
+                var actual = new float[blocks.Sum(b => b.Length)];
+                int pos = 0;
+                foreach (var b in blocks)
+                {
+                    Array.Copy(b, 0, actual, pos, b.Length);
+                    pos += b.Length;
+                }
+
+                Assert.Equal(expectedAudio.Length, actual.Length);
+
+                double maxAbs = 0;
+                double maxRef = 1e-9;
+                int worst = -1;
+                for (int i = 0; i < actual.Length; i++)
+                {
+                    double d = Math.Abs(actual[i] - expectedAudio[i]);
+                    if (d > maxAbs) { maxAbs = d; worst = i; }
+                    maxRef = Math.Max(maxRef, Math.Abs(expectedAudio[i]));
+                }
+
+                double rel = maxAbs / maxRef;
+                int off = 0;
+                for (int bi = 0; bi < blocks.Count; bi++)
+                {
+                    double bd = 0;
+                    for (int i = 0; i < blocks[bi].Length; i++)
+                        bd = Math.Max(bd, Math.Abs(actual[off + i] - expectedAudio[off + i]));
+                    Console.WriteLine($"[V5StreamParity]   块{bi}: maxdiff={bd:E3}");
+                    off += blocks[bi].Length;
+                }
+                Console.WriteLine($"[V5StreamParity] samples={actual.Length}, blocks={blocks.Count} " +
+                                  $"[{string.Join(",", blocks.Select(b => b.Length))}], cfm_calls={noiseCursor}, " +
+                                  $"steps={steps}, cfg={cfg}, maxabs={maxAbs:E3}, rel={rel:E3}, worst={worst}");
+                Assert.True(rel < 5e-3,
+                    $"C# V5 流式合成与参考链路偏差过大 rel={rel:E3} (maxabs={maxAbs:E3} @ {worst})");
+                Assert.Equal(actual.Length, synth.EmittedSamples);
+            }
+            finally
+            {
+                engine.Dispose();
+            }
+        }
+    }
+}

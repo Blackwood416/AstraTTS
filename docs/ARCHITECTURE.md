@@ -18,14 +18,14 @@ AstraTTS 是一个基于 C# (.NET 10) 与 ONNX Runtime 的高性能、跨平台�
                                 │
                                 ▼ （痛点：上游微调即报废、无法深度调优与解耦）
                  【V2 引擎 (当前原生闭环方案)】
-                 目标：GSV v2ProPlus 权重
+                 目标：GSV v2ProPlus / v5turbo / v5dev 权重
                  目标：彻底摆脱 Genie-TTS 模板依赖
                  机制：7 个模型原生从 PyTorch 定义导出为解耦 ONNX 计算图
                                 │
-                                ▼ （面向未来：扩散流匹配与 48kHz）
-                 【V3/V5 引擎 (前沿规划方案)】
-                 目标：GSV v3 / v4 / v5 (Flow Matching + 现代高保真声码器)
-                 机制：ODE 求解器解耦 + 原生流匹配端到端推理
+                                ▼ （已落地：条件流匹配 + 48 kHz 声码器）
+                 【V5 (CFM) 路径 — 复用 V2 引擎，非独立引擎】
+                 目标：GSV v5turbo / v5dev (CFM DiT + 独立 48 kHz Generator)
+                 机制：decode_encp + 分块 ODE 求解器 (C# 外层) + 无状态 ONNX 子图
 ```
 
 ---
@@ -132,15 +132,34 @@ SplitByLanguage (语种切分与边界识别)
 
 ---
 
-## 五、面向 GPT-SoVITS 新版本 (v3/v4/v5) 的演进路线
+## 五、条件流匹配 (v5) 的落地情况
 
-上游新版 GSV 转向了**扩散流匹配（Flow Matching / CFM）+ 48kHz 现代声码器**，AstraTTS 计划通过以下步骤实现无缝升级：
+上游新版 GSV 转向了**条件流匹配（CFM）+ 48 kHz 声码器**。v5 没有另起一个引擎，
+而是作为 **V2 引擎的一条分支**接入（`InferenceEngineV2.IsV5`），因为 G2P / BERT / GPT
+三段与前代完全相同，只有声学解码器与声码器被替换。
 
-1. **ODE 求解器解耦架构**：
-   - 将流匹配积分过程解耦为单步速度场预测模型 `cfm_step.onnx`；
-   - 由 C# 引擎调度 Euler / Midpoint 积分器，步数可配置（如 4 步快速合成 vs 16 步高保真合成），兼顾低延迟流式与极高音质。
-2. **纯原生 ONNX 导出流水线**：
-   - 彻底废除任何模板硬编码，完全基于 PyTorch 源码直接导出端到端 ONNX；
-   - 建立自动化音质验证机制（通过 `tools/audio_qa.py` 比对 PyTorch 与 ONNX 的梅尔频谱图，要求余弦相似度 > 0.99）。
-3. **接口策略抽象**：
-   - 抽象通用声学模型接口（`IAcousticDecoder`），实现 VITS 解码器（V1/V2）与 CFM 扩散解码器（V3/V5）的双向热插拔。
+已实现的部分：
+
+1. **ODE 求解器解耦**：单步速度场 `cfm_step.onnx`（DiT 22 层）+ C# 侧 Euler 积分，
+   步数可配置（`Inference.SampleSteps`，合法值 4/8/16/32），CFG 可配置（`Inference.CfgRate`）。
+2. **纯原生 ONNX 导出**：`tools/converter/v5_export.py` 从上游 `SynthesizerTrnV3` /
+   `Generator` 实例化导出，权重缺失/多余即失败；内置 ORT↔PyTorch 数值门禁。
+3. **验收方式**：不再用梅尔余弦相似度，而是「子图逐元素对齐 + 整链路波形对齐 + ASR 内容 CER」，
+   详见 `docs/V5_REAL_MODEL_INTEGRATION.md`。
+4. **fp16 权重存储**（默认）：`--precision fp16-weights` 把权重存为 fp16、计算保持 fp32，
+   子图总体积 1527 MB → 797 MB，`cfm_step` 的 velocity 仍保持 1e-6 级一致。
+   声码器与谱前端仍为 fp32（前者原生 fp32、后者太小不值得）。
+   运行时要求 `GraphOptimizationLevel >= 1`（依靠常量折叠消除 `Cast`），否则引擎会告警。
+5. **窗口式流式**：`Core/InferenceEngineV2.V5Streaming.cs` 逐行移植上游
+   `stream_v5_windows`（每批 token 重跑 `decode_encp`、只提交已到齐的核心窗口、
+   声码器带历史帧重算 + 线性交叉淡化）。算法层与上游 **逐样本一致**（int16 maxdiff = 0），
+   C# 实现层相对参考链路 rel 5.8e-5。
+
+未实现 / 待办：
+
+- `v5dev` 尚无公开权重，代码路径已支持但未做音频验收。
+- **全 fp16 算子**（权重的 fp16 存储已默认开启）：在 `v5_encp` / `cfm_step` 上加载失败，
+  ORT CPU 上约慢 2×，需要逐执行提供器（尤其 DirectML）重新评估。
+- hybrid 窗口调度（上游 `StreamingWindowSchedule`）未移植，只用固定窗口模式。
+- `v3` / `v4` 未接入；`detect_version()` 会明确拒绝它们（它们带 `cfm.estimator.d_embed.*`
+  step-embedding 参数，与 v5 结构不同）。

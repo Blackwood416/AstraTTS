@@ -34,6 +34,12 @@ namespace AstraTTS.Core.Core
         private float[,] _referSpec = new float[0, 0];
         private float[]? _svEmb;
 
+        // V5 参考状态（32 kHz 线性谱 + 100 通道归一化 log-mel）
+        private float[]? _v5ReferSpec;
+        private int _v5ReferSpecLen;
+        private float[]? _v5ReferMel;
+        private int _v5ReferMelLen;
+
         private TTSConfig? _config;
         private V2ModelConfig? _modelConfig;
 
@@ -116,6 +122,18 @@ namespace AstraTTS.Core.Core
             _mixedG2p = other._mixedG2p;
             _modelConfig = other._modelConfig;
             _config = other._config;
+
+            // 参考特征/音素必须一起共享：复用模式下池内实例不会重新执行 PrepareReference，
+            // 否则 _refPhoneIds / _promptCodes / _referSpec 为空，GPT 与 SoVITS 都会拿到空参考。
+            _refPhoneIds = other._refPhoneIds;
+            _refBert = other._refBert;
+            _promptCodes = other._promptCodes;
+            _referSpec = other._referSpec;
+            _svEmb = other._svEmb;
+            _v5ReferSpec = other._v5ReferSpec;
+            _v5ReferSpecLen = other._v5ReferSpecLen;
+            _v5ReferMel = other._v5ReferMel;
+            _v5ReferMelLen = other._v5ReferMelLen;
         }
 
 
@@ -157,18 +175,38 @@ namespace AstraTTS.Core.Core
             }
 
             float[] audio16k = AudioHelper.ReadWav(refPath, 16000);
-            float[] audioRef = AudioHelper.ReadWav(refPath, _engine.SamplingRate);
 
             // 提取特征
             var sslContent = _engine.ExtractSSL(audio16k);
             _promptCodes = _engine.EncodeVQ(sslContent);
-            _referSpec = ComputeSpectrogram(audioRef, _engine.SamplingRate,
-                fftSize: _modelConfig?.Data?.FilterLength ?? 2048,
-                hopLength: _modelConfig?.Data?.HopLength ?? (_engine.SamplingRate == 48000 ? 512 : 640),
-                winLength: _modelConfig?.Data?.WinLength ?? 2048);
 
-            // Pro 版本处理说话人嵌入
-            if (_engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
+            if (_engine.IsV5)
+            {
+                // V5 的参考声学特征必须使用 32 kHz：
+                //  - 线性幅度谱（ref_enc 输入，n_fft=2048 / hop=640 / center=false）
+                //  - 100 通道 log-mel（CFM prompt，n_fft=1280 / hop=320），归一化到 [-1, 1]
+                int referSr = _engine.V5Config.ReferSamplingRate;
+                float[] audioRef = AudioHelper.ReadWav(refPath, referSr);
+                var (spec, specLen, mel, melLen) = _engine.RunV5Frontend(audioRef);
+                _v5ReferSpec = spec;
+                _v5ReferSpecLen = specLen;
+                _v5ReferMel = mel;
+                _v5ReferMelLen = melLen;
+                _referSpec = new float[0, 0];
+                Console.WriteLine($"[V5] 参考音频前端完成: {audioRef.Length} 采样 @ {referSr}Hz, " +
+                                  $"spec={specLen} 帧, mel={melLen} 帧");
+            }
+            else
+            {
+                float[] audioRef = AudioHelper.ReadWav(refPath, _engine.SamplingRate);
+                _referSpec = ComputeSpectrogram(audioRef, _engine.SamplingRate,
+                    fftSize: _modelConfig?.Data?.FilterLength ?? 2048,
+                    hopLength: _modelConfig?.Data?.HopLength ?? (_engine.SamplingRate == 48000 ? 512 : 640),
+                    winLength: _modelConfig?.Data?.WinLength ?? 2048);
+            }
+
+            // Pro 版本处理说话人嵌入 (仅 v2Pro/v2ProPlus；V5 不使用 sv_emb)
+            if (!_engine.IsV5 && _engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
             {
                 string npyPath = Path.Combine(_config.ModelsV2Dir, "sv_emb.npy");
                 if (File.Exists(npyPath))
@@ -212,6 +250,14 @@ namespace AstraTTS.Core.Core
             var res = refG2p.Process(refText, refLanguage);
             _refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
             _refBert = ExtractMixedBertFeature(_bert, res);
+
+            if (_engine.IsV5)
+            {
+                if (_v5ReferSpec == null || _v5ReferMel == null)
+                    throw new InvalidOperationException("V5 参考音频前端未执行");
+                _engine.SetV5Prompt(_promptCodes, _refPhoneIds, _v5ReferSpec, _v5ReferSpecLen, _v5ReferMel, _v5ReferMelLen);
+                Console.WriteLine($"[V5] 参考状态已设置: prompt_semantic={_promptCodes.Length}, prompt_phones={_refPhoneIds.Length}");
+            }
         }
 
         public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
@@ -261,6 +307,8 @@ namespace AstraTTS.Core.Core
 
             var (res, phoneIds, bertFeat) = ProcessFrontend(text, options, globalLangHint);
 
+            // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
+            // 这里不再单独退化为整句合成。
             await foreach (var chunk in _engine.InferStream(
                 _refPhoneIds, ConvertTo2D(_refBert),
                 phoneIds, ConvertTo2D(bertFeat),

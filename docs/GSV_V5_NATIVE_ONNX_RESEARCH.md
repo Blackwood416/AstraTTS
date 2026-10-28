@@ -1,128 +1,125 @@
-# GPT-SoVITS v5 (Flow Matching 48kHz) 原生 ONNX 演进与预研方案
+# GPT-SoVITS V5 原生 ONNX 预研与接入设计（已实现）
 
-本文档记录关于上游 GPT-SoVITS (GSV) v5 核心技术变革的深度调研、数学原理、ONNX 原生导出解耦方案以及在 AstraTTS C# (.NET 10) 运行时的接入设计。
+> 本文档记录上游 GPT-SoVITS v5 的真实结构、ONNX 解耦设计与 AstraTTS 的接入方式。
+> 早期版本曾把 `cfm_step` 描述成 `semantic + prompt_mel + spk_emb` 输入、把声码器
+> 描述成 BigVGAN/Vocos、把 v5 声学谱描述成 48 kHz/hop 512，这些都是错的，现已全部纠正。
+
+配套文档：
+- 转换与验收细节：`docs/MODEL_CONVERSION_V5.md`
+- 交接与完成报告：`docs/V5_REAL_MODEL_INTEGRATION.md`
 
 ---
 
-## 一、GSV v5 核心架构跃迁
+## 一、GSV v5 的真实架构跃迁
 
-与 v1/v2ProPlus（基于 VITS 变分自编码器与可逆流耦合层）相比，GSV v5 发生了根本性的声学建模变革：
+与 v1/v2ProPlus（VITS 变分自编码器 + 可逆流耦合）相比，v5 换掉了整个声学解码器：
 
-| 维度 | v2ProPlus (现有 AstraTTS V2) | v5 (最新上游版本) |
+| 维度 | v2ProPlus | v5 (`v5turbo` / `v5dev`) |
 | :--- | :--- | :--- |
-| **采样率** | 32,000 Hz | **48,000 Hz** (广播级超清音质) |
-| **声学模型** | VITS (Normalizing Flow + CVAE) | **CFM (Conditional Flow Matching 条件流匹配)** |
-| **声学输出** | 潜变量 $z$ 直接经 HiFiGAN 解码 | 生成 48kHz 梅尔频谱图 (Mel-Spectrogram) |
-| **独立声码器** | 内嵌于 VITS 单一前向计算图 | 采用现代高保真声码器 (BigVGAN-v2 / Vocos 变体) |
-| **自回归 GPT** | 语义离散 Token 预测 | 扩容词表与多尺度上下文建模 |
+| G2P / BERT / 自回归 GPT | 不变 | **不变**（同一套 symbols、同一个 T2S GPT） |
+| 语义码 | 25 Hz RVQ (`ssl_proj` k=2 s=2 → 1024 bins) | **不变**（25 Hz，`ssl_proj.weight [768,768,2]`） |
+| 声学模型 | VITS posterior/flow `dec` | **CFM 条件流匹配 + DiT 主干** |
+| 声学谱 | 1025-bin 线性谱 @32 kHz | **100-bin log-mel @32 kHz, hop 320**（`mel_fn_v4`） |
+| 声码器 | 内嵌于 `vits_model.dec` | **独立 `Generator`（HiFiGAN 变体）** |
+| 输出采样率 | 32 kHz | **48 kHz**（`Generator` 上采样 10·6·2·2·2 = 480） |
+
+关键事实（全部来自真实权重 `s2Gv5turbo.pth` 与上游 `module/models.py`）：
+
+- `SynthesizerTrnV3(..., version="v5turbo")` 在 `version in {"v5dev","v5turbo"}` 时建立
+  `CFMV5(100, DiT(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_layers=4,
+  use_step_embedding=False))`。
+- `ref_enc = MelStyleEncoder(704, style_vector_dim=512)`，输入是
+  `refer_spec[:, :704]`——即**前 704 个线性谱通道**（不超过 1025）。
+- 参考谱与参考 mel 是**两套完全不同的特征**，不能混用：
+  - `refer_spec`：32 kHz，`n_fft=2048, hop=640, win=2048, center=False`，**幅度谱（无 log）**，1025 × T；
+  - `refer_mel`：32 kHz，`n_fft=1280, hop=320, win=1280, n_mels=100, fmin=0, fmax=None, center=False`，
+    `log(clamp(x,1e-5))` 后线性映射到 `[-1, 1]`（`spec_min=-12, spec_max=2`）。
+- 48 kHz 只出现在**最终波形**；v5 的声学参考谱/目标 mel 全部是 32 kHz。
+- `v5turbo` 默认 4 步、CFG 0.0；`v5dev` 默认 32 步、CFG 1.30；合法步数 `4/8/16/32`，CFG ∈ [0, 2]。
+- 噪声温度 `0.875`；参考上下文上限 500 帧；单块目标上限 640 帧；总上下文 1000 帧；滚动尾部 32 帧。
 
 ---
 
-## 二、条件流匹配 (CFM) 数学推导与推理过程
+## 二、条件流匹配（CFM）
 
-### 1. 连续时间常微分方程 (ODE)
-流匹配定义了一个从初始高斯白噪声分布 $p_0(x) = \mathcal{N}(0, I)$ 到真实目标梅尔谱分布 $p_1(x)$ 的概率路径。模型学习速度场（Velocity Field）：
-$$\frac{d x_t}{d t} = v_\theta(x_t, t, c)$$
-其中：
-- $x_t$ 为 $t \in [0, 1]$ 时刻的梅尔特征；
-- $t$ 为连续时间标量步长；
-- $c$ 为条件向量（包含 GPT 预测的语义序列、参考音频 Prompt 梅尔谱、说话人嵌入）。
+### 1. 速度场与条件
 
-### 2. 推理阶段数值积分 (ODE Integration)
-在合成推理阶段，从 $x_0 \sim \mathcal{N}(0, I)$ 开始，通过 $N$ 步欧拉法（Euler Method）或中点法（Midpoint Method）完成数值积分：
-$$x_{t + \Delta t} = x_t + \Delta t \cdot v_\theta(x_t, t, c), \quad \Delta t = \frac{1}{N}$$
-
----
-
-## 三、AstraTTS 原生 ONNX 解耦设计
-
-为避免在单个庞大 ONNX 模型内部封装不透明的循环控制流（Loop Operator 易引起内存爆炸与跨平台调度异常），AstraTTS 采用**“外层 C# 调度 ODE 步进 + 内层纯无状态 ONNX”**的设计哲学：
+DiT 学习速度场 $v_\theta(x_t, t, c)$，条件 `c` 由两部分拼成（`condition` 即 `mu`）：
 
 ```
-【文本前端 & G2P】
- 文本 ──▶ G2P ──▶ Phone IDs ──▶ roberta.onnx (BERT)
-
-【自回归语义解码 (GPT)】
- (BERT + Phones + Prompt) ──▶ gpt_encoder.onnx + gpt_step.onnx (KV Cache)
-                                  │
-                                  ▼
-                             语义序列 (Semantic Tokens)
-
-【条件流匹配 ODE 循环 (C# 外层控制)】
-  x_0 ~ N(0, I) ──┐
-                  ▼
-  ┌──▶ For step = 0 to N-1 (t = step / N):
-  │        │
-  │        ▼
-  │    cfm_step.onnx (预测单步速度场 v_t)
-  │    Inputs: x_t, t, prompt_mel, semantic_tokens, spk_emb
-  │    Output: v_t [1, n_mels, T]
-  │        │
-  │        ▼
-  └──  x_{t+dt} = x_t + dt * v_t
-                  │
-                  ▼ (循环完成)
-           目标梅尔谱图 [1, n_mels, T_mel]
-
-【现代神经声码器 (48kHz)】
- 目标梅尔谱图 ──▶ vocoder_48k.onnx ──▶ 48kHz PCM 波形
+mu = cat((features, target), dim=-1)        # [1, 512, T]   512 = DiT text_dim
+condition = mu.transpose(2, 1)              # [1, T, 512]
 ```
+
+其中 `features` 是 `decode_encp()` 产出的**参考**声学特征（来自参考语义码 + 参考音素 + `ge`），
+`target` 是**目标**声学特征（来自 GPT 语义码 + 目标音素 + 同一个 `ge`）。
+
+> 注意：`semantic`、`prompt_mel`、`spk_emb` **不**是 CFM 的输入。语义码必须先经过
+> `decode_encp()` 的 `quantizer.decode → enc_p → bridge → ×2 → wns1` 才能进入 CFM。
+
+### 2. 单步 Euler 积分（`CFMV5.inference`）
+
+```
+x   = randn(1, 100, T) * 0.875            # 噪声温度固定 0.875
+x[..., :prompt_len] = 0                    # prompt 区强制清零
+prompt_x = zeros(1, 100, T); prompt_x[..., :prompt_len] = prompt
+for i in range(steps):                     # 4 / 8 / 16 / 32
+    t = i / steps
+    v = estimator(x, prompt_x, x_lens, t, condition)
+    if cfg > 1e-5:
+        v_neg = estimator(x, zeros_like(prompt_x), x_lens, t, condition)
+        v = v + cfg * (v - v_neg)
+    x = x + (1/steps) * v
+    x[..., :prompt_len] = 0
+```
+
+`x_lens` 恒等于 `T`（`lengths = full((B,), mu.shape[1])`），因此 attention mask 恒为全 1，
+在导出的图里可以安全省略，得到完全动态的时间轴。
+
+### 3. CFG 负分支的等价化简
+
+上游 `drop_audio_cond=True` 只影响 `prepare_static_cache()` 里的
+`negative_condition = Linear(cat((zeros_like(cond), text_embed)))`，其中 `cond` 就是 `prompt_x`。
+换句话说：**负分支 ≡ 用全零 `prompt_x` 再跑一次同一个 estimator**。
+因此只需要一张 `cfm_step.onnx`，C# 侧多调一次即可，不需要 335 MB 权重翻倍。
+
+### 4. 分块续接（`synthesize_v5_mel`）
+
+参考 mel 与参考 feature 先按共同长度对齐，再只保留**最后 500 帧**；目标按
+`min(1000 - 参考帧数, 640)` 切块：
+
+- 第 0 块：`prompt = 原始参考 mel`，`features = 原始参考 feature`；
+- 后续块：`prompt = 原始参考前段 + 上一块生成 mel 的最后 32 帧`，
+  `features = 原始参考前段 + 上一块 target feature 的最后 32 帧`；
+- 每块输出 `[..., prompt_len:]`（丢掉 prompt 区），拼接即得目标 mel。
 
 ---
 
-## 四、v5 原生 ONNX 子模型签名契约预研
+## 三、AstraTTS 的原生 ONNX 解耦设计
 
-### 1. `cfm_step.onnx` (单步速度场预测器)
-- **Inputs**:
-  - `x`: `float32 [1, 100, mel_len]` (当前带噪梅尔谱)
-  - `t`: `float32 [1]` (当前时间标量，范围在 [0.0, 1.0])
-  - `semantic`: `int64 [1, sem_len]` (GPT 语义离散 Token)
-  - `prompt_mel`: `float32 [1, 100, prompt_len]` (参考音频前置梅尔谱)
-  - `spk_emb`: `float32 [1, 512]` (说话人识别嵌入向量)
-- **Outputs**:
-  - `v`: `float32 [1, 100, mel_len]` (速度向量场)
+设计原则：**外层 C# 调度 ODE 步进 + 内层纯无状态 ONNX**，不把循环塞进 ONNX `Loop` 算子
+（易触发内存爆炸与跨平台调度异常）。
 
-### 2. `vocoder_48k.onnx` (48kHz 神经声码器)
-- **Inputs**:
-  - `mel`: `float32 [1, 100, mel_len]` (CFM 积分还原后的目标梅尔频谱)
-- **Outputs**:
-  - `audio`: `float32 [1, 1, time]` (48,000Hz 原始高保真音频)
-
----
-
-## 五、C# 引擎接入规划（`TtsEngineV5.cs` 伪代码雏形）
-
-```csharp
-public async Task<float[]> SynthesizeV5Async(string text, string refAudioPath, int odeSteps = 10)
-{
-    // 1. 文本前端与 GPT 自回归解码
-    var semanticTokens = await GenerateSemanticTokensAsync(text, refAudioPath);
-
-    // 2. 初始化高斯噪声 x_0
-    int melFrames = CalculateMelFrames(semanticTokens.Length);
-    float[] currentMel = GenerateGaussianNoise(1, 100, melFrames);
-
-    float dt = 1.0f / odeSteps;
-
-    // 3. C# 调度 ODE 积分循环 (纯 CPU / GPU 零内存泄漏)
-    for (int step = 0; step < odeSteps; step++)
-    {
-        float t = step * dt;
-        float[] velocity = RunCfmStepSession(currentMel, t, semanticTokens, refMel, spkEmb);
-
-        // 欧拉步进更新
-        for (int i = 0; i < currentMel.Length; i++)
-        {
-            currentMel[i] += dt * velocity[i];
-        }
-    }
-
-    // 4. 声码器生成 48kHz 音频
-    float[] audio48k = RunVocoderSession(currentMel);
-    return audio48k;
-}
+```
+【文本前端 & G2P】 文本 → G2P → Phone IDs → bert.onnx / roberta.onnx
+【自回归语义解码】 (BERT + Phones + Prompt) → gpt_encoder.onnx + gpt_step.onnx (KV Cache) → 语义序列
+【参考音频特征】   参考 wav@32k → v5_frontend.onnx → refer_spec[1,1025,T] + refer_mel[1,100,T]
+                  参考 wav@16k → ssl.onnx → vq_encoder.onnx → prompt_semantic
+【条件编码】       v5_encp.onnx(prompt/target semantic+phones, refer_spec) → fea_ref / fea_todo / ge
+【CFM ODE 循环】   C# 层：cfm_step.onnx × steps（含 CFG 负分支）→ mel_norm [1,100,T]
+【反归一化+声码器】 (x+1)/2*14-12 → vocoder_48k.onnx → 48 kHz PCM
 ```
 
-- **架构优势**：
-  - **动态步数控制**：用户可在配置中自由调整 `OdeSteps: 4`（超低延迟实时对话）或 `OdeSteps: 16`（精品有声书高保真模式）；
-  - **算子完全跨平台**：`cfm_step` 内部全为标准 Conv / Transformer 算子，无任何特殊动态算子，在 Windows DirectML、macOS Metal/CPU、Linux 均可稳定高效运行。
+真实子图契约见 `docs/MODEL_CONVERSION_V5.md` 第 4 节。
+
+### 为什么不用「整句一个大 ONNX」
+
+- 步数 `4/8/16/32` 是用户可调参数，硬编码会失去 turbo/dev 的差异；
+- 分块数随文本长度动态变化，ONNX 侧需要 `Loop`/`If`，ORT 各执行提供器支持度不一；
+- 单图会把 335 MB DiT 与 57 MB 声码器绑死，无法单独替换/量化/跳过。
+
+### 算子跨平台性
+
+`cfm_step.onnx` 内部只有 Linear / Conv1d / LayerNorm / SiLU / Mish / GELU(tanh) /
+`scaled_dot_product_attention` / RoPE 的 cos-sin 与旋转。没有任何自定义算子，
+在 CPU（已验证）、DirectML、CoreML 上都是标准算子集。

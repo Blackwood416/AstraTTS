@@ -14,7 +14,7 @@ namespace AstraTTS.Core.Core
     /// - 语速调节
     /// - 流式推理
     /// </summary>
-    public class InferenceEngineV2 : IDisposable
+    public partial class InferenceEngineV2 : IDisposable
     {
         public bool DebugMode { get; set; } = false;
 
@@ -42,6 +42,8 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _svSession;        // sv.onnx (ERes2NetV2, V2ProPlus)
         private InferenceSession? _cfmStepSession;   // cfm_step.onnx (V5 Flow Matching)
         private InferenceSession? _vocoderSession;   // vocoder_48k.onnx / vocoder.onnx (V5 48kHz Vocoder)
+        private InferenceSession? _v5FrontendSession; // v5_frontend.onnx (32kHz 线性谱 + v5 mel)
+        private InferenceSession? _v5EncpSession;     // v5_encp.onnx (decode_encp)
 
         // ============================================================
         // 模型配置
@@ -54,6 +56,23 @@ namespace AstraTTS.Core.Core
         private bool _isV5 = false;
 
         // ============================================================
+        // V5 参考（prompt）状态：由 TtsEngineV2.SetV5Prompt 一次性写入
+        // ============================================================
+        private long[]? _v5PromptSemantic;
+        private long[]? _v5PromptPhones;
+        private float[]? _v5ReferSpec;
+        private int _v5ReferSpecLen;
+        private float[]? _v5ReferMel;
+        private int _v5ReferMelLen;
+        private Config.V5Config _v5Config = new();
+
+        /// <summary>
+        /// 仅供数值对齐测试：注入确定性噪声源（返回未乘温度的标准正态样本）。
+        /// 设置后 <see cref="RunV5Synthesis"/> 不再使用内部随机数，使 C# 结果可与上游 PyTorch 逐步比对。
+        /// </summary>
+        public Func<int, float[]>? NoiseSource { get; set; }
+
+        // ============================================================
         // 随机采样器
         // ============================================================
         private readonly Random _random = new Random();
@@ -61,10 +80,13 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 属性
         // ============================================================
-        public int SamplingRate => _modelConfig?.Data?.SamplingRate ?? (_isV5 ? 48000 : 32000);
+        public int SamplingRate => _isV5
+            ? (_modelConfig?.V5?.OutputSamplingRate ?? _v5Config.OutputSamplingRate)
+            : (_modelConfig?.Data?.SamplingRate ?? 32000);
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
-        public bool IsLoaded => _sslSession != null && (_sovitsSession != null || (_cfmStepSession != null && _vocoderSession != null));
+        public Config.V5Config V5Config => _v5Config;
+        public bool IsLoaded => _sslSession != null && (_sovitsSession != null || (_cfmStepSession != null && _vocoderSession != null && _v5EncpSession != null && _v5FrontendSession != null));
 
         // ============================================================
         // Session 配置
@@ -175,8 +197,20 @@ namespace AstraTTS.Core.Core
             _modelVersion = _modelConfig.Model?.Version ?? "v2";
             _isProVersion = _modelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase);
             _isV5 = _modelVersion.Contains("v5", StringComparison.OrdinalIgnoreCase) || (_modelConfig.Data?.SamplingRate == 48000);
+            _v5Config = _modelConfig.V5 ?? new Config.V5Config();
+            var graphs = _modelConfig.ExportOptions?.Graphs;
 
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
+
+            // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
+            // 若用户把 GraphOptimizationLevel 设为 0，这些 Cast 会在每次推理时展开成
+            // 完整 fp32 权重副本，内存与耗时都会爆炸，必须显式告警。
+            if (_modelConfig.ExportOptions?.UsesFp16Weights == true && config.GraphOptimizationLevel == 0)
+            {
+                Console.WriteLine("[V2] ⚠️ 模型以 fp16 权重导出，但 GraphOptimizationLevel=0 会禁用常量折叠，" +
+                                  "导致每次推理都重新展开 fp32 权重（极慢且占用大量内存）。请把 " +
+                                  "GraphOptimizationLevel 设为 1 或 2。");
+            }
 
             // 并行加载所有模型
             var tasks = new List<Action>
@@ -189,18 +223,18 @@ namespace AstraTTS.Core.Core
             };
 
             var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
-            if (File.Exists(sovitsPath))
+            if (!_isV5 && File.Exists(sovitsPath))
             {
                 tasks.Add(() => _sovitsSession = new InferenceSession(sovitsPath, options));
             }
 
-            var cfmPath = Path.Combine(modelDir, "cfm_step.onnx");
+            var cfmPath = Path.Combine(modelDir, graphs?.CfmStep ?? "cfm_step.onnx");
             if (File.Exists(cfmPath))
             {
                 tasks.Add(() => _cfmStepSession = new InferenceSession(cfmPath, options));
             }
 
-            var vocoderPath = Path.Combine(modelDir, "vocoder_48k.onnx");
+            var vocoderPath = Path.Combine(modelDir, graphs?.Vocoder ?? "vocoder_48k.onnx");
             if (!File.Exists(vocoderPath))
             {
                 vocoderPath = Path.Combine(modelDir, "vocoder.onnx");
@@ -210,12 +244,30 @@ namespace AstraTTS.Core.Core
                 tasks.Add(() => _vocoderSession = new InferenceSession(vocoderPath, options));
             }
 
+            if (_isV5)
+            {
+                var frontendPath = Path.Combine(modelDir, graphs?.Frontend ?? "v5_frontend.onnx");
+                if (!File.Exists(frontendPath))
+                    throw new FileNotFoundException($"V5 模型缺少参考音频前端图: {frontendPath}");
+                tasks.Add(() => _v5FrontendSession = new InferenceSession(frontendPath, options));
+
+                var encpPath = Path.Combine(modelDir, graphs?.Encp ?? "v5_encp.onnx");
+                if (!File.Exists(encpPath))
+                    throw new FileNotFoundException($"V5 模型缺少条件编码器: {encpPath}");
+                tasks.Add(() => _v5EncpSession = new InferenceSession(encpPath, options));
+            }
+
             Parallel.Invoke(tasks.ToArray());
 
             if (_sovitsSession != null)
                 Console.WriteLine("[V2] SoVITS 模型已加载");
-            if (_cfmStepSession != null && _vocoderSession != null)
-                Console.WriteLine("[V2] V5 条件流匹配 (CFM) 与 48kHz 声码器模型已加载");
+            if (_isV5)
+            {
+                if (_cfmStepSession != null && _vocoderSession != null && _v5EncpSession != null && _v5FrontendSession != null)
+                    Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
+                else
+                    Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
+            }
 
             // 加载 SV 模型 (V2ProPlus 需要)
             if (_isProVersion)
@@ -273,12 +325,21 @@ namespace AstraTTS.Core.Core
             _svSession = other._svSession;
             _cfmStepSession = other._cfmStepSession;
             _vocoderSession = other._vocoderSession;
+            _v5FrontendSession = other._v5FrontendSession;
+            _v5EncpSession = other._v5EncpSession;
             _modelConfig = other._modelConfig;
             _maxKvLen = other._maxKvLen;
             _kvCacheShape = other._kvCacheShape;
             _modelVersion = other._modelVersion;
             _isProVersion = other._isProVersion;
             _isV5 = other._isV5;
+            _v5Config = other._v5Config;
+            _v5PromptSemantic = other._v5PromptSemantic;
+            _v5PromptPhones = other._v5PromptPhones;
+            _v5ReferSpec = other._v5ReferSpec;
+            _v5ReferSpecLen = other._v5ReferSpecLen;
+            _v5ReferMel = other._v5ReferMel;
+            _v5ReferMelLen = other._v5ReferMelLen;
             _config = other._config;
             IsShared = true;
         }
@@ -605,8 +666,10 @@ namespace AstraTTS.Core.Core
             float speed = 1.0f, int chunkSize = 24)
         {
             options = ApplyConfig(options);
-            if (_gptEncoderSession == null || _gptStepSession == null || _sovitsSession == null)
+            if (_gptEncoderSession == null || _gptStepSession == null || (!_isV5 && _sovitsSession == null))
                 throw new InvalidOperationException("模型未加载");
+            if (_isV5 && (_cfmStepSession == null || _vocoderSession == null || _v5EncpSession == null))
+                throw new InvalidOperationException("V5 子图未完整加载");
 
             var sw = Stopwatch.StartNew();
 
@@ -665,9 +728,23 @@ namespace AstraTTS.Core.Core
 
             // ========== 2. GPT Step Loop with Retry ==========
             int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
-            int maxRetries = options.MaxRetries!.Value;
+            // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
+            int maxRetries = _isV5 ? 1 : options.MaxRetries!.Value;
             int retryCount = 0;
             bool success = false;
+
+            V5StreamingSynthesizer? v5Stream = null;
+            if (_isV5)
+            {
+                v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
+                {
+                    SampleSteps = options.SampleSteps,
+                    CfgRate = options.CfgRate
+                });
+                DebugLog($"[V5] 窗口流式: core={_v5Config.StreamCoreFrames} future={_v5Config.StreamLookaheadFrames} " +
+                         $"overlap={_v5Config.StreamOverlapFrames} holdback={_v5Config.StreamHoldbackFrames}，" +
+                         $"首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
+            }
 
             while (retryCount < maxRetries)
             {
@@ -714,12 +791,22 @@ namespace AstraTTS.Core.Core
 
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
-                        bool shouldEmit = (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        // V5 的提交时机由声学窗口决定（Push 内部会提前返回），所以每步都尝试
+                        bool shouldEmit = _isV5 || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
                             var tokensForVocoder = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
-                            if (tokensForVocoder.Length > 0)
+                            if (tokensForVocoder.Length > 0 && v5Stream != null)
+                            {
+                                var blocks = v5Stream.Push(tokensForVocoder, isEOS);
+                                foreach (var block in blocks)
+                                {
+                                    if (block.Length > 0) yield return block;
+                                }
+                                lastEmitPosition = generatedTokens.Count;
+                            }
+                            else if (tokensForVocoder.Length > 0)
                             {
                                 var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
@@ -746,6 +833,25 @@ namespace AstraTTS.Core.Core
                         }
 
                         if (isEOS) break;
+                    }
+
+                    if (v5Stream != null)
+                    {
+                        // EOS / 步数耗尽后把剩余声学帧冲出来（若已经在 Push 中冲完则为空操作）
+                        var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
+                        if (tailTokens.Length > 0)
+                        {
+                            foreach (var block in v5Stream.Push(tailTokens, true))
+                            {
+                                if (block.Length > 0) yield return block;
+                            }
+                        }
+                        DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
+                                 $"{v5Stream.Cursor} 声学帧, {v5Stream.EmittedSamples} 采样");
+                        if (generatedTokens.Count < minExpectedTokens && DebugMode)
+                            DebugLog($"[InferStream] V5 token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
+                        success = true;
+                        break;
                     }
 
                     if (generatedTokens.Count >= minExpectedTokens)
@@ -905,10 +1011,10 @@ namespace AstraTTS.Core.Core
                 predSemantic = StretchSemanticTokens(predSemantic, speed);
             }
 
-            // 若存在解耦的 V5 CFM 步进与声码器，优先执行 ODE 积分流程
-            if (_isV5 && _cfmStepSession != null && _vocoderSession != null)
+            // V5: 使用真实的 decode_encp + 条件流匹配 + 48kHz 声码器链路
+            if (_isV5)
             {
-                return RunCfmOde(predSemantic, textSeq, referSpec, svEmb, sampleSteps, cfgRate);
+                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate);
             }
 
             if (_sovitsSession == null) throw new InvalidOperationException("SoVITS 模型未加载 (或 V5 CFM/Vocoder 缺失)");
@@ -953,114 +1059,365 @@ namespace AstraTTS.Core.Core
             return results.First().AsTensor<float>().ToArray();
         }
 
-        /// <summary>
-        /// 执行 V5 条件流匹配 (CFM) 的 Euler ODE 数值积分并由 48kHz 声码器还原为波形
-        /// </summary>
-        public float[] RunCfmOde(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, int? sampleSteps = null, float? cfgRate = null)
-        {
-            if (_cfmStepSession == null || _vocoderSession == null)
-                throw new InvalidOperationException("CFM step 或 48kHz 声码器模型未加载");
+        // ============================================================
+        // V5 (GPT-SoVITS v5turbo / v5dev) 真实条件流匹配推理
+        // ============================================================
 
+        /// <summary>
+        /// 写入 V5 参考(prompt)状态。参考语义码、参考音素、32 kHz 线性谱与归一化 mel
+        /// 必须来自真实推理链路（vq_encoder + v5_frontend），由 TtsEngineV2 在参考预处理阶段填充。
+        /// </summary>
+        public void SetV5Prompt(long[] promptSemantic, long[] promptPhones,
+                                float[] referSpec, int referSpecLen,
+                                float[] referMel, int referMelLen)
+        {
+            _v5PromptSemantic = promptSemantic;
+            _v5PromptPhones = promptPhones;
+            _v5ReferSpec = referSpec;
+            _v5ReferSpecLen = referSpecLen;
+            _v5ReferMel = referMel;
+            _v5ReferMelLen = referMelLen;
+            DebugLog($"[V5] 参考状态: semantic={promptSemantic.Length}, phones={promptPhones.Length}, " +
+                     $"spec_len={referSpecLen}, mel_len={referMelLen}");
+        }
+
+        /// <summary>
+        /// V5 参考音频前端：32 kHz 波形 → 线性幅度谱 [1,1025,T] + 归一化 log-mel [1,100,T]。
+        /// 与上游 spectrogram_torch / mel_fn_v4 + norm_spec 完全一致（reflect padding + 周期 Hann）。
+        /// </summary>
+        public (float[] Spec, int SpecLen, float[] Mel, int MelLen) RunV5Frontend(float[] audio32k)
+        {
+            if (_v5FrontendSession == null)
+                throw new InvalidOperationException("V5 参考音频前端模型 (v5_frontend.onnx) 未加载");
+
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("wav", new DenseTensor<float>(audio32k, new[] { 1, audio32k.Length }))
+            };
+
+            using var results = _v5FrontendSession.Run(inputs);
+            var spec = results.First(r => r.Name == "refer_spec").AsTensor<float>();
+            var mel = results.First(r => r.Name == "refer_mel").AsTensor<float>();
+
+            int specBins = spec.Dimensions[1];
+            int specLen = spec.Dimensions[2];
+            int melBins = mel.Dimensions[1];
+            int melLen = mel.Dimensions[2];
+
+            DebugLog($"[V5] 前端输出: refer_spec=[1,{specBins},{specLen}], refer_mel=[1,{melBins},{melLen}]");
+            return (spec.ToArray(), specLen, mel.ToArray(), melLen);
+        }
+
+        /// <summary>
+        /// V5 条件编码器：真实 decode_encp()，输出参考特征、目标特征与音色向量 ge。
+        /// </summary>
+        public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) RunV5Encp(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen)
+        {
+            if (_v5EncpSession == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.onnx) 未加载");
+
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("prompt_semantic",
+                    new DenseTensor<long>(promptSemantic, new[] { 1, 1, promptSemantic.Length })),
+                NamedOnnxValue.CreateFromTensor("prompt_phones",
+                    new DenseTensor<long>(promptPhones, new[] { 1, promptPhones.Length })),
+                NamedOnnxValue.CreateFromTensor("target_semantic",
+                    new DenseTensor<long>(targetSemantic, new[] { 1, 1, targetSemantic.Length })),
+                NamedOnnxValue.CreateFromTensor("target_phones",
+                    new DenseTensor<long>(targetPhones, new[] { 1, targetPhones.Length })),
+                NamedOnnxValue.CreateFromTensor("refer_spec",
+                    new DenseTensor<float>(referSpec, new[] { 1, _v5Config.ReferSpecChannels, referSpecLen }))
+            };
+
+            using var results = _v5EncpSession.Run(inputs);
+            var feaRef = results.First(r => r.Name == "fea_ref").AsTensor<float>();
+            var feaTodo = results.First(r => r.Name == "fea_todo").AsTensor<float>();
+            var ge = results.First(r => r.Name == "ge").AsTensor<float>().ToArray();
+
+            int feaRefFrames = feaRef.Dimensions[2];
+            int feaTodoFrames = feaTodo.Dimensions[2];
+            DebugLog($"[V5] encp 输出: fea_ref=[1,{feaRef.Dimensions[1]},{feaRefFrames}], " +
+                     $"fea_todo=[1,{feaTodo.Dimensions[1]},{feaTodoFrames}]");
+
+            return (feaRef.ToArray(), feaRefFrames, feaTodo.ToArray(), feaTodoFrames, ge);
+        }
+
+        /// <summary>
+        /// V5 完整合成：encp → 分块条件流匹配 (Euler ODE) → 反归一化 → 48 kHz 声码器。
+        /// 分块策略与上游 synthesize_v5_mel() 完全一致：500 帧参考上下文、640 帧目标块、1000 帧总上下文、32 帧滚动尾部。
+        /// </summary>
+        public float[] RunV5Synthesis(long[] targetSemantic, long[] targetPhones,
+                                      int? sampleSteps = null, float? cfgRate = null)
+        {
+            if (!_isV5)
+                throw new InvalidOperationException("当前模型不是 V5 版本");
+            if (_v5EncpSession == null || _cfmStepSession == null || _vocoderSession == null)
+                throw new InvalidOperationException("V5 子图未完整加载 (v5_encp / cfm_step / vocoder_48k)");
+            if (_v5PromptSemantic == null || _v5PromptPhones == null || _v5ReferSpec == null || _v5ReferMel == null)
+                throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
+
+            var v5 = _v5Config;
             int steps = sampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps ?? _config?.Inference?.SampleSteps ?? 4;
             float cfg = cfgRate ?? _modelConfig?.ExportOptions?.CfgRate ?? _config?.Inference?.CfgRate ?? 0.0f;
+            if (steps <= 0) steps = 4;
 
-            int nMels = _modelConfig?.Data?.NMelChannels ?? 100;
-            // 25Hz semantic -> 48kHz / hop(512) ~= 93.75Hz (~3.75 frames per semantic token)
-            int melLen = (int)Math.Max(16, Math.Round(predSemantic.Length * 3.75f));
+            // 与上游 validate_v5_sampling() 保持一致，避免无意中跑出无效采样配置
+            ValidateV5Sampling(steps, cfg);
 
-            DebugLog($"[V5] 运行 CFM ODE 积分: steps={steps}, cfg={cfg}, melLen={melLen}, nMels={nMels}");
+            int melCh = v5.MelChannels;
+            int feaCh = 512;
+            var sw = Stopwatch.StartNew();
 
-            // 1. 初始化标准正态高斯噪声 x_0 ~ N(0, I)
-            float[] currentMel = GenerateGaussianNoise(1 * nMels * melLen);
-            float dt = 1.0f / steps;
+            DebugLog($"[V5] 开始合成: steps={steps}, cfg={cfg}, target_tokens={targetSemantic.Length}, phones={targetPhones.Length}");
 
-            int promptLen = referSpec.GetLength(1);
-            int specDim = referSpec.GetLength(0);
+            // ---------- 1. 条件编码 (decode_encp) ----------
+            var (feaRef, feaRefFrames, feaTodo, feaTodoFrames, _) =
+                RunV5Encp(_v5PromptSemantic, _v5PromptPhones, targetSemantic, targetPhones,
+                          _v5ReferSpec, _v5ReferSpecLen);
 
-            // 获取 spk_emb 维度
-            int spkEmbDim = 512;
-            if (_cfmStepSession.InputMetadata.ContainsKey("spk_emb"))
+            // ---------- 2. 参考 mel / 参考特征对齐并裁剪到 500 帧 ----------
+            int refFrames = Math.Min(feaRefFrames, _v5ReferMelLen);
+            if (refFrames < 1)
+                throw new InvalidOperationException(
+                    $"V5 参考特征为空 (fea_ref={feaRefFrames}, refer_mel={_v5ReferMelLen})");
+
+            int keptFrames = Math.Min(refFrames, v5.ReferenceFrames);
+            int keptStart = refFrames - keptFrames;
+
+            var originalMel = TakeFrames(_v5ReferMel, _v5ReferMelLen, keptStart, keptFrames);
+            var originalFeatures = TakeFrames(feaRef, feaRefFrames, keptStart, keptFrames);
+
+            if (keptFrames >= v5.TotalChunkFrames)
+                throw new InvalidOperationException(
+                    $"V5 参考上下文 {keptFrames} 帧已达到总上下文上限 {v5.TotalChunkFrames}");
+
+            int chunkFrames = Math.Min(v5.TotalChunkFrames - keptFrames, v5.MaxTargetChunkFrames);
+            DebugLog($"[V5] 参考 {keptFrames} 帧 (原 {refFrames}), 目标 {feaTodoFrames} 帧, 单块 {chunkFrames} 帧");
+
+            var rollingMel = (float[])originalMel.Clone();
+            int rollingMelFrames = keptFrames;
+            var rollingFeatures = (float[])originalFeatures.Clone();
+            int rollingFeaFrames = keptFrames;
+
+            var generatedChunks = new List<float[]>();
+            int chunkIndex = 0;
+
+            for (int start = 0; start < feaTodoFrames; start += chunkFrames, chunkIndex++)
             {
-                var dims = _cfmStepSession.InputMetadata["spk_emb"].Dimensions;
-                if (dims.Length >= 2 && dims[1] > 0) spkEmbDim = dims[1];
-            }
-            float[] spk = (svEmb != null && svEmb.Length >= spkEmbDim) ? svEmb[..spkEmbDim] : new float[spkEmbDim];
+                int len = Math.Min(chunkFrames, feaTodoFrames - start);
+                var target = TakeFrames(feaTodo, feaTodoFrames, start, len);
 
-            // 2. Euler 积分步进循环
-            for (int step = 0; step < steps; step++)
+                float[] prompt;
+                float[] features;
+                if (chunkIndex == 0)
+                {
+                    prompt = originalMel;
+                    features = originalFeatures;
+                }
+                else
+                {
+                    int tail = Math.Min(v5.RollingTailFrames,
+                        Math.Min(keptFrames, Math.Min(rollingMelFrames, rollingFeaFrames)));
+                    int prefix = keptFrames - tail;
+                    prompt = ConcatFrames(
+                        TakeFrames(originalMel, keptFrames, 0, prefix), prefix,
+                        TakeFrames(rollingMel, rollingMelFrames, rollingMelFrames - tail, tail), tail);
+                    features = ConcatFrames(
+                        TakeFrames(originalFeatures, keptFrames, 0, prefix), prefix,
+                        TakeFrames(rollingFeatures, rollingFeaFrames, rollingFeaFrames - tail, tail), tail);
+                }
+
+                int muFrames = keptFrames + len;
+                // mu = cat((features, target), dim=-1)  → [512, T]；转成 [T, 512] 作为 condition
+                var muChannelsFirst = ConcatFrames(features, keptFrames, target, len);
+                var condition = ChannelsToFrames(muChannelsFirst, feaCh, muFrames);
+
+                var generatedFull = RunV5CfmInference(condition, muFrames, prompt, keptFrames, steps, cfg);
+                // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
+                var generated = TakeFrames(generatedFull, muFrames, keptFrames, len);
+
+                generatedChunks.Add(generated);
+
+                int keepMel = Math.Min(keptFrames, len);
+                rollingMel = TakeFrames(generated, len, len - keepMel, keepMel);
+                rollingMelFrames = keepMel;
+                int keepFea = Math.Min(keptFrames, len);
+                rollingFeatures = TakeFrames(target, len, len - keepFea, keepFea);
+                rollingFeaFrames = keepFea;
+            }
+
+            if (generatedChunks.Count == 0)
+                throw new InvalidOperationException("V5 未生成任何声学帧");
+
+            var mel = generatedChunks[0];
+            int melFrames = mel.Length / melCh;
+            for (int i = 1; i < generatedChunks.Count; i++)
             {
-                float t = step * dt;
-                var stepInputs = new List<NamedOnnxValue>
-                {
-                    NamedOnnxValue.CreateFromTensor("x", new DenseTensor<float>(currentMel, new[] { 1, nMels, melLen })),
-                    NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
-                };
-
-                if (_cfmStepSession.InputMetadata.ContainsKey("semantic"))
-                {
-                    var semDims = _cfmStepSession.InputMetadata["semantic"].Dimensions;
-                    if (semDims.Length == 3)
-                        stepInputs.Add(NamedOnnxValue.CreateFromTensor("semantic", new DenseTensor<long>(predSemantic, new[] { 1, 1, predSemantic.Length })));
-                    else
-                        stepInputs.Add(NamedOnnxValue.CreateFromTensor("semantic", new DenseTensor<long>(predSemantic, new[] { 1, predSemantic.Length })));
-                }
-
-                if (_cfmStepSession.InputMetadata.ContainsKey("prompt_mel"))
-                {
-                    // 裁剪或适配 prompt mel 通道
-                    int promptChannels = Math.Min(specDim, nMels);
-                    float[] promptData = new float[1 * nMels * promptLen];
-                    for (int c = 0; c < promptChannels; c++)
-                    {
-                        for (int p = 0; p < promptLen; p++)
-                        {
-                            promptData[c * promptLen + p] = referSpec[c, p];
-                        }
-                    }
-                    stepInputs.Add(NamedOnnxValue.CreateFromTensor("prompt_mel", new DenseTensor<float>(promptData, new[] { 1, nMels, promptLen })));
-                }
-
-                if (_cfmStepSession.InputMetadata.ContainsKey("spk_emb"))
-                {
-                    stepInputs.Add(NamedOnnxValue.CreateFromTensor("spk_emb", new DenseTensor<float>(spk, new[] { 1, spkEmbDim })));
-                }
-
-                using var stepResults = _cfmStepSession.Run(stepInputs);
-                var vTensor = stepResults.First().AsTensor<float>();
-                float[] velocity = vTensor.ToArray();
-
-                // 欧拉步进: x_{t+dt} = x_t + dt * v_t
-                int updateLen = Math.Min(currentMel.Length, velocity.Length);
-                for (int i = 0; i < updateLen; i++)
-                {
-                    currentMel[i] += dt * velocity[i];
-                }
+                int addFrames = generatedChunks[i].Length / melCh;
+                mel = ConcatFrames(mel, melFrames, generatedChunks[i], addFrames);
+                melFrames += addFrames;
             }
 
-            // 3. 神经声码器解码目标梅尔谱生成 48kHz 音频波形
-            DebugLog("[V5] 声码器解码生成 48kHz 波形...");
+            DebugLog($"[V5] ODE 完成: mel=[{melCh},{melFrames}]，耗时 {sw.ElapsedMilliseconds}ms");
+
+            // ---------- 3. 反归一化并送声码器 ----------
+            float span = v5.SpecMax - v5.SpecMin;
+            int total = melCh * melFrames;
+            var denorm = new float[total];
+            for (int i = 0; i < total; i++)
+                denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
+
             var vocoderInputs = new List<NamedOnnxValue>
             {
-                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(currentMel, new[] { 1, nMels, melLen }))
+                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(denorm, new[] { 1, melCh, melFrames }))
             };
 
             using var vocoderResults = _vocoderSession.Run(vocoderInputs);
-            return vocoderResults.First().AsTensor<float>().ToArray();
+            var audio = vocoderResults.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+
+            sw.Stop();
+            DebugLog($"[V5] 合成完成: {audio.Length} 采样 @ {SamplingRate}Hz ({audio.Length / (double)SamplingRate:F2}s)，总耗时 {sw.ElapsedMilliseconds}ms");
+            return audio;
         }
 
-        private float[] GenerateGaussianNoise(int length)
+        /// <summary>
+        /// 单块 V5 条件流匹配 Euler 积分。与上游 CFMV5.inference() 逐步一致：
+        /// 噪声温度 0.875、prompt 区域清零、CFG 负分支用全零 prompt_x 实现。
+        /// </summary>
+        internal float[] RunV5CfmInference(float[] condition, int frames, float[] prompt, int promptLen,
+                                          int steps, float cfg)
         {
+            int melCh = _v5Config.MelChannels;
+            float stepSize = 1.0f / steps;
+
+            var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
+            var promptX = new float[melCh * frames];
+            var zeroPrompt = new float[melCh * frames];
+
+            for (int c = 0; c < melCh; c++)
+            {
+                Array.Copy(prompt, c * promptLen, promptX, c * frames, promptLen);
+                Array.Clear(x, c * frames, promptLen);
+            }
+
+            for (int index = 0; index < steps; index++)
+            {
+                float t = index * stepSize;
+                var velocity = RunV5CfmStep(x, promptX, t, condition, melCh, frames);
+
+                if (cfg > 1e-5f)
+                {
+                    var negative = RunV5CfmStep(x, zeroPrompt, t, condition, melCh, frames);
+                    for (int i = 0; i < velocity.Length; i++)
+                        velocity[i] += cfg * (velocity[i] - negative[i]);
+                }
+
+                for (int i = 0; i < x.Length; i++)
+                    x[i] += stepSize * velocity[i];
+
+                for (int c = 0; c < melCh; c++)
+                    Array.Clear(x, c * frames, promptLen);
+            }
+
+            return x;
+        }
+
+        private float[] RunV5CfmStep(float[] x, float[] promptX, float t, float[] condition,
+                                     int channels, int frames)
+        {
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("x", new DenseTensor<float>(x, new[] { 1, channels, frames })),
+                NamedOnnxValue.CreateFromTensor("prompt_x", new DenseTensor<float>(promptX, new[] { 1, channels, frames })),
+                NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
+                NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 }))
+            };
+
+            using var results = _cfmStepSession!.Run(inputs);
+            return results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
+        }
+
+        /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
+        private static void ValidateV5Sampling(int steps, float cfg)
+        {
+            if (steps != 4 && steps != 8 && steps != 16 && steps != 32)
+                throw new ArgumentOutOfRangeException(nameof(steps), steps,
+                    "V5 Euler 步数必须是 4 / 8 / 16 / 32 之一");
+            if (!float.IsFinite(cfg) || cfg < 0f || cfg > 2f)
+                throw new ArgumentOutOfRangeException(nameof(cfg), cfg,
+                    "V5 CFG 系数必须是 [0, 2] 内的有限值");
+        }
+
+        /// <summary>从 [C, T] 布局中截取 [start, start+count) 帧。</summary>
+        internal static float[] TakeFrames(float[] src, int totalFrames, int start, int count)
+        {
+            if (totalFrames <= 0 || count <= 0) return Array.Empty<float>();
+            int channels = src.Length / totalFrames;
+            var dst = new float[channels * count];
+            for (int c = 0; c < channels; c++)
+                Array.Copy(src, c * totalFrames + start, dst, c * count, count);
+            return dst;
+        }
+
+        /// <summary>按帧维拼接两个 [C, T] 张量（允许一侧为空，通道数从非空侧推导）。</summary>
+        internal static float[] ConcatFrames(float[] a, int framesA, float[] b, int framesB)
+        {
+            int frames = framesA + framesB;
+            if (frames <= 0) return Array.Empty<float>();
+            int channels = framesA > 0 ? a.Length / framesA : b.Length / framesB;
+            var dst = new float[channels * frames];
+            for (int c = 0; c < channels; c++)
+            {
+                if (framesA > 0) Array.Copy(a, c * framesA, dst, c * frames, framesA);
+                if (framesB > 0) Array.Copy(b, c * framesB, dst, c * frames + framesA, framesB);
+            }
+            return dst;
+        }
+
+        /// <summary>[C, T] → [T, C]。</summary>
+        internal static float[] ChannelsToFrames(float[] src, int channels, int frames)
+        {
+            var dst = new float[channels * frames];
+            for (int c = 0; c < channels; c++)
+            {
+                int srcBase = c * frames;
+                for (int t = 0; t < frames; t++)
+                    dst[t * channels + c] = src[srcBase + t];
+            }
+            return dst;
+        }
+
+
+        private float[] GenerateGaussianNoise(int length) => GenerateGaussianNoise(length, 1.0f);
+
+        private float[] GenerateGaussianNoise(int length, float temperature)
+        {
+            if (NoiseSource != null)
+            {
+                var injected = NoiseSource(length);
+                if (injected.Length != length)
+                    throw new InvalidOperationException($"NoiseSource 返回长度 {injected.Length}，期望 {length}");
+                if (Math.Abs(temperature - 1.0f) < 1e-6f) return injected;
+                var scaled = new float[length];
+                for (int i = 0; i < length; i++) scaled[i] = injected[i] * temperature;
+                return scaled;
+            }
+
             var noise = new float[length];
             for (int i = 0; i < length; i += 2)
             {
                 double u1 = 1.0 - _random.NextDouble();
                 double u2 = 1.0 - _random.NextDouble();
                 double randStdNormal = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Sin(2.0 * Math.PI * u2);
-                noise[i] = (float)randStdNormal;
+                noise[i] = (float)(randStdNormal * temperature);
                 if (i + 1 < length)
                 {
                     double randStdNormal2 = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
-                    noise[i + 1] = (float)randStdNormal2;
+                    noise[i + 1] = (float)(randStdNormal2 * temperature);
                 }
             }
             return noise;
@@ -1126,6 +1483,8 @@ namespace AstraTTS.Core.Core
             options.MinTokenMultiplierJapanese ??= _config.Inference.MinTokenMultiplierJapanese;
             options.MinTokenMultiplierEnglish ??= _config.Inference.MinTokenMultiplierEnglish;
             options.MinTokenMultiplierOther ??= _config.Inference.MinTokenMultiplierOther;
+            options.SampleSteps ??= _config.Inference.SampleSteps;
+            options.CfgRate ??= _config.Inference.CfgRate;
 
             // 同步 DebugMode 实例状态，以便 DebugLog 工作
             this.DebugMode = options.DebugMode.Value;

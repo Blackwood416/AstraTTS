@@ -175,55 +175,76 @@ namespace AstraTTS.Tests
             Assert.Equal(0.0f, config.Inference.CfgRate);
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestInferenceEngineV2_LoadsV5Model()
         {
-            string v5ModelDir = Path.Combine(ProjectDir, "resources", "models_v2", "test_v5");
-            if (!Directory.Exists(v5ModelDir) || !File.Exists(Path.Combine(v5ModelDir, "config.json")))
-                return;
+            string? v5ModelDir = Environment.GetEnvironmentVariable("ASTRATTS_V5_MODELS");
+            if (string.IsNullOrWhiteSpace(v5ModelDir) || !Directory.Exists(v5ModelDir))
+                v5ModelDir = Path.Combine(ProjectDir, "resources", "models_v2", "v5turbo");
+            Skip.If(!Directory.Exists(v5ModelDir) || !File.Exists(Path.Combine(v5ModelDir, "config.json")),
+                "未找到真实 V5 模型目录，跳过加载测试");
 
             var ttsConfig = new TTSConfig();
             using var engine = new AstraTTS.Core.Core.InferenceEngineV2();
-            engine.LoadModels(v5ModelDir, ttsConfig);
+            engine.LoadModels(v5ModelDir!, ttsConfig);
 
-            Assert.True(engine.IsLoaded, "V5 engine should be loaded with cfm_step/vocoder or sovits");
             Assert.True(engine.IsV5, "Engine should recognize V5 model version");
             Assert.Equal(48000, engine.SamplingRate);
             Assert.Contains("v5", engine.ModelVersion, StringComparison.OrdinalIgnoreCase);
+            Assert.True(engine.IsLoaded, "V5 子图 (encp / cfm_step / vocoder_48k / frontend) 应全部加载");
         }
 
         [Fact]
-        public void TestInferenceEngineV2_V5Synthesis_48kHzAudio()
+        public void TestInferenceEngineV2_V5Synthesis_RequiresPromptState()
         {
-            string v5ModelDir = Path.Combine(ProjectDir, "resources", "models_v2", "test_v5");
-            if (!Directory.Exists(v5ModelDir) || !File.Exists(Path.Combine(v5ModelDir, "config.json")))
-                return;
-
-            var ttsConfig = new TTSConfig();
+            // V5 合成依赖真实参考状态（参考语义码 / 参考音素 / 32kHz 参考谱与 mel）。
+            // 未设置时不得静默生成噪声，必须显式报错。
             using var engine = new AstraTTS.Core.Core.InferenceEngineV2();
-            engine.LoadModels(v5ModelDir, ttsConfig);
+            Assert.Throws<InvalidOperationException>(() =>
+                engine.RunV5Synthesis(new long[] { 1, 2, 3 }, new long[] { 1, 2, 3 }, 4, 0f));
+        }
 
-            long[] predSemantic = new long[] { 10, 20, 30, 40, 50, 60 };
-            long[] textSeq = new long[] { 1, 2, 3, 4, 5, 6 };
-            float[,] referSpec = new float[100, 10];
-            float[] svEmb = new float[512];
+        [Fact]
+        public void TestV5ModelConfig_ParsesV5SectionAndGraphs()
+        {
+            string json = @"
+            {
+                ""data"": { ""sampling_rate"": 32000, ""filter_length"": 2048, ""hop_length"": 640,
+                            ""win_length"": 2048, ""n_mel_channels"": 128, ""n_speakers"": 300 },
+                ""model"": { ""version"": ""v5turbo"", ""semantic_frame_rate"": ""25hz"" },
+                ""export_options"": {
+                    ""sample_steps"": 4, ""cfg_rate"": 0.0, ""max_len"": 2000,
+                    ""graphs"": { ""frontend"": ""v5_frontend.onnx"", ""encp"": ""v5_encp.onnx"",
+                                   ""cfm_step"": ""cfm_step.onnx"", ""vocoder"": ""vocoder_48k.onnx"" }
+                },
+                ""v5"": {
+                    ""temperature"": 0.875, ""reference_frames"": 500, ""rolling_tail_frames"": 32,
+                    ""max_target_chunk_frames"": 640, ""total_chunk_frames"": 1000,
+                    ""semantic_frames_per_token"": 4, ""spec_min"": -12.0, ""spec_max"": 2.0,
+                    ""refer_sampling_rate"": 32000, ""refer_spec_channels"": 1025,
+                    ""refer_style_channels"": 704, ""mel_channels"": 100,
+                    ""vocoder_upsample"": 480, ""output_sampling_rate"": 48000
+                }
+            }";
 
-            // 1. Test modular CFM ODE + Vocoder (4-step Flow Matching)
-            var audioCfm = engine.RunCfmOde(predSemantic, textSeq, referSpec, svEmb, sampleSteps: 4, cfgRate: 0.0f);
-            Assert.NotNull(audioCfm);
-            Assert.True(audioCfm.Length > 0, "CFM audio should not be empty");
+            string tempFile = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(tempFile, json);
+                var config = V2ModelConfig.Load(tempFile);
 
-            // 2. Test RunSoVITS routing for V5
-            var audioSoVits = engine.RunSoVITS(predSemantic, textSeq, referSpec, svEmb, sampleSteps: 4, cfgRate: 0.0f);
-            Assert.NotNull(audioSoVits);
-            Assert.True(audioSoVits.Length > 0, "SoVITS audio should not be empty");
-
-            // 3. Save test audio and verify 48kHz
-            string outDir = Path.Combine(ProjectDir, "test_outputs");
-            Directory.CreateDirectory(outDir);
-            string outWav = Path.Combine(outDir, "test_v5_output_48k.wav");
-            AstraTTS.Core.Utils.AudioHelper.SaveWav(outWav, audioCfm, engine.SamplingRate);
-            Assert.True(File.Exists(outWav));
+                Assert.Equal("v5turbo", config.Model!.Version);
+                Assert.NotNull(config.V5);
+                Assert.Equal(0.875f, config.V5!.Temperature, 6);
+                Assert.Equal(1000, config.V5.TotalChunkFrames);
+                Assert.Equal(48000, config.V5.OutputSamplingRate);
+                Assert.Equal("v5_encp.onnx", config.ExportOptions!.Graphs!.Encp);
+                Assert.Equal("v5_frontend.onnx", config.ExportOptions.Graphs!.Frontend);
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
         }
     }
 }

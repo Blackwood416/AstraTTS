@@ -361,6 +361,20 @@
                                 <label>TopK 采样数</label>
                                 <input type="number" id="pg-topk" value="15">
                             </div>
+                            <div class="field">
+                                <label>V5 Euler 步数 (SampleSteps)</label>
+                                <select id="pg-steps" class="styled-select">
+                                    <option value="">模型默认</option>
+                                    <option value="4">4 (turbo 推荐)</option>
+                                    <option value="8">8</option>
+                                    <option value="16">16</option>
+                                    <option value="32">32 (dev 推荐)</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label>V5 CFG 系数 (CfgRate, 0-2)</label>
+                                <input type="number" id="pg-cfg" step="0.1" min="0" max="2" placeholder="模型默认">
+                            </div>
                         </div>
                         
                         <div class="field">

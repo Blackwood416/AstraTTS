@@ -135,7 +135,14 @@ venv/
 *.bak
 *.swp
 
+# Local test weights / fixtures (hundreds of MB, never commit)
+test_models/
+
+# Local acceptance config that points at the V5 test model dir
+config.v5.yaml
+
 /releases/
 /publish-mac-arm64/
 
 test_outputs/
+tools/__pycache__/

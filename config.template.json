@@ -35,5 +35,14 @@
     "CustomDictPath": "custom_dict.txt",
     "PriorityMode": 0,
     "EnableNormalization": true
+  },
+  "Inference": {
+    "MaxRetries": 3,
+    "MinTokenMultiplierChinese": 2.0,
+    "MinTokenMultiplierJapanese": 1.7,
+    "MinTokenMultiplierEnglish": 1.3,
+    "MinTokenMultiplierOther": 0.5,
+    "SampleSteps": 4,
+    "CfgRate": 0.0
   }
 }

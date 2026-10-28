@@ -1,0 +1,29 @@
+[
+  {
+    "id": "zh_short",
+    "language": "zh",
+    "text": "今天天气很不错，我们一起去公园散步吧。"
+  },
+  {
+    "id": "zh_long",
+    "language": "zh",
+    "text": "在很久很久以前，有一个美丽的小村庄，村子里住着一位善良的姑娘，她每天都会到山坡上去采花。"
+  },
+  {
+    "id": "zh_mixed",
+    "language": "zh",
+    "text": "你好，我是 AstraTTS，很高兴认识你。",
+    "accept": ["你好，我是Astra TTS，很高兴认识你。"]
+  },
+  {
+    "id": "zh_number",
+    "language": "zh",
+    "text": "请把音量调到百分之五十。",
+    "accept": ["请把音量调到50%。"]
+  },
+  {
+    "id": "en_simple",
+    "language": "en",
+    "text": "The quick brown fox jumps over the lazy dog."
+  }
+]

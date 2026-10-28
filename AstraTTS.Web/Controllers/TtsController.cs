@@ -34,6 +34,11 @@ namespace AstraTTS.Web.Controllers
             if (string.IsNullOrWhiteSpace(request.Text))
                 return BadRequest("Text cannot be empty");
 
+            if (request.SampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
+                return BadRequest("sampleSteps must be one of 4, 8, 16, 32");
+            if (request.CfgRate is float cfgRate && (!float.IsFinite(cfgRate) || cfgRate < 0f || cfgRate > 2f))
+                return BadRequest("cfgRate must be a finite value between 0 and 2");
+
             var options = new TtsOptions
             {
                 Speed = request.Speed ?? _sdk.Config.Speed,
@@ -41,7 +46,9 @@ namespace AstraTTS.Web.Controllers
                 Temperature = request.Temperature ?? _sdk.Config.Temperature,
                 TopK = request.TopK ?? _sdk.Config.TopK,
                 G2PPriorityMode = request.G2PPriorityMode,
-                Languages = request.Languages
+                Languages = request.Languages,
+                SampleSteps = request.SampleSteps,
+                CfgRate = request.CfgRate
             };
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -75,6 +82,8 @@ namespace AstraTTS.Web.Controllers
         /// <param name="temperature">采样温度（可选）</param>
         /// <param name="topK">Top-K 采样（可选）</param>
         /// <param name="chunkSize">流式分块大小（可选）</param>
+        /// <param name="sampleSteps">V5 Euler 步数 4/8/16/32（可选）</param>
+        /// <param name="cfgRate">V5 CFG 系数 0-2（可选）</param>
         [HttpGet("predict-stream")]
         public async Task PredictStream(
             [FromQuery] string text,
@@ -85,12 +94,27 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] float? temperature = null,
             [FromQuery] int? topK = null,
             [FromQuery] int? chunkSize = null,
+            [FromQuery] int? sampleSteps = null,
+            [FromQuery] float? cfgRate = null,
             [FromQuery] List<string>? languages = null)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
                 Response.StatusCode = 400;
                 await Response.WriteAsync("text parameter is required");
+                return;
+            }
+
+            if (sampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync("sampleSteps must be one of 4, 8, 16, 32");
+                return;
+            }
+            if (cfgRate is float rate && (!float.IsFinite(rate) || rate < 0f || rate > 2f))
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync("cfgRate must be a finite value between 0 and 2");
                 return;
             }
 
@@ -101,7 +125,9 @@ namespace AstraTTS.Web.Controllers
                 Temperature = temperature ?? _sdk.Config.Temperature,
                 TopK = topK ?? _sdk.Config.TopK,
                 StreamingChunkSize = chunkSize ?? _sdk.Config.StreamingChunkSize,
-                Languages = (languages != null && languages.Count > 0) ? languages : null
+                Languages = (languages != null && languages.Count > 0) ? languages : null,
+                SampleSteps = sampleSteps,
+                CfgRate = cfgRate
             };
 
             Response.ContentType = "audio/pcm";
@@ -136,6 +162,11 @@ namespace AstraTTS.Web.Controllers
             if (string.IsNullOrWhiteSpace(request.Text))
                 return Task.FromResult<IActionResult>(BadRequest(new { error = "Text cannot be empty" }));
 
+            if (request.SampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
+                return Task.FromResult<IActionResult>(BadRequest(new { error = "sampleSteps must be one of 4, 8, 16, 32" }));
+            if (request.CfgRate is float rate && (!float.IsFinite(rate) || rate < 0f || rate > 2f))
+                return Task.FromResult<IActionResult>(BadRequest(new { error = "cfgRate must be a finite value between 0 and 2" }));
+
             var sessionId = _sessionManager.CreateSession(
                     request.Text,
                     request.AvatarId,
@@ -146,7 +177,9 @@ namespace AstraTTS.Web.Controllers
                     request.TopK ?? _sdk.Config.TopK,
                     request.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
                     request.G2PPriorityMode,
-                    request.Languages
+                    request.Languages,
+                    request.SampleSteps,
+                    request.CfgRate
                 );
 
             var streamUrl = Url.Action(nameof(GetStream), new { sessionId = sessionId });
@@ -191,7 +224,9 @@ namespace AstraTTS.Web.Controllers
                 TopK = session.TopK,
                 StreamingChunkSize = session.StreamingChunkSize,
                 G2PPriorityMode = session.G2PPriorityMode,
-                Languages = session.Languages
+                Languages = session.Languages,
+                SampleSteps = session.SampleSteps,
+                CfgRate = session.CfgRate
             };
 
             try
@@ -248,6 +283,8 @@ namespace AstraTTS.Web.Controllers
                     s.AvatarId,
                     s.ReferenceId,
                     s.Speed,
+                    s.SampleSteps,
+                    s.CfgRate,
                     s.CreatedAt,
                     s.IsCompleted,
                     Age = (DateTime.UtcNow - s.CreatedAt).TotalSeconds

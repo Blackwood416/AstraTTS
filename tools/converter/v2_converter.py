@@ -1,17 +1,38 @@
 """
-AstraTTS V2 (v2ProPlus) Native ONNX Model Converter
-===================================================
-Converts fine-tuned GPT-SoVITS v2ProPlus weights (.ckpt / .pth) into AstraTTS V2 native ONNX models.
+AstraTTS V2 引擎 ONNX 模型转换器
+================================
+将微调好的 GPT-SoVITS 权重转换为 AstraTTS V2 引擎可直接加载的原生 ONNX 模型包。
 
-Features:
-- Native PyTorch state_dict matching by parameter names (no blackbox Genie shells)
-- Generates config.json with symbol_to_id and model metadata
-- Links/copies shared base models (bert.onnx, ssl.onnx, sv.onnx)
-- Optional pre-computed sv_emb.npy from reference audio
-- Optional model simplification (onnxsim) and INT8 dynamic quantization
+支持两个模型族：
 
-Usage:
-    python v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <output_dir> [--ref_audio <ref.wav>]
+1. **v2 / v2Pro / v2ProPlus**（原生注入路径）
+   直接按参数名把权重注入到 ``resources/models_v2/default`` 的模板图里。
+
+2. **v5turbo / v5dev**（真实导出路径，实现在 ``v5_export.py``）
+   v5 使用条件流匹配 (CFM) + DiT 主干 + 独立 48 kHz 声码器，结构上与 v2 完全不同，
+   因此不能用模板注入，必须从上游 ``SynthesizerTrnV3`` / ``Generator`` 实例化后重新导出：
+
+   ======================  =====================================  ===============================
+   文件                     输入                                     输出
+   ======================  =====================================  ===============================
+   ``v5_frontend.onnx``    ``wav [1,N]`` @32kHz                   ``refer_spec [1,1025,T]``, ``refer_mel [1,100,T]``
+   ``vq_encoder.onnx``     ``ssl_content [1,768,T]``                ``codes [1,1,T/2]``
+   ``v5_encp.onnx``        prompt/target semantic+phones, spec   ``fea_ref``, ``fea_todo``, ``ge``
+   ``cfm_step.onnx``       ``x``, ``prompt_x``, ``t``, ``condition``  ``velocity``
+   ``vocoder_48k.onnx``    ``mel [1,100,T]``                        ``audio [1,1,480*T]``
+   ======================  =====================================  ===============================
+
+   导出器会强制要求状态字典与模块结构完全匹配（missing/unexpected 必须为 0），
+   并用 ONNX Runtime 与 PyTorch 做逐元素数值对齐；未通过即失败。
+
+用法::
+
+    # v2 / v2ProPlus
+    python v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <dir>
+
+    # v5turbo / v5dev（需要 --vocoder；版本通常必须显式声明）
+    python v2_converter.py --sovits s2Gv5turbo.pth --vocoder vocoder.pth \
+        --out resources/models_v2/v5turbo --model_version v5turbo
 """
 
 import argparse
@@ -238,14 +259,64 @@ def convert_v2(gpt_path: str, sovits_path: str, out_dir: str, templates_dir: str
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AstraTTS V2 (v2ProPlus) Native ONNX Model Converter")
-    parser.add_argument("--gpt", type=str, required=True, help="Path to GPT .ckpt or .pth file")
-    parser.add_argument("--sovits", type=str, required=True, help="Path to SoVITS .pth file")
-    parser.add_argument("--out", type=str, required=True, help="Output directory for V2 ONNX models")
-    parser.add_argument("--templates", type=str, default="resources/models_v2/default", help="Base V2 ONNX directory")
-    parser.add_argument("--ref_audio", type=str, default=None, help="Optional reference audio to compute sv_emb.npy")
+    parser = argparse.ArgumentParser(description="AstraTTS V2 引擎 ONNX 模型转换器 (v2ProPlus / v5turbo / v5dev)")
+    parser.add_argument("--sovits", type=str, required=True, help="SoVITS .pth 路径（v5 传 s2Gv5turbo.pth）")
+    parser.add_argument("--gpt", type=str, default=None, help="GPT .ckpt 路径（v5 可省略，会复用模板目录中的共享 GPT）")
+    parser.add_argument("--vocoder", type=str, default=None, help="v5 48kHz 声码器 .pth（v5 必填）")
+    parser.add_argument("--out", type=str, required=True, help="输出目录")
+    parser.add_argument("--templates", type=str, default="resources/models_v2/default",
+                        help="模板 / 共享基础模型目录")
+    parser.add_argument("--ref_audio", type=str, default=None, help="可选：用于计算 sv_emb.npy 的参考音频")
+    parser.add_argument("--model_version", type=str, default=None, choices=["v5turbo", "v5dev"],
+                        help="显式声明 v5 变体（v5 checkpoint 一般不声明 model.version）")
+    parser.add_argument("--upstream", type=str, default=None,
+                        help="GPT-SoVITS 上游 checkout 路径（默认自动探测 %%TEMP%%/GPT-SoVITS-upstream）")
+    parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
+    parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
+                        help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
 
     args = parser.parse_args()
+
+    is_v5 = args.model_version is not None
+    preloaded = None
+    if not is_v5:
+        # 未显式声明时，按 checkpoint 结构探测 v5（顺带避免后面重复加载一次大文件）
+        try:
+            from v5_export import detect_version, load_checkpoint
+
+            preloaded = load_checkpoint(args.sovits)
+            detect_version(preloaded, None)
+            is_v5 = True
+            logger.info("检测到 v5 SoVITS 结构，进入真实导出路径")
+        except Exception as exc:  # noqa: BLE001 - 非 v5 checkpoint 属正常分支
+            logger.debug("非 v5 checkpoint: %s", exc)
+            is_v5 = False
+
+    if is_v5:
+        if not args.vocoder:
+            parser.error("v5 模型转换必须提供 --vocoder（48 kHz 声码器权重）")
+        from v5_export import export_v5
+
+        if preloaded is None:
+            from v5_export import load_checkpoint
+
+            preloaded = load_checkpoint(args.sovits)
+
+        export_v5(
+            sovits_path=args.sovits,
+            vocoder_path=args.vocoder,
+            out_dir=args.out,
+            model_version=args.model_version,
+            templates_dir=args.templates if os.path.isdir(args.templates) else None,
+            upstream_dir=args.upstream,
+            verify=not args.no_verify,
+            ckpt=preloaded,
+            precision=args.precision or "fp16-weights",
+        )
+        return
+
+    if not args.gpt:
+        parser.error("v2 模型转换必须提供 --gpt")
     convert_v2(args.gpt, args.sovits, args.out, args.templates, args.ref_audio)
 
 

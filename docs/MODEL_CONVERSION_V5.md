@@ -1,222 +1,488 @@
-# GPT-SoVITS v5 模型转换与部署规范 (AstraTTS V5 Native ONNX)
+# AstraTTS V5 真实模型转换与接入指南
 
-本指南面向模型训练者与开发者，详细说明如何使用 `tools/converter/v5_converter.py` 将上游微调好的 **GPT-SoVITS v5 (Flow Matching 48kHz)** 权重转换并导出为 AstraTTS 原生 ONNX 模型包，以及如何在 AstraTTS C# 引擎中加载与运行。
+本文取代此前基于玩具实现的 V5 文档。所有数字都来自真实权重
+`gsv-v5-pretrained/s2Gv5turbo.pth`（766,406,144 B）+ `vocoder.pth`（57,761,163 B）。
+
+- 架构与 CFM 原理：`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md`
+- 交接与验收报告：`docs/V5_REAL_MODEL_INTEGRATION.md`
 
 ---
 
-## 1. 架构跃迁与设计思想
+## 1. 一句话结论
 
-GPT-SoVITS v5 相比于 v1/v2ProPlus（基于 VITS Normalizing Flow + CVAE）进行了根本性的声学架构演进：
+| 验收项 | 结果 |
+| :--- | :--- |
+| 使用真实 v5 权重完成转换 | ✅ 状态字典 `missing=0 / unexpected=0` |
+| 转换后的 ONNX 与 PyTorch 数值对齐 | ✅ 相对误差 3e-7 ~ 1.6e-4（见 §7） |
+| 能实际推理出可听语音 | ✅ 48 kHz，波形与上游逐步等价 |
+| ASR 内容与输入文本一致 | ✅ 5/5 用例 CER = 0（见 §8） |
+| 转换入口统一 | ✅ `tools/converter/v2_converter.py` → `v5_export.py` |
 
-| 特性 | V2ProPlus (现有版本) | V5 (最新版本) |
+---
+
+## 2. 与 v2 的关键差异（决定「不能模板注入」）
+
+v5 **不是** v2 换权重，而是换掉了整个声学解码器：
+
+| 项 | v2ProPlus | v5 |
 | :--- | :--- | :--- |
-| **音频采样率** | 32,000 Hz | **48,000 Hz** (广播级超保真音质) |
-| **声学核心** | VITS 变分自编码器 + 可逆流耦合层 | **CFM (条件流匹配，Conditional Flow Matching)** |
-| **声码器架构** | 内嵌 HiFiGAN 单一静态图 | **独立 48kHz 神经声码器 (BigVGAN-v2 / Vocos 演化)** |
-| **梅尔频道数** | 128 | **100** |
-| **帧移 (Hop Length)** | 640 (~50 fps) | **512 (~93.75 fps)** |
-| **语义帧率** | 25Hz / 50Hz | **25Hz** (每语义帧对应 1920 个 48kHz 音频采样) |
-| **推理步数可调性** | 固定单步前向传播 | **动态可调 (Euler ODE 积分，4 ~ 16 步)** |
+| `sovits.onnx` | VITS posterior + flow + 内嵌 `dec` | **不存在**，改为 3 张新子图 |
+| 声学模型 | Normalizing Flow | CFM（DiT，22 层，dim 1024，16 头） |
+| 声学 mel | 不涉及 | 100 bins @32 kHz, hop 320（≈100 fps） |
+| 声码器 | 图内 `dec` | 独立 `Generator`，上采样 480× → 48 kHz |
+| 条件输入 | `pred_semantic + text_seq + refer_spec + sv_emb` | `prompt/target semantic + phones + refer_spec` → `fea_ref / fea_todo / ge` |
 
-### AstraTTS 解耦哲学：外层 C# 调度 + 内层纯无状态 ONNX
-为避免将庞大且复杂的常微分方程（ODE）积分循环硬编码进单个 ONNX 内部（易在 DirectML 或 macOS 上引发 `Loop` 算子崩溃或显存泄漏），AstraTTS 采用**解耦设计**：
-1. **`cfm_step.onnx`**：纯无状态神经网络，接收当前带噪梅尔谱 $x_t$ 与时间步标量 $t$，预测速度向量场 $v_t$；
-2. **C# 外层调度**：C# 引擎控制欧拉积分步进：
-   $$x_{t + \Delta t} = x_t + \Delta t \cdot v_t, \quad \Delta t = \frac{1}{N}$$
-3. **`vocoder_48k.onnx`**：将最终生成的干净梅尔频谱 $x_1$ 一次性还原为 48kHz 高保真波形。
+因此 `inject_weights_to_onnx()` 的模板注入路径**完全不适用于 v5**：
+v2 模板图的拓扑里没有 DiT、没有 480× 声码器、也没有 `wns1` 这段 8 层 WN 编码器。
 
-同时，转换器也支持导出封装版 **`sovits.onnx`**，保持与现有 V2 引擎单模型接口的最大兼容性。
-
----
-
-## 2. 模型包目录结构 (Model Bundle Specification)
-
-导出的 V5 模型包存放于 `resources/models_v2/<avatar_or_model_name>/`（例如测试模型位于 `resources/models_v2/test_v5/`），标准文件清单如下：
+真实统计（与 `s2Gv5turbo.pth` 一致）：
 
 ```
-resources/models_v2/test_v5/
-├── config.json           # 模型元数据、48kHz 声学参数与动态符号表 (>= 700 符号)
-├── cfm_step.onnx         # [解耦模式] 单步流匹配速度场预测模型 (float32)
-├── vocoder_48k.onnx      # [解耦模式] 48kHz 神经声码器上采样模型 (512x)
-├── sovits.onnx           # [封装模式] 端到端语义到 48kHz PCM 波形生成模型
-├── gpt_encoder.onnx      # 自回归文本前缀与 KV-Cache 初始化模型
-├── gpt_step.onnx         # 自回归单步语义离散 Token 生成模型
-├── bert.onnx             # 多语言文本特征提取模型 (Chinese RoBERTa 等)
-├── ssl.onnx              # 语音自监督特征提取模型 (HuBERT)
-├── vq_encoder.onnx       # 离散语义代码提取模型
-└── sv_emb.npy            # 说话人识别嵌入向量 (512 或 20480 维 float32)
+SynthesizerTrnV3 总参数        381.5 M
+  cfm (DiT)                    335.8 M
+  wns1                          29.7 M
+  enc_p                         14.2 M
+  ssl_proj                       1.2 M
+  ref_enc                        0.57 M
+  bridge                         0.10 M
+  linear_mel                     0.05 M
+Generator (48 kHz 声码器)       57.8 MB 权重
 ```
 
 ---
 
-## 3. 子模型输入输出签名规范 (I/O Contracts)
+## 3. 转换入口
 
-### (1) `cfm_step.onnx` (单步速度场预测器)
-- **输入张量**:
-  - `x`: `float32 [batch, 100, mel_len]`（当前时间步带噪梅尔谱，动态时间维度 `mel_len`）
-  - `t`: `float32 [batch]` 或 `float32 [1]`（时间标量步长，取值范围 $[0.0, 1.0]$）
-  - `semantic`: `int64 [batch, sem_len]`（自回归 GPT 预测的离散语义 Token）
-  - `prompt_mel`: `float32 [batch, 100, prompt_len]`（参考音频梅尔频谱 Prompt）
-  - `spk_emb`: `float32 [batch, 512]`（说话人特征向量）
-- **输出张量**:
-  - `v`: `float32 [batch, 100, mel_len]`（当前时刻梅尔谱的速度场预测向量）
+```powershell
+# v5turbo / v5dev（推荐：显式声明版本）
+python tools\converter\v2_converter.py `
+    --sovits  test_models\gsv-v5-pretrained\s2Gv5turbo.pth `
+    --vocoder test_models\gsv-v5-pretrained\vocoder.pth `
+    --out     resources\models_v2\v5turbo `
+    --model_version v5turbo `
+    --templates resources\models_v2\default
 
-### (2) `vocoder_48k.onnx` (48kHz 神经声码器)
-- **输入张量**:
-  - `mel`: `float32 [batch, 100, mel_len]`（流匹配积分收敛后的完整目标梅尔频谱）
-- **输出张量**:
-  - `audio`: `float32 [batch, 1, time]`（48,000 Hz 原始 PCM 音频，满足 $\text{time} = 512 \times \text{mel\_len}$）
+# v2ProPlus（原路径不变）
+python tools\converter\v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <dir>
+```
 
-### (3) `sovits.onnx` (封装模式端到端模型)
-- **输入张量**:
-  - `pred_semantic`: `int64 [batch, 1, sem_len]`（合成目标的语义 Token）
-  - `text_seq`: `int64 [batch, text_len]`（音素/文本 ID 序列）
-  - `refer_spec`: `float32 [batch, 1025, ref_len]`（参考音频线性频谱图）
-  - `noise_scale`: `float32 [1]`（噪声尺度因子，典型值为 0.35）
-  - `speed`: `float32 [1]`（可选，语速控制因子，默认 1.0）
-  - `sv_emb`: `float32 [batch, sv_dim]`（可选，说话人向量，支持 512 或 20480 维）
-- **输出张量**:
-  - `audio`: `float32 [batch, 1, time]`（48,000 Hz 原始 PCM 音频，满足 $\text{time} = 1920 \times \text{sem\_len}$）
+### 3.1 版本识别规则
+
+`v5_export.detect_version()` **不靠文件名、不靠文件大小**，只检查结构特征：
+
+- 存在 `cfm.estimator.proj_out.weight` 且形状为 `[100, 1024]`；
+- 存在 `ssl_proj.weight` 且形状为 `[768, 768, 2]`（25 Hz 语义码）。
+
+`v5turbo` 与 `v5dev` 的权重结构完全相同（都是 `use_step_embedding=False` 的 `CFMV5`），
+checkpoint 的 `config.model` 里也**没有** `version` 字段（`s2Gv5turbo.pth` 实测如此），所以：
+
+- `--model_version v5turbo|v5dev` 显式声明时以参数为准，但仍会校验上述结构特征；
+- 未声明时默认按 `v5turbo`（4 步 / CFG 0.0）处理并打印警告；
+- **两张变体导出的 ONNX 图完全相同**，区别只落在 `config.json` 的
+  `export_options.sample_steps / cfg_rate` 默认值（4/0.0 vs 32/1.30）。
+
+### 3.1.1 会明确拒绝的 checkpoint
+
+| 类型 | 判别依据 | 行为 |
+| :--- | :--- | :--- |
+| v2 / v2ProPlus | 缺 `cfm.estimator.proj_out.weight` 或 `ssl_proj` 形状不符 | 报错，提示走模板注入流程 |
+| **v3 / v4** | 存在 `cfm.estimator.d_embed.*`（`use_step_embedding=True`） | 报错「这是 v3/v4 带 step-embedding 的 checkpoint」 |
+
+v3/v4 和 v5 共享同一个 DiT 主干与 CFM 头（都有 `cfm.estimator.proj_out.weight [100,1024]`
+与 `ssl_proj.weight [768,768,2]`），因此不能只用这两个特征判别；
+`d_embed` 参数的有无是可靠的分界线。
+
+> 双保险：`v2_converter.py` 在不带 `--model_version` 时也会先用 `detect_version()` 探测，
+> 命中 v5 结构就自动走真实导出路径，不会退回模板注入。
+
+### 3.2 上游依赖
+
+导出器需要 GPT-SoVITS 上游源码（`module.models` / `module.models_v5` / `f5_tts` 的 DiT）。
+自动探测顺序：`--upstream` → `%GPT_SOVITS_UPSTREAM%` → `%TEMP%/GPT-SoVITS-upstream`。
+
+额外 Python 依赖（`x_transformers` 链）：
+
+```powershell
+python -m pip install --no-deps x_transformers loguru win32-setctime rotary_embedding_torch einx frozendict torch_einops_utils
+```
+
+`tools/converter/v5_converter.py` 已降级为废弃转发壳，**不再提供任何随机初始化玩具模型**。
 
 ---
 
-## 4. 转换器使用指南 (`tools/converter/v5_converter.py`)
+## 4. 产物与张量契约
 
-### 命令行参数一览
+输出目录（`resources/models_v2/<avatar>/`）：
 
-| 参数 | 必需 | 默认值 | 说明 |
+```
+config.json            v5 元数据 + 子图文件名 + 权重 SHA256 + 数值校验记录
+v5_frontend.onnx        0.3 MB   参考音频前端
+vq_encoder.onnx         7.5 MB   语义码编码
+v5_encp.onnx          174.1 MB   条件编码器（decode_encp）
+cfm_step.onnx        1290.5 MB   DiT 单步速度场（fp32）
+vocoder_48k.onnx       55.1 MB   48 kHz 声码器
+bert.onnx / ssl.onnx / gpt_encoder.onnx / gpt_step.onnx / sv_emb.npy   共享资产（复制）
+```
+
+所有时间轴都是**真实动态轴**（不同长度均已用 ORT 复跑验证）。
+
+### 4.1 `v5_frontend.onnx`
+
+| 方向 | 名称 | 形状 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `--gpt` | 是* | `None` | 训练好的 GPT 检查点文件路径 (`.ckpt` 或 `.pth`) |
-| `--sovits` | 是* | `None` | 训练好的 SoVITS v5 检查点文件路径 (`.pth`) |
-| `--out` | 否 | `resources/models_v2/test_v5` | ONNX 模型包输出目录 |
-| `--templates` | 否 | `resources/models_v2/default` | 共享底座模型与模板目录 |
-| `--ref_audio` | 否 | `None` | 可选参考音频路径，用于提取目标音色 `sv_emb.npy` |
-| `--sample_steps` | 否 | `4` | CFM ODE 欧拉积分步数（推荐: 4 步极速实时，16 步极致音质） |
-| `--cfg_rate` | 否 | `0.0` | 无分类器指导强度 (Classifier-Free Guidance) |
-| `--export_mode` | 否 | `both` | 导出模式：`decoupled` (CFM + 声码器), `encapsulated` (单一 sovits), 或 `both` |
-| `--create_test_model` | 否 | `False` | 自动生成完整且轻量的测试 V5 模型包（无需外部检查点） |
+| in | `wav` | `f32 [1, N]` | 32 kHz 单声道 |
+| out | `refer_spec` | `f32 [1, 1025, T]` | `sqrt(re²+im²+1e-8)`，reflect pad 704，Hann(2048)，hop 640 |
+| out | `refer_mel` | `f32 [1, 100, T]` | `norm_spec(log(clamp(mel,1e-5)))`，reflect pad 480，Hann(1280)，hop 320 |
 
-*\*注：指定 `--create_test_model` 时，无需提供 `--gpt` 与 `--sovits`。*
+用一张图替代 C# 侧的 FFT 近似，彻底消除谱前端数值偏差。
 
----
+### 4.2 `vq_encoder.onnx`（与 v2 契约保持一致）
 
-### 典型转换场景与示例
+| 方向 | 名称 | 形状 |
+| :--- | :--- | :--- |
+| in | `ssl_content` | `f32 [1, 768, T]` |
+| out | `codes` | `i64 [1, 1, T/2]` |
 
-#### 场景 A: 转换自定义训练的 GSV v5 检查点（解耦 + 封装全导出）
-```bash
-python tools/converter/v5_converter.py \
-    --gpt path/to/my_char_gpt.ckpt \
-    --sovits path/to/my_char_sovits.pth \
-    --out resources/models_v2/my_character_v5 \
-    --ref_audio references/my_character_prompt.wav \
-    --sample_steps 4 \
-    --export_mode both
-```
+### 4.3 `v5_encp.onnx`
 
-#### 场景 B: 仅导出解耦流匹配与 48kHz 声码器（针对 C# 流式合成）
-```bash
-python tools/converter/v5_converter.py \
-    --gpt path/to/my_char_gpt.ckpt \
-    --sovits path/to/my_char_sovits.pth \
-    --out resources/models_v2/my_character_decoupled \
-    --export_mode decoupled \
-    --sample_steps 4
-```
+| 方向 | 名称 | 形状 |
+| :--- | :--- | :--- |
+| in | `prompt_semantic` | `i64 [1, 1, Tp]` |
+| in | `prompt_phones` | `i64 [1, Pp]` |
+| in | `target_semantic` | `i64 [1, 1, Tt]` |
+| in | `target_phones` | `i64 [1, Pt]` |
+| in | `refer_spec` | `f32 [1, 1025, Tr]` |
+| out | `fea_ref` | `f32 [1, 512, 4·Tp]` |
+| out | `fea_todo` | `f32 [1, 512, 4·Tt]` |
+| out | `ge` | `f32 [1, 512, 1]` |
 
-#### 场景 C: 一键生成测试 V5 模型包（供单元测试与 CI/CD 验证）
-```bash
-python tools/converter/v5_converter.py --create_test_model --out resources/models_v2/test_v5
-```
+内部即真实 `decode_encp()`：`ref_enc` → `quantizer.decode` → `×2` → `enc_p`
+（`ssl_proj` / `encoder_ssl` / `text_embedding+encoder_text` / `mrte` / `encoder2`）
+→ `bridge` → `×2` → `wns1`。
 
----
+`speed` 被**折叠为 1.0**：AstraTTS 与 v2 路径一致，用 `StretchSemanticTokens` 在语义码上做变速，
+这样 `y_lengths1 = 4·T+1 ≥ fea 长度`，`wns1` 的 mask 恒为全 1，可以安全省略。
 
-## 5. Python 编程接口 (Programmatic API)
+### 4.4 `cfm_step.onnx`
 
-除了 CLI 之外，转换器支持在 Python 脚本或自动化流水线中直接调用：
+| 方向 | 名称 | 形状 | 说明 |
+| :--- | :--- | :--- | :--- |
+| in | `x` | `f32 [1, 100, T]` | 当前带噪 mel |
+| in | `prompt_x` | `f32 [1, 100, T]` | 全零张量 + 前 `prompt_len` 帧 = prompt；CFG 负分支传全零 |
+| in | `t` | `f32 [1]` | 当前时间 `i/steps` |
+| in | `condition` | `f32 [1, T, 512]` | `cat(fea, target).T` |
+| out | `velocity` | `f32 [1, 100, T]` | 单步速度场 |
 
-```python
-from tools.converter.v5_converter import create_test_v5_model, convert_v5
+**没有** `semantic` / `prompt_mel` / `spk_emb` / `x_lens` 输入：
+语义码已由 `v5_encp` 折算进 `condition`，`x_lens ≡ T` 使 attention mask 恒为全 1。
 
-# 1. 编程方式创建测试模型包
-created_files = create_test_v5_model(
-    output_dir="resources/models_v2/test_v5",
-    sample_steps=4,
-    cfg_rate=0.0,
-    export_mode="both"
-)
-print("Created files:", created_files.keys())
+### 4.5 `vocoder_48k.onnx`
 
-# 2. 编程方式转换真实检查点
-convert_v5(
-    gpt_path="checkpoints/gpt.ckpt",
-    sovits_path="checkpoints/sovits.pth",
-    out_dir="resources/models_v2/avatar_v5",
-    sample_steps=4,
-    export_mode="both"
-)
-```
+| 方向 | 名称 | 形状 |
+| :--- | :--- | :--- |
+| in | `mel` | `f32 [1, 100, T]`（**已反归一化**的 log-mel） |
+| out | `audio` | `f32 [1, 1, 480·T]` @ 48 kHz |
+
+`Generator(initial_channel=100, upsample_rates=[10,6,2,2,2], upsample_kernel_sizes=[20,12,4,4,4],
+upsample_initial_channel=512, resblock_kernel_sizes=[3,7,11], gin_channels=0, is_bias=True)`，
+加载顺序必须是先 `remove_weight_norm()` 再 `load_state_dict()`。
 
 ---
 
-## 6. 模型验证与排错 (Verification & Diagnostics)
+## 5. `config.json` 新增字段
 
-在生成或转换模型后，可使用以下脚本全面校验模型完整性、动态轴与推理输出：
-
-```python
-import os, json, numpy as np, onnx, onnxruntime as ort
-
-model_dir = "resources/models_v2/test_v5"
-
-# 1. 验证 config.json
-with open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-assert cfg["data"]["sampling_rate"] == 48000
-assert cfg["model"]["version"] == "v5"
-assert len(cfg["symbol_to_id"]) >= 700
-
-# 2. 验证所有 ONNX 模型
-for f in os.listdir(model_dir):
-    if f.endswith(".onnx"):
-        path = os.path.join(model_dir, f)
-        m = onnx.load(path)
-        onnx.checker.check_model(m)
-        sess = ort.InferenceSession(path)
-        print(f"Verified {f}: OK")
-```
-
----
-
-## 7. AstraTTS C# 引擎集成指南
-
-在 C# 客户端或服务端引擎中，加载与调度 V5 模型的伪代码流程：
-
-```csharp
-// 1. 初始化会话
-var cfmSession = new InferenceSession("resources/models_v2/test_v5/cfm_step.onnx", sessionOptions);
-var vocSession = new InferenceSession("resources/models_v2/test_v5/vocoder_48k.onnx", sessionOptions);
-
-// 2. 调度外层 ODE 欧拉积分
-int sampleSteps = config.ExportOptions?.SampleSteps ?? 4;
-float dt = 1.0f / sampleSteps;
-
-// 初始化高斯白噪声梅尔谱: [1, 100, melFrames]
-float[] currentMel = GenerateGaussianNoise(1, 100, melFrames);
-
-for (int step = 0; step < sampleSteps; step++)
+```jsonc
 {
-    float t = step * dt;
-    // 运行单步速度场预测
-    float[] velocity = RunCfmStep(cfmSession, currentMel, t, semanticTokens, promptMel, spkEmb);
-    
-    // 欧拉步进
-    for (int i = 0; i < currentMel.Length; i++)
-    {
-        currentMel[i] += dt * velocity[i];
-    }
+  "data": { "sampling_rate": 32000, "hop_length": 640, "n_mel_channels": 128, ... },
+  "model": { "version": "v5turbo", "semantic_frame_rate": "25hz", "freeze_quantizer": true },
+  "export_options": {
+    "max_len": 2000, "opset_version": 18,
+    "sample_steps": 4,            // v5dev 为 32
+    "cfg_rate": 0.0,              // v5dev 为 1.30
+    "graphs": {
+      "frontend": "v5_frontend.onnx",
+      "vq_encoder": "vq_encoder.onnx",
+      "encp": "v5_encp.onnx",
+      "cfm_step": "cfm_step.onnx",
+      "vocoder": "vocoder_48k.onnx"
+    },
+    "precision": "fp16-weights", // fp32 | fp16-weights（默认）
+    "weights": { "sovits_sha256": "...", "vocoder_sha256": "..." },
+    "numeric_check": { "cfm_step_80": 1.1e-06, ... }
+  },
+  "v5": {
+    "temperature": 0.875, "reference_frames": 500, "rolling_tail_frames": 32,
+    "max_target_chunk_frames": 640, "total_chunk_frames": 1000,
+    "semantic_frames_per_token": 4, "spec_min": -12.0, "spec_max": 2.0,
+    "refer_sampling_rate": 32000, "refer_spec_channels": 1025,
+    "refer_style_channels": 704, "mel_channels": 100,
+    "vocoder_upsample": 480, "output_sampling_rate": 48000,
+    // 窗口式流式（对应上游 TTS.py 的四个 streaming_* 参数）
+    "stream_core_frames": 200, "stream_lookahead_frames": 12,
+    "stream_overlap_frames": 4, "stream_holdback_frames": 50,
+    "stream_left_context_frames": 24
+  }
 }
-
-// 3. 神经声码器还原 48kHz 波形
-float[] pcm48k = RunVocoder(vocSession, currentMel);
 ```
 
-通过此方案，开发者能够平滑将现有 AstraTTS 系统从 V2 架构迁移升级至拥有 48kHz 超清广播级音质与极速流匹配的 GPT-SoVITS v5。
+C# 侧对应 `AstraTTS.Core.Config.V2ModelConfig`（`V5` / `ExportOptions.Graphs`）。
+`sampling_rate` 仍是 32 kHz（v5 checkpoint 自己的数据配置），**实际输出采样率**取自
+`v5.output_sampling_rate`；`InferenceEngineV2.SamplingRate` 对 v5 返回 48000。
+
+---
+
+## 6. C# 运行时链路
+
+### 6.1 参考音频预处理（`TtsEngineV2.PrepareReference`）
+
+```
+参考 wav ──16 kHz──▶ ssl.onnx ──▶ vq_encoder.onnx ──▶ prompt_semantic (25 Hz)
+        ──32 kHz──▶ v5_frontend.onnx ──▶ refer_spec[1,1025,Tr] + refer_mel[1,100,Tm]
+参考文本 ──G2P──▶ prompt_phones（与 v2 的 _refPhoneIds 同源）
+        └──▶ engine.SetV5Prompt(prompt_semantic, prompt_phones, refer_spec, refer_mel)
+```
+
+**不要再**用 48 kHz、不要用 `hop 512`、不要用 C# 自己实现的简化 FFT。
+v5 的参考声学特征固定 32 kHz，48 kHz 只用于最终输出。
+
+### 6.2 合成（`InferenceEngineV2.RunV5Synthesis`）
+
+```
+1. v5_encp(prompt_semantic, prompt_phones, target_semantic, target_phones, refer_spec)
+       → fea_ref[512,Tr], fea_todo[512,Tt], ge
+2. refFrames = min(fea_ref 帧数, refer_mel 帧数); 各取最后 min(refFrames, 500) 帧
+3. 按 chunk = min(1000 - kept, 640) 分块：
+       chunk 0   : prompt = 原始参考 mel      , features = 原始参考 fea
+       chunk i>0 : prompt = 原参考前段+滚动 32 帧 mel, features = 原参考前段+滚动 32 帧 fea
+       condition = cat(features, target).T      （[1, T, 512]）
+       ODE：x = randn*0.875, 前 prompt_len 帧清零；每步 v=cfm_step(x, prompt_x, t, condition)
+             若 cfg>1e-5，再用全零 prompt_x 跑一次做 CFG 修正
+             丢弃 prompt 区（[..., prompt_len:]）得到本块 mel
+4. 拼接 → 反归一化 (x+1)/2*(2-(-12))+(-12) → vocoder_48k.onnx → 48 kHz PCM
+```
+
+`RunSoVITS()` 在 `IsV5` 时直接转调 `RunV5Synthesis()`，因此 `PredictAsync` /
+`InferStream` 的调用签名不需要额外参数。语速仍由 `StretchSemanticTokens` 在语义码上处理。
+
+### 6.3 流式（`V5StreamingSynthesizer`）
+
+v5 **有**真正的窗口式流式，逐行移植自上游 `TTS_infer_pack/streaming.py::stream_v5_windows`。
+位置：`AstraTTS.Core/Core/InferenceEngineV2.V5Streaming.cs`（`partial class InferenceEngineV2`）。
+
+**关键点：**CFM 是整句条件流匹配，上游明确禁止对 v3/v4/v5 做「逐块声码器」式的增量推理。
+窗口式流式的做法不是增量推理，而是**每来一批语义 token 就整体重跑一次 `decode_encp`，
+但只提交「核心窗口 + 前视 + 提前量」已经到齐的声学帧**，再把每块声码器输出与上一块留出的
+尾部做线性交叉淡化。对外表现为「延迟固定、算力随已生成文本增长」。
+
+100 Hz 声学帧网格上的窗口参数（`V5Config`，默认值等于上游 `TTS.py` 的默认值）：
+
+| 字段 | 默认 | 上游等价参数 | 作用 |
+| :--- | ---: | :--- | :--- |
+| `StreamCoreFrames` | 200 | `streaming_chunk_seconds=2.0` | 每次提交的核心帧数 |
+| `StreamLookaheadFrames` | 12 | `streaming_lookahead_seconds=0.12` | 提供给非因果注意力的尾部上下文 |
+| `StreamOverlapFrames` | 4 | `streaming_overlap_seconds=0.04` | 交叉淡化帧数（4×480 = 1920 样本） |
+| `StreamHoldbackFrames` | 50 | `gpt_streaming_lookahead_seconds=0.5` | 等待语义 token 的提前量 |
+| `StreamLeftContextFrames` | 24 | 硬编码 `max(24, fade)` | 声码器重算的历史帧数下限 |
+
+一个窗口的流程（与上游逐行对应）：
+
+```text
+needed_tokens = ceil((cursor + core + future + holdback) / 4)       # 不足则直接返回空
+fea_todo      = encp(截至目前的全部 token)                          # 整体重跑
+safe_end      = finished ? total : total - future - holdback
+while cursor + core <= safe_end (或 finished):
+    prompt   = ref_mel[:prefix] + history[-32:]        # cursor>0 时；首块直接用 ref_mel
+    features = ref_features[:prefix] + fea_todo[cursor-32:cursor]
+    mu       = cat(features, fea_todo[cursor:end+future])              # [T,512]
+    generated= cfm(mu, prompt) 去掉 prompt 区
+    audio    = vocoder(denorm(cat(history[-24:], generated)))
+    current  = audio[历史帧数*480 : ...]                                # 裁掉历史区域
+    block    = crossfade(pending, 上一块尾部) + current[:-overlap]
+    history  = cat(history, generated[:core])[-32:]
+```
+
+`InferStream` 的 v5 分支每步都调 `Push()`（token 不够时内部提前返回，不做多余计算），
+EOS 时以 `finished:true` 冲刷剩余的不足一窗的帧。
+
+**注意：**
+
+1. CFM 从随机噪声出发，**同一句话的流式结果与整句合成不会逐样本相同**（声学帧划分一致）；
+2. 首块需要约 `(200+12+50)/4 ≈ 66` 个语义 token，CPU 上这大约对应 2 s 音频；
+3. 音频一旦产出就无法回退，所以 v5 流式**不做整句重试**（`MaxRetries` 对 v5 无效）；
+4. 短句（不足一窗）行为与整句合成基本一致，只是多一次 `pending` 冲刷。
+
+---
+
+## 7. 数值验证
+
+### 7.0 导出精度（fp16 权重）
+
+`--precision {fp32,fp16-weights}`，默认 **`fp16-weights`**。
+
+含义：**权重以 fp16 存储，所有算子仍为 fp32**。实现方式是把 float32 initializer 改写成 fp16，
+并在使用处前置一个 `Cast(fp16→fp32)` 节点（保留原张量名）。因为 v5 的 SoVITS 权重本来就是
+fp16 转出的（`info: fp16 converted from ...`），这一转换对 `cfm_step` 是**逐位无损**的。
+
+| 子图 | fp32 | fp16-weights | 实测 |
+| :--- | ---: | ---: | :--- |
+| `vq_encoder.onnx` | 7.5 MB | 3.8 MB | 完全一致 |
+| `v5_encp.onnx` | 174.1 MB | 88.0 MB | fea rel 5.0e-5 |
+| `cfm_step.onnx` | 1290.5 MB | 650.1 MB | velocity rel 1.1e-6 / 1.3e-6 |
+| `vocoder_48k.onnx` | 55.1 MB | 55.1 MB | **不压缩**（权重原生 fp32） |
+| **合计** | **1527.4 MB** | **797.2 MB** | — |
+
+被排除的两个子图（`FP16_WEIGHT_SKIP`）：
+
+* `vocoder_48k.onnx`：`vocoder.pth` 原生 fp32，舍入后波形相对误差 ~1.2e-2，不可接受；
+* `v5_frontend.onnx`：只有 0.3 MB，由 STFT 窗与 mel 滤波器组成，没必要承担精度损失。
+
+**运行时硬约束：**需要 ORT 在加载时把 `Cast(fp16→fp32)` 常量折叠，即
+`GraphOptimizationLevel >= 1`。若配成 0，每次推理都会重新展开完整 fp32 权重副本
+（`cfm_step` 有 362 个 initializer），内存与耗时都会爆炸。引擎启动时会检测并在控制台告警。
+
+被否决的方案：**全 fp16 计算**（`convert_float_to_float16`）。它在 `v5_encp` / `cfm_step`
+上直接加载失败（`Type parameter (T) of Optype (Mul) bound to different types`），
+在能加载的子图上 ORT CPU 反而慢约 2×，且需要逐执行提供器（尤其 DirectML）重新验证。
+作为后续工作保留。
+
+### 7.0.1 子图校验（fp16-weights 默认导出）
+
+| 校验 | 形状 | 最大相对误差 |
+| :--- | :--- | ---: |
+| `v5_frontend.refer_spec` | `[1,1025,50]` / `[1,1025,68]` | 2.9e-7 / 3.5e-7 |
+| `v5_frontend.refer_mel` | `[1,100,100]` / `[1,100,137]` | 1.6e-4 / 1.4e-4 |
+| `vq_encoder.codes` | `[1,1,100]` / `[1,1,166]` | 完全一致 |
+| `v5_encp.fea_ref / fea_todo / ge` | 两组长度 | 5.0e-5 / 6.4e-5 / 1.7e-7 |
+| `cfm_step.velocity` | `[1,100,80]` / `[1,100,173]` | 1.1e-6 / 1.3e-6 |
+| `cfm_step` vs 上游 `DiT(static_cache)` | pos+neg 各两组 | 4.0e-7 ~ 1.5e-6 |
+| `vocoder_48k.audio` | `[1,1,28800]` / `[1,1,62880]` | 2.8e-5 / 3.3e-5 |
+
+> 权重先舍入到 fp16 **再导出**，所以 PyTorch 参考侧不需要做第二次独立舍入，
+> 门禁可以继续用 1e-6 级容差。
+
+导出器内置硬性校验，任一不过即转换失败（结果写入 `config.json` 的 `numeric_check`）。
+
+整链路等价性（分块 + 滚动尾部 + ODE + 声码器）：
+
+```powershell
+python tools\verify_v5_pipeline.py       # → mel rel 5.3e-7, 波形 maxabs 2.8e-6
+```
+
+C# 侧等价性：覆盖两个场景（`tools/v5_make_fixture.py` 生成）
+
+| 场景 | steps | cfg | chunk 数 | 样本数 | C# vs 上游 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `turbo_4step_cfg0` | 4 | 0.0 | 3（滚动尾部） | 768 000 | rel 1.3e-4 |
+| `dev_8step_cfg13` | 8 | 1.3 | 3 | 633 600 | rel 2.5e-4 |
+
+第二个场景专门覆盖 **CFG 负分支**（C# 用全零 `prompt_x` 跑第二次 `cfm_step`）与非默认步数。
+
+### 7.1 流式等价性
+
+流式有两层验证，把「算法对不对」和「ONNX 数值差」拆开：
+
+```powershell
+python tools\verify_v5_streaming.py
+```
+
+| 层 | 做法 | 结果（4 step / 260 token / 6 块 / 10.40 s） |
+| :--- | :--- | :--- |
+| **算法层** | `tools/v5_stream_ref.py` 驱动**上游 PyTorch 组件**，重放上游捕获的 CFM 噪声 | **int16 maxdiff = 0（逐样本完全一致）** |
+| **实现层** | 同一份算法换成 ONNX Runtime 组件 | SNR **51 dB**，err_rms 3.3 / 32767 |
+
+实现层之所以不追求逐样本相同：fp16 权重存储 + 浮点求和顺序差异，在「几乎重合的两条波形」
+上做逐样本 maxdiff 会被最陡膡部放大到几百个量化级，所以改用 SNR / RMS 判据。
+
+C# 侧（`V5StreamingParityTests`，fixture 由 `tools/v5_make_stream_fixture.py` 生成）：
+
+```powershell
+$env:ASTRATTS_V5_MODELS="E:\RiderProjects\AstraTTS\resources\models_v2\v5turbo"
+$env:ASTRATTS_V5_STREAM_FIXTURE="E:\RiderProjects\AstraTTS\test_models\v5_stream_fixture"
+python tools\v5_make_stream_fixture.py
+dotnet test AstraTTS.Tests --filter "FullyQualifiedName~V5StreamingParityTests"
+```
+
+| 场景 | 块数 | 分块样本数 | CFM 调用 | C# vs 参考 |
+| :--- | ---: | :--- | ---: | ---: |
+| `stream_turbo` | 4 | 94080 / 96000 / 96000 / 97920 | 4 | **rel 5.8e-5** |
+
+测试同时断言：分块边界逐一相等、噪声消耗次数相等、`EmittedSamples` 与总样本数相等
+（即窗口推进、交叉淡化、EOS 冲刷都没有错位）。
+
+### 7.1.1 示例命令
+
+```powershell
+# 整句合成
+python tools\verify_v5_pipeline.py
+# 流式
+$env:PYTHONIOENCODING='utf-8'
+dotnet run --project AstraTTS.CLI -c Debug -c config.v5.yaml -o test_outputs\v5_stream.wav --debug -s -- "<text>"
+```
+
+```powershell
+$env:ASTRATTS_V5_MODELS="E:\RiderProjects\AstraTTS\resources\models_v2\v5turbo"
+$env:ASTRATTS_V5_FIXTURE="E:\RiderProjects\AstraTTS\test_models\v5_fixture"
+python tools\v5_make_fixture.py
+dotnet test AstraTTS.Tests --filter "FullyQualifiedName~V5PipelineParityTests"
+```
+
+`InferenceEngineV2.NoiseSource` 是仅供该测试使用的确定性噪声注入点。
+
+### 7.2 采样参数校验
+
+`RunV5Synthesis` 复刻上游 `validate_v5_sampling()`：
+
+- `steps` 必须是 `4 / 8 / 16 / 32`，否则 `ArgumentOutOfRangeException`；
+- `cfg` 必须是 `[0, 2]` 内的有限值，否则 `ArgumentOutOfRangeException`。
+
+Web API 在控制器层提前返回 `400 Bad Request`，不会打穿到 500。
+
+---
+
+## 8. ASR 内容验收
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
+```
+
+用 `faster-whisper medium` 转写，文本经全半角/去标点/繁简归一化后按字/拉丁分文种计算 CER。
+参考音频：`resources/avatars/v5turbo/references/normal.wav`（"良宵方始，不必心急。"）。
+
+| 用例 | 文本 | 采样率 | 时长 | CER |
+| :--- | :--- | ---: | ---: | ---: |
+| `zh_short` | 今天天气很不错，我们一起去公园散步吧。 | 48 kHz | 4.88 s | **0.000** |
+| `zh_long` | 在很久很久以前，…（多 chunk） | 48 kHz | 10.96 s | **0.000** |
+| `zh_mixed` | 你好，我是 AstraTTS，很高兴认识你。 | 48 kHz | 6.36 s | **0.000**（CJK 分文种） |
+| `zh_number` | 请把音量调到百分之五十。 | 48 kHz | 2.96 s | **0.000**（Whisper 写作 50%） |
+| `en_simple` | The quick brown fox jumps over the lazy dog. | 48 kHz | 3.48 s | **0.000** |
+
+> `zh_mixed` 的整串 CER 偏高只因为 Whisper 把 `AstraTTS` 拼成了别的缩写；
+> 中文部分逐字一致，因此脚本同时给出 CJK-only CER 与拉丁-only CER 并取最优。
+> `zh_number` 的替代期望 `请把音量调到50%` 体现了 Whisper 的数字归一化行为。
+
+---
+
+## 9. 已知限制
+
+1. **fp16 计算未启用**：默认导出是 `fp16-weights`（权重 fp16、计算 fp32），
+   `cfm_step` 从 1.29 GB 降到 650 MB 且 velocity 保持 1e-6 级；**全 fp16 算子**尚未接入：
+   它在 `v5_encp` / `cfm_step` 上加载失败，在 ORT CPU 上还慢约 2×，
+   需要逐执行提供器（DirectML 需要 C# 侧验证）重新评估。
+2. **`v5dev` 无公开权重**：导出器完全支持（32 步 / CFG 1.30），且与 `v5turbo` 导出的图完全相同，
+   但尚未在真实 `s2Gv5dev.pth` 上做音频验收。
+3. **GPT 复用**：`--gpt` 对 v5 可省略，共享 `gpt_encoder/gpt_step/bert/ssl/sv_emb` 会从
+   `--templates` 复制。上游 GPT-SoVITS 的 T2S GPT 在 v2/v3/v4/v5 之间是同一个模型，
+   v5 只换 SoVITS + 声码器；但**符号表必须一致**（v5 checkpoint 的 `symbol_to_id`
+   与 `resources/models_v2/default/config.json` 实测完全相同，732 条）。
+4. **不生成 `sovits.onnx`**：v5 模型目录里没有也不应该有 `sovits.onnx`；
+   引擎在 `IsV5` 时不会尝试加载它。
+5. **参考音频长度**：上游要求 3~10 s（`48000 ≤ len(16k) ≤ 160000`）。
+   `AudioHelper.ReadWav` 最多读 60 s，需要调用方自行保证参考长度合理。
+6. **v3 / v4 未接入**：`detect_version()` 会明确拒绝，不会把 v4 误当 v5 导出。
+7. **流式不做整句重试**：音频一旦产出无法回退，v5 流式路径忽略 `MaxRetries`；
+   若 AR 提前 EOS 出现漏字，需要调用方重新合成（与非流式行为不同）。
+8. **流式在 CPU 上不实时**：首块需 ~66 个语义 token，且每次窗口都要重跑 `encode_encp`
+   与一次 4 步 ODE；CPU RTF 约 2~3，流式的收益是**降低首音延迟**而不是达到实时。
+   真正实时需要 DirectML/GPU 或更小的 `StreamCoreFrames`（代价是上下文变短、韵律变差）。
+9. **双 worker 串行**：`stream_v5_windows` 的 hybrid 窗口调度（`StreamingWindowSchedule`）
+   未移植，AstraTTS 只用固定窗口模式（上游默认也是 `fixed`）。

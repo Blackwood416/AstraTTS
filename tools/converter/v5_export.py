@@ -1,0 +1,952 @@
+"""
+AstraTTS V5 (GPT-SoVITS v5turbo / v5dev) Real ONNX Exporter
+===========================================================
+Exports the *real* upstream GPT-SoVITS v5 SoVITS architecture (``SynthesizerTrnV3``
+with ``version in {"v5dev","v5turbo"}``) plus the real 48 kHz ``Generator``
+vocoder into AstraTTS V2-engine ONNX graphs.
+
+Nothing in this module fabricates weights: every exported graph is instantiated
+from the upstream module classes and populated with the checkpoint state dict.
+Unmatched keys abort the conversion instead of silently keeping random values.
+
+Produced graphs (all genuinely dynamic along the time axis):
+
+``v5_frontend.onnx``
+    input  ``wav`` float32 ``[1, N]`` @ 32 kHz
+    output ``refer_spec`` float32 ``[1, 1025, Tr]``  linear magnitude spectrogram
+           ``refer_mel``  float32 ``[1, 100, Tm]``   log-mel mapped to [-1, 1]
+
+``vq_encoder.onnx``
+    input  ``ssl_content`` float32 ``[1, 768, T]``
+    output ``codes``       int64   ``[1, 1, T/2]``
+
+``v5_encp.onnx``
+    inputs ``prompt_semantic`` int64 ``[1, 1, Tp]``, ``prompt_phones`` int64 ``[1, Pp]``,
+           ``target_semantic`` int64 ``[1, 1, Tt]``, ``target_phones`` int64 ``[1, Pt]``,
+           ``refer_spec`` float32 ``[1, 1025, Tr]``
+    outputs ``fea_ref`` float32 ``[1, 512, 4*Tp]``, ``fea_todo`` float32 ``[1, 512, 4*Tt]``,
+            ``ge`` float32 ``[1, 512, 1]``
+
+``cfm_step.onnx``
+    inputs ``x`` float32 ``[1, 100, T]``, ``prompt_x`` float32 ``[1, 100, T]``,
+           ``t`` float32 ``[1]``, ``condition`` float32 ``[1, T, 512]``
+    output ``velocity`` float32 ``[1, 100, T]``
+
+``vocoder_48k.onnx``
+    input  ``mel`` float32 ``[1, 100, T]``
+    output ``audio`` float32 ``[1, 1, 480*T]``
+
+The CFG (classifier-free guidance) branch of the upstream CFM is reproduced by
+calling ``cfm_step`` a second time with an all-zero ``prompt_x``; upstream
+``drop_audio_cond=True`` only zeroes the prompt/cond half of the conditioner.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+log = logging.getLogger("v5_export")
+
+V5_VERSIONS = {"v5dev", "v5turbo"}
+
+# 导出精度策略：
+#   ``fp32``          原始 fp32 权重（体积最大，CPU/DML 均可用）
+#   ``fp16-weights``  权重以 fp16 存储 + 插 Cast 节点回到 fp32 计算（默认）
+#                     → 文件约减半，图内算子和精度完全不变；OR T 加载时会常量折叠 Cast，
+#                       因此需要 GraphOptimizationLevel >= 1（引擎侧已加校验告警）
+PRECISION_CHOICES = ("fp32", "fp16-weights")
+DEFAULT_PRECISION = "fp16-weights"
+# 不参与 fp16 权重压缩的子图：
+#   vocoder_48k      参数在 checkpoint 里本来就是 fp32，降精度会引入 1e-2 量级波形误差
+#   v5_frontend      只有 0.3 MB，里面是 STFT 窗与 mel 滤波器组，不值得动
+FP16_WEIGHT_SKIP = {"vocoder_48k.onnx", "v5_frontend.onnx"}
+
+# Upstream V5 constants (module/models_v5.py).
+V5_TEMPERATURE = 0.875
+V5_REFERENCE_FRAMES = 500
+V5_ROLLING_TAIL_FRAMES = 32
+V5_MAX_TARGET_CHUNK_FRAMES = 640
+V5_TOTAL_CHUNK_FRAMES = 1000
+SPEC_MIN = -12.0
+SPEC_MAX = 2.0
+SEMANTIC_FRAMES_PER_TOKEN = 4
+VOCODER_UPSAMPLE = 480
+REF_SR = 32000
+OUT_SR = 48000
+
+
+# ---------------------------------------------------------------------------
+# upstream checkout plumbing
+# ---------------------------------------------------------------------------
+def find_upstream(explicit: str | None = None) -> Path:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("GPT_SOVITS_UPSTREAM"):
+        candidates.append(Path(os.environ["GPT_SOVITS_UPSTREAM"]))
+    for env_name in ("TEMP", "TMP", "TMPDIR"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(Path(base) / "GPT-SoVITS-upstream")
+    candidates.append(Path.cwd() / "GPT-SoVITS-upstream")
+
+    for cand in candidates:
+        if (cand / "GPT_SoVITS" / "module" / "models.py").is_file():
+            return cand.resolve()
+    raise FileNotFoundError(
+        "找不到 GPT-SoVITS 上游 checkout。请用 --upstream 指定，或设置 GPT_SOVITS_UPSTREAM 环境变量。"
+    )
+
+
+def bootstrap_upstream(explicit: str | None = None) -> Path:
+    repo = find_upstream(explicit)
+    for p in (str(repo / "GPT_SoVITS"), str(repo)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    return repo
+
+
+def _import_upstream():
+    import torch
+    from module.models import Generator, SynthesizerTrnV3
+
+    return {
+        "torch": torch,
+        "SynthesizerTrnV3": SynthesizerTrnV3,
+        "Generator": Generator,
+    }
+
+
+# ---------------------------------------------------------------------------
+# checkpoint loading / version detection
+# ---------------------------------------------------------------------------
+def load_checkpoint(path: str):
+    import torch
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"SoVITS checkpoint 不存在: {path}")
+    size_mb = os.path.getsize(path) / (1024 * 1024)
+    log.info("加载 SoVITS checkpoint: %s (%.1f MB)", os.path.basename(path), size_mb)
+    try:
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as exc:  # pragma: no cover - corrupt zip header fallback
+        log.warning("直接加载失败 (%s)，尝试补 PK 头", exc)
+        from io import BytesIO
+
+        with open(path, "rb") as fh:
+            data = b"PK" + fh.read()
+        ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and "weight" in ckpt:
+        return ckpt
+    return {"weight": ckpt, "config": {}}
+
+
+def detect_version(ckpt: dict, explicit: str | None = None) -> str:
+    """Decide v5turbo / v5dev from the checkpoint, refusing to guess silently."""
+    sd = ckpt["weight"]
+    has_v5_dit = (
+        "cfm.estimator.proj_out.weight" in sd
+        and tuple(sd["cfm.estimator.proj_out.weight"].shape) == (100, 1024)
+    )
+    has_v5_ssl = (
+        "ssl_proj.weight" in sd and tuple(sd["ssl_proj.weight"].shape) == (768, 768, 2)
+    )
+    # v3/v4 share the same DiT backbone + CFM head, but they enable the step embedding
+    # (``use_step_embedding=True``), which adds ``cfm.estimator.d_embed.*`` parameters.
+    # v5 sets ``use_step_embedding=False`` so those keys are absent.
+    is_v3v4 = any(k.startswith("cfm.estimator.d_embed.") for k in sd)
+    declared = (ckpt.get("config") or {}).get("model", {}).get("version")
+
+    if is_v3v4:
+        raise ValueError(
+            "checkpoint 是 v3/v4 系列（含 cfm.estimator.d_embed.* step-embedding 参数），"
+            "不是 v5。v5 使用 use_step_embedding=False 的 CFMV5；请使用对应的 v3/v4 转换流程。"
+        )
+
+    if explicit:
+        if explicit not in V5_VERSIONS:
+            raise ValueError(f"--model_version 必须是 {sorted(V5_VERSIONS)} 之一，收到 {explicit!r}")
+        if not (has_v5_dit and has_v5_ssl):
+            raise ValueError(
+                f"显式指定 {explicit} 但 checkpoint 缺少 v5 结构特征 "
+                f"(cfm.estimator.proj_out=[100,1024]={has_v5_dit}, "
+                f"ssl_proj=[768,768,2]={has_v5_ssl})"
+            )
+        return explicit
+
+    if not (has_v5_dit and has_v5_ssl):
+        raise ValueError(
+            "checkpoint 不是 v5 SoVITS（缺少 cfm.estimator.proj_out[100,1024] 或 "
+            "ssl_proj[768,768,2]）。请用 v2 模板注入流程，或用 --model_version 显式声明。"
+        )
+    if declared in V5_VERSIONS:
+        return declared
+    # v5 checkpoint configs omit model.version; turbo and dev share the architecture.
+    log.warning(
+        "checkpoint 未声明 model.version，且脚本无法区分 v5turbo / v5dev；"
+        "已按 v5turbo 处理（4 步 / CFG 0.0）。如需 v5dev 请显式传 --model_version v5dev。"
+    )
+    return "v5turbo"
+
+
+def build_vits(ckpt: dict, version: str):
+    """Instantiate the real upstream SynthesizerTrnV3 and load the weights strictly."""
+    up = _import_upstream()
+    torch = up["torch"]
+
+    hps = ckpt.get("config") or {}
+    for key in ("data", "model", "train"):
+        if key not in hps:
+            raise ValueError(f"checkpoint 缺少 config.{key}，无法重建模型结构")
+
+    model_kwargs = dict(hps["model"])
+    model_kwargs.pop("version", None)
+    model_kwargs["version"] = version
+    model_kwargs["semantic_frame_rate"] = model_kwargs.get("semantic_frame_rate") or "25hz"
+    model_kwargs["freeze_quantizer"] = True
+
+    vits = up["SynthesizerTrnV3"](
+        hps["data"]["filter_length"] // 2 + 1,
+        hps["train"]["segment_size"] // hps["data"]["hop_length"],
+        n_speakers=hps["data"]["n_speakers"],
+        **model_kwargs,
+    )
+
+    sd = ckpt["weight"]
+    missing, unexpected = vits.load_state_dict(sd, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(
+            "v5 权重与上游模块结构不匹配，拒绝导出 "
+            f"(missing={len(missing)}, unexpected={len(unexpected)})\n"
+            f"  missing[:10]={list(missing)[:10]}\n"
+            f"  unexpected[:10]={list(unexpected)[:10]}"
+        )
+    vits.eval()
+    for p in vits.parameters():
+        p.requires_grad_(False)
+    return vits, hps
+
+
+def build_vocoder(vocoder_path: str):
+    """Real 48 kHz Generator: remove_weight_norm() first, then load the flat state dict."""
+    up = _import_upstream()
+    torch = up["torch"]
+
+    if not os.path.isfile(vocoder_path):
+        raise FileNotFoundError(f"vocoder checkpoint 不存在: {vocoder_path}")
+    log.info("加载 vocoder: %s", os.path.basename(vocoder_path))
+    sd = torch.load(vocoder_path, map_location="cpu", weights_only=False)
+    if isinstance(sd, dict) and "weight" in sd and isinstance(sd["weight"], dict):
+        sd = sd["weight"]
+
+    gen = up["Generator"](
+        initial_channel=100,
+        resblock="1",
+        resblock_kernel_sizes=[3, 7, 11],
+        resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        upsample_rates=[10, 6, 2, 2, 2],
+        upsample_initial_channel=512,
+        upsample_kernel_sizes=[20, 12, 4, 4, 4],
+        gin_channels=0,
+        is_bias=True,
+    )
+    gen.remove_weight_norm()
+    gen.load_state_dict(sd)
+    gen.eval()
+    for p in gen.parameters():
+        p.requires_grad_(False)
+    return gen
+
+
+# ---------------------------------------------------------------------------
+# ONNX-facing wrappers
+# ---------------------------------------------------------------------------
+def _make_wrappers():
+    up = _import_upstream()
+    torch = up["torch"]
+    nn = torch.nn
+    F = torch.nn.functional
+
+    def ones_1d(x):
+        """All-ones mask [1,1,T] for a [1,C,T] tensor (upstream lengths always equal T)."""
+        return torch.ones_like(x[:, :1, :])
+
+    class RefFrontend(nn.Module):
+        """Linear spectrogram (v2/v5 ref_enc input) + v5 log-mel normalised to [-1, 1]."""
+
+        def __init__(self):
+            super().__init__()
+            self.spec_n_fft, self.spec_hop, self.spec_win = 2048, 640, 2048
+            self.mel_n_fft, self.mel_hop, self.mel_win = 1280, 320, 1280
+            self.n_mels, self.sr = 100, REF_SR
+            self.spec_min, self.spec_max = SPEC_MIN, SPEC_MAX
+            self.register_buffer("win_spec", torch.hann_window(self.spec_win), persistent=False)
+            self.register_buffer("win_mel", torch.hann_window(self.mel_win), persistent=False)
+            from librosa.filters import mel as librosa_mel_fn
+
+            mel = librosa_mel_fn(
+                sr=self.sr, n_fft=self.mel_n_fft, n_mels=self.n_mels, fmin=0, fmax=None
+            )
+            self.register_buffer("mel_basis", torch.from_numpy(mel).float(), persistent=False)
+
+        def _mag(self, wav, n_fft, hop, win, window):
+            pad = int((n_fft - hop) / 2)
+            y = F.pad(wav.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+            spec = torch.stft(
+                y, n_fft, hop_length=hop, win_length=win, window=window,
+                center=False, pad_mode="reflect", normalized=False,
+                onesided=True, return_complex=False,
+            )
+            return torch.sqrt(spec.pow(2).sum(-1) + 1e-8)
+
+        def forward(self, wav):
+            spec = self._mag(wav, self.spec_n_fft, self.spec_hop, self.spec_win, self.win_spec)
+            mel = self._mag(wav, self.mel_n_fft, self.mel_hop, self.mel_win, self.win_mel)
+            mel = torch.matmul(self.mel_basis, mel)
+            mel = torch.log(torch.clamp(mel, min=1e-5))
+            mel = (mel - self.spec_min) / (self.spec_max - self.spec_min) * 2 - 1
+            return spec, mel
+
+    class VqEncoder(nn.Module):
+        """ssl_proj + RVQ encode (v5 weights), matching the existing vq_encoder contract."""
+
+        def __init__(self, vits):
+            super().__init__()
+            self.ssl_proj = vits.ssl_proj
+            self.quantizer = vits.quantizer
+
+        def forward(self, ssl_content):
+            ssl = self.ssl_proj(ssl_content)
+            codes = self.quantizer(ssl)[1]
+            return codes.transpose(0, 1)
+
+    class EncpEncoder(nn.Module):
+        """Real decode_encp() for reference and target, speed folded to 1.0."""
+
+        def __init__(self, vits):
+            super().__init__()
+            self.ref_enc = vits.ref_enc
+            self.quantizer = vits.quantizer
+            self.enc_p = vits.enc_p
+            self.bridge = vits.bridge
+            self.wns1 = vits.wns1
+            self.semantic_frame_rate = vits.semantic_frame_rate
+            self.interp_scale = 2
+
+        def _decode_encp(self, codes, text, ge):
+            quantized = self.quantizer.decode(codes)
+            if self.semantic_frame_rate == "25hz":
+                quantized = F.interpolate(quantized, scale_factor=2, mode="nearest")
+            m = self.enc_p
+            y_mask = ones_1d(quantized)
+            y = m.ssl_proj(quantized) * y_mask
+            y = m.encoder_ssl(y, y_mask)
+            text_mask = torch.ones_like(text[:, :1]).float().unsqueeze(1)
+            text_mask = text_mask.expand(-1, 1, text.shape[1])
+            t = m.text_embedding(text).transpose(1, 2)
+            t = m.encoder_text(t * text_mask, text_mask)
+            y = m.mrte(y, y_mask, t, text_mask, ge)
+            y = m.encoder2(y, y_mask)
+            fea = self.bridge(y)
+            fea = F.interpolate(fea, scale_factor=self.interp_scale, mode="nearest")
+            # y_lengths1 = codes * 4 + 1 >= fea length, so the wns1 mask is all ones.
+            fea_mask = ones_1d(fea)
+            fea = self.wns1.pre(fea) * fea_mask
+            fea = self.wns1.enc(fea, fea_mask, g=ge)
+            fea = self.wns1.proj(fea) * fea_mask
+            return fea
+
+        def forward(self, prompt_semantic, prompt_phones, target_semantic, target_phones, refer_spec):
+            refer_mask = ones_1d(refer_spec)
+            ge = self.ref_enc(refer_spec[:, :704] * refer_mask, refer_mask)
+            fea_ref = self._decode_encp(prompt_semantic, prompt_phones, ge)
+            fea_todo = self._decode_encp(target_semantic, target_phones, ge)
+            return fea_ref, fea_todo, ge
+
+    class CfmStep(nn.Module):
+        """One Euler step of the real v5 DiT velocity field (use_step_embedding=False)."""
+
+        def __init__(self, dit):
+            super().__init__()
+            self.dit = dit
+            # freqs replicate x_transformers.RotaryEmbedding(use_xpos=False).forward_from_seq_len
+            self.register_buffer("inv_freq", dit.rotary_embed.inv_freq.clone(), persistent=False)
+
+        @staticmethod
+        def _rotate_half(x):
+            x1 = x[..., 0::2]
+            x2 = x[..., 1::2]
+            return torch.stack((-x2, x1), dim=-1).flatten(-2)
+
+        def _rope(self, seq_len):
+            # x_transformers.RotaryEmbedding(use_xpos=False).forward_from_seq_len(seq_len)
+            #   -> (freqs[1, seq_len, dim], 1.0) where the angles are duplicated pairwise.
+            t = torch.arange(seq_len, dtype=torch.float32)
+            freqs = torch.outer(t, self.inv_freq)                    # [T, dim/2]
+            freqs = torch.stack((freqs, freqs), dim=-1).flatten(-2)   # [T, dim]
+            return (freqs.unsqueeze(0), 1.0)
+
+        def forward(self, x, prompt_x, t, condition):
+            # x/prompt_x: [1, 100, T] ; condition: [1, T, 512] ; t: [1]
+            dit = self.dit
+            x_t = x.transpose(2, 1)          # [1, T, 100]
+            cond_t = prompt_x.transpose(2, 1)  # [1, T, 100]
+            seq_len = x_t.shape[1]
+
+            emb = dit.time_embed(t)
+            # DiT.TextEmbedding expects [b, seq, 512]; ``condition`` is already [1, T, 512].
+            text_embed = dit.text_embed(condition, seq_len, drop_text=False)
+            h = dit.input_embed(x_t, cond_t, text_embed, drop_audio_cond=False)
+
+            cos_sin_rope = self._rope(seq_len)
+
+            for block in dit.transformer_blocks:
+                h = block(h, emb, mask=None, rope=cos_sin_rope)
+
+            h = dit.norm_out(h, emb)
+            return dit.proj_out(h).transpose(2, 1)
+
+    class VocoderGraph(nn.Module):
+        def __init__(self, gen):
+            super().__init__()
+            self.gen = gen
+
+        def forward(self, mel):
+            return self.gen(mel)
+
+    return {
+        "RefFrontend": RefFrontend,
+        "VqEncoder": VqEncoder,
+        "EncpEncoder": EncpEncoder,
+        "CfmStep": CfmStep,
+        "VocoderGraph": VocoderGraph,
+        "torch": torch,
+        "F": F,
+    }
+
+
+# ---------------------------------------------------------------------------
+# export helpers
+# ---------------------------------------------------------------------------
+def _export(module, args, path, input_names, output_names, dynamic_axes, opset=17):
+    import torch
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    module = module.eval()
+    with torch.inference_mode():
+        torch.onnx.export(
+            module,
+            args,
+            path,
+            input_names=input_names,
+            output_names=output_names,
+            dynamic_axes=dynamic_axes,
+            opset_version=opset,
+            do_constant_folding=True,
+            dynamo=False,
+        )
+    log.info("  已导出 %s (%.1f MB)", os.path.basename(path), os.path.getsize(path) / 1048576)
+
+
+def _ort_session(path):
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    # Disable graph optimisation so we validate *our* graph, not ORT's rewrites.
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
+
+
+def shrink_weights_to_fp16(path: str) -> int:
+    """Store float32 initializers as fp16 and insert Cast(fp16)->fp32 producers.
+
+    Every operator keeps computing in fp32, so the graph's numerics are unchanged
+    (v5 SoVITS weights are natively fp16, so the round-trip is even lossless for the
+    DiT / encp graphs) while the serialized file roughly halves.
+    ORT constant-folds these Cast nodes at session init, which requires
+    ``GraphOptimizationLevel >= 1``; callers must warn users on level 0.
+    """
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    model = onnx.load(path, load_external_data=False)
+    graph = model.graph
+    cast_nodes = []
+    initializers = []
+    converted = 0
+    for init in graph.initializer:
+        if init.data_type != TensorProto.FLOAT:
+            initializers.append(init)  # int64 indices etc. must stay untouched
+            continue
+        arr = numpy_helper.to_array(init)
+        initializers.append(
+            numpy_helper.from_array(arr.astype(np.float16), name=init.name + "__fp16")
+        )
+        cast_nodes.append(
+            helper.make_node(
+                "Cast",
+                [init.name + "__fp16"],
+                [init.name],
+                to=TensorProto.FLOAT,
+                name="fp16w_cast_" + init.name.replace("/", "_").replace(".", "_"),
+            )
+        )
+        converted += 1
+
+    del graph.initializer[:]
+    graph.initializer.extend(initializers)
+    nodes = cast_nodes + list(graph.node)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    onnx.save(model, path)
+    return converted
+
+
+def round_modules_to_fp16(*modules) -> None:
+    """Round reference PyTorch weights to the same values now stored in the ONNX."""
+    with_torch = _import_upstream()["torch"]
+    for module in modules:
+        for p in module.parameters():
+            if p.dtype == with_torch.float32:
+                p.data = p.data.half().float()
+        for b in module.buffers():
+            if b.dtype == with_torch.float32:
+                b.data = b.data.half().float()
+
+
+def _check(name, ref, got, tol=2e-3):
+    import numpy as np
+
+    if ref.shape != got.shape:
+        raise AssertionError(f"{name}: 形状不匹配 torch{ref.shape} vs ort{got.shape}")
+    denom = max(float(np.abs(ref).max()), 1e-6)
+    err = float(np.abs(ref - got).max())
+    rel = err / denom
+    log.info("  %-14s shape=%-18s maxabs=%.3e rel=%.3e", name, str(ref.shape), err, rel)
+    if rel > tol:
+        raise AssertionError(f"{name}: ORT 与 PyTorch 偏差过大 rel={rel:.3e} > {tol:.0e}")
+    return rel
+
+
+# ---------------------------------------------------------------------------
+# main conversion
+# ---------------------------------------------------------------------------
+def export_v5(
+    sovits_path: str,
+    vocoder_path: str,
+    out_dir: str,
+    model_version: str | None = None,
+    templates_dir: str | None = None,
+    upstream_dir: str | None = None,
+    verify: bool = True,
+    ckpt: dict | None = None,
+    precision: str = DEFAULT_PRECISION,
+) -> dict:
+    if precision not in PRECISION_CHOICES:
+        raise ValueError(f"precision 必须是 {PRECISION_CHOICES} 之一，收到 {precision!r}")
+
+    repo = bootstrap_upstream(upstream_dir)
+    log.info("上游 checkout: %s", repo)
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    if ckpt is None:
+        ckpt = load_checkpoint(sovits_path)
+    version = detect_version(ckpt, model_version)
+    log.info("模型版本: %s（精度策略: %s）", version, precision)
+
+    vits, hps = build_vits(ckpt, version)
+    log.info("SynthesizerTrnV3 加载完成 (%.1fM 参数)", sum(p.numel() for p in vits.parameters()) / 1e6)
+    gen = build_vocoder(vocoder_path)
+
+    # 权重先舍入到 fp16 再导出：
+    # 这样 ONNX 里的值与“``p.data.half().float()``”完全一致，后续 shrink_weights_to_fp16
+    # 只是把同一批值以 fp16 存储（无损），而 PyTorch 参考侧不需要再做一次独立的舍入，
+    # 数值门禁可以继续用 1e-6 级容差。
+    # 只有由 s2Gv5*.pth 导出的子图参与：vocoder / frontend 保持 fp32。
+    if precision == "fp16-weights":
+        round_modules_to_fp16(vits)
+
+    W = _make_wrappers()
+    torch = W["torch"]
+    torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
+    torch.manual_seed(1234)
+
+    reports = {}
+    out.mkdir(parents=True, exist_ok=True)
+
+    # ---------------- 1. reference frontend ----------------
+    log.info("[1/5] 导出 v5_frontend.onnx")
+    fe = W["RefFrontend"]().eval()
+    n_wav = REF_SR * 2
+    wav = (torch.randn(1, n_wav) * 0.1).clamp(-1, 1)
+    fe_path = str(out / "v5_frontend.onnx")
+    _export(
+        fe, (wav,), fe_path,
+        ["wav"], ["refer_spec", "refer_mel"],
+        {"wav": {1: "n_samples"},
+         "refer_spec": {2: "spec_len"},
+         "refer_mel": {2: "mel_len"}},
+    )
+
+    # ---------------- 2. VQ encoder ----------------
+    log.info("[2/5] 导出 vq_encoder.onnx")
+    vq = W["VqEncoder"](vits).eval()
+    ssl = torch.randn(1, 768, 200)
+    vq_path = str(out / "vq_encoder.onnx")
+    _export(
+        vq, (ssl,), vq_path,
+        ["ssl_content"], ["codes"],
+        {"ssl_content": {2: "ssl_time"}, "codes": {2: "time"}},
+    )
+
+    # ---------------- 3. encp / condition encoder ----------------
+    log.info("[3/5] 导出 v5_encp.onnx")
+    encp = W["EncpEncoder"](vits).eval()
+    ps = torch.randint(0, 700, (1, 1, 40), dtype=torch.long)
+    pp = torch.randint(0, 700, (1, 30), dtype=torch.long)
+    ts = torch.randint(0, 700, (1, 1, 55), dtype=torch.long)
+    tp = torch.randint(0, 700, (1, 45), dtype=torch.long)
+    rspec = torch.rand(1, 1025, 50) * 3
+    encp_path = str(out / "v5_encp.onnx")
+    _export(
+        encp, (ps, pp, ts, tp, rspec), encp_path,
+        ["prompt_semantic", "prompt_phones", "target_semantic", "target_phones", "refer_spec"],
+        ["fea_ref", "fea_todo", "ge"],
+        {
+            "prompt_semantic": {2: "prompt_sem_len"},
+            "prompt_phones": {1: "prompt_text_len"},
+            "target_semantic": {2: "target_sem_len"},
+            "target_phones": {1: "target_text_len"},
+            "refer_spec": {2: "ref_len"},
+            "fea_ref": {2: "fea_ref_len"},
+            "fea_todo": {2: "fea_todo_len"},
+        },
+    )
+
+    # ---------------- 4. CFM single step ----------------
+    log.info("[4/5] 导出 cfm_step.onnx")
+    cfm = W["CfmStep"](vits.cfm.estimator).eval()
+    T = 80
+    x0 = torch.randn(1, 100, T)
+    px0 = torch.randn(1, 100, T)
+    px0[..., 20:] = 0
+    tt0 = torch.full((1,), 0.25)
+    cond0 = torch.randn(1, T, 512)
+    cfm_path = str(out / "cfm_step.onnx")
+    _export(
+        cfm, (x0, px0, tt0, cond0), cfm_path,
+        ["x", "prompt_x", "t", "condition"], ["velocity"],
+        {
+            "x": {2: "frames"},
+            "prompt_x": {2: "frames"},
+            "condition": {1: "frames"},
+            "velocity": {2: "frames"},
+        },
+        opset=18,
+    )
+
+    # ---------------- CFG / static-cache equivalence gate ----------------
+    _assert_cfm_step_matches_upstream(vits, cfm, W["torch"], reports)
+
+    # ---------------- 5. 48 kHz vocoder ----------------
+    log.info("[5/5] 导出 vocoder_48k.onnx")
+    voc = W["VocoderGraph"](gen).eval()
+    mel0 = torch.randn(1, 100, 60) * 2
+    voc_path = str(out / "vocoder_48k.onnx")
+    _export(
+        voc, (mel0,), voc_path,
+        ["mel"], ["audio"],
+        {"mel": {2: "mel_frames"}, "audio": {2: "n_samples"}},
+    )
+
+    # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
+    if precision == "fp16-weights":
+        total_before = sum(os.path.getsize(out / n) for n in (
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx"):
+            if name in FP16_WEIGHT_SKIP:
+                continue
+            src = out / name
+            before = os.path.getsize(src)
+            n = shrink_weights_to_fp16(str(src))
+            log.info("  %-18s fp16 权重: %d 个 initializer, %.1f -> %.1f MB",
+                     name, n, before / 1048576, os.path.getsize(src) / 1048576)
+        total_after = sum(os.path.getsize(out / n) for n in (
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+        log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
+
+    # ---------------- numeric verification against PyTorch ----------------
+    if verify:
+        log.info("ORT / PyTorch 数值对齐检查")
+        with torch.inference_mode():
+            for n in (REF_SR, int(REF_SR * 1.37)):
+                w = (torch.randn(1, n) * 0.1).clamp(-1, 1)
+                ref_s, ref_m = fe(w)
+                got = _ort_session(fe_path).run(None, {"wav": w.numpy()})
+                reports["v5_frontend_%d" % n] = max(
+                    _check("refer_spec", ref_s.numpy(), got[0]),
+                    _check("refer_mel", ref_m.numpy(), got[1]),
+                )
+
+            vq_sess = _ort_session(vq_path)
+            for n in (200, 333):
+                s = torch.randn(1, 768, n)
+                ref_c = vq(s)
+                got_c = vq_sess.run(None, {"ssl_content": s.numpy()})[0]
+                if not (ref_c.numpy() == got_c).all():
+                    raise AssertionError("vq_encoder: codes 与 PyTorch 不一致")
+                log.info("  %-14s shape=%-18s codes 完全一致", "codes", str(ref_c.shape))
+
+            encp_sess = _ort_session(encp_path)
+            for (p_tok, p_txt, t_tok, t_txt, r_len) in (
+                (40, 30, 55, 45, 50),
+                (17, 13, 96, 71, 137),
+            ):
+                a = torch.randint(0, 700, (1, 1, p_tok), dtype=torch.long)
+                b = torch.randint(0, 700, (1, p_txt), dtype=torch.long)
+                c = torch.randint(0, 700, (1, 1, t_tok), dtype=torch.long)
+                d = torch.randint(0, 700, (1, t_txt), dtype=torch.long)
+                e = torch.rand(1, 1025, r_len) * 3
+                refs = encp(a, b, c, d, e)
+                gots = encp_sess.run(None, {
+                    "prompt_semantic": a.numpy(), "prompt_phones": b.numpy(),
+                    "target_semantic": c.numpy(), "target_phones": d.numpy(),
+                    "refer_spec": e.numpy(),
+                })
+                tag = f"ref_len{r_len}"
+                reports["encp_fearef_" + tag] = _check("fea_ref", refs[0].numpy(), gots[0])
+                reports["encp_featodo_" + tag] = _check("fea_todo", refs[1].numpy(), gots[1])
+                reports["encp_ge_" + tag] = _check("ge", refs[2].numpy(), gots[2])
+
+            cfm_sess = _ort_session(cfm_path)
+            for frames in (80, 173):
+                xx = torch.randn(1, 100, frames)
+                pxx = torch.randn(1, 100, frames)
+                pxx[..., 33:] = 0
+                tv = torch.full((1,), 0.5)
+                cc = torch.randn(1, frames, 512)
+                rv = cfm(xx, pxx, tv, cc)
+                gv = cfm_sess.run(None, {
+                    "x": xx.numpy(), "prompt_x": pxx.numpy(),
+                    "t": tv.numpy(), "condition": cc.numpy(),
+                })[0]
+                reports[f"cfm_step_{frames}"] = _check("velocity", rv.numpy(), gv)
+
+            voc_sess = _ort_session(voc_path)
+            for frames in (60, 131):
+                mm = torch.randn(1, 100, frames) * 2
+                ra = voc(mm)
+                ga = voc_sess.run(None, {"mel": mm.numpy()})[0]
+                reports[f"vocoder_{frames}"] = _check("audio", ra.numpy(), ga, tol=5e-3)
+
+    # ---------------- config.json ----------------
+    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision)
+
+    # ---------------- shared base models ----------------
+    if templates_dir:
+        copy_shared_models(Path(templates_dir), out)
+
+    log.info("\n✅ V5 真实模型导出完成: %s", out.resolve())
+    return {"version": version, "out_dir": str(out), "reports": reports}
+
+
+def _assert_cfm_step_matches_upstream(vits, cfm_wrapper, torch, reports) -> None:
+    """Prove CfmStep == DiT(static_cache, drop_audio_cond=False/True) exactly.
+
+    The negative (CFG) branch is reproduced by feeding an all-zero prompt_x, so both
+    branches are gated here.
+    """
+    dit = vits.cfm.estimator
+    log.info("CFM 单步 / 上游 DiT static_cache 等价性校验")
+    with torch.inference_mode():
+        for frames, prompt_len, t_val, drop in (
+            (80, 20, 0.25, False),
+            (80, 20, 0.25, True),
+            (173, 61, 0.75, False),
+            (173, 61, 0.75, True),
+        ):
+            torch.manual_seed(7 + frames + prompt_len)
+            x = torch.randn(1, 100, frames)
+            prompt = torch.randn(1, 100, frames)
+            prompt[..., prompt_len:] = 0
+            condition = torch.randn(1, frames, 512)
+            t_batch = torch.full((1,), t_val)
+            x_lens = torch.full((1,), frames, dtype=torch.long)
+
+            # Upstream DiT/``prepare_static_cache`` expect ``text0`` as [b, 512, T]; the
+            # CFM passes ``mu.transpose(2, 1)``. ``condition`` here is the [1, T, 512] view.
+            text0 = condition.transpose(2, 1)
+            cache = dit.prepare_static_cache(prompt, x_lens, text0)
+            ref, _, _ = dit(
+                x, prompt, x_lens, t_batch, None, text0,
+                drop_audio_cond=drop, drop_text=False,
+                static_cache=cache, infer=True, text_cache=None,
+            )
+            ref = ref.transpose(2, 1)
+
+            used_prompt = torch.zeros_like(prompt) if drop else prompt
+            got = cfm_wrapper(x, used_prompt, t_batch, condition)
+            key = f"cfm_upstream_eq_{frames}_{'neg' if drop else 'pos'}"
+            reports[key] = _check("velocity", ref.numpy(), got.numpy())
+
+
+# v5 metadata mirrored by AstraTTS.Core.Config.V2ModelConfig.V5Config
+V5_META = {
+    "temperature": V5_TEMPERATURE,
+    "reference_frames": V5_REFERENCE_FRAMES,
+    "rolling_tail_frames": V5_ROLLING_TAIL_FRAMES,
+    "max_target_chunk_frames": V5_MAX_TARGET_CHUNK_FRAMES,
+    "total_chunk_frames": V5_TOTAL_CHUNK_FRAMES,
+    "semantic_frames_per_token": SEMANTIC_FRAMES_PER_TOKEN,
+    "spec_min": SPEC_MIN,
+    "spec_max": SPEC_MAX,
+    "refer_sampling_rate": REF_SR,
+    "refer_filter_length": 2048,
+    "refer_hop_length": 640,
+    "refer_win_length": 2048,
+    "refer_spec_channels": 1025,
+    "refer_style_channels": 704,
+    "mel_filter_length": 1280,
+    "mel_hop_length": 320,
+    "mel_win_length": 1280,
+    "mel_channels": 100,
+    "vocoder_upsample": VOCODER_UPSAMPLE,
+    "output_sampling_rate": OUT_SR,
+    # 窗口式流式（上游 TTS.py 默认值：2.0s / 0.12s / 0.04s / 0.5s）
+    "stream_core_frames": 200,
+    "stream_lookahead_frames": 12,
+    "stream_overlap_frames": 4,
+    "stream_holdback_frames": 50,
+    "stream_left_context_frames": 24,
+}
+
+
+def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: str,
+                 vocoder_path: str, reports: dict, precision: str = "fp32") -> dict:
+    import hashlib
+
+    def sha256(path, limit=None):
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 22)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    cfg = {}
+    for key, value in hps.items():
+        cfg[key] = value
+    cfg.setdefault("data", {})
+    cfg.setdefault("model", {})
+    cfg["model"]["version"] = version
+    cfg["model"]["semantic_frame_rate"] = "25hz"
+    cfg["model"]["freeze_quantizer"] = True
+
+    if "symbol_to_id" in ckpt:
+        cfg["symbol_to_id"] = ckpt["symbol_to_id"]
+
+    sample_steps = 4 if version == "v5turbo" else 32
+    cfg_rate = 0.0 if version == "v5turbo" else 1.30
+    cfg["export_options"] = {
+        "max_len": 2000,
+        "dynamic_axes": True,
+        "opset_version": 18,
+        "sample_steps": sample_steps,
+        "cfg_rate": cfg_rate,
+        "export_mode": "cfm",
+        "target": "directml",
+        # fp16-weights: 权重以 fp16 存储、计算仍为 fp32；
+        # 要求 ORT GraphOptimizationLevel >= 1，否则 Cast 节点会在每次推理时展开。
+        "precision": precision,
+        "graphs": {
+            "frontend": "v5_frontend.onnx",
+            "vq_encoder": "vq_encoder.onnx",
+            "encp": "v5_encp.onnx",
+            "cfm_step": "cfm_step.onnx",
+            "vocoder": "vocoder_48k.onnx",
+        },
+        "weights": {
+            "sovits": os.path.basename(sovits_path),
+            "sovits_sha256": sha256(sovits_path),
+            "vocoder": os.path.basename(vocoder_path),
+            "vocoder_sha256": sha256(vocoder_path),
+        },
+        "numeric_check": {k: float(v) for k, v in reports.items()},
+    }
+    cfg["v5"] = dict(V5_META)
+
+    path = out / "config.json"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, ensure_ascii=False)
+    log.info("已写入 %s", path)
+    return cfg
+
+
+SHARED_MODELS = ["bert.onnx", "ssl.onnx", "gpt_encoder.onnx", "gpt_step.onnx", "sv_emb.npy"]
+
+
+def copy_shared_models(templates: Path, out: Path) -> None:
+    import shutil
+
+    if not templates.is_dir():
+        raise FileNotFoundError(f"共享模型目录不存在: {templates}")
+    for name in SHARED_MODELS:
+        src = templates / name
+        dst = out / name
+        if src.is_file() and not dst.exists():
+            log.info("复制共享模型: %s", name)
+            shutil.copy2(src, dst)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AstraTTS V5 (GPT-SoVITS v5turbo/v5dev) 真实 ONNX 导出器"
+    )
+    parser.add_argument("--sovits", required=True, help="v5 SoVITS checkpoint (例如 s2Gv5turbo.pth)")
+    parser.add_argument("--vocoder", required=True, help="v5 48kHz 声码器 checkpoint (vocoder.pth)")
+    parser.add_argument("--out", required=True, help="输出目录")
+    parser.add_argument("--model_version", default=None, choices=sorted(V5_VERSIONS),
+                        help="显式声明 v5turbo / v5dev（checkpoint 通常不声明）")
+    parser.add_argument("--templates", default=None,
+                        help="共享基础模型目录（默认 resources/models_v2/default 存在时使用）")
+    parser.add_argument("--upstream", default=None, help="GPT-SoVITS 上游 checkout 路径")
+    parser.add_argument("--no_verify", action="store_true", help="跳过 ORT/PyTorch 数值对齐")
+    parser.add_argument("--precision", default=DEFAULT_PRECISION, choices=list(PRECISION_CHOICES),
+                        help="导出精度：fp16-weights（默认，权重存 fp16、计算 fp32，体积约减半）"
+                             " 或 fp32")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+    templates = args.templates
+    if templates is None:
+        default = Path("resources/models_v2/default")
+        templates = str(default) if default.is_dir() else None
+
+    export_v5(
+        sovits_path=args.sovits,
+        vocoder_path=args.vocoder,
+        out_dir=args.out,
+        model_version=args.model_version,
+        templates_dir=templates,
+        upstream_dir=args.upstream,
+        verify=not args.no_verify,
+        precision=args.precision,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,356 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
+
+namespace AstraTTS.Core.Core
+{
+    /// <summary>
+    /// V5 流式合成的窗口参数。所有字段留空时采用模型 <c>config.json</c> 的 v5 段
+    /// （对应上游 <c>streaming_chunk_seconds</c> / <c>streaming_lookahead_seconds</c> /
+    /// <c>streaming_overlap_seconds</c> / <c>gpt_streaming_lookahead_seconds</c> 的默认值）。
+    /// </summary>
+    public sealed class V5StreamOptions
+    {
+        /// <summary>核心窗口帧数（100 Hz 帧网格，200 ≈ 2.0 秒）。</summary>
+        public int? CoreFrames { get; set; }
+
+        /// <summary>前视帧数：为编码器非因果注意力提供的尾部上下文。</summary>
+        public int? LookaheadFrames { get; set; }
+
+        /// <summary>交叉淡化帧数（4 帧 = 1920 样本 @48 kHz）。</summary>
+        public int? OverlapFrames { get; set; }
+
+        /// <summary>等待语义 token 的提前量帧数。</summary>
+        public int? HoldbackFrames { get; set; }
+
+        /// <summary>声码器重算的历史帧数下限。</summary>
+        public int? LeftContextFrames { get; set; }
+
+        /// <summary>Euler 步数（4/8/16/32）。</summary>
+        public int? SampleSteps { get; set; }
+
+        /// <summary>CFG 系数，0 表示关闭。</summary>
+        public float? CfgRate { get; set; }
+    }
+
+    /// <summary>
+    /// V5 流式合成状态机，逐行移植上游 <c>TTS_infer_pack/streaming.py::stream_v5_windows</c>。
+    /// <para>
+    /// 每来一批语义 token 就整体重跑一次 <c>decode_encp</c>，但只提交已经拿到
+    /// 「核心窗口 + 前视 + 提前量」的声学帧；声码器每次带上历史 mel 一起重算，
+    /// 再与上一块留出的尾部做线性交叉淡化，保证拼接处连续。
+    /// </para>
+    /// <para>
+    /// CFM 从随机噪声出发，所以流式结果与整句合成不可能逐样本相同；两边的声学帧划分一致。
+    /// </para>
+    /// </summary>
+    public sealed class V5StreamingSynthesizer
+    {
+        private readonly InferenceEngineV2 _engine;
+        private readonly int _steps;
+        private readonly float _cfg;
+
+        private readonly long[] _targetPhones;
+        private readonly int _melCh;
+        private readonly int _vocoderUpsample;
+        private readonly int _framesPerToken;
+        private readonly int _coreFrames;
+        private readonly int _futureFrames;
+        private readonly int _holdbackFrames;
+        private readonly int _historyLimit;
+
+        private readonly float[] _refFeatures;
+        private readonly float[] _refMel;
+        private readonly int _refCount;
+
+        private readonly int _leftFrames;
+        private readonly int _fadeSamples;
+        private readonly float[]? _alpha;
+
+        private float[] _historyMel = Array.Empty<float>();
+        private int _historyFrames;
+        private float[]? _pending;
+        private int _cursor;
+        private int _previousTokens;
+
+        internal V5StreamingSynthesizer(InferenceEngineV2 engine, long[] targetPhones, V5StreamOptions options)
+        {
+            _engine = engine;
+            _targetPhones = targetPhones;
+
+            var v5 = engine.V5Config;
+            _melCh = v5.MelChannels;
+            _vocoderUpsample = v5.VocoderUpsample;
+            _framesPerToken = Math.Max(1, v5.SemanticFramesPerToken);
+
+            _coreFrames = Math.Max(1, options.CoreFrames ?? v5.StreamCoreFrames);
+            _futureFrames = Math.Max(0, options.LookaheadFrames ?? v5.StreamLookaheadFrames);
+            _holdbackFrames = Math.Max(0, options.HoldbackFrames ?? v5.StreamHoldbackFrames);
+            int overlapFrames = Math.Min(Math.Max(0, options.OverlapFrames ?? v5.StreamOverlapFrames),
+                                         _coreFrames - 1);
+
+            // 与上游一致：多数情况下保留 24 帧声码器历史上下文
+            _leftFrames = Math.Max(options.LeftContextFrames ?? v5.StreamLeftContextFrames, overlapFrames);
+            _historyLimit = Math.Max(_leftFrames, v5.RollingTailFrames);
+            _fadeSamples = overlapFrames * _vocoderUpsample;
+            if (_fadeSamples > 0)
+            {
+                _alpha = new float[_fadeSamples];
+                for (int i = 0; i < _fadeSamples; i++)
+                    _alpha[i] = _fadeSamples == 1 ? 1f : i / (float)(_fadeSamples - 1);
+            }
+
+            if (engine.V5PromptSemantic == null || engine.V5PromptPhones == null ||
+                engine.V5ReferSpec == null || engine.V5ReferMel == null)
+                throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
+
+            // count = min(500, fea_ref, refer_mel)，取尾部帧
+            var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
+                engine.V5PromptSemantic, engine.V5PromptPhones,
+                engine.V5PromptSemantic, engine.V5PromptPhones,
+                engine.V5ReferSpec, engine.V5ReferSpecLen);
+
+            int referMelFrames = engine.V5ReferMelFrames;
+            int refFrames = Math.Min(feaRefFrames, referMelFrames);
+            if (refFrames <= 0)
+                throw new InvalidOperationException(
+                    $"V5 参考特征为空 (fea_ref={feaRefFrames}, refer_mel={referMelFrames})");
+
+            _refCount = Math.Min(v5.ReferenceFrames, refFrames);
+            int start = refFrames - _refCount;
+            _refFeatures = InferenceEngineV2.TakeFrames(feaRef, feaRefFrames, start, _refCount);
+            _refMel = InferenceEngineV2.TakeFrames(engine.V5ReferMel!, referMelFrames, start, _refCount);
+
+            if (_refCount + _coreFrames + _futureFrames > v5.TotalChunkFrames)
+                throw new InvalidOperationException(
+                    $"参考 {_refCount} 帧 + 流式窗口 {_coreFrames}+{_futureFrames} 帧超过 V5 上下文上限 {v5.TotalChunkFrames}");
+
+            _steps = options.SampleSteps ?? 4;
+            _cfg = options.CfgRate ?? 0f;
+        }
+
+        /// <summary>已提交（已产生音频）的声学帧数。</summary>
+        public int Cursor => _cursor;
+
+        /// <summary>已输出的采样总数。</summary>
+        public long EmittedSamples { get; private set; }
+
+        /// <summary>首次产出音频所需的最小 token 数。</summary>
+        public int MinimumTokensForFirstBlock =>
+            (int)((_coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+
+        /// <summary>
+        /// 推入「截至目前」的语义 token 序列（上游语义流只增不减）。
+        /// </summary>
+        /// <param name="tokensSoFar">从头开始的全部语义 token。</param>
+        /// <param name="finished">语义流是否已结束（EOS）。</param>
+        /// <returns>本次新产出的音频块（48 kHz 单声道 float，可能为空）。</returns>
+        public IReadOnlyList<float[]> Push(IReadOnlyList<long> tokensSoFar, bool finished)
+        {
+            var emitted = new List<float[]>();
+            int n = tokensSoFar.Count;
+            if (n < _previousTokens)
+                throw new InvalidOperationException(
+                    $"语义流回退：本次 {n} 个 token 少于上一次的 {_previousTokens} 个");
+            _previousTokens = n;
+
+            // 上游: needed = ceil((cursor + core + future + holdback) * speed / 4)，speed 已在 encp 图里折叠为 1
+            long neededFrames = _cursor + _coreFrames + _futureFrames + _holdbackFrames;
+            long neededTokens = (neededFrames + _framesPerToken - 1) / _framesPerToken;
+            if (!finished && n < neededTokens)
+                return emitted;
+
+            var targetTokens = new long[n];
+            for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
+
+            var (_, _, feaTodo, feaTodoFrames, _) = _engine.RunV5Encp(
+                _engine.V5PromptSemantic!, _engine.V5PromptPhones!,
+                targetTokens, _targetPhones,
+                _engine.V5ReferSpec!, _engine.V5ReferSpecLen);
+
+            int total = feaTodoFrames;
+            int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
+
+            while (_cursor < total && (finished || _cursor + _coreFrames <= safeEnd))
+            {
+                int end = Math.Min(_cursor + _coreFrames, total);
+
+                float[] prompt;
+                float[] features;
+                if (_cursor == 0)
+                {
+                    prompt = _refMel;
+                    features = _refFeatures;
+                }
+                else
+                {
+                    int tail = Math.Min(Math.Min(_engine.V5Config.RollingTailFrames, _refCount), _historyFrames);
+                    int prefix = _refCount - tail;
+                    prompt = InferenceEngineV2.ConcatFrames(
+                        InferenceEngineV2.TakeFrames(_refMel, _refCount, 0, prefix), prefix,
+                        InferenceEngineV2.TakeFrames(_historyMel, _historyFrames, _historyFrames - tail, tail), tail);
+                    features = InferenceEngineV2.ConcatFrames(
+                        InferenceEngineV2.TakeFrames(_refFeatures, _refCount, 0, prefix), prefix,
+                        InferenceEngineV2.TakeFrames(feaTodo, total, _cursor - tail, tail), tail);
+                }
+
+                int segEnd = Math.Min(end + _futureFrames, total);
+                int segFrames = segEnd - _cursor;
+                int muFrames = _refCount + segFrames;
+
+                // mu = cat((features, target[cursor:segEnd]), -1) → [512, T]，再用 [T, 512] 送 cfm_step
+                var targetChunk = InferenceEngineV2.TakeFrames(feaTodo, total, _cursor, segFrames);
+                var muChannelsFirst = InferenceEngineV2.ConcatFrames(features, _refCount, targetChunk, segFrames);
+                var condition = InferenceEngineV2.ChannelsToFrames(muChannelsFirst, 512, muFrames);
+
+                var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg);
+                // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
+                var generated = InferenceEngineV2.TakeFrames(generatedFull, muFrames, _refCount, segFrames);
+
+                // 声码器：带上历史帧一起重算，再按 offset 裁掉历史区域
+                int leftLen = Math.Min(_leftFrames, _historyFrames);
+                var left = InferenceEngineV2.TakeFrames(_historyMel, _historyFrames,
+                    _historyFrames - leftLen, leftLen);
+                var vocMel = InferenceEngineV2.ConcatFrames(left, leftLen, generated, segFrames);
+                var audio = RunVocoder(vocMel, leftLen + segFrames);
+
+                int offset = leftLen * _vocoderUpsample;
+                int want = (end - _cursor) * _vocoderUpsample;
+                if (offset + want > audio.Length)
+                    throw new InvalidOperationException(
+                        $"声码器返回的窗口不完整: {audio.Length} 采样，需要 {offset + want}");
+
+                var current = new float[want];
+                Array.Copy(audio, offset, current, 0, want);
+
+                bool keepPending = _fadeSamples > 0 && (!finished || end != total);
+                if (_pending == null)
+                {
+                    // 上游: prefix_audio = current[:0]（空）
+                    if (keepPending && want > _fadeSamples)
+                    {
+                        var block = new float[want - _fadeSamples];
+                        Array.Copy(current, block, block.Length);
+                        _pending = new float[_fadeSamples];
+                        Array.Copy(current, want - _fadeSamples, _pending, 0, _fadeSamples);
+                        emitted.Add(block);
+                    }
+                    else
+                    {
+                        _pending = null;
+                        emitted.Add(current);
+                    }
+                }
+                else
+                {
+                    // 上一块留出的尾部与本次重算出的同一区域做线性交叉淡化
+                    var overlap = new float[_fadeSamples];
+                    for (int i = 0; i < _fadeSamples; i++)
+                    {
+                        int ia = offset - _fadeSamples + i;
+                        float right = ia >= 0 && ia < audio.Length ? audio[ia] : 0f;
+                        overlap[i] = _pending[i] * (1f - _alpha![i]) + right * _alpha[i];
+                    }
+
+                    if (keepPending && want > _fadeSamples)
+                    {
+                        var block = new float[overlap.Length + want - _fadeSamples];
+                        Array.Copy(overlap, block, overlap.Length);
+                        Array.Copy(current, 0, block, overlap.Length, want - _fadeSamples);
+                        _pending = new float[_fadeSamples];
+                        Array.Copy(current, want - _fadeSamples, _pending, 0, _fadeSamples);
+                        emitted.Add(block);
+                    }
+                    else
+                    {
+                        var block = new float[overlap.Length + want];
+                        Array.Copy(overlap, block, overlap.Length);
+                        Array.Copy(current, 0, block, overlap.Length, want);
+                        _pending = null;
+                        emitted.Add(block);
+                    }
+                }
+
+                // history = cat((history, generated[..., :end-cursor]), -1)[..., -max(left,32):]
+                var accepted = InferenceEngineV2.TakeFrames(generated, segFrames, 0, end - _cursor);
+                _historyMel = InferenceEngineV2.ConcatFrames(_historyMel, _historyFrames, accepted, end - _cursor);
+                _historyFrames += end - _cursor;
+                if (_historyFrames > _historyLimit)
+                {
+                    _historyMel = InferenceEngineV2.TakeFrames(_historyMel, _historyFrames,
+                        _historyFrames - _historyLimit, _historyLimit);
+                    _historyFrames = _historyLimit;
+                }
+
+                _cursor = end;
+            }
+
+            foreach (var block in emitted)
+                EmittedSamples += block.Length;
+
+            if (finished)
+            {
+                if (_cursor != total)
+                    throw new InvalidOperationException(
+                        $"流式合成未能冲刷全部声学帧: cursor={_cursor}, total={total}");
+                if (_pending != null)
+                {
+                    emitted.Add(_pending);
+                    EmittedSamples += _pending.Length;
+                    _pending = null;
+                }
+            }
+
+            return emitted;
+        }
+
+        private float[] RunVocoder(float[] mel, int frames)
+        {
+            var v5 = _engine.V5Config;
+            float span = v5.SpecMax - v5.SpecMin;
+            var denorm = new float[mel.Length];
+            for (int i = 0; i < denorm.Length; i++)
+                denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
+
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(denorm, new[] { 1, _melCh, frames }))
+            };
+            using var results = _engine.VocoderSession.Run(inputs);
+            return results[0].AsTensor<float>().ToArray();
+        }
+    }
+
+    public partial class InferenceEngineV2
+    {
+        internal long[]? V5PromptSemantic => _v5PromptSemantic;
+        internal long[]? V5PromptPhones => _v5PromptPhones;
+        internal float[]? V5ReferSpec => _v5ReferSpec;
+        internal int V5ReferSpecLen => _v5ReferSpecLen;
+        internal float[]? V5ReferMel => _v5ReferMel;
+        internal int V5ReferMelFrames => _v5ReferMelLen;
+        internal InferenceSession VocoderSession =>
+            _vocoderSession ?? throw new InvalidOperationException("V5 声码器未加载");
+
+        /// <summary>创建 V5 流式合成器（对应上游 stream_v5_windows）。</summary>
+        public V5StreamingSynthesizer CreateV5Streaming(long[] targetPhones, V5StreamOptions? options = null)
+        {
+            if (!_isV5)
+                throw new InvalidOperationException("当前模型不是 v5，无法使用 V5 流式合成");
+            if (_v5EncpSession == null || _cfmStepSession == null || _vocoderSession == null)
+                throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / vocoder）");
+
+            var opts = options ?? new V5StreamOptions();
+            int steps = opts.SampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps
+                        ?? _config?.Inference?.SampleSteps ?? 4;
+            float cfg = opts.CfgRate ?? _modelConfig?.ExportOptions?.CfgRate
+                        ?? _config?.Inference?.CfgRate ?? 0.0f;
+            ValidateV5Sampling(steps, cfg);
+            opts.SampleSteps = steps;
+            opts.CfgRate = cfg;
+
+            return new V5StreamingSynthesizer(this, targetPhones, opts);
+        }
+    }
+}

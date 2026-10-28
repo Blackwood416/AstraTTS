@@ -89,6 +89,12 @@ const Playground = {
             params.temperature = parseFloat(document.getElementById('pg-temp').value);
             params.noiseScale = parseFloat(document.getElementById('pg-noise').value);
             params.topK = parseInt(document.getElementById('pg-topk').value);
+
+            // V5 专用：留空则使用模型 config.json 中的默认值（turbo 4/0.0，dev 32/1.3）
+            const stepsEl = document.getElementById('pg-steps');
+            if (stepsEl && stepsEl.value !== '') params.sampleSteps = parseInt(stepsEl.value);
+            const cfgEl = document.getElementById('pg-cfg');
+            if (cfgEl && cfgEl.value !== '') params.cfgRate = parseFloat(cfgEl.value);
         }
         return params;
     },
