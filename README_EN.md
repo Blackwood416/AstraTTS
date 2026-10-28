@@ -25,6 +25,20 @@
 
 ---
 
+## 🚧 In Development (main branch, not released yet)
+
+- 🆕 **GPT-SoVITS v5 support**: 48 kHz conditional flow matching (CFM) inference with native
+  ONNX export of five subgraphs; the real `s2Gv5turbo.pth` weights pass ASR content
+  verification (CER 0.000).
+- 📦 **fp16 weight export (default)**: subgraph total 1527 MB → 797 MB, while `cfm_step`
+  velocity stays accurate to ~1e-6.
+- 🌊 **True windowed streaming**: a line-by-line port of upstream `stream_v5_windows`,
+  sample-identical to upstream at the algorithm layer.
+- 📄 See [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) and
+  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md).
+
+---
+
 ## 📢 New Version v1.2.2 Released!
 
 Added macOS support, from [#3](https://github.com/Blackwood416/AstraTTS/pull/3)
@@ -48,6 +62,7 @@ AstraTTS v1.2.1 brings comprehensive deployment optimizations and experience upg
 - 🚀 **High-Performance Inference** - Powered by ONNX Runtime and deeply optimized for CPU instruction sets, making inference speeds far faster than traditional Python execution.
 - ⚖️ **High Concurrency Support** - Built-in inference pool design allows simultaneous processing of multiple synthesis requests, fully utilizing multi-core CPU resources.
 - 🎵 **Streaming Output** - Millisecond-level first-chunk latency, supporting "play-while-synthesizing" to say goodbye to stuttering.
+- 🎚️ **48 kHz High Fidelity (v5)** - The V2 engine supports GPT-SoVITS v5 conditional flow matching (CFM) models with 48 kHz output, fp16 weight storage, and windowed streaming synthesis.
 - 🎭 **Visual Management** - Powerful WebUI dashboard covering voice bank management, model conversion, and parameter tuning.
 
 <table>
@@ -171,17 +186,38 @@ After starting, simply enter the LAN IP address of this computer in the browser 
 
 ---
 
-## 🔧 Engine Version Comparison
+## 🔧 Engines & Model Support
 
-AstraTTS uses the **V1 Engine (Recommended)** by default. V2 is currently still in an early stage of maturity.
+AstraTTS uses the **V1 Engine (Recommended)** by default; the V2 engine targets native
+GPT-SoVITS models and already supports v2ProPlus and v5.
 
-| Feature | V1 Engine (Recommended) | V2 Engine (Experimental) |
+| Feature | V1 Engine (Recommended) | V2 Engine |
 | :--- | :--- | :--- |
-| **Origin** | Based on [Genie-TTS](https://github.com/High-Logic/Genie-TTS) | Based on [GPT-SoVITS-Minimal](https://github.com/GPT-SoVITS_minimal) |
-| **Status** | ✅ Stable, supports **V2ProPlus** cloning | 🚧 In Development (WIP) |
-| **Language** | ✅ ZH-JA mix / ZH-EN mix (Bilingual) | ⚠️ ZH-EN Only |
-| **Sampling** | ❌ Deterministic (No TopK/Temp) | ✅ Supports TopK / Temp / NoiseScale |
-| **Concurrency** | ✅ Supported (Inference Pool) | ✅ Supported |
+| **Origin** | Based on [Genie-TTS](https://github.com/High-Logic/Genie-TTS) | Based on [GPT-SoVITS-Minimal](https://github.com/GPT-SoVITS-Devel/GPT-SoVITS_minimal_inference) + upstream GPT-SoVITS v5 |
+| **Status** | ✅ Stable | ✅ `v2ProPlus` / `v5` verified end-to-end with ASR content checks |
+| **Models** | `vits.onnx` exported from v2ProPlus (voice cloning) | `v2ProPlus` / `v5turbo` / `v5dev` |
+| **Languages** | ✅ ZH-JA mix / ZH-EN mix | ✅ ZH-EN (default), ZH-EN-JA (via `Languages`) |
+| **Sampling** | ❌ Deterministic | ✅ TopK / Temp / NoiseScale; v5 additionally exposes Euler steps and CFG |
+| **Streaming** | ✅ | ✅ v2: token chunks; v5: windowed (port of upstream `stream_v5_windows`) |
+| **Concurrency** | ✅ Inference Pool | ✅ Inference Pool |
+
+> v3 / v4 models are out of scope: the converter distinguishes them via the
+> `cfm.estimator.d_embed.*` signature and **rejects them explicitly** instead of
+> silently exporting a v4 checkpoint as v5.
+
+### Models supported by the V2 engine
+
+| Version | Output rate | Required files in the model directory | Notes |
+| :--- | ---: | :--- | :--- |
+| `v2ProPlus` | 32 kHz | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `sovits.onnx` `vq_encoder.onnx` `sv_emb.npy` `config.json` | Voice cloning uses `sv.onnx` |
+| `v5turbo` | **48 kHz** | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `vq_encoder.onnx` `v5_frontend.onnx` `v5_encp.onnx` `cfm_step.onnx` `vocoder_48k.onnx` `config.json` | Recommend 4 steps / CFG 0; zero-shot pretrained |
+| `v5dev` | **48 kHz** | Same as `v5turbo` | Recommend 32 steps / CFG 1.3 (needs official weights) |
+
+v5 reuses the v2 GPT / BERT / HuBERT subgraphs (upstream v2→v5 only swaps SoVITS + vocoder),
+but note two things:
+
+1. `vq_encoder.onnx` **must be re-exported from the v5 checkpoint** (the quantizer was retrained);
+2. a v5 model directory must not contain `sovits.onnx`, and the engine never tries to load it in v5 mode.
 
 ---
 
@@ -194,7 +230,10 @@ resources/
 ├── models_v1/                   # V1 Engine Models (Flattened)
 │   └── {avatarId}/              # Core vits.onnx location
 ├── models_v2/                   # V2 Engine Models
-│   └── {avatarId}/              # sovits.onnx, etc.
+│   ├── {avatarId}/              # v2ProPlus: sovits.onnx, etc.
+│   └── v5turbo/                 # v5: v5_encp.onnx / cfm_step.onnx / vocoder_48k.onnx
+│                                #     plus the shared GPT/BERT/HuBERT, 11 files total
+│                                #     ~0.8 GB with fp16 weights, ~1.5 GB with fp32
 ├── shared/                      # Base Resources
 │   ├── g2p/                     # JA/ZH/EN dictionaries & models
 │   ├── v1_extra/                # Common Bert/Hubert components
@@ -204,6 +243,70 @@ resources/
 
 ---
 
+## 🔁 Model Conversion (CLI)
+
+The WebUI "Converter" tab targets `v2ProPlus`; v5 additionally needs the 48 kHz vocoder,
+so convert it from the command line.
+
+### v2ProPlus
+
+```powershell
+python tools\converter\v2_converter.py `
+  --gpt    <your_gpt.ckpt> `
+  --sovits <your_sovits.pth> `
+  --out    resources\models_v2\<avatarId> `
+  --ref_audio <ref.wav>
+```
+
+### v5turbo / v5dev
+
+```powershell
+# s2Gv5turbo.pth + vocoder.pth must be obtained from upstream GPT-SoVITS
+python tools\converter\v2_converter.py `
+  --sovits  s2Gv5turbo.pth `
+  --vocoder vocoder.pth `
+  --model_version v5turbo `
+  --out     resources\models_v2\v5turbo
+```
+
+Key points:
+
+- `v2_converter.py` is the **single entry point**. When `--model_version` is omitted it
+  auto-detects a v5 checkpoint and routes it to the v5 exporter.
+- The converter instantiates the real upstream GPT-SoVITS modules, so **any missing or
+  unexpected weight aborts the export**, and it embeds an ONNX Runtime ↔ PyTorch numerical
+  gate (element-wise per subgraph) that also aborts on failure.
+- v5 export needs the upstream source tree: pass `--upstream <repo>`, set
+  `GPT_SOVITS_UPSTREAM`, or place the repo at `%TEMP%/GPT-SoVITS-upstream`.
+- `--precision {fp32,fp16-weights}` (default `fp16-weights`): weights stored in fp16, math
+  still fp32; subgraph total 1527 MB → 797 MB. This mode requires
+  `GraphOptimizationLevel >= 1` at runtime (which is the default).
+- After conversion, register the voice in `Avatars` (see `config.template.yaml`) and put the
+  reference audio under `resources/avatars/{avatarId}/references/`.
+
+More: [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) (v5),
+[docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) (v2).
+
+---
+
+## 🎛️ v5 Sampling & Streaming Tuning
+
+| Where | Parameter | Notes |
+| :--- | :--- | :--- |
+| `config.yaml` → `Inference` | `SampleSteps` / `CfgRate` | Global default, ignored by v1/v2 |
+| Web `POST /api/tts/predict` | body `sampleSteps` / `cfgRate` | Per-request override |
+| Web `GET /api/tts/predict-stream` | query `sampleSteps` / `cfgRate` | Per-request override |
+| Model `config.json` → `v5` | `stream_core_frames` / `stream_lookahead_frames` / `stream_overlap_frames` / `stream_holdback_frames` | v5 streaming window (defaults 200/12/4/50 frames, same as upstream) |
+
+- `SampleSteps` must be `4 / 8 / 16 / 32`; `CfgRate` must be within `[0, 2]`.
+  Invalid values are rejected by the Web API with `400`.
+- `v5turbo` recommends `4 / 0.0`; `v5dev` recommends `32 / 1.3`. With `CfgRate > 1e-5`
+  every step runs an extra negative-condition branch, roughly doubling the cost.
+- Smaller streaming windows mean faster first audio but shorter context; the constraint is
+  `reference + core + lookahead <= 1000` frames. The default first block needs ~66 semantic
+  tokens (≈2 s of audio) before anything is emitted.
+
+---
 
 ## ⚙️ Configuration Guide (`config.yaml`)
 
@@ -221,6 +324,11 @@ InterOpNumThreads: 1           # Inter-operator parallelism
 UseEngineV2: false             # Default to V1 
 Speed: 1.0                     # Default speed
 StreamingMode: true            # Enable streaming
+
+# v5 sampling (ignored by v1/v2)
+Inference:
+  SampleSteps: 4               # 4/8/16/32 (turbo 4, dev 32)
+  CfgRate: 0.0                 # [0, 2] (turbo 0.0, dev 1.3)
 
 # Voice Definitions
 Avatars:
@@ -252,6 +360,61 @@ Avatars:
 - **macOS**: Run `publish-mac.sh` (automatically detects architecture, optionally pass `arm64` / `x64`).
   - Generate `.tar.gz` package: `./pack-release.sh`
   - Generate `.dmg` installer: `./pack-mac-dmg.sh` (needs to be executed on a macOS host).
+
+### Synthesize your first sentence with a v5 model
+
+1. Export the v5 artifacts into `resources/models_v2/v5turbo` as described in "Model Conversion".
+2. Create a config pointing at that model (run from the repository root):
+
+```yaml
+# config.v5.yaml (run from the repository root)
+ResourcesDir: "resources"
+UseEngineV2: true
+DefaultAvatarId: "v5turbo"
+
+Avatars:
+  - Id: "v5turbo"
+    Name: "V5 Turbo"
+    UseEngineV2: true
+    DefaultReferenceId: "normal"
+    References:
+      - Id: "normal"
+        AudioPath: "normal.wav"        # → resources/avatars/v5turbo/references/normal.wav
+        Text: "The transcript of the reference clip."   # must match the audio word by word
+        Language: "en"
+```
+
+> `AudioPath` is a file name relative to `resources/avatars/{avatarId}/references/`.
+> `Text` is the **verbatim transcript** of that clip; G2P uses it to derive the prompt
+> phonemes, so a wrong transcript directly degrades quality.
+
+3. Put a reference clip (3–10 s recommended) at
+   `resources/avatars/v5turbo/references/normal.wav`, then:
+
+```powershell
+# Whole-sentence synthesis → 48 kHz WAV
+dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5.wav --debug -- "Hello from AstraTTS."
+
+# Windowed streaming (-s)
+dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5_stream.wav --debug -s -- "Hello from AstraTTS."
+```
+
+> The first run loads nearly a gigabyte of subgraphs into memory (about 6–9 s on CPU);
+> each subsequent sentence takes a few more seconds. With the real weights, v5turbo
+> achieves ASR content CER = 0.000 — see
+> [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md).
+
+## 📚 Documentation Index
+
+| Document | Contents |
+| :--- | :--- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-engine architecture, frontend pipeline, v5 status |
+| [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 model tensor contracts |
+| [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus conversion guide |
+| [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 conversion guide (contracts, fp16, streaming, verification) |
+| [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 real-model integration report with reproducible commands |
+| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes |
+| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 
 ## 📄 License
 MIT License

@@ -25,6 +25,17 @@
 
 ---
 
+## 🚧 开发中（main 分支，尚未随版本发布）
+
+- 🆕 **GPT-SoVITS v5 支持**：48 kHz 条件流匹配（CFM）推理，五子图原生 ONNX 导出，
+  真实 `s2Gv5turbo.pth` 权重已通过 ASR 内容验收（CER 0.000）。
+- 📦 **fp16 权重导出（默认）**：子图总体积 1527 MB → 797 MB，`cfm_step` 的 velocity 仍保持 1e-6 级一致。
+- 🌊 **窗口式真流式**：逐行移植上游 `stream_v5_windows`，算法层与上游**逐样本一致**。
+- 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) 与
+  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md)。
+
+---
+
 ## 📢新版本 v1.2.2 发布！
 
 新增MacOS支持，来自 [#3](https://github.com/Blackwood416/AstraTTS/pull/3)
@@ -48,6 +59,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 - 🚀 **高性能推理** - 基于 ONNX Runtime，针对 CPU 指令集深度优化，推理速度远快于传统的 Python 推理。
 - ⚖️ **高并发支持** - 内置推理池设计，支持多路并发合成，充分利用多核 CPU 资源。
 - 🎵 **流式输出** - 毫秒级首包延迟，支持边合成边播放，告别卡顿。
+- 🎚️ **48 kHz 高保真 (v5)** - V2 引擎支持 GPT-SoVITS v5 条件流匹配（CFM）模型，输出 48 kHz 音频，并支持 fp16 权重存储与窗口式流式合成。
 - 🎭 **可视化管理** - 强大的 WebUI 面板，涵盖音色管理、模型转换与参数调节。
 
 <table>
@@ -171,17 +183,35 @@ docker run -d --name astratts \
 
 ---
 
-## 🔧 引擎版本对比
+## 🔧 引擎与模型支持
 
-AstraTTS 默认使用 **V1 引擎 (推荐)**。V2 目前仍处于较低成熟阶段。
+AstraTTS 默认使用 **V1 引擎 (推荐)**；V2 引擎面向 GPT-SoVITS 原生模型，已支持 v2ProPlus 与 v5。
 
-| 特性 | V1 引擎 (推荐) | V2 引擎 (实验性) |
+| 特性 | V1 引擎 (推荐) | V2 引擎 |
 | :--- | :--- | :--- |
-| **项目来源** | 基于 [Genie-TTS](https://github.com/High-Logic/Genie-TTS) | 基于 [GPT-SoVITS-Minimal](https://github.com/GPT-SoVITS_minimal) |
-| **状态** | ✅ 稳定，支持 **V2ProPlus** 模型克隆 | 🚧 开发中 (WIP) |
-| **语种能力** | ✅ 中日混读 / 中英混读 (双语) | ⚠️ 仅中英 |
-| **采样参数** | ❌ 确定性生成 (不支持 TopK/Temp) | ✅ 支持 TopK / Temp / NoiseScale |
-| **并发能力** | ✅ 支持 (Inference Pool) | ✅ 支持 |
+| **项目来源** | 基于 [Genie-TTS](https://github.com/High-Logic/Genie-TTS) | 基于 [GPT-SoVITS-Minimal](https://github.com/GPT-SoVITS-Devel/GPT-SoVITS_minimal_inference) + GPT-SoVITS 官方 v5 |
+| **状态** | ✅ 稳定 | ✅ `v2ProPlus` / `v5` 已跑通并通过 ASR 内容验收 |
+| **支持模型** | v2ProPlus 导出的 `vits.onnx`（模型克隆） | `v2ProPlus` / `v5turbo` / `v5dev` |
+| **语种能力** | ✅ 中日混读 / 中英混读 | ✅ 中英（默认）、中英日（`Languages` 配置） |
+| **采样参数** | ❌ 确定性生成 | ✅ TopK / Temp / NoiseScale；v5 另有 Euler 步数与 CFG |
+| **流式能力** | ✅ | ✅ v2：按 token 分块；v5：窗口式（上游 `stream_v5_windows` 移植） |
+| **并发能力** | ✅ Inference Pool | ✅ Inference Pool |
+
+> v3 / v4 模型不在支持范围内：转换器会用 `cfm.estimator.d_embed.*` 签名区分并**明确拒绝**，
+> 不会把 v4 误当 v5 导出。
+
+### V2 引擎支持的具体模型
+
+| 版本 | 输出采样率 | 模型目录必需文件 | 说明 |
+| :--- | ---: | :--- | :--- |
+| `v2ProPlus` | 32 kHz | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `sovits.onnx` `vq_encoder.onnx` `sv_emb.npy` `config.json` | 音色克隆走 `sv.onnx` |
+| `v5turbo` | **48 kHz** | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `vq_encoder.onnx` `v5_frontend.onnx` `v5_encp.onnx` `cfm_step.onnx` `vocoder_48k.onnx` `config.json` | 推荐 4 步 / CFG 0；预训练零样本 |
+| `v5dev` | **48 kHz** | 同 `v5turbo` | 推荐 32 步 / CFG 1.3（需官方权重） |
+
+v5 复用 v2 的 GPT / BERT / HuBERT 子图（上游 v2→v5 只换 SoVITS + 声码器），但两点必须注意：
+
+1. `vq_encoder.onnx` 必须从 **v5 checkpoint** 重新导出（量化器被重训过）；
+2. v5 不需要也不应该存在 `sovits.onnx`，引擎在 v5 模式下不会尝试加载它。
 
 ---
 
@@ -194,7 +224,10 @@ resources/
 ├── models_v1/                   # V1 引擎模型 (扁平化)
 │   └── {avatarId}/              # 核心 vits.onnx 存放处
 ├── models_v2/                   # V2 引擎模型
-│   └── {avatarId}/              # sovits.onnx 等
+│   ├── {avatarId}/              # v2ProPlus：sovits.onnx 等
+│   └── v5turbo/                 # v5：v5_encp.onnx / cfm_step.onnx / vocoder_48k.onnx
+│                                #     等共 11 个文件（含复用的 GPT/BERT/HuBERT）
+│                                #     fp16 默认约 0.8 GB，fp32 约 1.5 GB
 ├── shared/                      # 基础库
 │   ├── g2p/                     # 日语/中/英字典及模型
 │   ├── v1_extra/                # 通用 Bert/Hubert 组件
@@ -204,6 +237,65 @@ resources/
 
 ---
 
+## 🔁 模型转换（命令行）
+
+WebUI 的「模型转换」页面向 `v2ProPlus`；v5 需要额外指定 48 kHz 声码器，请用命令行转换。
+
+### v2ProPlus
+
+```powershell
+python tools\converter\v2_converter.py `
+  --gpt    <your_gpt.ckpt> `
+  --sovits <your_sovits.pth> `
+  --out    resources\models_v2\<avatarId> `
+  --ref_audio <ref.wav>
+```
+
+### v5turbo / v5dev
+
+```powershell
+# s2Gv5turbo.pth + vocoder.pth 需自行从上游 GPT-SoVITS 获取
+python tools\converter\v2_converter.py `
+  --sovits  s2Gv5turbo.pth `
+  --vocoder vocoder.pth `
+  --model_version v5turbo `
+  --out     resources\models_v2\v5turbo
+```
+
+要点：
+
+- `v2_converter.py` 是**唯一转换入口**。省略 `--model_version` 时会自动探测：v5 checkpoint 会被
+  识别并路由到 v5 导出器，不需手动指定。
+- 转换器从上游 GPT-SoVITS 的模块类实例化并导出，**缺失/多余权重即失败**，并内置
+  ONNX Runtime ↔ PyTorch 数值门禁（子图逐元素对齐），任一不过即转换失败。
+- v5 导出需要访问上游源码：`--upstream <GPT-SoVITS 仓库>`，或设置环境变量
+  `GPT_SOVITS_UPSTREAM`，或把仓库放到 `%TEMP%/GPT-SoVITS-upstream`。
+- `--precision {fp32,fp16-weights}`（默认 `fp16-weights`）：权重存 fp16、计算仍为 fp32，
+  子图总体积 1527 MB → 797 MB。该模式要求运行时 `GraphOptimizationLevel >= 1`（默认即是）。
+- 转换完成后按 `config.template.yaml` 在 `Avatars` 里添加对应音色，并把参考音频放进
+  `resources/avatars/{avatarId}/references/`。
+
+更多细节：[docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md)（v5）、
+[docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md)（v2）。
+
+---
+
+## 🎛️ v5 采样与流式调参
+
+| 位置 | 参数 | 说明 |
+| :--- | :--- | :--- |
+| `config.yaml` → `Inference` | `SampleSteps` / `CfgRate` | 全局默认，v1/v2 忽略 |
+| Web `POST /api/tts/predict` | body `sampleSteps` / `cfgRate` | 单次覆盖 |
+| Web `GET /api/tts/predict-stream` | query `sampleSteps` / `cfgRate` | 单次覆盖 |
+| 模型 `config.json` → `v5` | `stream_core_frames` / `stream_lookahead_frames` / `stream_overlap_frames` / `stream_holdback_frames` | v5 流式窗口（默认 200/12/4/50 帧，等于上游默认值） |
+
+- `SampleSteps` 合法值 `4 / 8 / 16 / 32`；`CfgRate` 合法范围 `[0, 2]`，非法值 Web API 返回 `400`。
+- `v5turbo` 推荐 `4 / 0.0`；`v5dev` 推荐 `32 / 1.3`。`CfgRate > 1e-5` 时每步多跑一次
+  负条件分支，耗时约翻倍。
+- 流式窗口越小首音越快、上下文越短；约束是 `参考帧 + 核心窗口 + 前视 ≤ 1000` 帧。
+  默认首块需要约 66 个语义 token（≈2 秒音频）才开始出声。
+
+---
 
 ## ⚙️ 配置文件说明 (`config.yaml`)
 
@@ -221,6 +313,11 @@ InterOpNumThreads: 1           # 算子间并行
 UseEngineV2: false             # 默认使用 V1 
 Speed: 1.0                     # 默认语速
 StreamingMode: true            # 开启流式
+
+# v5 采样参数（v1/v2 忽略）
+Inference:
+  SampleSteps: 4               # 合法值 4/8/16/32（turbo 4，dev 32）
+  CfgRate: 0.0                 # [0, 2]（turbo 0.0，dev 1.3）
 
 # 音色定义
 Avatars:
@@ -252,6 +349,58 @@ Avatars:
 - **macOS**: 运行 `publish-mac.sh`（自动检测架构，可选传 `arm64` / `x64`）。
   - 生成 `.tar.gz` 整合包：`./pack-release.sh`
   - 生成 `.dmg` 安装包：`./pack-mac-dmg.sh`（需在 macOS 主机上执行）。
+
+### 用 v5 模型跑通第一句
+
+1. 按上文「模型转换」把 v5 产物导出到 `resources\models_v2\v5turbo`。
+2. 新建一个指向该模型的配置（以仓库根目录为工作目录）：
+
+```yaml
+# config.v5.yaml（在仓库根目录下运行）
+ResourcesDir: "resources"
+UseEngineV2: true
+DefaultAvatarId: "v5turbo"
+
+Avatars:
+  - Id: "v5turbo"
+    Name: "V5 Turbo"
+    UseEngineV2: true
+    DefaultReferenceId: "normal"
+    References:
+      - Id: "normal"
+        AudioPath: "normal.wav"            # → resources/avatars/v5turbo/references/normal.wav
+        Text: "良宵方始，不必心急。"          # 参考音频的文本，必须与音频内容一致
+        Language: "zh"
+```
+
+> `AudioPath` 写相对于 `resources/avatars/{avatarId}/references/` 的文件名；
+> `Text` 是参考音频的**逐字文本**，G2P 会用它在参考音频上算 prompt 音素，写错会直接影响音质。
+
+3. 把参考音频（建议 3~10 秒）放到 `resources/avatars/v5turbo/references/normal.wav`，然后：
+
+```powershell
+# 整句合成 → 48 kHz WAV
+dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5.wav --debug -- "今天天气很不错。"
+
+# 窗口式流式（-s）
+dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5_stream.wav --debug -s -- "今天天气很不错。"
+```
+
+> 首次运行会把近 GB 的子图加载进内存，CPU 上大约需要 6~9 秒；后续推理每句再花几秒。
+> 真实权重下 v5turbo 的验收结果是 ASR 内容 CER = 0.000（详见
+> [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md)）。
+
+## 📚 文档索引
+
+| 文档 | 内容 |
+| :--- | :--- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 双引擎架构、前端流水线、v5 落地情况 |
+| [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 模型张量规范契约 |
+| [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus 转换指南 |
+| [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 转换指南（张量契约、fp16、流式、验收） |
+| [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 真实模型接入报告（含可复现命令） |
+| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 原生 ONNX 演进预研 |
+| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
 ## 📄 许可证
 MIT License
