@@ -28,7 +28,7 @@
 ## 🚧 开发中（main 分支，尚未随版本发布）
 
 - 🆕 **GPT-SoVITS v5 支持**：48 kHz 条件流匹配（CFM）推理，五子图原生 ONNX 导出，
-  真实 `s2Gv5turbo.pth` 权重已通过 ASR 内容验收（CER 0.000）。
+  真实 `s2Gv5turbo.pth` 权重已通过 ASR 内容验收（CER 0.000）；WebUI 转换页亦可直接转换 v5。
 - 📦 **fp16 权重导出（默认）**：子图总体积 1527 MB → 797 MB，`cfm_step` 的 velocity 仍保持 1e-6 级一致。
 - 🌊 **窗口式真流式**：逐行移植上游 `stream_v5_windows`，算法层与上游**逐样本一致**。
 - 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) 与
@@ -237,9 +237,22 @@ resources/
 
 ---
 
-## 🔁 模型转换（命令行）
+## 🔁 模型转换
 
-WebUI 的「模型转换」页面向 `v2ProPlus`；v5 需要额外指定 48 kHz 声码器，请用命令行转换。
+有两种方式：**WebUI 的「模型转换」页**（支持 V1 / v2ProPlus / v5turbo / v5dev），或直接命令行。
+
+> v5 导出需要 `transformers` / `librosa` / `soundfile` / `x_transformers` 等上游依赖，
+> 整合包内置的 Python runtime 只有 torch/onnx；可以在页面的「Python 解释器」里指定一个
+> 完整 Python（页面会自动探测并提示缺哪些包），或直接用命令行。
+
+### WebUI 页面
+
+1. 「转换目标」选需要转换的格式；
+2. 按需填写 GPT 权重、SoVITS 权重、v5 额外的 48 kHz 声码器、目标音色 ID；
+3. 可选填 Python 解释器（v2/v5）与 GPT-SoVITS 上游源码目录；
+4. 点「开始转换」，转换日志实时流式输出；成功后可直接导入参考音频。
+
+> v2 / v5 模型需要在音色条目的 `UseEngineV2` 上开启（音色库页面勾选「V2 引擎」）。
 
 ### v2ProPlus
 
@@ -266,6 +279,9 @@ python tools\converter\v2_converter.py `
 
 - `v2_converter.py` 是**唯一转换入口**。省略 `--model_version` 时会自动探测：v5 checkpoint 会被
   识别并路由到 v5 导出器，不需手动指定。
+- `--templates` 默认自动探测 `resources/models_v2/default`（也支持从仓库根目录或任意目录调用）。
+  v2/v5 都依赖其中的 `bert` / `ssl` / `gpt_encoder` / `gpt_step` 等共享子图，目录缺失会直接报错，
+  不会静默产出一个无法加载的模型目录。
 - 转换器从上游 GPT-SoVITS 的模块类实例化并导出，**缺失/多余权重即失败**，并内置
   ONNX Runtime ↔ PyTorch 数值门禁（子图逐元素对齐），任一不过即转换失败。
 - v5 导出需要访问上游源码：`--upstream <GPT-SoVITS 仓库>`，或设置环境变量

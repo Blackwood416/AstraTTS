@@ -483,13 +483,22 @@
             <!-- Converter Tab -->
             <section id="converter-tab" class="tab-content">
                 <div class="section-header">
-                    <h2>模型转换 (V1)</h2>
-                    <p>将 GPT-SoVITS 的 .ckpt 和 .pth 权重转换为 AstraTTS 所需的 ONNX 格式</p>
+                    <h2>模型转换</h2>
+                    <p>将 GPT-SoVITS 权重转换为 AstraTTS 所需的 ONNX 模型（支持 V1 引擎与 V2 引擎 v2ProPlus / v5）</p>
                 </div>
                 <div id="converter-env-status" class="card" style="margin-bottom:1rem;padding:0.75rem 1rem;font-size:0.9rem;"></div>
                 <div class="card converter-form">
                     <div class="field">
-                        <label>GPT 权重文件 (.ckpt)</label>
+                        <label>转换目标</label>
+                        <select id="conv-format">
+                            <option value="v1">V1 引擎 · vits.onnx（轻量、稳定）</option>
+                            <option value="v2">V2 引擎 · v2ProPlus（sovits.onnx, 32 kHz）</option>
+                            <option value="v5turbo">V2 引擎 · v5turbo（CFM, 48 kHz）</option>
+                            <option value="v5dev">V2 引擎 · v5dev（CFM, 48 kHz, 32 步）</option>
+                        </select>
+                    </div>
+                    <div class="field" id="conv-ckpt-field">
+                        <label>GPT 权重文件 (.ckpt) <span id="conv-ckpt-hint" style="color:var(--text-secondary);font-weight:normal;"></span></label>
                         <div class="file-input-row">
                             <input type="text" id="conv-ckpt" placeholder="点击右侧按钮选择文件..." readonly>
                             <button type="button" class="text-btn" id="conv-ckpt-browse">浏览</button>
@@ -502,11 +511,33 @@
                             <button type="button" class="text-btn" id="conv-pth-browse">浏览</button>
                         </div>
                     </div>
+                    <div class="field" id="conv-vocoder-field" style="display:none;">
+                        <label>48 kHz 声码器权重 (.pth) <span style="color:#ef4444">*</span></label>
+                        <div class="file-input-row">
+                            <input type="text" id="conv-vocoder" placeholder="例如: vocoder.pth" readonly>
+                            <button type="button" class="text-btn" id="conv-vocoder-browse">浏览</button>
+                        </div>
+                    </div>
                     <div class="field">
                         <label>目标音色 ID（输出目录名）</label>
                         <input type="text" id="conv-avatar-id" placeholder="例如: astra">
                     </div>
-                    <div class="field checkbox-group">
+                    <div class="field" id="conv-precision-field" style="display:none;">
+                        <label>导出精度</label>
+                        <select id="conv-precision">
+                            <option value="fp16-weights" selected>fp16 权重（默认，体积约减半，推荐）</option>
+                            <option value="fp32">fp32（兼容性最好，体积翻倍）</option>
+                        </select>
+                    </div>
+                    <div class="field" id="conv-upstream-field" style="display:none;">
+                        <label>GPT-SoVITS 上游源码目录（可选）</label>
+                        <input type="text" id="conv-upstream" placeholder="留空则用 %GPT_SOVITS_UPSTREAM% 或 %TEMP%/GPT-SoVITS-upstream">
+                    </div>
+                    <div class="field" id="conv-python-field" style="display:none;">
+                        <label>Python 解释器（可选）</label>
+                        <input type="text" id="conv-python" placeholder="留空用内置 runtime；v5 导出需要装有 transformers / librosa / x_transformers 的 Python">
+                    </div>
+                    <div class="field checkbox-group" id="conv-v1-options">
                         <label><input type="checkbox" id="conv-simplify"> 启用 ONNX Simplify</label>
                         <label><input type="checkbox" id="conv-quantize"> 启用 INT8 动态量化</label>
                         <label><input type="checkbox" id="conv-clean" checked> 清理中间文件</label>

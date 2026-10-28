@@ -29,7 +29,7 @@
 
 - 🆕 **GPT-SoVITS v5 support**: 48 kHz conditional flow matching (CFM) inference with native
   ONNX export of five subgraphs; the real `s2Gv5turbo.pth` weights pass ASR content
-  verification (CER 0.000).
+  verification (CER 0.000), and the WebUI converter page can convert v5 directly.
 - 📦 **fp16 weight export (default)**: subgraph total 1527 MB → 797 MB, while `cfm_step`
   velocity stays accurate to ~1e-6.
 - 🌊 **True windowed streaming**: a line-by-line port of upstream `stream_v5_windows`,
@@ -243,10 +243,23 @@ resources/
 
 ---
 
-## 🔁 Model Conversion (CLI)
+## 🔁 Model Conversion
 
-The WebUI "Converter" tab targets `v2ProPlus`; v5 additionally needs the 48 kHz vocoder,
-so convert it from the command line.
+Two ways: the **WebUI "Converter" page** (supports V1 / v2ProPlus / v5turbo / v5dev) or the CLI.
+
+> v5 export needs upstream dependencies (`transformers` / `librosa` / `soundfile` /
+> `x_transformers`), while the Python runtime bundled in the portable package only ships
+> torch/onnx. Use the "Python interpreter" field on the page to point at a full Python
+> (the page probes it and lists missing packages), or just use the CLI.
+
+### WebUI
+
+1. Pick the target under "转换目标";
+2. Fill in the GPT checkpoint, SoVITS checkpoint, the extra 48 kHz vocoder for v5, and the avatar ID;
+3. Optionally set the Python interpreter (v2/v5) and the upstream GPT-SoVITS source directory;
+4. Click "开始转换" — the log streams live, and you can import reference audio afterwards.
+
+> v2 / v5 models require `UseEngineV2` on the avatar entry (tick "V2 engine" in the voice manager).
 
 ### v2ProPlus
 
@@ -273,6 +286,10 @@ Key points:
 
 - `v2_converter.py` is the **single entry point**. When `--model_version` is omitted it
   auto-detects a v5 checkpoint and routes it to the v5 exporter.
+- `--templates` defaults to auto-detecting `resources/models_v2/default` (works from the
+  repository root or any other CWD). Both v2 and v5 need the shared `bert` / `ssl` /
+  `gpt_encoder` / `gpt_step` subgraphs from it, so a missing directory is a hard error
+  instead of silently producing an unloadable model directory.
 - The converter instantiates the real upstream GPT-SoVITS modules, so **any missing or
   unexpected weight aborts the export**, and it embeds an ONNX Runtime ↔ PyTorch numerical
   gate (element-wise per subgraph) that also aborts on failure.

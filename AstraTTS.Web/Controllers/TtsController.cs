@@ -712,39 +712,109 @@ namespace AstraTTS.Web.Controllers
         public IActionResult GetConverterStatus()
         {
             var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
-            string pythonPath;
-            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
-            {
-                pythonPath = Path.Combine(converterDir, "runtime", "python.exe");
-            }
-            else
-            {
-                // Try to find the local venv (init-env.sh), then the Docker venv, then fallback to system python3
-                var localVenv = Path.Combine(converterDir, ".venv", "bin", "python3");
-                var dockerVenv = "/opt/venv/bin/python3";
-                if (System.IO.File.Exists(localVenv))
-                    pythonPath = localVenv;
-                else if (System.IO.File.Exists(dockerVenv))
-                    pythonPath = dockerVenv;
-                else
-                    pythonPath = "python3";
-            }
+            var pythonPath = ResolveConverterPython(converterDir);
 
-            var scriptPath = Path.Combine(converterDir, "v1_converter.py");
+            var v1Script = Path.Combine(converterDir, "v1_converter.py");
+            var v2Script = Path.Combine(converterDir, "v2_converter.py");
             var shellsDir = Path.Combine(converterDir, "templates");
+            var templatesV2 = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
 
             bool isPythonAvailable = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
                 ? System.IO.File.Exists(pythonPath)
                 : (System.IO.File.Exists(pythonPath) || pythonPath == "python3"); // 如果是系统 python3，我们假设它存在，或者由调用方实际验证
 
+            bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
+            bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script) && Directory.Exists(templatesV2);
+
             return Ok(new
             {
-                available = isPythonAvailable && System.IO.File.Exists(scriptPath) && Directory.Exists(shellsDir),
+                available = v1Available,
                 pythonPath,
-                scriptPath,
+                scriptPath = v1Script,
                 shellsDir,
-                converterDir
+                converterDir,
+                v1 = new { script = v1Script, templates = shellsDir, available = v1Available },
+                v2 = new { script = v2Script, templates = templatesV2, available = v2Available },
+                v5 = new { script = v2Script, templates = templatesV2, available = v2Available }
             });
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<string, bool>>
+            _converterDepCache = new();
+
+        /// <summary>
+        /// 探测转换器 Python 环境的依赖（按解释器路径缓存：torch 等导入很慢）。
+        /// v5 导出需要上游 GPT-SoVITS 的完整依赖链（transformers / librosa / x_transformers ...），
+        /// 打包内置的 Python runtime 并不包含，所以允许调用方指定另一个解释器。
+        /// </summary>
+        [ApiExplorerSettings(IgnoreApi = true)]
+        [HttpGet("converter/probe")]
+        public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null)
+        {
+            var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+            var pythonPath = string.IsNullOrWhiteSpace(python) ? ResolveConverterPython(converterDir) : python!;
+
+            if (_converterDepCache.TryGetValue(pythonPath, out var cached))
+                return Ok(new { pythonPath, modules = cached });
+
+            const string code =
+                "import importlib.util as u, json;" +
+                "mods=['torch','onnx','onnxruntime','numpy','transformers','librosa','soundfile','x_transformers'];" +
+                "print(json.dumps({m: u.find_spec(m) is not None for m in mods}))";
+
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = pythonPath,
+                    WorkingDirectory = converterDir,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8
+                };
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(code);
+                psi.Environment["PYTHONIOENCODING"] = "utf-8";
+
+                using var process = Process.Start(psi);
+                if (process == null)
+                    return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "无法启动 Python" });
+
+                var stdout = await process.StandardOutput.ReadToEndAsync();
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                try { await process.WaitForExitAsync(cts.Token); }
+                catch (OperationCanceledException) { try { process.Kill(true); } catch { /* ignore */ } }
+
+                var json = stdout.Trim();
+                int start = json.IndexOf('{');
+                if (start < 0)
+                    return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "依赖探测无输出" });
+
+                var modules = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, bool>>(json[start..])!
+                              ?? new Dictionary<string, bool>();
+                _converterDepCache[pythonPath] = modules;
+                return Ok(new { pythonPath, modules });
+            }
+            catch (Exception ex)
+            {
+                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = ex.Message });
+            }
+        }
+
+        /// <summary>按平台解析转换器使用的 Python：Windows 用内嵌 runtime，其他平台优先 venv。</summary>
+        private static string ResolveConverterPython(string converterDir)
+        {
+            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+                return Path.Combine(converterDir, "runtime", "python.exe");
+
+            var localVenv = Path.Combine(converterDir, ".venv", "bin", "python3");
+            var dockerVenv = "/opt/venv/bin/python3";
+            if (System.IO.File.Exists(localVenv)) return localVenv;
+            if (System.IO.File.Exists(dockerVenv)) return dockerVenv;
+            return "python3";
         }
 
         [HttpPost("fs/copy-file")]
@@ -799,9 +869,15 @@ namespace AstraTTS.Web.Controllers
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("converter/run")]
         public async Task ConverterRun(
-            [FromQuery] string ckpt,
-            [FromQuery] string pth,
+            [FromQuery] string? ckpt,
+            [FromQuery] string? pth,
             [FromQuery] string avatarId,
+            [FromQuery] string format = "v1",
+            [FromQuery] string? vocoder = null,
+            [FromQuery] string? modelVersion = null,
+            [FromQuery] string? precision = null,
+            [FromQuery] string? upstream = null,
+            [FromQuery] string? python = null,
             [FromQuery] bool simplify = false,
             [FromQuery] bool quantize = false,
             [FromQuery] bool clean = true)
@@ -820,47 +896,148 @@ namespace AstraTTS.Web.Controllers
             {
                 // Resolve paths
                 var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
-                string pythonPath;
-                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+                string pythonPath = ResolveConverterPython(converterDir);
+                if (!string.IsNullOrWhiteSpace(python))
                 {
-                    pythonPath = Path.Combine(converterDir, "runtime", "python.exe");
-                    if (!System.IO.File.Exists(pythonPath))
+                    if (!System.IO.File.Exists(python))
                     {
-                        await SendEvent("error", "Windows Python runtime not found: " + pythonPath);
+                        await SendEvent("error", $"指定的 Python 解释器不存在: {python}");
+                        await SendEvent("done", "Process finished with error.");
                         return;
                     }
+                    pythonPath = python!;
+                    await SendEvent("info", $"使用指定的 Python 解释器: {pythonPath}");
+                }
+                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
+                    && !System.IO.File.Exists(pythonPath))
+                {
+                    await SendEvent("error", "Windows Python runtime not found: " + pythonPath);
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
+
+                format = (format ?? "v1").Trim().ToLowerInvariant();
+                if (format != "v1" && format != "v2" && format != "v5")
+                {
+                    await SendEvent("error", $"未知的转换目标 '{format}'，仅支持 v1 / v2 / v5");
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(avatarId))
+                {
+                    await SendEvent("error", "请填写目标音色 ID");
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
+
+                var scriptName = format == "v1" ? "v1_converter.py" : "v2_converter.py";
+                var scriptPath = Path.Combine(converterDir, scriptName);
+                if (!System.IO.File.Exists(scriptPath))
+                {
+                    await SendEvent("error", $"转换脚本不存在: {scriptPath}");
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
+
+                // v1 产出 models_v1/{id}（vits.onnx）；v2/v5 产出 models_v2/{id}
+                var modelRoot = format == "v1" ? "models_v1" : "models_v2";
+                var outDir = Path.Combine(_sdk.Config.ResourcesDir, modelRoot, avatarId);
+                var args = new List<string> { scriptPath };
+
+                if (format == "v1")
+                {
+                    if (string.IsNullOrWhiteSpace(ckpt) || string.IsNullOrWhiteSpace(pth))
+                    {
+                        await SendEvent("error", "V1 转换需要 GPT 权重 (.ckpt) 与 SoVITS 权重 (.pth)");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+
+                    args.AddRange(new[]
+                    {
+                        "--ckpt", ckpt!, "--pth", pth!,
+                        "--shells", Path.Combine(converterDir, "templates"),
+                        "--out", outDir
+                    });
+                    if (simplify) args.Add("--simplify");
+                    if (quantize) args.Add("--quantize");
+                    if (clean) args.Add("--clean");
                 }
                 else
                 {
-                    // Try to find the local venv (init-env.sh), then the Docker venv, then fallback to system python3
-                    var localVenv = Path.Combine(converterDir, ".venv", "bin", "python3");
-                    var dockerVenv = "/opt/venv/bin/python3";
-                    if (System.IO.File.Exists(localVenv))
-                        pythonPath = localVenv;
-                    else if (System.IO.File.Exists(dockerVenv))
-                        pythonPath = dockerVenv;
+                    // v2ProPlus / v5 共用 v2_converter.py（单一入口）
+                    var templatesDir = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
+                    if (!Directory.Exists(templatesDir))
+                    {
+                        await SendEvent("error",
+                            $"缺少共享基础模型目录: {templatesDir}。v2/v5 模型需要其中的 bert / ssl / gpt_encoder / gpt_step 等子图。");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+                    if (string.IsNullOrWhiteSpace(pth))
+                    {
+                        await SendEvent("error", "请选择 SoVITS 权重 (.pth)");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+
+                    args.AddRange(new[] { "--sovits", pth!, "--templates", templatesDir, "--out", outDir });
+
+                    if (format == "v2")
+                    {
+                        if (string.IsNullOrWhiteSpace(ckpt))
+                        {
+                            await SendEvent("error", "v2ProPlus 转换需要 GPT 权重 (.ckpt)");
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+                        args.AddRange(new[] { "--gpt", ckpt! });
+                    }
                     else
-                        pythonPath = "python3";
+                    {
+                        if (string.IsNullOrWhiteSpace(vocoder))
+                        {
+                            await SendEvent("error", "v5 转换需要 48 kHz 声码器权重 (vocoder.pth)");
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+
+                        var version = string.IsNullOrWhiteSpace(modelVersion) ? "v5turbo" : modelVersion!.Trim();
+                        if (version != "v5turbo" && version != "v5dev")
+                        {
+                            await SendEvent("error", $"未知的 v5 版本 '{version}'，仅支持 v5turbo / v5dev");
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+
+                        var prec = string.IsNullOrWhiteSpace(precision) ? "fp16-weights" : precision!.Trim();
+                        if (prec != "fp32" && prec != "fp16-weights")
+                        {
+                            await SendEvent("error", $"未知的导出精度 '{prec}'，仅支持 fp32 / fp16-weights");
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+
+                        // 显式声明版本，避免转换器靠 checkpoint 结构探测（探测阶段缺依赖会误判回 v2 分支）
+                        args.AddRange(new[] { "--vocoder", vocoder!, "--model_version", version, "--precision", prec });
+                        if (!string.IsNullOrWhiteSpace(ckpt)) args.AddRange(new[] { "--gpt", ckpt! });
+                        if (!string.IsNullOrWhiteSpace(upstream)) args.AddRange(new[] { "--upstream", upstream! });
+                    }
                 }
 
-                var scriptPath = Path.Combine(converterDir, "v1_converter.py");
-                var shellsDir = Path.Combine(converterDir, "templates");
-                var outDir = Path.Combine(_sdk.Config.ResourcesDir, "models_v1", avatarId);
-
-                // Build arguments
-                var args = $"\"{scriptPath}\" --ckpt \"{ckpt}\" --pth \"{pth}\" --shells \"{shellsDir}\" --out \"{outDir}\"";
-                if (simplify) args += " --simplify";
-                if (quantize) args += " --quantize";
-                if (clean) args += " --clean";
-
-                await SendEvent("info", $"Starting conversion for avatar '{avatarId}'...");
-                await SendEvent("info", $"Output: {outDir}");
-                await SendEvent("info", $"Command: python {Path.GetFileName(scriptPath)} ...");
+                await SendEvent("info", $"转换目标: {format switch
+                {
+                    "v1" => "V1 引擎 (vits.onnx)",
+                    "v2" => "V2 引擎 · v2ProPlus (48k 声码器 → sovits.onnx)",
+                    _ => $"V2 引擎 · {(string.IsNullOrWhiteSpace(modelVersion) ? "v5turbo" : modelVersion)} (CFM 48kHz)"
+                }}");
+                await SendEvent("info", $"输出目录: {outDir}");
+                await SendEvent("info", $"命令: {Path.GetFileName(pythonPath)} " +
+                                        string.Join(" ", args.Skip(1).Select(a => a.Contains(' ') ? $"\"{a}\"" : a)));
 
                 var psi = new ProcessStartInfo
                 {
                     FileName = pythonPath,
-                    Arguments = args,
                     WorkingDirectory = converterDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
@@ -869,6 +1046,9 @@ namespace AstraTTS.Web.Controllers
                     StandardOutputEncoding = System.Text.Encoding.UTF8,
                     StandardErrorEncoding = System.Text.Encoding.UTF8
                 };
+                // 用 ArgumentList 而不是拼字符串：路径带空格/引号时不会被截断
+                foreach (var arg in args)
+                    psi.ArgumentList.Add(arg);
                 // Ensure Python output is unbuffered and uses UTF-8
                 psi.Environment["PYTHONUNBUFFERED"] = "1";
                 psi.Environment["PYTHONIOENCODING"] = "utf-8";
@@ -908,6 +1088,12 @@ namespace AstraTTS.Web.Controllers
 
                     await SendEvent("success", $"Conversion completed successfully! Exit code: {process.ExitCode}");
                     await SendEvent("refs_dir", refsDir);
+                    if (format != "v1")
+                    {
+                        await SendEvent("info",
+                            "提示: v2/v5 模型需要在音色条目的 UseEngineV2 设为 true" +
+                            "（音色库页面勾选「V2 引擎」），否则仍会走 V1 引擎加载。");
+                    }
                 }
                 else
                 {

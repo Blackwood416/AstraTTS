@@ -258,14 +258,34 @@ def convert_v2(gpt_path: str, sovits_path: str, out_dir: str, templates_dir: str
     logger.info(f"\n✅ V2 conversion complete! Models saved to: {out.resolve()}")
 
 
+def _resolve_templates(explicit: str | None) -> str | None:
+    """解析共享基础模型目录。
+
+    相对路径按“当前目录”和“仓库根目录”依次尝试（Web 调起时 CWD 是 tools/converter，
+    直接用 ``resources/models_v2/default`` 会解析失败，而 v5 一旦拿不到模板会**静默**
+    不拷 GPT/BERT/HuBERT，产出一个跑不起来的模型目录，所以必须显式报错。
+    """
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    else:
+        candidates.append(Path("resources/models_v2/default"))
+        candidates.append(Path(__file__).resolve().parents[2] / "resources" / "models_v2" / "default")
+
+    for cand in candidates:
+        if cand.is_dir():
+            return str(cand.resolve())
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="AstraTTS V2 引擎 ONNX 模型转换器 (v2ProPlus / v5turbo / v5dev)")
     parser.add_argument("--sovits", type=str, required=True, help="SoVITS .pth 路径（v5 传 s2Gv5turbo.pth）")
     parser.add_argument("--gpt", type=str, default=None, help="GPT .ckpt 路径（v5 可省略，会复用模板目录中的共享 GPT）")
     parser.add_argument("--vocoder", type=str, default=None, help="v5 48kHz 声码器 .pth（v5 必填）")
     parser.add_argument("--out", type=str, required=True, help="输出目录")
-    parser.add_argument("--templates", type=str, default="resources/models_v2/default",
-                        help="模板 / 共享基础模型目录")
+    parser.add_argument("--templates", type=str, default=None,
+                        help="模板 / 共享基础模型目录（默认自动探测 resources/models_v2/default）")
     parser.add_argument("--ref_audio", type=str, default=None, help="可选：用于计算 sv_emb.npy 的参考音频")
     parser.add_argument("--model_version", type=str, default=None, choices=["v5turbo", "v5dev"],
                         help="显式声明 v5 变体（v5 checkpoint 一般不声明 model.version）")
@@ -279,6 +299,10 @@ def main():
 
     is_v5 = args.model_version is not None
     preloaded = None
+    if not is_v5 and args.vocoder:
+        # 已显式给出声码器，说明调用方就是按 v5 来的：直接声明为 v5，
+        # 避免探测阶段因环境缺依赖（x_transformers 等）而误判成 v2。
+        is_v5 = True
     if not is_v5:
         # 未显式声明时，按 checkpoint 结构探测 v5（顺带避免后面重复加载一次大文件）
         try:
@@ -291,6 +315,13 @@ def main():
         except Exception as exc:  # noqa: BLE001 - 非 v5 checkpoint 属正常分支
             logger.debug("非 v5 checkpoint: %s", exc)
             is_v5 = False
+
+    templates = _resolve_templates(args.templates)
+    if templates is None:
+        parser.error(
+            "找不到共享基础模型目录（--templates）。v2/v5 都需要其中的 "
+            "bert/ssl/gpt_encoder/gpt_step 等子图，否则产出的模型目录无法加载。"
+        )
 
     if is_v5:
         if not args.vocoder:
@@ -307,7 +338,7 @@ def main():
             vocoder_path=args.vocoder,
             out_dir=args.out,
             model_version=args.model_version,
-            templates_dir=args.templates if os.path.isdir(args.templates) else None,
+            templates_dir=templates,
             upstream_dir=args.upstream,
             verify=not args.no_verify,
             ckpt=preloaded,
@@ -316,8 +347,8 @@ def main():
         return
 
     if not args.gpt:
-        parser.error("v2 模型转换必须提供 --gpt")
-    convert_v2(args.gpt, args.sovits, args.out, args.templates, args.ref_audio)
+        parser.error("v2 模型转换必须提供 --gpt（v5 请用 --vocoder 或 --model_version 声明）")
+    convert_v2(args.gpt, args.sovits, args.out, templates, args.ref_audio)
 
 
 if __name__ == "__main__":

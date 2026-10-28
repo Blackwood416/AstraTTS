@@ -9,6 +9,9 @@ const Converter = {
     fpCurrentDir: null,
     fpSelectedFile: null,
 
+    status: null,
+    deps: null,
+
     init() {
         this.checkEnv();
         document.getElementById('conv-ckpt-browse').addEventListener('click', () => {
@@ -17,6 +20,12 @@ const Converter = {
         document.getElementById('conv-pth-browse').addEventListener('click', () => {
             this.openFilePicker('*.pth', (path) => document.getElementById('conv-pth').value = path);
         });
+        document.getElementById('conv-vocoder-browse').addEventListener('click', () => {
+            this.openFilePicker('*.pth', (path) => document.getElementById('conv-vocoder').value = path);
+        });
+        document.getElementById('conv-format').addEventListener('change', () => this.onFormatChange());
+        document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
+        this.onFormatChange();
         document.getElementById('conv-start-btn').addEventListener('click', () => this.start());
 
         document.getElementById('fp-confirm').addEventListener('click', () => {
@@ -40,10 +49,66 @@ const Converter = {
         if (!el) return;
         try {
             const r = await fetch('/api/tts/converter/status');
-            const data = await r.json();
-            if (data.available) el.innerHTML = `<span style="color:#22c55e">✓ Python 环境已就绪 (${data.pythonPath})</span>`;
-            else el.innerHTML = `<span style="color:#ef4444">⚠ 未检测到完整的转换环境<br/>Python: ${data.pythonPath}<br/>Script: ${data.scriptPath}</span>`;
-        } catch (e) { el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${e.message}</span>`; }
+            this.status = await r.json();
+            this.renderEnvStatus();
+            this.probeDeps();
+        } catch (e) {
+            el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${e.message}</span>`;
+        }
+    },
+
+    renderEnvStatus() {
+        const el = document.getElementById('converter-env-status');
+        const s = this.status;
+        if (!el || !s) return;
+
+        const lines = [];
+        lines.push(`<div>Python: <code>${s.pythonPath}</code></div>`);
+        lines.push(s.v1?.available
+            ? '<span style="color:#22c55e">✓ V1 转换可用</span>'
+            : `<span style="color:#ef4444">⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）</span>`);
+        lines.push(s.v2?.available
+            ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪</span>'
+            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py 或 ${s.v2?.templates} 缺失）</span>`);
+
+        if (this.deps && this.deps.modules) {
+            const need = ['torch', 'onnx', 'numpy', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
+            const missing = need.filter(m => !this.deps.modules[m]);
+            if (missing.length) {
+                lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}` +
+                           `（需装到与上方同一个 Python 环境）</span>`);
+            } else {
+                lines.push('<span style="color:#22c55e">✓ v5 导出依赖完整</span>');
+            }
+        } else if (this.deps && this.deps.error) {
+            lines.push(`<span style="color:#f59e0b">⚠ 依赖探测失败: ${this.deps.error}</span>`);
+        }
+
+        el.innerHTML = lines.join('<br/>');
+    },
+
+    async probeDeps() {
+        try {
+            const py = document.getElementById('conv-python').value.trim();
+            const r = await fetch('/api/tts/converter/probe' + (py ? '?python=' + encodeURIComponent(py) : ''));
+            this.deps = await r.json();
+            this.renderEnvStatus();
+        } catch (e) { /* 探测失败不影响主流程 */ }
+    },
+
+    onFormatChange() {
+        const v = document.getElementById('conv-format').value;
+        const isV1 = v === 'v1';
+        const isV5 = v === 'v5turbo' || v === 'v5dev';
+
+        document.getElementById('conv-v1-options').style.display = isV1 ? '' : 'none';
+        document.getElementById('conv-vocoder-field').style.display = isV5 ? '' : 'none';
+        document.getElementById('conv-precision-field').style.display = isV5 ? '' : 'none';
+        document.getElementById('conv-python-field').style.display = (isV5 || v === 'v2') ? '' : 'none';
+        document.getElementById('conv-upstream-field').style.display = isV5 ? '' : 'none';
+        document.getElementById('conv-ckpt-hint').textContent = isV5
+            ? '（可选，留空则复用共享的 GPT 子图）'
+            : '';
     },
 
     openFilePicker(pattern, callback) {
@@ -110,10 +175,19 @@ const Converter = {
     },
 
     async start() {
+        const sel = document.getElementById('conv-format').value;
+        const isV1 = sel === 'v1';
+        const isV5 = sel === 'v5turbo' || sel === 'v5dev';
+        const format = isV5 ? 'v5' : sel;
+
         const ckpt = document.getElementById('conv-ckpt').value;
         const pth = document.getElementById('conv-pth').value;
+        const vocoder = document.getElementById('conv-vocoder').value;
         const avatarId = document.getElementById('conv-avatar-id').value.trim();
-        if (!ckpt || !pth || !avatarId) return App.showToast('请完整选择文件和音色 ID', 'error');
+
+        if (!pth || !avatarId) return App.showToast('请选择 SoVITS 权重并填写音色 ID', 'error');
+        if (!isV5 && !ckpt) return App.showToast('请选择 GPT 权重文件 (.ckpt)', 'error');
+        if (isV5 && !vocoder) return App.showToast('v5 转换需要选择 48 kHz 声码器权重 (.pth)', 'error');
 
         document.getElementById('converter-log').textContent = '';
         document.getElementById('converter-timer').style.display = 'block';
@@ -127,13 +201,26 @@ const Converter = {
 
         try {
             const query = new URLSearchParams({
-                ckpt: ckpt,
+                format: format,
+                ckpt: ckpt || '',
                 pth: pth,
-                avatarId: avatarId,
-                simplify: document.getElementById('conv-simplify').checked,
-                quantize: document.getElementById('conv-quantize').checked,
-                clean: document.getElementById('conv-clean').checked
+                avatarId: avatarId
             });
+
+            if (isV1) {
+                query.set('simplify', document.getElementById('conv-simplify').checked);
+                query.set('quantize', document.getElementById('conv-quantize').checked);
+                query.set('clean', document.getElementById('conv-clean').checked);
+            } else if (isV5) {
+                query.set('vocoder', vocoder);
+                query.set('modelVersion', sel);
+                query.set('precision', document.getElementById('conv-precision').value);
+                const up = document.getElementById('conv-upstream').value.trim();
+                if (up) query.set('upstream', up);
+            }
+
+            const py = document.getElementById('conv-python').value.trim();
+            if (!isV1 && py) query.set('python', py);
 
             const eventSource = new EventSource('/api/tts/converter/run?' + query.toString());
             eventSource.onmessage = (e) => {
