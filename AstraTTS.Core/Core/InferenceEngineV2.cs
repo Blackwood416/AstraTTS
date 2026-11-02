@@ -56,6 +56,14 @@ namespace AstraTTS.Core.Core
         private bool _isV5 = false;
         /// <summary>DirectML EP 是否真的注册成功（原生库缺失时会降级为 CPU）。</summary>
         private bool _dmlAvailable = true;
+        /// <summary>cfm_step 是否带 mask 输入（导出时加了；老模型没有，只能走原形状）。</summary>
+        private bool _cfmHasMask;
+        private float[] _cfmAllOnesMask;
+        /// <summary>是否使用“条件外提”图（cfm_cond.onnx + 4 输入的 cfm_step.onnx）。</summary>
+        private bool _cfmStaticCache;
+        private InferenceSession _cfmCondSession;
+        /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
+        private int _cfmBucketFrames;
 
         // ============================================================
         // V5 参考（prompt）状态：由 TtsEngineV2.SetV5Prompt 一次性写入
@@ -351,6 +359,45 @@ namespace AstraTTS.Core.Core
             }
 
             Parallel.Invoke(tasks.ToArray());
+
+            // 带 mask 的 cfm_step 才支持定长桶（屏蔽填充帧），老模型只能走原形状
+            _cfmHasMask = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("mask");
+            _cfmStaticCache = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("static");
+            if (_cfmStaticCache)
+            {
+                var condPath = Path.Combine(modelDir, graphs?.CfmCond ?? "cfm_cond.onnx");
+                if (File.Exists(condPath))
+                {
+                    _cfmCondSession = LoadSession(condPath, "cfm_cond");
+                    Console.WriteLine("[V5] cfm 条件外提：静态条件只算一次/句（steps 内不再跑 text_embed）");
+                }
+                else
+                {
+                    throw new FileNotFoundException($"cfm_step 需要 cfm_cond.onnx 预计算条件: {condPath}");
+                }
+            }
+            if (_cfmStepSession != null)
+            {
+                Console.WriteLine(_cfmHasMask
+                    ? "[V5] cfm_step 支持 padding mask（可配合 DirectML 定长桶）"
+                    : "[V5] cfm_step 无 mask 输入（旧版导出）：不能填充到定长桶");
+            }
+
+            int? bucketCfg = config.CfmBucketFrames;
+            if (bucketCfg == null && config.UseDirectML && UseDmlFor("cfm")) bucketCfg = 64;
+            _cfmBucketFrames = bucketCfg ?? 0;
+            if (_cfmBucketFrames > 0)
+            {
+                if (!_cfmHasMask)
+                {
+                    Console.WriteLine("[V5] ⚠️ 配置了 CfmBucketFrames 但 cfm_step 没有 mask 输入，已忽略（填充会改变输出）");
+                    _cfmBucketFrames = 0;
+                }
+                else
+                {
+                    Console.WriteLine($"[V5] cfm 定长桶: {_cfmBucketFrames} 帧（DirectML 下可避免每句重编译 shader）");
+                }
+            }
 
             if (_sovitsSession != null)
                 Console.WriteLine("[V2] SoVITS 模型已加载");
@@ -1412,24 +1459,69 @@ namespace AstraTTS.Core.Core
             int melCh = _v5Config.MelChannels;
             float stepSize = 1.0f / steps;
 
-            var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
-            var promptX = new float[melCh * frames];
-            var zeroPrompt = new float[melCh * frames];
+            // 条件外提：cfm_cond.onnx 在真实长度上把 text_embed(ConvNeXtV2)+proj 算一次，
+            // 4 个 Euler 步共用。与上游 DiT.prepare_static_cache 完全一致（导出器有比特级门禁）。
+            if (_cfmStaticCache && _cfmCondSession != null)
+            {
+                // cfm_cond 需要完整长度 [1, melCh, frames] 的 prompt_x（promptLen 之后补 0），
+                // 与上游 prepare_static_cache(cond0=prompt_x) 一致。
+                var promptFull = new float[melCh * frames];
+                for (int c = 0; c < melCh; c++)
+                    Array.Copy(prompt, c * promptLen, promptFull, c * frames, promptLen);
+
+                var condInputs = new List<NamedOnnxValue>
+                {
+                    NamedOnnxValue.CreateFromTensor("prompt_x", new DenseTensor<float>(promptFull, new[] { 1, melCh, frames })),
+                    NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 })),
+                };
+                long c0 = Stopwatch.GetTimestamp();
+                using var cres = _cfmCondSession.Run(condInputs);
+                var stat = cres.First(r => r.Name == "static").AsTensor<float>().ToArray();
+                var neg = cres.First(r => r.Name == "negative_static").AsTensor<float>().ToArray();
+                Stats.CfmCondCalls++;
+                Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
+                return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
+            }
+
+            // 定长桶：DirectML 按具体形状编译着色器，形状每句都变就会每句重编译，
+            // 所以把 T 向上对齐到 bucket。填充帧用 mask 屏蔽（依赖导出时加了 mask 输入），
+            // 因此结果与不填充等价（导出器的 cfm_pad_* 自检项就是这条）。
+            int bucket = _cfmBucketFrames;
+            int workFrames = frames;
+            if (bucket > 0 && _cfmHasMask && frames % bucket != 0)
+            {
+                workFrames = (frames + bucket - 1) / bucket * bucket;
+            }
+
+            var x = GenerateGaussianNoise(melCh * workFrames, _v5Config.Temperature);
+            var promptX = new float[melCh * workFrames];
+            var zeroPrompt = new float[melCh * workFrames];
 
             for (int c = 0; c < melCh; c++)
             {
-                Array.Copy(prompt, c * promptLen, promptX, c * frames, promptLen);
-                Array.Clear(x, c * frames, promptLen);
+                Array.Copy(prompt, c * promptLen, promptX, c * workFrames, promptLen);
+                Array.Clear(x, c * workFrames, promptLen);
+            }
+
+            float[] cond = condition;
+            float[] mask = null;
+            if (workFrames != frames)
+            {
+                cond = new float[workFrames * 512];
+                Array.Copy(condition, cond, frames * 512);
+                mask = new float[workFrames];
+                for (int i = 0; i < frames; i++) mask[i] = 1f;
+                Stats.CfmPaddedFrames += workFrames - frames;
             }
 
             for (int index = 0; index < steps; index++)
             {
                 float t = index * stepSize;
-                var velocity = RunV5CfmStep(x, promptX, t, condition, melCh, frames);
+                var velocity = RunV5CfmStep(x, promptX, t, cond, melCh, workFrames, mask);
 
                 if (cfg > 1e-5f)
                 {
-                    var negative = RunV5CfmStep(x, zeroPrompt, t, condition, melCh, frames);
+                    var negative = RunV5CfmStep(x, zeroPrompt, t, cond, melCh, workFrames, mask);
                     for (int i = 0; i < velocity.Length; i++)
                         velocity[i] += cfg * (velocity[i] - negative[i]);
                 }
@@ -1438,14 +1530,73 @@ namespace AstraTTS.Core.Core
                     x[i] += stepSize * velocity[i];
 
                 for (int c = 0; c < melCh; c++)
-                    Array.Clear(x, c * frames, promptLen);
+                    Array.Clear(x, c * workFrames, promptLen);
             }
 
+            if (workFrames == frames) return x;
+
+            // 裁掉桶尾部：x 是 [melCh, workFrames] 的通道主序
+            var real = new float[melCh * frames];
+            for (int c = 0; c < melCh; c++)
+                Array.Copy(x, c * workFrames, real, c * frames, frames);
+            return real;
+        }
+
+        /// <summary>条件外提路径：static / negative_static 已算好，只跑 4 个 Euler 步。</summary>
+        private float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
+                                                int frames, int promptLen, int steps, float cfg,
+                                                int melCh, float stepSize)
+        {
+            var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
+            for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+
+            float[] mask = null;   // 恒为 None：目前不做分桶填充（老图仍兼容 5 输入路径）
+            for (int index = 0; index < steps; index++)
+            {
+                float t = index * stepSize;
+                var velocity = RunV5CfmStepStatic(x, t, stat, mask, melCh, frames);
+                if (cfg > 1e-5f)
+                {
+                    var vneg = RunV5CfmStepStatic(x, t, negative, mask, melCh, frames);
+                    for (int i = 0; i < velocity.Length; i++)
+                        velocity[i] += cfg * (velocity[i] - vneg[i]);
+                }
+                for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
+                for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+            }
             return x;
         }
 
+        private float[] RunV5CfmStepStatic(float[] x, float t, float[] staticCond, float[] mask,
+                                           int channels, int frames)
+        {
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("x", new DenseTensor<float>(x, new[] { 1, channels, frames })),
+                NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
+                NamedOnnxValue.CreateFromTensor("static", new DenseTensor<float>(staticCond, new[] { 1, frames, staticCond.Length / frames })),
+            };
+            if (_cfmHasMask)
+            {
+                var m = mask;
+                if (m == null || m.Length != frames)
+                {
+                    m = new float[frames];
+                    for (int i = 0; i < frames; i++) m[i] = 1f;
+                }
+                inputs.Add(NamedOnnxValue.CreateFromTensor("mask", new DenseTensor<float>(m, new[] { 1, frames })));
+            }
+
+            long t0 = Stopwatch.GetTimestamp();
+            using var results = _cfmStepSession!.Run(inputs);
+            var velocity = results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
+            Stats.CfmStepCalls++;
+            Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return velocity;
+        }
+
         private float[] RunV5CfmStep(float[] x, float[] promptX, float t, float[] condition,
-                                     int channels, int frames)
+                                     int channels, int frames, float[] mask = null)
         {
             var inputs = new List<NamedOnnxValue>
             {
@@ -1454,6 +1605,18 @@ namespace AstraTTS.Core.Core
                 NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
                 NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 }))
             };
+            if (_cfmHasMask)
+            {
+                // 未填充时就是全 1；已填充时尾部为 0，被上游 Attention 的 bool attn_mask 屏蔽。
+                var m = mask ?? _cfmAllOnesMask;
+                if (m == null || m.Length != frames)
+                {
+                    m = new float[frames];
+                    for (int i = 0; i < frames; i++) m[i] = 1f;
+                    if (mask == null) _cfmAllOnesMask = m;
+                }
+                inputs.Add(NamedOnnxValue.CreateFromTensor("mask", new DenseTensor<float>(m, new[] { 1, frames })));
+            }
 
             long t0 = Stopwatch.GetTimestamp();
             using var results = _cfmStepSession!.Run(inputs);

@@ -101,6 +101,8 @@ namespace AstraTTS.Core.Config
         public string? VqEncoder { get; set; }
         public string? Encp { get; set; }
         public string? CfmStep { get; set; }
+        /// <summary>条件外提图（v5 新导出）：prompt_x + condition → static/negative_static。</summary>
+        public string? CfmCond { get; set; }
         public string? Vocoder { get; set; }
     }
 

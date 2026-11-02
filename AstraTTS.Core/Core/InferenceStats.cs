@@ -40,6 +40,15 @@ namespace AstraTTS.Core.Core
         /// <summary>cfm_step.onnx 累计耗时（Euler 步 × chunk × CFG 分支）。</summary>
         public double CfmStepMs { get; set; }
 
+        /// <summary>为凑定长桶而多算的帧数（所有调用累加），用于评估桶步长的浪费。</summary>
+        public long CfmPaddedFrames { get; set; }
+
+        /// <summary>cfm_cond.onnx（条件外提图）调用次数。</summary>
+        public int CfmCondCalls { get; set; }
+
+        /// <summary>cfm_cond.onnx 累计耗时。</summary>
+        public double CfmCondMs { get; set; }
+
         /// <summary>声码器累计耗时。</summary>
         public double VocoderMs { get; set; }
 
@@ -81,6 +90,9 @@ namespace AstraTTS.Core.Core
             EncpCalls = 0;
             CfmStepCalls = 0;
             CfmStepMs = 0;
+            CfmPaddedFrames = 0;
+            CfmCondCalls = 0;
+            CfmCondMs = 0;
             VocoderMs = 0;
             VocoderCalls = 0;
             TotalMs = 0;
@@ -105,6 +117,8 @@ namespace AstraTTS.Core.Core
             Line("kv_update", KvUpdateMs, $"{Avg(KvUpdateMs, GptSteps):F2} ms/step, {KvHandoffs} 零拷贝接管");
             Line("encp", EncpMs, $"{EncpCalls} calls");
             Line("cfm_step", CfmStepMs, $"{CfmStepCalls} calls");
+            if (CfmCondCalls > 0)
+                Line("cfm_cond", CfmCondMs, $"{CfmCondCalls} calls（条件外提，每句 1 次）");
             Line("vocoder", VocoderMs, $"{VocoderCalls} calls");
             return sb.ToString().TrimEnd();
         }

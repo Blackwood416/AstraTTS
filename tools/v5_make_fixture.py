@@ -24,6 +24,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from v5_ort_util import cfm_feed  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
 
@@ -135,15 +138,15 @@ def main(argv=None) -> int:
             step = 1.0 / steps
             for i in range(steps):
                 t = i * step
-                v = cfm_sess.run(None, {
-                    "x": x[None], "prompt_x": prompt_x[None],
-                    "t": np.array([t], dtype=np.float32), "condition": mu,
-                })[0][0]
+                v = cfm_sess.run(None, cfm_feed(
+                    cfm_sess, x[None], prompt_x[None],
+                    np.array([t], dtype=np.float32), mu,
+                ))[0][0]
                 if cfg > 1e-5:
-                    neg = cfm_sess.run(None, {
-                        "x": x[None], "prompt_x": zero_prompt[None],
-                        "t": np.array([t], dtype=np.float32), "condition": mu,
-                    })[0][0]
+                    neg = cfm_sess.run(None, cfm_feed(
+                        cfm_sess, x[None], zero_prompt[None],
+                        np.array([t], dtype=np.float32), mu,
+                    ))[0][0]
                     v = v + cfg * (v - neg)
                 x = x + step * v
                 x[:, :prompt_len] = 0.0

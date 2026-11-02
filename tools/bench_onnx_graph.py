@@ -34,7 +34,10 @@ def build_inputs(graph: str, frames: int, spec_frames: int, rng: np.random.Gener
         prompt[:, :, frames // 2:] = 0
         t = np.array([0.5], np.float32)
         cond = rng.standard_normal((1, frames, FEA)).astype(np.float32)
-        return {"x": x, "prompt_x": prompt, "t": t, "condition": cond}, "velocity"
+        static = rng.standard_normal((1, frames, 1024)).astype(np.float32)
+        return {"x": x, "prompt_x": prompt, "t": t, "condition": cond,
+                "static": static, "negative_static": static,
+                "mask": np.ones((1, frames), np.float32)}, "velocity"
 
     if graph == "vocoder_48k":
         mel = rng.standard_normal((1, MEL, frames)).astype(np.float32)
@@ -98,6 +101,9 @@ def main(argv=None) -> int:
                 if args.threads:
                     so.intra_op_num_threads = args.threads
                 sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+                # 只保留该图真实声明的输入（带/不带 mask 的 cfm_step 都能跑）
+                declared = {i.name for i in sess.get_inputs()}
+                feed = {k: v for k, v in feed.items() if k in declared}
 
                 for _ in range(args.warmup):
                     out = sess.run([out_name], feed)[0]

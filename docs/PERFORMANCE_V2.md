@@ -326,6 +326,43 @@ profile 口径每步摸 984 MB（必须量的 2.4 倍）。要再往下只能改
 且 **top-1 一致率掉到 22%**（自回归会直接跑飞）——本机无 VNNI，
 `MatMulNBits` 走的是 dequant 回退路径，结论与 §4 一致。
 
+### 6.5 导出侧：条件外提（cfm_cond）+ 为什么分桶 padding 暂时走不通
+
+v5 的 SoVITS 子图是我们自己导出的（`tools/converter/v5_export.py`），所以可以改图结构。
+本轮把 CFM 的**条件预计算**从每一个 Euler 步里拿出来，拆成两张图：
+
+| 图 | 输入 | 输出 | 频次 |
+| :--- | :--- | :--- | :--- |
+| `cfm_cond.onnx` | `prompt_x[1,100,T]`, `condition[1,T,512]` | `static[1,T,1024]`, `negative_static[1,T,1024]` | 每句 1 次 |
+| `cfm_step.onnx` | `x[1,100,T]`, `t[1]`, `static[1,T,1024]` | `velocity[1,100,T]` | Euler 步数 × chunk |
+
+这就是上游 `DiT.prepare_static_cache` 的 static-cache 分支。收益：
+
+* 文本条件（`text_embed` 里的 ConvNeXtV2 块）+ 投影切片不再随 4 个 Euler 步重跑；
+* `cfm_step` 去掉了 `prompt_x`/`condition` 输入，CFG 负分支从“传全零 prompt_x”变成“传 negative_static”；
+* 图级 A/B（同机背靠背，T=860，fp16 权重）：**1352 → 1105 ms（−18%）**。
+* 数值：`cfm_upstream_eq_*` = **0.0（比特级）**，`cfm_cond`/`cfm_step` vs ORT = 4e-7 / 7.6e-7，
+  端到端 ASR CER = 0.000。
+
+**为什么没有顺手把 mask 也加进去（定长桶）**
+
+上游 `Attention` 和 `ConvPositionEmbedding` 都支持 key-padding mask，看起来只要加一个
+`mask` 输入就能安心把 T 填到桶长度。实测结论是不能，两层原因：
+
+1. **带 mask 的注意力会把整图拖慢 2.5×**：`attn_mask` 展开成 `[1, heads, T, T]`（860 帧时
+   11.8M 元素×22 层），SDPA 走不了 maskless 快路径。图级实测 1092 → 2715 ms。
+2. **即使不看性能，填充也不等价**：把条件在真实长度上算好、把 `x`/`static` 补零、
+   填充帧 mask 掉，**只多补 1 帧** velocity 的 rel 就变成 1.2e-2，补 19 帧到 7.2e-2
+   （`cfm_pad_*` 项已归档在导出的 config.json 里，仅作记录不拦截）。
+   已排除的可能：SDPA 的 bool mask 本身正确（与截断结果 rel 1.3e-8）；
+   `ConvPositionEmbedding` 在 C=64 合成输入下对不同长度只有 4e-8 差异；
+   `TextEmbedding` 的 GRN 已经通过条件外提移出步图。剩下可疑的是 C=1024/groups=16 的
+   Conv1d 在不同序列长度下选择了不同 kernel，差异被 22 层残差放大。
+
+所以 DirectML 定长桶目前**未启用**：`TTSConfig.CfmBucketFrames` 与引擎里的 mask 通路都已在位
+（自动检测 `cfm_step` 是否带 `mask` 输入，缺 mask 的图会直接告警并跳过），等 padding
+等价性解决后接上即可。
+
 ---
 
 ## 7. 还能往哪走

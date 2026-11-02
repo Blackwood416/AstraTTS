@@ -28,6 +28,8 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+from v5_ort_util import cfm_feed  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -63,12 +65,13 @@ def main(argv=None) -> int:
     voc_sess = sess("vocoder_48k.onnx")
 
     def cfm_step_ort(x, prompt_x, t, condition):
-        return cfm_sess.run(None, {
-            "x": x.astype(np.float32),
-            "prompt_x": prompt_x.astype(np.float32),
-            "t": np.array([t], dtype=np.float32),
-            "condition": condition.astype(np.float32),
-        })[0]
+        return cfm_sess.run(None, cfm_feed(
+            cfm_sess,
+            x.astype(np.float32),
+            prompt_x.astype(np.float32),
+            np.array([t], dtype=np.float32),
+            condition.astype(np.float32),
+        ))[0]
 
     def cfm_inference_ort(condition, prompt, steps, cfg, noise):
         """CFMV5.inference() 的 ONNX 版本；noise 为已乘 temperature 的初始噪声。"""

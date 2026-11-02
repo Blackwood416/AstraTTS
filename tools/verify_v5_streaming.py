@@ -29,6 +29,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
+from v5_ort_util import cfm_feed  # noqa: E402
 
 MEL = 100
 UP = 480
@@ -209,11 +210,9 @@ def main(argv=None) -> int:
             step = 1.0 / args.steps
             for i in range(args.steps):
                 t = np.array([i * step], np.float32)
-                v = cfm_sess.run(None, {"x": x[None], "prompt_x": px[None], "t": t,
-                                        "condition": mu})[0][0]
+                v = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], px[None], t, mu))[0][0]
                 if args.cfg > 1e-5:
-                    vneg = cfm_sess.run(None, {"x": x[None], "prompt_x": zpx[None], "t": t,
-                                               "condition": mu})[0][0]
+                    vneg = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], zpx[None], t, mu))[0][0]
                     v = v + (v - vneg) * args.cfg
                 x = x + step * v
                 x[:, :P] = 0.0

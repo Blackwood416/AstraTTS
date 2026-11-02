@@ -222,6 +222,15 @@ namespace AstraTTS.Core.Config
         public bool UseDirectML { get; set; } = false;
 
         /// <summary>
+        /// cfm_step 的定长桶步长（帧）。0 = 不填充（默认，除非开了 DirectML）。
+        /// DirectML 按具体形状编译着色器（新形状首次 9~53 秒），把 T 对齐到 bucket 后
+        /// 形状数量有限，同一桶只会编译一次。需要导出的 cfm_step 带 mask 输入，
+        /// 填充帧会被上游 Attention 的 bool attn_mask 屏蔽，结果与不填充等价。
+        /// 开了 UseDirectML 且未显式设置时，默认 64。
+        /// </summary>
+        public int? CfmBucketFrames { get; set; }
+
+        /// <summary>
         /// 按子图单独指定 intra-op 线程数，例如 <c>{ gpt_step: 8 }</c>。
         /// gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 8 线程最快
         /// （18 线程反而慢 15%：权重 GEMM 只能切 2 个 block，自旋/同步开销占上风）；

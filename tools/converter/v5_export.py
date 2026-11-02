@@ -370,6 +370,32 @@ def _make_wrappers():
             fea_todo = self._decode_encp(target_semantic, target_phones, ge)
             return fea_ref, fea_todo, ge
 
+    class CfmCond(nn.Module):
+        """条件预计算（对应上游 ``DiT.prepare_static_cache``）。
+
+        ``text_embed`` 里的 ConvNeXtV2 含 GRN（全局响应归一化，跨帧聚合），
+        所以它必须用**真实长度**算一次，而不能随后面的 padding 一起拉伸；
+        算出的 ``static`` 是逐帧张量，填充帧填 0 再 mask 掉就是精确的。
+        """
+
+        def __init__(self, dit):
+            super().__init__()
+            self.dit = dit
+
+        def forward(self, prompt_x, condition):
+            # prompt_x: [1, 100, T]；condition: [1, T, 512]
+            dit = self.dit
+            cond = prompt_x.transpose(2, 1)          # [1, T, 100]
+            seq_len = cond.shape[1]
+            text_embed = dit.text_embed(condition, seq_len, drop_text=False)
+            proj = dit.input_embed.proj
+            w = proj.weight[:, cond.shape[-1]:]
+            static = torch.nn.functional.linear(
+                torch.cat((cond, text_embed), dim=-1), w, proj.bias)
+            negative = torch.nn.functional.linear(
+                torch.cat((torch.zeros_like(cond), text_embed), dim=-1), w, proj.bias)
+            return static, negative
+
     class CfmStep(nn.Module):
         """One Euler step of the real v5 DiT velocity field (use_step_embedding=False)."""
 
@@ -393,17 +419,21 @@ def _make_wrappers():
             freqs = torch.stack((freqs, freqs), dim=-1).flatten(-2)   # [T, dim]
             return (freqs.unsqueeze(0), 1.0)
 
-        def forward(self, x, prompt_x, t, condition):
-            # x/prompt_x: [1, 100, T] ; condition: [1, T, 512] ; t: [1]
+        def forward(self, x, t, static):
+            # x: [1, 100, T]；t: [1]；static: [1, T, dim]（CfmCond 产出）。
+            # 与上游 static_cache 分支一致：
+            #   h = F.linear(x, proj.weight[:, :mel_dim]) + static
+            #   h = conv_pos_embed(h) + h
+            # 注意：不要在这里加 mask —— 带 mask 的注意力路径会把 [1,heads,T,T] 的
+            # 注意力矩阵送到 SDPA，实测整图慢 2.5×。定长桶需要时另导一个 masked 变体。
             dit = self.dit
             x_t = x.transpose(2, 1)          # [1, T, 100]
-            cond_t = prompt_x.transpose(2, 1)  # [1, T, 100]
             seq_len = x_t.shape[1]
 
             emb = dit.time_embed(t)
-            # DiT.TextEmbedding expects [b, seq, 512]; ``condition`` is already [1, T, 512].
-            text_embed = dit.text_embed(condition, seq_len, drop_text=False)
-            h = dit.input_embed(x_t, cond_t, text_embed, drop_audio_cond=False)
+            ie = dit.input_embed
+            h = torch.nn.functional.linear(x_t, ie.proj.weight[:, :x_t.shape[-1]]) + static
+            h = ie.conv_pos_embed(h) + h
 
             cos_sin_rope = self._rope(seq_len)
 
@@ -425,6 +455,7 @@ def _make_wrappers():
         "RefFrontend": RefFrontend,
         "VqEncoder": VqEncoder,
         "EncpEncoder": EncpEncoder,
+        "CfmCond": CfmCond,
         "CfmStep": CfmStep,
         "VocoderGraph": VocoderGraph,
         "torch": torch,
@@ -633,30 +664,43 @@ def export_v5(
         },
     )
 
-    # ---------------- 4. CFM single step ----------------
-    log.info("[4/5] 导出 cfm_step.onnx")
+    # ---------------- 4. CFM 条件预计算 + 单步 ----------------
+    log.info("[4/5] 导出 cfm_cond.onnx / cfm_step.onnx")
+    cond_net = W["CfmCond"](vits.cfm.estimator).eval()
     cfm = W["CfmStep"](vits.cfm.estimator).eval()
     T = 80
     x0 = torch.randn(1, 100, T)
     px0 = torch.randn(1, 100, T)
-    px0[..., 20:] = 0
     tt0 = torch.full((1,), 0.25)
     cond0 = torch.randn(1, T, 512)
-    cfm_path = str(out / "cfm_step.onnx")
+    m0 = torch.ones(1, T)
+    st0, nst0 = cond_net(px0, cond0)
     _export(
-        cfm, (x0, px0, tt0, cond0), cfm_path,
-        ["x", "prompt_x", "t", "condition"], ["velocity"],
+        cond_net, (px0, cond0), str(out / "cfm_cond.onnx"),
+        ["prompt_x", "condition"], ["static", "negative_static"],
         {
-            "x": {2: "frames"},
             "prompt_x": {2: "frames"},
             "condition": {1: "frames"},
+            "static": {1: "frames"},
+            "negative_static": {1: "frames"},
+        },
+        opset=18,
+    )
+
+    cfm_path = str(out / "cfm_step.onnx")
+    _export(
+        cfm, (x0, tt0, st0), cfm_path,
+        ["x", "t", "static"], ["velocity"],
+        {
+            "x": {2: "frames"},
+            "static": {1: "frames"},
             "velocity": {2: "frames"},
         },
         opset=18,
     )
 
-    # ---------------- CFG / static-cache equivalence gate ----------------
-    _assert_cfm_step_matches_upstream(vits, cfm, W["torch"], reports)
+    # ---------------- CFG / static-cache 等价性门禁 ----------------
+    _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], reports)
 
     # ---------------- 5. 48 kHz vocoder ----------------
     log.info("[5/5] 导出 vocoder_48k.onnx")
@@ -672,8 +716,8 @@ def export_v5(
     # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
     if precision == "fp16-weights":
         total_before = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
-        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx"):
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx"):
             if name in FP16_WEIGHT_SKIP:
                 continue
             src = out / name
@@ -682,7 +726,7 @@ def export_v5(
             log.info("  %-18s fp16 权重: %d 个 initializer, %.1f -> %.1f MB",
                      name, n, before / 1048576, os.path.getsize(src) / 1048576)
         total_after = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
         log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
 
     # ---------------- numeric verification against PyTorch ----------------
@@ -729,16 +773,20 @@ def export_v5(
                 reports["encp_ge_" + tag] = _check("ge", refs[2].numpy(), gots[2])
 
             cfm_sess = _ort_session(cfm_path)
+            cond_sess = _ort_session(str(out / "cfm_cond.onnx"))
             for frames in (80, 173):
                 xx = torch.randn(1, 100, frames)
                 pxx = torch.randn(1, 100, frames)
                 pxx[..., 33:] = 0
                 tv = torch.full((1,), 0.5)
                 cc = torch.randn(1, frames, 512)
-                rv = cfm(xx, pxx, tv, cc)
+                st, nst = cond_net(pxx, cc)
+                rv = cfm(xx, tv, st)
+                gst, gnst = cond_sess.run(None, {"prompt_x": pxx.numpy(), "condition": cc.numpy()})
+                reports[f"cfm_cond_{frames}"] = _check("static", st.numpy(), gst, tol=5e-3)
+                reports[f"cfm_cond_neg_{frames}"] = _check("negative_static", nst.numpy(), gnst, tol=5e-3)
                 gv = cfm_sess.run(None, {
-                    "x": xx.numpy(), "prompt_x": pxx.numpy(),
-                    "t": tv.numpy(), "condition": cc.numpy(),
+                    "x": xx.numpy(), "t": tv.numpy(), "static": gst,
                 })[0]
                 reports[f"cfm_step_{frames}"] = _check("velocity", rv.numpy(), gv)
 
@@ -760,14 +808,14 @@ def export_v5(
     return {"version": version, "out_dir": str(out), "reports": reports}
 
 
-def _assert_cfm_step_matches_upstream(vits, cfm_wrapper, torch, reports) -> None:
-    """Prove CfmStep == DiT(static_cache, drop_audio_cond=False/True) exactly.
+def _assert_cfm_step_matches_upstream(vits, cond_net, cfm_wrapper, torch, reports) -> None:
+    """Prove CfmCond+CfmStep == DiT(static_cache, drop_audio_cond=False/True) exactly.
 
-    The negative (CFG) branch is reproduced by feeding an all-zero prompt_x, so both
-    branches are gated here.
+    The negative (CFG) branch uses ``negative_static`` from CfmCond, so both branches
+    are gated here.
     """
     dit = vits.cfm.estimator
-    log.info("CFM 单步 / 上游 DiT static_cache 等价性校验")
+    log.info("CFM 条件预计算 + 单步 / 上游 DiT static_cache 等价性校验")
     with torch.inference_mode():
         for frames, prompt_len, t_val, drop in (
             (80, 20, 0.25, False),
@@ -794,10 +842,37 @@ def _assert_cfm_step_matches_upstream(vits, cfm_wrapper, torch, reports) -> None
             )
             ref = ref.transpose(2, 1)
 
-            used_prompt = torch.zeros_like(prompt) if drop else prompt
-            got = cfm_wrapper(x, used_prompt, t_batch, condition)
+            static, negative = cond_net(prompt, condition)
+            got = cfm_wrapper(x, t_batch, negative if drop else static)
             key = f"cfm_upstream_eq_{frames}_{'neg' if drop else 'pos'}"
             reports[key] = _check("velocity", ref.numpy(), got.numpy())
+
+        # 分桶 padding 的现状：直接补零到桶长度会让真实帧的 velocity 变 1e-2 量级
+        # （不是掩码能解决的），所以这里只记录，作为后续做 masked 变体的基线。
+        log.info("CFM 分桶 padding 现状（仅供参考，未启用）")
+        for frames, pad_to, prompt_len in ((173, 192, 61), (173, 256, 61), (80, 128, 20)):
+            torch.manual_seed(11 + frames)
+            x = torch.randn(1, 100, frames)
+            prompt = torch.randn(1, 100, frames)
+            prompt[..., prompt_len:] = 0
+            condition = torch.randn(1, frames, 512)
+            t_batch = torch.full((1,), 0.5)
+            static, _neg = cond_net(prompt, condition)
+            base = cfm_wrapper(x, t_batch, static)
+
+            xp = torch.zeros(1, 100, pad_to)
+            sp = torch.zeros(1, pad_to, static.shape[-1])
+            xp[..., :frames] = x
+            sp[:, :frames] = static
+            padded = cfm_wrapper(xp, t_batch, sp)[..., :frames]
+
+            # 仅记录，不拦截：上游注意力与 conv_pos_embed 的 mask 都存在，但实测
+            # 单帧填充就会让 velocity 变 1e-2 量级，暂时不能用作定长桶依据。
+            num = (base - padded).double().pow(2).sum().sqrt()
+            den = base.double().pow(2).sum().sqrt()
+            r = float(num / den)
+            reports[f"cfm_pad_{frames}_to_{pad_to}"] = r
+            log.info("  pad %d->%d rel=%.3e（仅供参考，分桶 padding 尚未启用）", frames, pad_to, r)
 
 
 # v5 metadata mirrored by AstraTTS.Core.Config.V2ModelConfig.V5Config
@@ -875,6 +950,7 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
             "vq_encoder": "vq_encoder.onnx",
             "encp": "v5_encp.onnx",
             "cfm_step": "cfm_step.onnx",
+            "cfm_cond": "cfm_cond.onnx",
             "vocoder": "vocoder_48k.onnx",
         },
         "weights": {
