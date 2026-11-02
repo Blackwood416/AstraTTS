@@ -31,16 +31,28 @@ IntraOpNumThreads: 0
 # InterOpNumThreads: 算子间并行线程数。TTS 链式结构建议设为 1，0 代表自动
 InterOpNumThreads: 0
 # GraphOptimizationLevel: 图优化级别 (0=禁用, 1=基础, 2=全部)。
-# 留空 = 2（ORT_ENABLE_ALL），实测对声码器/编码器/CFM 都有收益；
-# 个别上游模板图（gpt_step）在 ALL 下装不起来，引擎会自动回退到 1 并打印告警。
+# 留空 = 2（ORT_ENABLE_ALL），实测对声码器/编码器/CFM 都有收益。
+# （上游模板图 gpt_step 在 ORT 1.23 的 ALL 下装不起来，1.31 已修复；引擎仍保留逐会话回退保护。）
 GraphOptimizationLevel: 2
+# IntraOpThreadsByGraph: 按子图单独指定 intra-op 线程数。
+# gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 18 线程 28.5ms/step、8 线程 24.6ms/step，
+# 故未显式配置时引擎对 gpt_step 自动用 min(8, 核数)；cfm_step/vocoder 则是核越多越好。
+# IntraOpThreadsByGraph:
+#   gpt_step: 8
 # IntraOpAllowSpinning: 是否允许 intra-op 线程自旋等待。留空时 macOS 开、其余平台关。
 # 实测普通 CPU 上开启会变慢（cfm_step 661→766 ms），一般不要改。
 # IntraOpAllowSpinning: false
 
 # --- 硬件加速 ---
-# UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)
+# UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)。
+# 需要带 DirectML 的构建：dotnet build -c Release -p:OrtDirectML=true（固定 ORT 1.24.4，
+# 上游自 1.24.4 之后已停发 DirectML 包）。
+# 实测（Arc A770）：单图稳态 cfm_step 2410→118 ms、vocoder 1990→118 ms，但 DirectML 按
+# “具体形状”编译着色器，新形状首次要 9~53 秒，所以只在形状会反复出现的长跑服务里划算。
 UseDirectML: false
+# DirectMLSessions: 哪几张子图上 GPU。留空时默认 cfm / vocoder / encp。
+# gpt_step 是百余次序贯小 kernel，上 GPU 反而慢，不要加。
+# DirectMLSessions: [cfm, vocoder, encp]
 # UseCoreML: 仅 macOS 有效。默认 false：实测对 GPT-SoVITS 模型 CoreML 反而比纯 CPU 慢
 # (因子图切分 + ANE/CPU 数据搬运开销)。仅在你的模型确实受益时再尝试开启。
 UseCoreML: false

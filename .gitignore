@@ -139,7 +139,7 @@ venv/
 test_models/
 
 # Local acceptance config that points at the V5 test model dir
-config.v5.yaml
+config.v5*.yaml
 
 /releases/
 /publish-mac-arm64/

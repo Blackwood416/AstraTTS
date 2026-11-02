@@ -34,8 +34,13 @@
   velocity stays accurate to ~1e-6.
 - 🌊 **True windowed streaming**: a line-by-line port of upstream `stream_v5_windows`,
   sample-identical to upstream at the algorithm layer.
-- 📄 See [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) and
-  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md).
+- ⚡ **Second performance round**: ONNX Runtime upgraded to 1.31.1 (vocoder −25%, load
+  14.7s → 7.5s), the autoregressive `gpt_step` now gets its own 8-thread limit (−7.6%/step);
+  DirectML measured 17–20× faster per graph, but it compiles shaders per concrete shape
+  (9–53 s the first time a shape appears), so it is shipped only as an opt-in build.
+- 📄 See [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md),
+  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) and
+  [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md).
 
 ---
 
@@ -377,6 +382,11 @@ Avatars:
 - **macOS**: Run `publish-mac.sh` (automatically detects architecture, optionally pass `arm64` / `x64`).
   - Generate `.tar.gz` package: `./pack-release.sh`
   - Generate `.dmg` installer: `./pack-mac-dmg.sh` (needs to be executed on a macOS host).
+- **Optional GPU (DirectML) build**: `dotnet build -c Release -p:OrtDirectML=true`.
+  The default build uses onnxruntime 1.31.1 on pure CPU; the DML build pins 1.24.4 (upstream
+  stopped publishing the DirectML package after 1.24.4) and needs `UseDirectML: true` in the config.
+  Note that DirectML compiles shaders per concrete input shape (9–53 s the first time a shape
+  appears), so it pays off for long-running services whose shapes repeat, and loses for one-shot CLI runs.
 
 ### Synthesize your first sentence with a v5 model
 

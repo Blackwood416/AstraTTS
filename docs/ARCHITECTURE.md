@@ -171,6 +171,12 @@ V2 引擎的分阶段计时（`InferenceStats`）与 `astra-cli --bench` 可定�
 
 * **KV Cache 零拷贝**：每步把 `gpt_step` 的输出直接当下一轮输入，省掉 98 MB×2 的 `Clone`（原占总耗时 32%）；
 * **KV Cache 缩容**：`tools/shrink_gpt_kv.py` 可用 512 帧替代 2000 帧，自回归每步 −37%；
-* **图优化默认 `ORT_ENABLE_ALL`**，并逐会话失败回退到 `BASIC`（上游 `gpt_step` 在 ALL 下装不起来）。
+* **图优化默认 `ORT_ENABLE_ALL`**，并逐会话失败回退到 `BASIC`（ORT 1.23 下上游 `gpt_step` 装不起来，1.31 已修）；
+* **逐图线程数**（`IntraOpThreadsByGraph`）：`gpt_step` 自动用 `min(8, 核数)`，其余子图用满核；
+* **ONNX Runtime 1.31.1**：声码器 −25%、模型加载 14.7 s → 7.5 s；
+* **DirectML 可选构建**（`-p:OrtDirectML=true`，固定 1.24.4）：单图稳态快 17~20 倍，
+  但它按具体形状编译着色器（新形状首次 9~53 秒），只适合形状会重复的长跑服务。
 
 v5turbo 单句 RTF 2.94 → **1.50**，v2ProPlus 1.28 → **0.90**。
+CPU 侧三张主图已经贴近 roofline（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS、自回归 17 GB/s），
+再往下要靠改导出（见 `docs/PERFORMANCE_V2.md` §7）。

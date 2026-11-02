@@ -7,12 +7,26 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!--
+    ONNX Runtime 版本选择：
+      默认 1.31.1（纯 CPU，最好性能）。
+      用 -p:OrtDirectML=true 构建则固定为 1.24.4 并引入 DirectML EP（GPU 加速）：
+      上游自 1.24.4 之后已停止发布 Microsoft.ML.OnnxRuntime.DirectML，这是最后一版。
+      两种构建都只用字符串 API 注册 DML，不需要改代码。
+  -->
+  <PropertyGroup>
+    <OrtVersion Condition="'$(OrtDirectML)' == 'true'">1.24.4</OrtVersion>
+    <OrtVersion Condition="'$(OrtVersion)' == ''">1.31.1</OrtVersion>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Google.Protobuf" Version="3.33.2" />
     <PackageReference Include="jieba.NET" Version="0.42.2" />
     <PackageReference Include="MathNet.Numerics" Version="5.0.0" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.23.0" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.23.0" />
+    <!-- 两个包都自带 runtimes/win-x64/native/onnxruntime.dll，同时引用会互相覆盖（CPU 版胜出，
+         DML EP 就不会生效），所以必须互斥。DirectML 包本身已包含 CPU EP。 -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="$(OrtVersion)" Condition="'$(OrtDirectML)' != 'true'" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="$(OrtVersion)" Condition="'$(OrtDirectML)' == 'true'" />
     <PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="NumSharp" Version="0.30.0" />

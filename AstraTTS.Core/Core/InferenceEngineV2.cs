@@ -54,6 +54,8 @@ namespace AstraTTS.Core.Core
         private string _modelVersion = "v2";
         private bool _isProVersion = false;
         private bool _isV5 = false;
+        /// <summary>DirectML EP 是否真的注册成功（原生库缺失时会降级为 CPU）。</summary>
+        private bool _dmlAvailable = true;
 
         // ============================================================
         // V5 参考（prompt）状态：由 TtsEngineV2.SetV5Prompt 一次性写入
@@ -94,9 +96,10 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // Session 配置
         // ============================================================
-        public SessionOptions CreateSessionOptions(AstraTTS.Core.Config.TTSConfig config)
+        public SessionOptions CreateSessionOptions(AstraTTS.Core.Config.TTSConfig config, bool? useDmlOverride = null)
         {
             var options = new SessionOptions();
+            bool useDml = useDmlOverride ?? config.UseDirectML;
 
             bool isMac = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX);
 
@@ -116,17 +119,36 @@ namespace AstraTTS.Core.Core
             // 内存优化
             options.EnableCpuMemArena = true;
 
+            // 开启后 ORT 会输出 EP 分配警告（例如 DML 把 shape 相关算子放回 CPU），
+            // 是排查"GPU 是否真的生效"的唯一直接证据。
+            if (config.DebugMode)
+            {
+                options.LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING;
+            }
+
             // mac 调度延迟较大，开启 spinning 反而能降低延迟；其余平台默认关闭（实测开启反而变慢）
             string spinning = config.IntraOpAllowSpinning.HasValue
                 ? (config.IntraOpAllowSpinning.Value ? "1" : "0")
                 : (isMac ? "1" : "0");
             options.AddSessionConfigEntry("session.intra_op.allow_spinning", spinning);
 
-            if (config.UseDirectML && System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+            if (useDml && System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
             {
                 options.EnableMemoryPattern = false;
-                options.AppendExecutionProvider_DML(0);
-                DebugLog("DirectML 加速已启用");
+                // 用字符串 API 注册 DirectML：与 AppendExecutionProvider_DML 等价，但不依赖
+                // Microsoft.ML.OnnxRuntime.DirectML 包（该包自 1.24.4 之后已停止发布）。
+                // 原生库缺失时抛 OrtException，回退 CPU。
+                try
+                {
+                    options.AppendExecutionProvider("DML", new Dictionary<string, string> { ["device_id"] = "0" });
+                    DebugLog("DirectML 加速已启用");
+                }
+                catch (Exception ex)
+                {
+                    DebugLog($"⚠️ DirectML 不可用（当前 ORT 原生库未包含 DML EP），已回退 CPU: {ex.Message}");
+                    _dmlAvailable = false;
+                    options.EnableMemoryPattern = true;
+                }
             }
             else if (isMac && config.UseCoreML)
             {
@@ -151,7 +173,7 @@ namespace AstraTTS.Core.Core
             }
             else
             {
-                if (config.UseDirectML)
+                if (useDml)
                     DebugLog("DirectML 仅在 Windows 上可用，当前环境将回退至 CPU");
                 options.EnableMemoryPattern = true;
             }
@@ -190,7 +212,6 @@ namespace AstraTTS.Core.Core
         {
             _config = config;
             this.DebugMode = config.DebugMode;
-            var options = CreateSessionOptions(config);
 
             var sw = Stopwatch.StartNew();
             Console.WriteLine($"[V2] 加载模型目录: {modelDir}");
@@ -218,47 +239,92 @@ namespace AstraTTS.Core.Core
             }
 
             // 并行加载所有模型
-            // gpt_step / gpt_encoder 来自上游模板，其 Constant 节点在 ORT_ENABLE_ALL 的
-            // 形状推断下会报 "Cannot parse data from external tensors"（ORT 1.23）；
-            // 所以这里逐个会话做降级：保留 ALL，失败才回退到 BASIC。
-            var basicOptions = CreateSessionOptions(config);
-            basicOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
-            bool alreadyBasic = options.GraphOptimizationLevel == GraphOptimizationLevel.ORT_ENABLE_BASIC;
+            // 并行加载所有模型。每个会话单独选择执行提供者与线程数：
+            //   * DirectML 在 cfm_step / 声码器 这类大张量卷积图上稳态快 17~20 倍，
+            //     但 gpt_step 是 batch=1 的百余次序贯小 kernel，GPU 反而吃亏；
+            //   * 所以 DirectMLSessions 默认只开 cfm / vocoder / encp。
+            // 加载失败时逐级降级：DML → CPU(ALL) → CPU(BASIC)，避免一张图拖垮整个模型目录。
+            var dmlTags = config.DirectMLSessions;
+            if (config.UseDirectML && (dmlTags == null || dmlTags.Count == 0))
+            {
+                dmlTags = new List<string> { "cfm", "vocoder", "encp" };
+            }
+
+            bool UseDmlFor(string tag)
+                => config.UseDirectML && dmlTags != null && dmlTags.Contains(tag, StringComparer.OrdinalIgnoreCase);
+
+            var optionsCache = new System.Collections.Concurrent.ConcurrentDictionary<(bool dml, bool basic, int threads), SessionOptions>();
+            SessionOptions OptFor(string tag, bool useDml, bool basic)
+            {
+                int threads = config.IntraOpNumThreads;
+                if (config.IntraOpThreadsByGraph != null &&
+                    config.IntraOpThreadsByGraph.TryGetValue(tag, out int custom) && custom > 0)
+                {
+                    threads = custom;
+                }
+                else if (tag == "gpt_step" && config.IntraOpNumThreads == 0)
+                {
+                    // 自回归单步是 batch=1 的 GEMV + 48 套 ScatterElements：
+                    // 实测本机 18 线程 28.5ms/step、8 线程 24.6ms/step（线程再多只能抢同步）。
+                    threads = Math.Min(8, Environment.ProcessorCount);
+                }
+                return optionsCache.GetOrAdd((useDml, basic, threads), k =>
+                {
+                    var opt = CreateSessionOptions(config, k.dml);
+                    opt.IntraOpNumThreads = k.threads;
+                    if (k.basic) opt.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+                    return opt;
+                });
+            }
 
             InferenceSession LoadSession(string path, string tag)
             {
-                try
+                var attempts = new[]
                 {
-                    return new InferenceSession(path, options);
-                }
-                catch (Exception ex)
+                    (dml: UseDmlFor(tag), basic: false),
+                    (dml: false, basic: false),
+                    (dml: false, basic: true),
+                };
+                Exception last = null;
+                foreach (var (dml, basic) in attempts.Distinct())
                 {
-                    if (alreadyBasic) throw;
-                    Console.WriteLine($"[V2] ⚠️ {tag} 在 {options.GraphOptimizationLevel} 下加载失败，" +
-                                      $"已回退到 ORT_ENABLE_BASIC（性能略低但可用）: {ex.Message.Trim().Split('\n')[0]}");
-                    return new InferenceSession(path, basicOptions);
+                    var opt = OptFor(tag, dml, basic);
+                    try
+                    {
+                        var session = new InferenceSession(path, opt);
+                        if (dml && _dmlAvailable) DebugLog($"{tag} 已启用 DirectML");
+                        return session;
+                    }
+                    catch (Exception ex)
+                    {
+                        last = ex;
+                        if (basic && !dml) break; // 最后一档，直接抛
+                        Console.WriteLine($"[V2] ⚠️ {tag} 加载失败 (dml={dml}, {opt.GraphOptimizationLevel})，尝试降级: " +
+                                          ex.Message.Trim().Split('\n')[0]);
+                    }
                 }
+                throw last!;
             }
 
             var tasks = new List<Action>
             {
-                () => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl.onnx"),
-                () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert.onnx"),
-                () => _vqEncoderSession = LoadSession(Path.Combine(modelDir, "vq_encoder.onnx"), "vq_encoder.onnx"),
-                () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt_encoder.onnx"),
-                () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step.onnx"),
+                () => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl"),
+                () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert"),
+                () => _vqEncoderSession = LoadSession(Path.Combine(modelDir, "vq_encoder.onnx"), "vq"),
+                () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"),
+                () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
             };
 
             var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
             if (!_isV5 && File.Exists(sovitsPath))
             {
-                tasks.Add(() => _sovitsSession = LoadSession(sovitsPath, "sovits.onnx"));
+                tasks.Add(() => _sovitsSession = LoadSession(sovitsPath, "sovits"));
             }
 
             var cfmPath = Path.Combine(modelDir, graphs?.CfmStep ?? "cfm_step.onnx");
             if (File.Exists(cfmPath))
             {
-                tasks.Add(() => _cfmStepSession = LoadSession(cfmPath, "cfm_step.onnx"));
+                tasks.Add(() => _cfmStepSession = LoadSession(cfmPath, "cfm"));
             }
 
             var vocoderPath = Path.Combine(modelDir, graphs?.Vocoder ?? "vocoder_48k.onnx");
@@ -268,7 +334,7 @@ namespace AstraTTS.Core.Core
             }
             if (File.Exists(vocoderPath))
             {
-                tasks.Add(() => _vocoderSession = LoadSession(vocoderPath, "vocoder.onnx"));
+                tasks.Add(() => _vocoderSession = LoadSession(vocoderPath, "vocoder"));
             }
 
             if (_isV5)
@@ -276,12 +342,12 @@ namespace AstraTTS.Core.Core
                 var frontendPath = Path.Combine(modelDir, graphs?.Frontend ?? "v5_frontend.onnx");
                 if (!File.Exists(frontendPath))
                     throw new FileNotFoundException($"V5 模型缺少参考音频前端图: {frontendPath}");
-                tasks.Add(() => _v5FrontendSession = LoadSession(frontendPath, "v5_frontend.onnx"));
+                tasks.Add(() => _v5FrontendSession = LoadSession(frontendPath, "frontend"));
 
                 var encpPath = Path.Combine(modelDir, graphs?.Encp ?? "v5_encp.onnx");
                 if (!File.Exists(encpPath))
                     throw new FileNotFoundException($"V5 模型缺少条件编码器: {encpPath}");
-                tasks.Add(() => _v5EncpSession = LoadSession(encpPath, "v5_encp.onnx"));
+                tasks.Add(() => _v5EncpSession = LoadSession(encpPath, "encp"));
             }
 
             Parallel.Invoke(tasks.ToArray());
@@ -302,7 +368,7 @@ namespace AstraTTS.Core.Core
                 var svPath = Path.Combine(modelDir, "sv.onnx");
                 if (File.Exists(svPath))
                 {
-                    _svSession = LoadSession(svPath, "sv.onnx");
+                    _svSession = LoadSession(svPath, "sv");
                     Console.WriteLine("[V2] SV 模型 (ERes2NetV2) 已加载");
                 }
                 else

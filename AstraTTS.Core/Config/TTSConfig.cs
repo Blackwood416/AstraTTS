@@ -214,7 +214,29 @@ namespace AstraTTS.Core.Config
         // 硬件加速
         // ============================================================
 
+        /// <summary>
+        /// 是否启用 DirectML 加速（仅 Windows + 含 DML EP 的原生库有效）。
+        /// 实测在 Intel Arc A770 上 cfm_step 快 ~20 倍、48kHz 声码器快 ~17 倍（误差 ~1e-5）。
+        /// 需要带 DirectML 的构建（dotnet build -p:OrtDirectML=true，固定 ORT 1.24.4）。
+        /// </summary>
         public bool UseDirectML { get; set; } = false;
+
+        /// <summary>
+        /// 按子图单独指定 intra-op 线程数，例如 <c>{ gpt_step: 8 }</c>。
+        /// gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 8 线程最快
+        /// （18 线程反而慢 15%：权重 GEMM 只能切 2 个 block，自旋/同步开销占上风）；
+        /// cfm_step / vocoder 则是线程越多越好。未列举的子图仍用 IntraOpNumThreads。
+        /// </summary>
+        public Dictionary<string, int>? IntraOpThreadsByGraph { get; set; }
+
+        /// <summary>
+        /// 启用 DirectML 的子图列表，可选值：
+        ///   gpt / gpt_step / ssl / bert / vq / cfm / vocoder / encp / frontend / sovits / sv
+        /// 留空（默认）时只为 cfm / vocoder / encp 启用：
+        /// 这三张图是千帧级的大张量卷积/GEMM，GPU 收益最大；
+        /// gpt_step 是 batch=1 的百余次序贯小 kernel，GPU 反而吃亏。
+        /// </summary>
+        public List<string>? DirectMLSessions { get; set; }
 
         /// <summary>
         /// 是否启用 CoreML 加速（仅 macOS 有效）。

@@ -4,7 +4,8 @@
 **测量方法、三条优化线的结论、以及为什么某些看起来很美的方案被否掉**。
 
 测量机：Intel **Xeon E5-2696 v3 @ 2.30 GHz**（Haswell，18 逻辑核，**无 AVX-512 / 无 VNNI**），
-Windows，.NET 10 Release 构建，onnxruntime 1.23（C#）/ 1.26（Python 侧工具）。
+Windows，.NET 10 Release 构建，onnxruntime **1.31.1**（C#，默认构建）/ 1.26（Python 侧工具）；
+GPU 为 Intel Arc A770（见 §6 DirectML 实测）。
 
 ---
 
@@ -28,6 +29,11 @@ Windows，.NET 10 Release 构建，onnxruntime 1.23（C#）/ 1.26（Python 侧�
    工具保留（`tools/quantize_onnx_dynamic.py`），在 VNNI/AMX 机器上值得重测。
 3. **推理管线**：最大的两块都在这——**KV Cache 零拷贝**（-32% 总耗时）与
    **KV Cache 缩容**（自回归每步 -37%）。
+
+第三轮（§6）把底层换到 **onnxruntime 1.31.1**、给 `gpt_step` 单独限线程，
+并实测判决了 DirectML：**单图快 17~20 倍，但每个新形状首次要编译 9~53 秒**，
+所以在“每句长度都不同”的在线合成里反而更慢。同时复核了三张主图的 roofline，
+确认 CPU 侧已经没多少余量（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS、自回归 17 GB/s）。
 
 ---
 
@@ -222,12 +228,112 @@ python tools\verify_asr.py --audio test_outputs\x.wav --text "<文本>"
 
 ---
 
-## 6. 还能往哪走
+## 6. 第三轮：ORT 升级、逐图线程、以及 DirectML 的实测判决
+
+### 6.1 ONNX Runtime 1.23 → 1.31.1
+
+同一台机、同一模型（v5kv512）、同一句、三次取中位数：
+
+| ORT 版本 | gpt_step | cfm_step（T≈880） | vocoder（440 帧） | 备注 |
+| :--- | ---: | ---: | ---: | :--- |
+| 1.23.0（原） | 26.8–27.0 ms/step | 684–688 ms/call | 576–691 ms | `gpt_step` 在 `ORT_ENABLE_ALL` 下装不起来，回退 BASIC |
+| 1.24.4 | 26.3–27.0 | **772–834（+17%）** | 586–612 | 能拿到 DirectML 的最高版本 |
+| **1.31.1（现在默认）** | 27.3 | 709–747（持平） | **443–537（−25%）** | `gpt_step` 在 ALL 下正常，不再回退 |
+
+结论：**1.24.4 是明确的退步**（cfm 慢 17%），1.31.1 在声码器上明显更快、
+`gpt_step` 的 `Split` 形状推断 bug 也被上游修掉了，模型加载 14.7 s → **7.5 s**。
+整体 RTF 变化不大（cfm 占 44% 且持平），但 vocoder 单项 −25%。
+
+> 版本用 MSBuild 属性控制（`AstraTTS.Core.csproj`）：
+> 默认 `OrtVersion=1.31.1`；`-p:OrtDirectML=true` 则固定 `1.24.4` 并引入 DirectML 包。
+> 上游自 1.24.4 之后**已停止发布 `Microsoft.ML.OnnxRuntime.DirectML`**，这是最后一版。
+
+### 6.2 逐图线程数：gpt_step 不该用满核
+
+自回归单步是 **batch=1 的 GEMV + 48 套 `ScatterElements`**，线程扩展性很差
+（Python 侧扫描 1/2/4/8/18 线程 = 51.0 / 31.9 / 27.1 / **24.6** / 28.5 ms）。
+C# 侧实测 27.3 → **25.2 ms/step（−7.6%）**。
+
+因此 `TTSConfig` 新增 `IntraOpThreadsByGraph`；未显式配置时 `gpt_step` 自动用
+`min(8, 核数)`，其余子图仍用 `IntraOpNumThreads`（`cfm_step` 是核越多越好：
+18 线程 656 ms vs 8 线程 885 ms vs 4 线程 1390 ms）。
+
+```yaml
+IntraOpThreadsByGraph:
+  gpt_step: 8
+```
+
+### 6.3 DirectML：单图快 20 倍，但每个新形状要编译一次
+
+先看**稳态**（固定形状、跑热之后，Arc A770 vs CPU）：
+
+| 图 | CPU | DirectML | 加速 | 数值误差 |
+| :--- | ---: | ---: | ---: | ---: |
+| `cfm_step`（T=832） | 2410 ms | **118 ms** | 20× | rel 3.9e-6 |
+| `vocoder_48k`（440 帧） | 1990 ms | **118 ms** | 17× | rel 1.5e-5 |
+
+再看**首次调用**（关键，直接决定这个方案能不能用）：
+
+| 场景 | vocoder_48k | cfm_step |
+| :--- | ---: | ---: |
+| 该形状在本机**首次**出现 | **53.5 s** | **9.5 s** |
+| 同进程同形状第二次 | 113 ms | 117 ms |
+| 另一个进程、同形状（D3D shader cache 已存在） | 196 ms | 512 ms |
+
+DirectML 的着色器是按**具体形状**编译的。v5 的自然句长每句不同
+（intra-op 耗时指数 ≈ `18.7 + 0.0111·N`），所以引擎实测变成：
+`vocoder 19.2 s/次`、`cfm 998 ms/call`、`encp 1040 ms` —— **比纯 CPU 还慢**。
+
+**试图用定长桶填掉形状差异，失败了**（把 x/prompt_x/condition 补零到桶长度）：
+
+| 方案 | 误差 |
+| :--- | :--- |
+| CFM 末尾补 32 帧零 | mel rel **0.100**、audio rel **0.462** |
+| CFM 末尾补 32 帧噪声 | mel rel 0.087、audio rel 0.536 |
+| 声码器补帧（零/复制末帧） | audio rel 1.2e-2 / 1.4e-2 |
+
+ODE 只有 4 步，任何注意力上下文变化都会被放大，所以 **CFM 不能填**；
+声码器可以填但也不精确（保留区尾部会被后续帧影响）。
+
+**判决**：DML 只在“同一批形状会反复出现”的长跑服务里划算（第二次起 6~20 倍），
+一次性 CLI 合成会亏。因此：
+
+* 默认构建**不带** DML，纯 CPU 用 1.31.1；
+* 需要 GPU 时用 `dotnet build -c Release -p:OrtDirectML=true`，并在配置里
+  `UseDirectML: true`；
+* `DirectMLSessions` 控制哪几张图上 GPU，默认只 `cfm / vocoder / encp`
+  （`gpt_step` 是百余次序贯小 kernel，GPU 反而吃亏）；
+* 原生库不含 DML EP 时会打印警告并回退 CPU（不再静默降级 ——
+  之前 `AppendExecutionProvider("Dml")` 的大小写不符合 ORT 的别名表，
+  注册抛异常后被吞掉，日志却还写着“已启用”，这个问题已修）。
+
+### 6.4 为什么 CPU 侧“再优化也没多少了”
+
+三张主图都已在 roofline 附近：
+
+| 图 | 工作量 | 实测耗时 | 有效算力/带宽 | 本机上限估计 |
+| :--- | ---: | ---: | ---: | ---: |
+| `cfm_step`（T=860） | ≈384 GFLOP/步 | ~700 ms | **≈550 GFLOPS** | fp32 峰值 ≈800 |
+| `vocoder_48k`（440 帧） | 143.1 GMAC = 286 GFLOP | 718 ms | **≈398 GFLOPS** | ≈800 |
+| `gpt_step`（N=512） | 权重 306 MB + cache 读写 | 25 ms | **17.0 GB/s** | —— |
+
+自回归那 17 GB/s 是被“每步把整份 cache 读一遍写一遍”锁住的，
+图里是 `Split → Squeeze → ScatterElements → Concat`（48 套），
+profile 口径每步摸 984 MB（必须量的 2.4 倍）。要再往下只能改导出模板
+（只输出新 slot，引擎自持 cache），预计 N=2000 时 −28%、N=512 时 −12~16%。
+
+量化再次复核：`gpt_step` int8 只有 1.06–1.17×，int4 只有 1.21–1.32×，
+且 **top-1 一致率掉到 22%**（自回归会直接跑飞）——本机无 VNNI，
+`MatMulNBits` 走的是 dequant 回退路径，结论与 §4 一致。
+
+---
+
+## 7. 还能往哪走
 
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | 重导 `cfm_step`，把文本 conditioner / rope 缓存外提 | cfm −4%（单步内）| 需要改导出器 + 重新验证 |
 | 重导 `gpt_step`，输出只写新 slot（而非整份 cache） | 自回归再 −40% | 需要改上游导出模板 |
-| DirectML / GPU 执行提供器 | 数倍 | 本机 Python 无 DML，只能在 C# 侧验证 |
-| 静态 QDQ int8（VNNI 机器） | 1.5~2.5× | 需校准集 + 精度门禁 |
+| 固定形状 + 预热（DML） | GPU 稳态 6~20× | 需接受每桶一次编译；CFM 不能填充，只能靠句长分布命中 |
+| 静态 QDQ int8（VNNI/AMX 机器） | 1.5~2.5× | 需校准集 + 精度门禁 |
 | 首个音频块前移（流式窗口调小） | 首音延迟 | 上下文变短、韵律变差 |

@@ -31,8 +31,12 @@
   真实 `s2Gv5turbo.pth` 权重已通过 ASR 内容验收（CER 0.000）；WebUI 转换页亦可直接转换 v5。
 - 📦 **fp16 权重导出（默认）**：子图总体积 1527 MB → 797 MB，`cfm_step` 的 velocity 仍保持 1e-6 级一致。
 - 🌊 **窗口式真流式**：逐行移植上游 `stream_v5_windows`，算法层与上游**逐样本一致**。
-- 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) 与
-  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md)。
+- ⚡ **性能第二轮**：ONNX Runtime 升级到 1.31.1（声码器 −25%、加载 14.7s→7.5s）、
+  自回归 `gpt_step` 单独限 8 线程（−7.6%/步）；DirectML 实测单图快 17~20 倍，
+  但按形状编译着色器（新形状首次 9~53s），故只做成可选构建。
+- 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md)、
+  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) 与
+  [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md)。
 
 ---
 
@@ -364,7 +368,11 @@ Avatars:
 - **Linux**: 运行 `publish-linux.sh`。
 - **macOS**: 运行 `publish-mac.sh`（自动检测架构，可选传 `arm64` / `x64`）。
   - 生成 `.tar.gz` 整合包：`./pack-release.sh`
-  - 生成 `.dmg` 安装包：`./pack-mac-dmg.sh`（需在 macOS 主机上执行）。
+  - 生成 `.dmg` 安装包：`./pack-mac-dmg.sh`（需在 macOS 主机上执行）
+- **可选 GPU（DirectML）构建**：`dotnet build -c Release -p:OrtDirectML=true`。
+  默认构建用 onnxruntime 1.31.1 纯 CPU；带 DML 的构建会固定到 1.24.4（上游停发 1.24.4 之后的 DirectML 包），
+  并在配置里配合 `UseDirectML: true`。注意 DirectML 按**具体形状**编译着色器，
+  新形状首次要 9~53 秒，适合形状会反复出现的常驻服务，一次性 CLI 合成反而更慢。。
 
 ### 用 v5 模型跑通第一句
 

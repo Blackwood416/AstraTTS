@@ -77,8 +77,18 @@ namespace AstraTTS.Core.Core
             if (config.UseDirectML && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 sessionOptions.EnableMemoryPattern = false;
-                sessionOptions.AppendExecutionProvider_DML(0);
-                DebugLog("DirectML 加速已启用 (Windows)");
+                // 字符串 API：与 AppendExecutionProvider_DML 等价，但不依赖已停发的
+                // Microsoft.ML.OnnxRuntime.DirectML 包；原生库缺失时回退 CPU。
+                try
+                {
+                    sessionOptions.AppendExecutionProvider("DML", new Dictionary<string, string> { ["device_id"] = "0" });
+                    DebugLog("DirectML 加速已启用 (Windows)");
+                }
+                catch (Exception ex)
+                {
+                    DebugLog($"⚠️ DirectML 不可用，已回退 CPU: {ex.Message}");
+                    sessionOptions.EnableMemoryPattern = true;
+                }
             }
             else if (config.UseDirectML)
             {
