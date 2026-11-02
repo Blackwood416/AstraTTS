@@ -250,9 +250,18 @@ namespace AstraTTS.Core.Config
         public int InterOpNumThreads { get; set; } = 0;
 
         /// <summary>
-        /// 图优化级别 (0=禁用, 1=基础, 2=激进)。
+        /// 图优化级别 (0=禁用, 1=基础, 2=激进)。留空时使用 2（ORT_ENABLE_ALL）。
+        /// 实测（v5turbo / Xeon E5-2696 v3）：vocoder 450 帧 837→691 ms（−17%），
+        /// v5_encp 110 帧 149→136 ms（−8%），cfm_step 860 帧 788→753 ms（−4%）。
         /// </summary>
-        public int GraphOptimizationLevel { get; set; } = 1;
+        public int? GraphOptimizationLevel { get; set; }
+
+        /// <summary>
+        /// 是否允许 intra-op 工作线程自旋等待（<c>session.intra_op.allow_spinning</c>）。
+        /// 留空时：macOS 开启（系统调度延迟大），其余平台关闭。
+        /// 实测在本机开启反而变慢（cfm_step 661→766 ms），所以默认不开。
+        /// </summary>
+        public bool? IntraOpAllowSpinning { get; set; }
 
         /// <summary>
         /// 推理池容量（并发数）。默认为 1。

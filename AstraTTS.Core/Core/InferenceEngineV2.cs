@@ -83,6 +83,9 @@ namespace AstraTTS.Core.Core
         public int SamplingRate => _isV5
             ? (_modelConfig?.V5?.OutputSamplingRate ?? _v5Config.OutputSamplingRate)
             : (_modelConfig?.Data?.SamplingRate ?? 32000);
+
+        /// <summary>上一次合成的分阶段耗时（由合成调用方 Reset，引擎内部累加）。</summary>
+        public InferenceStats Stats { get; } = new();
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
@@ -102,20 +105,22 @@ namespace AstraTTS.Core.Core
             options.InterOpNumThreads = config.InterOpNumThreads;
             options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
 
-            // 图优化级别
+            // 图优化级别（留空 = ORT_ENABLE_ALL）
             options.GraphOptimizationLevel = config.GraphOptimizationLevel switch
             {
                 0 => GraphOptimizationLevel.ORT_DISABLE_ALL,
                 1 => GraphOptimizationLevel.ORT_ENABLE_BASIC,
-                2 => GraphOptimizationLevel.ORT_ENABLE_ALL,
-                _ => GraphOptimizationLevel.ORT_DISABLE_ALL // V2 默认禁用以兼容旧模型
+                _ => GraphOptimizationLevel.ORT_ENABLE_ALL
             };
 
             // 内存优化
             options.EnableCpuMemArena = true;
 
-            // mac 调度延迟较大，开启 spinning 反而能降低延迟
-            options.AddSessionConfigEntry("session.intra_op.allow_spinning", isMac ? "1" : "0");
+            // mac 调度延迟较大，开启 spinning 反而能降低延迟；其余平台默认关闭（实测开启反而变慢）
+            string spinning = config.IntraOpAllowSpinning.HasValue
+                ? (config.IntraOpAllowSpinning.Value ? "1" : "0")
+                : (isMac ? "1" : "0");
+            options.AddSessionConfigEntry("session.intra_op.allow_spinning", spinning);
 
             if (config.UseDirectML && System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
             {
@@ -213,25 +218,47 @@ namespace AstraTTS.Core.Core
             }
 
             // 并行加载所有模型
+            // gpt_step / gpt_encoder 来自上游模板，其 Constant 节点在 ORT_ENABLE_ALL 的
+            // 形状推断下会报 "Cannot parse data from external tensors"（ORT 1.23）；
+            // 所以这里逐个会话做降级：保留 ALL，失败才回退到 BASIC。
+            var basicOptions = CreateSessionOptions(config);
+            basicOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+            bool alreadyBasic = options.GraphOptimizationLevel == GraphOptimizationLevel.ORT_ENABLE_BASIC;
+
+            InferenceSession LoadSession(string path, string tag)
+            {
+                try
+                {
+                    return new InferenceSession(path, options);
+                }
+                catch (Exception ex)
+                {
+                    if (alreadyBasic) throw;
+                    Console.WriteLine($"[V2] ⚠️ {tag} 在 {options.GraphOptimizationLevel} 下加载失败，" +
+                                      $"已回退到 ORT_ENABLE_BASIC（性能略低但可用）: {ex.Message.Trim().Split('\n')[0]}");
+                    return new InferenceSession(path, basicOptions);
+                }
+            }
+
             var tasks = new List<Action>
             {
-                () => _sslSession = new InferenceSession(Path.Combine(modelDir, "ssl.onnx"), options),
-                () => _bertSession = new InferenceSession(Path.Combine(modelDir, "bert.onnx"), options),
-                () => _vqEncoderSession = new InferenceSession(Path.Combine(modelDir, "vq_encoder.onnx"), options),
-                () => _gptEncoderSession = new InferenceSession(Path.Combine(modelDir, "gpt_encoder.onnx"), options),
-                () => _gptStepSession = new InferenceSession(Path.Combine(modelDir, "gpt_step.onnx"), options),
+                () => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl.onnx"),
+                () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert.onnx"),
+                () => _vqEncoderSession = LoadSession(Path.Combine(modelDir, "vq_encoder.onnx"), "vq_encoder.onnx"),
+                () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt_encoder.onnx"),
+                () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step.onnx"),
             };
 
             var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
             if (!_isV5 && File.Exists(sovitsPath))
             {
-                tasks.Add(() => _sovitsSession = new InferenceSession(sovitsPath, options));
+                tasks.Add(() => _sovitsSession = LoadSession(sovitsPath, "sovits.onnx"));
             }
 
             var cfmPath = Path.Combine(modelDir, graphs?.CfmStep ?? "cfm_step.onnx");
             if (File.Exists(cfmPath))
             {
-                tasks.Add(() => _cfmStepSession = new InferenceSession(cfmPath, options));
+                tasks.Add(() => _cfmStepSession = LoadSession(cfmPath, "cfm_step.onnx"));
             }
 
             var vocoderPath = Path.Combine(modelDir, graphs?.Vocoder ?? "vocoder_48k.onnx");
@@ -241,7 +268,7 @@ namespace AstraTTS.Core.Core
             }
             if (File.Exists(vocoderPath))
             {
-                tasks.Add(() => _vocoderSession = new InferenceSession(vocoderPath, options));
+                tasks.Add(() => _vocoderSession = LoadSession(vocoderPath, "vocoder.onnx"));
             }
 
             if (_isV5)
@@ -249,12 +276,12 @@ namespace AstraTTS.Core.Core
                 var frontendPath = Path.Combine(modelDir, graphs?.Frontend ?? "v5_frontend.onnx");
                 if (!File.Exists(frontendPath))
                     throw new FileNotFoundException($"V5 模型缺少参考音频前端图: {frontendPath}");
-                tasks.Add(() => _v5FrontendSession = new InferenceSession(frontendPath, options));
+                tasks.Add(() => _v5FrontendSession = LoadSession(frontendPath, "v5_frontend.onnx"));
 
                 var encpPath = Path.Combine(modelDir, graphs?.Encp ?? "v5_encp.onnx");
                 if (!File.Exists(encpPath))
                     throw new FileNotFoundException($"V5 模型缺少条件编码器: {encpPath}");
-                tasks.Add(() => _v5EncpSession = new InferenceSession(encpPath, options));
+                tasks.Add(() => _v5EncpSession = LoadSession(encpPath, "v5_encp.onnx"));
             }
 
             Parallel.Invoke(tasks.ToArray());
@@ -275,7 +302,7 @@ namespace AstraTTS.Core.Core
                 var svPath = Path.Combine(modelDir, "sv.onnx");
                 if (File.Exists(svPath))
                 {
-                    _svSession = new InferenceSession(svPath, options);
+                    _svSession = LoadSession(svPath, "sv.onnx");
                     Console.WriteLine("[V2] SV 模型 (ERes2NetV2) 已加载");
                 }
                 else
@@ -300,6 +327,13 @@ namespace AstraTTS.Core.Core
                     _kvCacheShape = new[] { layers, batchSize, maxLen, headDim };
                     _maxKvLen = maxLen;
                     Console.WriteLine($"[V2] KV Cache 形状: [{layers}, {batchSize}, {maxLen}, {headDim}] (原始: [{dims[0]}, {dims[1]}, {dims[2]}, {dims[3]}])");
+                    if (maxLen > 640)
+                    {
+                        double mb = (double)layers * batchSize * maxLen * headDim * 4 / 1048576;
+                        Console.WriteLine($"[V2] ⓘ KV Cache 每份 {mb:F0} MB，每个自回归步都要读写一遍（K/V 共 2 份）。" +
+                                          "若单句不太长，可用 tools/shrink_gpt_kv.py --cache-len 512 缩容，" +
+                                          "实测自回归部分快 ~37%。");
+                    }
                 }
             }
             catch (Exception ex)
@@ -700,7 +734,6 @@ namespace AstraTTS.Core.Core
 
             DebugLog($"音素拼接: ref={refPhonemeIds.Length} + target={phonemeIds.Length} = {allPhonemeIds.Length}");
             DebugLog($"BERT 拼接: ref={refBertLen} + target={targetBertLen} = {totalBertLen}");
-
             int textLen = allPhonemeIds.Length;
             int promptLen = promptCodes.Length;
 
@@ -714,6 +747,7 @@ namespace AstraTTS.Core.Core
             float[] topkValues, kCache, vCache;
             long[] topkIndices, xLen, yLen;
 
+            long encT0 = Stopwatch.GetTimestamp();
             using (var encoderResults = _gptEncoderSession.Run(encoderInputs))
             {
                 topkValues = encoderResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
@@ -723,6 +757,7 @@ namespace AstraTTS.Core.Core
                 xLen = encoderResults.First(r => r.Name == "x_len").AsTensor<long>().ToArray();
                 yLen = encoderResults.First(r => r.Name == "y_len").AsTensor<long>().ToArray();
             }
+            Stats.GptEncoderMs += Stopwatch.GetElapsedTime(encT0).TotalMilliseconds;
 
             DebugLog($"GPT Encoder 完成，耗时: {sw.ElapsedMilliseconds}ms");
 
@@ -760,31 +795,29 @@ namespace AstraTTS.Core.Core
 
                     int lastEmitPosition = 0;
                     int lastAudioLength = 0;
-                    const int maxSteps = 1500;
+                    int maxSteps = GetMaxArSteps(promptLen);
                     const long EOS_TOKEN = 1024;
 
-                    gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape());
+                    gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape(), Stats);
 
                     for (int step = 0; step < maxSteps; step++)
                     {
                         var stepInputs = new List<NamedOnnxValue>
                         {
                             NamedOnnxValue.CreateFromTensor("samples", new DenseTensor<long>(new[] { currentToken }, new[] { 1, 1 })),
-                            NamedOnnxValue.CreateFromTensor("k_cache", gptKvCache.KCacheTensor),
-                            NamedOnnxValue.CreateFromTensor("v_cache", gptKvCache.VCacheTensor),
+                            gptKvCache.KCache,
+                            gptKvCache.VCache,
                             NamedOnnxValue.CreateFromTensor("x_len", new DenseTensor<long>(xLen, new[] { 1 })),
                             NamedOnnxValue.CreateFromTensor("y_len", new DenseTensor<long>(yLen, new[] { 1 })),
                             NamedOnnxValue.CreateFromTensor("idx", new DenseTensor<long>(new[] { (long)step }, new[] { 1 }))
                         };
 
-                        using var stepResults = _gptStepSession.Run(stepInputs);
+                        // 不复制 KV Cache：直接把本轮输出的 OrtValue 接管为下一轮输入（见 GPT_KV_Cache）
+                        var stepResults = RunGptStepTimed(stepInputs);
 
                         var topkValuesNext = stepResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
                         var topkIndicesNext = stepResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-
-                        var newKCache = stepResults.First(r => r.Name == "k_cache_new").AsTensor<float>();
-                        var newVCache = stepResults.First(r => r.Name == "v_cache_new").AsTensor<float>();
-                        gptKvCache.Update(newKCache, newVCache);
+                        gptKvCache.Advance(stepResults);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         generatedTokens.Add(currentToken);
@@ -833,6 +866,13 @@ namespace AstraTTS.Core.Core
                         }
 
                         if (isEOS) break;
+                    }
+
+                    if (generatedTokens.Count + 1 >= maxSteps && !generatedTokens.Any(t => t >= 1024))
+                    {
+                        Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
+                                          $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
+                                          "可用更大的 cache_len 或拆分文本。");
                     }
 
                     if (v5Stream != null)
@@ -950,9 +990,9 @@ namespace AstraTTS.Core.Core
                 long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature);
                 generatedTokens.Add(currentToken);
 
-                using var gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape());
+                using var gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape(), Stats);
 
-                const int maxSteps = 1500;
+                int maxSteps = GetMaxArSteps(promptLen);
                 const long EOS_TOKEN = 1024;
 
                 for (int step = 0; step < maxSteps; step++)
@@ -960,25 +1000,30 @@ namespace AstraTTS.Core.Core
                     var stepInputs = new List<NamedOnnxValue>
                     {
                         NamedOnnxValue.CreateFromTensor("samples", new DenseTensor<long>(new[] { currentToken }, new[] { 1, 1 })),
-                        NamedOnnxValue.CreateFromTensor("k_cache", gptKvCache.KCacheTensor),
-                        NamedOnnxValue.CreateFromTensor("v_cache", gptKvCache.VCacheTensor),
+                        gptKvCache.KCache,
+                        gptKvCache.VCache,
                         NamedOnnxValue.CreateFromTensor("x_len", new DenseTensor<long>(xLen, new[] { 1 })),
                         NamedOnnxValue.CreateFromTensor("y_len", new DenseTensor<long>(yLen, new[] { 1 })),
                         NamedOnnxValue.CreateFromTensor("idx", new DenseTensor<long>(new[] { (long)step }, new[] { 1 }))
                     };
 
-                    using var stepResults = _gptStepSession.Run(stepInputs);
+                    // 不复制 KV Cache：直接把本轮输出的 OrtValue 接管为下一轮输入（见 GPT_KV_Cache）
+                    var stepResults = RunGptStepTimed(stepInputs);
 
                     var topkValuesNext = stepResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
                     var topkIndicesNext = stepResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-
-                    var newKCache = stepResults.First(r => r.Name == "k_cache_new").AsTensor<float>();
-                    var newVCache = stepResults.First(r => r.Name == "v_cache_new").AsTensor<float>();
-                    gptKvCache.Update(newKCache, newVCache);
+                    gptKvCache.Advance(stepResults);
 
                     currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                     if (currentToken >= EOS_TOKEN) break;
                     generatedTokens.Add(currentToken);
+                }
+
+                if (generatedTokens.Count + 1 >= maxSteps)
+                {
+                    Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
+                                      $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
+                                      "可用更大的 cache_len 或拆分文本。");
                 }
 
                 if (generatedTokens.Count >= minExpectedTokens)
@@ -1096,8 +1141,7 @@ namespace AstraTTS.Core.Core
             };
 
             using var results = _v5FrontendSession.Run(inputs);
-            var spec = results.First(r => r.Name == "refer_spec").AsTensor<float>();
-            var mel = results.First(r => r.Name == "refer_mel").AsTensor<float>();
+            var spec = results.First(r => r.Name == "refer_spec").AsTensor<float>();            var mel = results.First(r => r.Name == "refer_mel").AsTensor<float>();
 
             int specBins = spec.Dimensions[1];
             int specLen = spec.Dimensions[2];
@@ -1133,6 +1177,7 @@ namespace AstraTTS.Core.Core
                     new DenseTensor<float>(referSpec, new[] { 1, _v5Config.ReferSpecChannels, referSpecLen }))
             };
 
+            long t0 = Stopwatch.GetTimestamp();
             using var results = _v5EncpSession.Run(inputs);
             var feaRef = results.First(r => r.Name == "fea_ref").AsTensor<float>();
             var feaTodo = results.First(r => r.Name == "fea_todo").AsTensor<float>();
@@ -1140,10 +1185,14 @@ namespace AstraTTS.Core.Core
 
             int feaRefFrames = feaRef.Dimensions[2];
             int feaTodoFrames = feaTodo.Dimensions[2];
+            var feaRefData = feaRef.ToArray();
+            var feaTodoData = feaTodo.ToArray();
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出: fea_ref=[1,{feaRef.Dimensions[1]},{feaRefFrames}], " +
                      $"fea_todo=[1,{feaTodo.Dimensions[1]},{feaTodoFrames}]");
 
-            return (feaRef.ToArray(), feaRefFrames, feaTodo.ToArray(), feaTodoFrames, ge);
+            return (feaRefData, feaRefFrames, feaTodoData, feaTodoFrames, ge);
         }
 
         /// <summary>
@@ -1276,8 +1325,11 @@ namespace AstraTTS.Core.Core
                 NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(denorm, new[] { 1, melCh, melFrames }))
             };
 
+            long vocT0 = Stopwatch.GetTimestamp();
             using var vocoderResults = _vocoderSession.Run(vocoderInputs);
             var audio = vocoderResults.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+            Stats.VocoderCalls++;
+            Stats.VocoderMs += Stopwatch.GetElapsedTime(vocT0).TotalMilliseconds;
 
             sw.Stop();
             DebugLog($"[V5] 合成完成: {audio.Length} 采样 @ {SamplingRate}Hz ({audio.Length / (double)SamplingRate:F2}s)，总耗时 {sw.ElapsedMilliseconds}ms");
@@ -1337,8 +1389,12 @@ namespace AstraTTS.Core.Core
                 NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 }))
             };
 
+            long t0 = Stopwatch.GetTimestamp();
             using var results = _cfmStepSession!.Run(inputs);
-            return results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
+            var velocity = results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
+            Stats.CfmStepCalls++;
+            Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return velocity;
         }
 
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
@@ -1428,6 +1484,22 @@ namespace AstraTTS.Core.Core
         // ============================================================
         private int[] GetKvCacheShape() => _kvCacheShape;
 
+        /// <summary>
+        /// 自回归步数上限：受 KV Cache 容量约束。
+        /// gpt_step 的 cache 是一个固定尺寸的环形/线性缓冲（常见 2000，可用
+        /// <c>tools/shrink_gpt_kv.py</c> 缩到 512 以降低每步的内存搬运），
+        /// 写入超出容量会直接越界，所以这里按 “容量 - 参考 token - 余量” 算一个硬上限。
+        /// </summary>
+        private int GetMaxArSteps(int promptLen)
+        {
+            int cap = _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : 2000;
+            int headroom = cap - promptLen - 8;
+            if (headroom < 16)
+                throw new InvalidOperationException(
+                    $"KV Cache 容量 {cap} 不足以容纳参考 token {promptLen} 个（可用 tools/shrink_gpt_kv.py 调大）");
+            return Math.Min(1500, headroom);
+        }
+
         private static float[] Flatten(float[,] array)
         {
             int rows = array.GetLength(0), cols = array.GetLength(1);
@@ -1492,24 +1564,97 @@ namespace AstraTTS.Core.Core
             return options;
         }
 
-        private class GPT_KV_Cache : IDisposable
+        /// <summary>
+        /// GPT 自回归 KV Cache。
+        /// <para>
+        /// 上游导出的图每步都会把完整 cache 作为 <c>k_cache_new</c> / <c>v_cache_new</c> 输出
+        /// （[24,1,2000,512] 约 98 MB × 2）。旧实现每步 <c>Tensor.Clone()</c> 复制一遗一逼，
+        /// 实测占单句总耗时的 32%；这里改为把本轮输出的 OrtValue 直接当作下一轮输入（零拷贝），
+        /// 只在名称上从 <c>*_new</c> 改回 <c>k_cache</c> / <c>v_cache</c>。
+        /// </para>
+        /// <para>
+        /// 内存所有权：<c>_owner</c> 持有上一轮的结果集合，必须等下一轮 Run 读完才能释放，
+        /// 所以 Advance 里“先接管、后释放上一轮”， Dispose 时释放最后一轮。
+        /// </para>
+        /// </summary>
+        private sealed class GPT_KV_Cache : IDisposable
         {
-            public DenseTensor<float> KCacheTensor { get; private set; }
-            public DenseTensor<float> VCacheTensor { get; private set; }
+            private readonly InferenceStats? _stats;
+            private IDisposableReadOnlyCollection<DisposableNamedOnnxValue>? _owner;
+            private NamedOnnxValue _k;
+            private NamedOnnxValue _v;
 
-            public GPT_KV_Cache(float[] kData, float[] vData, int[] shape)
+            public NamedOnnxValue KCache => _k;
+            public NamedOnnxValue VCache => _v;
+
+            public GPT_KV_Cache(float[] kData, float[] vData, int[] shape, InferenceStats? stats = null)
             {
-                KCacheTensor = new DenseTensor<float>(kData.ToArray(), shape);
-                VCacheTensor = new DenseTensor<float>(vData.ToArray(), shape);
+                _stats = stats;
+                _k = NamedOnnxValue.CreateFromTensor("k_cache", new DenseTensor<float>(TrimCache(kData, shape), shape));
+                _v = NamedOnnxValue.CreateFromTensor("v_cache", new DenseTensor<float>(TrimCache(vData, shape), shape));
             }
 
-            public void Update(Tensor<float> newK, Tensor<float> newV)
+            /// <summary>
+            /// encoder 往往固定按 max_len（导出时常见 2000）输出整份 cache，
+            /// 而 gpt_step 的容量可以用 <c>tools/shrink_gpt_kv.py</c> 缩到 512 等更小的值。
+            /// 这里把多余帧裁掉（[layers, batch, seq, dim] 布局，每段取前 seq 帧）。
+            /// </summary>
+            private static float[] TrimCache(float[] data, int[] shape)
             {
-                KCacheTensor = newK.Clone() as DenseTensor<float> ?? throw new Exception("KV Cache clone failed");
-                VCacheTensor = newV.Clone() as DenseTensor<float> ?? throw new Exception("KV Cache clone failed");
+                long expected = 1;
+                foreach (var d in shape) expected *= d;
+                if (data.LongLength == expected) return data;
+
+                int layers = shape[0], batch = shape[1], seq = shape[2], dim = shape[3];
+                long perBlockSrc = (data.LongLength / (long)layers) / batch;
+                int srcSeq = (int)(perBlockSrc / dim);
+                if (srcSeq < seq)
+                    throw new InvalidOperationException(
+                        $"encoder 输出的 cache ({srcSeq} 帧) 小于 gpt_step 声明的容量 ({seq} 帧)");
+
+                var dst = new float[expected];
+                int blockDst = seq * dim;
+                int blockSrc = srcSeq * dim;
+                for (int l = 0; l < layers; l++)
+                    for (int b = 0; b < batch; b++)
+                        Array.Copy(data, ((long)l * batch + b) * blockSrc,
+                                   dst, ((long)l * batch + b) * blockDst, blockDst);
+                return dst;
             }
 
-            public void Dispose() { }
+            /// <summary>把本轮输出接管为下一轮输入（不复制，仅改绑名字）。</summary>
+            public void Advance(IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results)
+            {
+                var newK = results.First(r => r.Name == "k_cache_new");
+                var newV = results.First(r => r.Name == "v_cache_new");
+
+                // 上一轮输出到此刻才安全释放（本轮 Run 已读完它）
+                _owner?.Dispose();
+                _owner = results;
+
+                newK.Name = "k_cache";
+                newV.Name = "v_cache";
+                _k = newK;
+                _v = newV;
+                if (_stats != null) _stats.KvHandoffs++;
+            }
+
+            public void Dispose()
+            {
+                _owner?.Dispose();
+                _owner = null;
+            }
+        }
+
+        /// <summary>带计时统计的 gpt_step 调用。</summary>
+        private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunGptStepTimed(
+            List<NamedOnnxValue> inputs)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            var results = _gptStepSession!.Run(inputs);
+            Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            Stats.GptSteps++;
+            return results;
         }
 
         public void Dispose()

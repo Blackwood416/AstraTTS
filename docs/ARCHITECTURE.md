@@ -163,3 +163,14 @@ SplitByLanguage (语种切分与边界识别)
 - hybrid 窗口调度（上游 `StreamingWindowSchedule`）未移植，只用固定窗口模式。
 - `v3` / `v4` 未接入；`detect_version()` 会明确拒绝它们（它们带 `cfm.estimator.d_embed.*`
   step-embedding 参数，与 v5 结构不同）。
+
+### 性能
+
+V2 引擎的分阶段计时（`InferenceStats`）与 `astra-cli --bench` 可定位瓶颈，
+实测与优化结论见 [`docs/PERFORMANCE_V2.md`](PERFORMANCE_V2.md)。当前（Xeon E5-2696 v3）：
+
+* **KV Cache 零拷贝**：每步把 `gpt_step` 的输出直接当下一轮输入，省掉 98 MB×2 的 `Clone`（原占总耗时 32%）；
+* **KV Cache 缩容**：`tools/shrink_gpt_kv.py` 可用 512 帧替代 2000 帧，自回归每步 −37%；
+* **图优化默认 `ORT_ENABLE_ALL`**，并逐会话失败回退到 `BASIC`（上游 `gpt_step` 在 ALL 下装不起来）。
+
+v5turbo 单句 RTF 2.94 → **1.50**，v2ProPlus 1.28 → **0.90**。

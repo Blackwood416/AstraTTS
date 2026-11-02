@@ -45,6 +45,9 @@ namespace AstraTTS.Core.Core
     {
         public float[] Audio { get; set; } = Array.Empty<float>();
         public int TokenCount { get; set; }
+
+        /// <summary>本次合成的分阶段耗时（非流式路径才有）。</summary>
+        public InferenceStats? Stats { get; set; }
     }
 
     /// <summary>

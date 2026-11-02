@@ -15,6 +15,8 @@ namespace AstraTTS.CLI
         private static string? _outputPath;
         private static bool _streamingPlayback;
         private static int? _priorityMode;
+        private static bool _bench;
+        private static int _benchRuns = 3;
         private static WasapiLowLatencyHelper? _latencyHelper;
 
         [SupportedOSPlatform("windows")]
@@ -119,6 +121,19 @@ namespace AstraTTS.CLI
                             forceDebug = true;
                             break;
 
+                        case "--bench":
+                            _bench = true;
+                            if (value == null && i + 1 < args.Length && int.TryParse(args[i + 1], out int bn))
+                            {
+                                _benchRuns = Math.Max(1, bn);
+                                i++;
+                            }
+                            else if (value != null && int.TryParse(value, out int bv))
+                            {
+                                _benchRuns = Math.Max(1, bv);
+                            }
+                            break;
+
                         default:
                             Console.WriteLine($"Error: Unknown flag '{flag}'");
                             ShowUsage();
@@ -167,7 +182,14 @@ namespace AstraTTS.CLI
             // Set default avatar
             _currentAvatarId = config.DefaultAvatarId;
 
-            if (remainingArgs.Count > 0)
+            if (_bench)
+            {
+                var benchText = remainingArgs.Count > 0
+                    ? string.Join(" ", remainingArgs)
+                    : "今天天气很不错，我们一起去公园散步吧。";
+                await RunBenchmark(sdk, benchText, _benchRuns);
+            }
+            else if (remainingArgs.Count > 0)
             {
                 // Simple one-shot mode
                 string text = string.Join(" ", remainingArgs);
@@ -221,6 +243,52 @@ namespace AstraTTS.CLI
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
+            }
+        }
+
+        /// <summary>
+        /// 性能基准：冷启动 1 次 + N 次热跑，输出分阶段耗时与实时率。
+        /// 用法：astra-cli --bench [N] -c config.yaml -- "文本"
+        /// </summary>
+        static async Task RunBenchmark(AstraTtsSdk sdk, string text, int runs)
+        {
+            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
+            Console.WriteLine($"\n[Bench] text: {text}");
+            Console.WriteLine($"[Bench] runs: 1 warmup + {runs}");
+            Console.WriteLine($"[Bench] threads: intra={Environment.ProcessorCount} config, provider={sdk.SamplingRate}Hz output\n");
+
+            var totals = new List<InferenceStats>();
+            for (int i = 0; i <= runs; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                var result = await sdk.PredictAsync(text, options, _currentAvatarId, _currentReferenceId);
+                sw.Stop();
+
+                var st = result.Stats;
+                bool warmup = i == 0;
+                if (!warmup && st != null) totals.Add(st);
+
+                Console.WriteLine($"[{(warmup ? "warmup" : "run " + i),-7}] wall={sw.ElapsedMilliseconds,6}ms " +
+                                  $"tokens={result.TokenCount,4} audio={result.Audio.Length / (double)sdk.SamplingRate:F2}s" +
+                                  (st != null ? $" RTF={st.Rtf:F3}" : ""));
+                if (!warmup && st != null)
+                    Console.WriteLine(st.ToDetailedString());
+            }
+
+            if (totals.Count > 0)
+            {
+                double avgRtf = totals.Average(s => s.Rtf);
+                double avgMs = totals.Average(s => s.TotalMs);
+                double avgAudio = totals.Average(s => s.AudioSeconds);
+                Console.WriteLine($"\n[Bench] average over {totals.Count} runs: " +
+                                  $"total={avgMs:F0}ms audio={avgAudio:F2}s RTF={avgRtf:F3}");
+                Console.WriteLine($"[Bench] breakdown (avg ms): frontend={totals.Average(s => s.FrontendMs):F0} " +
+                                  $"gpt_enc={totals.Average(s => s.GptEncoderMs):F0} " +
+                                  $"gpt_step={totals.Average(s => s.GptStepMs):F0} " +
+                                  $"kv={totals.Average(s => s.KvUpdateMs):F0} " +
+                                  $"encp={totals.Average(s => s.EncpMs):F0} " +
+                                  $"cfm={totals.Average(s => s.CfmStepMs):F0} " +
+                                  $"voc={totals.Average(s => s.VocoderMs):F0}");
             }
         }
 
@@ -814,6 +882,7 @@ namespace AstraTTS.CLI
             Console.WriteLine("  -p, --priority <0|1|2> G2P priority mode (0=DictFirst, 1=DictOnly, 2=ModelFirst)");
             Console.WriteLine("  -L, --langs <l1[,l2]>  Allowed languages (comma separated, e.g. zh,en)");
             Console.WriteLine("  --debug              Enable detailed debug logging");
+            Console.WriteLine("  --bench [runs]       Benchmark: warmup + N runs, print per-stage timings and RTF");
             Console.WriteLine("  -h, --help           Show this help information");
             Console.WriteLine("  --                   Treat all following arguments as text");
 

@@ -411,6 +411,7 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 | 文档 | 内容 |
 | :--- | :--- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 双引擎架构、前端流水线、v5 落地情况 |
+| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 引擎性能优化：测量方法、KV Cache、图优化、int8 结论 |
 | [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 模型张量规范契约 |
 | [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus 转换指南 |
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 转换指南（张量契约、fp16、流式、验收） |

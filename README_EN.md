@@ -426,6 +426,7 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 | Document | Contents |
 | :--- | :--- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-engine architecture, frontend pipeline, v5 status |
+| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 engine performance: methodology, KV cache, graph opts, int8 findings |
 | [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 model tensor contracts |
 | [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus conversion guide |
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 conversion guide (contracts, fp16, streaming, verification) |

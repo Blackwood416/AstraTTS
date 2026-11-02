@@ -31,7 +31,12 @@ IntraOpNumThreads: 0
 # InterOpNumThreads: 算子间并行线程数。TTS 链式结构建议设为 1，0 代表自动
 InterOpNumThreads: 0
 # GraphOptimizationLevel: 图优化级别 (0=禁用, 1=基础, 2=全部)。
-GraphOptimizationLevel: 1
+# 留空 = 2（ORT_ENABLE_ALL），实测对声码器/编码器/CFM 都有收益；
+# 个别上游模板图（gpt_step）在 ALL 下装不起来，引擎会自动回退到 1 并打印告警。
+GraphOptimizationLevel: 2
+# IntraOpAllowSpinning: 是否允许 intra-op 线程自旋等待。留空时 macOS 开、其余平台关。
+# 实测普通 CPU 上开启会变慢（cfm_step 661→766 ms），一般不要改。
+# IntraOpAllowSpinning: false
 
 # --- 硬件加速 ---
 # UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)

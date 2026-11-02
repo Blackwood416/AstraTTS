@@ -268,7 +268,11 @@ namespace AstraTTS.Core.Core
 
             return await Task.Run(() =>
             {
+                _engine.Stats.Reset();
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+
                 var (res, phoneIds, bertFeat) = ProcessFrontend(text, options, globalLangHint);
+                _engine.Stats.FrontendMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
                 var semanticTokens = _engine.InferTokens(
                     _refPhoneIds, ConvertTo2D(_refBert),
@@ -291,10 +295,15 @@ namespace AstraTTS.Core.Core
                     options.CfgRate
                 );
 
+                _engine.Stats.AudioSamples = audio.Length;
+                _engine.Stats.SampleRate = _engine.SamplingRate;
+                _engine.Stats.TotalMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
                 return new TtsResult
                 {
                     Audio = audio,
-                    TokenCount = semanticTokens.Length
+                    TokenCount = semanticTokens.Length,
+                    Stats = _engine.Stats
                 };
             });
         }
