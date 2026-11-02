@@ -344,24 +344,51 @@ v5 的 SoVITS 子图是我们自己导出的（`tools/converter/v5_export.py`）
 * 数值：`cfm_upstream_eq_*` = **0.0（比特级）**，`cfm_cond`/`cfm_step` vs ORT = 4e-7 / 7.6e-7，
   端到端 ASR CER = 0.000。
 
-**为什么没有顺手把 mask 也加进去（定长桶）**
+**定长桶（DirectML）—— 已解决：mask 要加在 conv_pos_embed 的中间层**
 
-上游 `Attention` 和 `ConvPositionEmbedding` 都支持 key-padding mask，看起来只要加一个
-`mask` 输入就能安心把 T 填到桶长度。实测结论是不能，两层原因：
+上一轮判定“分桶 padding 不可用”，是因为只屏蔽了注意力与 conv 的输入/输出（即上游
+`ConvPositionEmbedding.forward` 的做法）。真正的原因很具体：
 
-1. **带 mask 的注意力会把整图拖慢 2.5×**：`attn_mask` 展开成 `[1, heads, T, T]`（860 帧时
-   11.8M 元素×22 层），SDPA 走不了 maskless 快路径。图级实测 1092 → 2715 ms。
-2. **即使不看性能，填充也不等价**：把条件在真实长度上算好、把 `x`/`static` 补零、
-   填充帧 mask 掉，**只多补 1 帧** velocity 的 rel 就变成 1.2e-2，补 19 帧到 7.2e-2
-   （`cfm_pad_*` 项已归档在导出的 config.json 里，仅作记录不拦截）。
-   已排除的可能：SDPA 的 bool mask 本身正确（与截断结果 rel 1.3e-8）；
-   `ConvPositionEmbedding` 在 C=64 合成输入下对不同长度只有 4e-8 差异；
-   `TextEmbedding` 的 GRN 已经通过条件外提移出步图。剩下可疑的是 C=1024/groups=16 的
-   Conv1d 在不同序列长度下选择了不同 kernel，差异被 22 层残差放大。
+> `conv_pos_embed = Conv1d → Mish → Conv1d → Mish`，第一层 Conv1d **带 bias**，
+> 所以填充区在中间层会变成非零，第二层 conv 把它们卷进真实帧的**最后 ~15 帧**
+> （kernel 半径）。逐位置对比证实：前 150 帧差异 0.0，只有尾部 15 帧错到 7~9。
 
-所以 DirectML 定长桶目前**未启用**：`TTSConfig.CfmBucketFrames` 与引擎里的 mask 通路都已在位
-（自动检测 `cfm_step` 是否带 `mask` 输入，缺 mask 的图会直接告警并跳过），等 padding
-等价性解决后接上即可。
+在两层 conv 之间再补一次逐位掩码后，填充变为**精确**：
+
+| 场景 | velocity rel |
+| :--- | ---: |
+| masked 变体、mask 全 1 | **0.0（比特级）** |
+| pad 173→192 / 173→256 / 440→512 | **2.5e-7 / 4.6e-7 / 2.5e-7** |
+| 对照：只屏蔽注意力（上游原版） | 7.2e-2 |
+
+但**带 mask 的注意力在 CPU 上很贵**（`attn_mask` 展开成 `[1,heads,T,T]`）：
+同一张图 CPU 上 750 → 2700 ms/call。所以导出拆成两张：
+
+* `cfm_step.onnx`（无 mask）—— 默认路径，CPU 用它；
+* `cfm_step_masked.onnx`（注意力 mask + conv 中间层 mask）—— **只在开定长桶时加载**。
+
+实测（Arc A770，`DirectMLSessions: [cfm]`，`CfmBucketFrames: 64`）：
+
+| 路径 | cfm 每步 | 4 步合计 |
+| :--- | ---: | ---: |
+| CPU + maskless | ~750 ms | **~3.0 s** |
+| CPU + masked（桶） | ~2700 ms | ~10.8 s |
+| **DML + masked（桶）** | **~165 ms** | **~0.66 s（4.6×）** |
+
+代价：DirectML 对每个新形状还要编译一次 shader，桶命中后就不再付。实测
+新的桶首次 ~1.6 s（D3D 着色器缓存已热）/ ~5–6 s（冷），之后稳定 165 ms/call。
+开桶时引擎会打印 `cfm 定长桶: 64 帧`，并统计 `cfm_padded_frames`。
+
+端到端（同一句、kv512 未缩容的模型目录，即 gpt_step 仍是 2000 帧）：
+
+| 配置 | cfm | 总耗时 | RTF |
+| :--- | ---: | ---: | ---: |
+| CPU（纯） | 3.0 s | 6.6–7.3 s | ~1.5 |
+| DML + 桶（热） | **0.66 s** | 6.6 s | **1.49** |
+
+此时瓶颈已经完全变成 `gpt_step`（4.5 s，2000 帧 cache）。再用
+`tools/shrink_gpt_kv.py --cache-len 512` 后自回归会降到 ~2.7 s，总耗时预期 ~4.6 s（RTF ~1.0）。
+ASR：DML+桶路径 CER **0.000**。
 
 ---
 

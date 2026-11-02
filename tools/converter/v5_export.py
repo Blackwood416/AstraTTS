@@ -396,6 +396,21 @@ def _make_wrappers():
                 torch.cat((torch.zeros_like(cond), text_embed), dim=-1), w, proj.bias)
             return static, negative
 
+    def _conv_pos_masked(conv_seq, x, mask):
+        """掩码版 ConvPositionEmbedding：**两层 conv 之间也要清零**。
+
+        上游原版只屏蔽输入与输出；但第一层 Conv1d 带 bias，填充区在中间层会变成
+        非零，第二层 conv 会把它卷进真实帧的尾部（实测最后 ~15 帧全错，velocity rel 7e-2）。
+        中间加一次逐位掩码后，分桶 padding 与不填充的差异降到 3e-7（浮点级）。
+        """
+        m = mask[..., None]
+        x = x.masked_fill(~m, 0.0)
+        c1, a1, c2, a2 = conv_seq[0], conv_seq[1], conv_seq[2], conv_seq[3]
+        h = a1(c1(x.permute(0, 2, 1)))
+        h = h.masked_fill(~m.permute(0, 2, 1), 0.0)
+        h = a2(c2(h)).permute(0, 2, 1)
+        return h.masked_fill(~m, 0.0)
+
     class CfmStep(nn.Module):
         """One Euler step of the real v5 DiT velocity field (use_step_embedding=False)."""
 
@@ -451,12 +466,39 @@ def _make_wrappers():
         def forward(self, mel):
             return self.gen(mel)
 
+    class CfmStepMasked(CfmStep):
+        """带 padding mask 的单步图（定长桶专用）。
+
+        只用 smooth 两种掩码：注意力 key-padding mask + conv_pos_embed 中间层掩码。
+        注意：带 mask 的注意力会把 `[1,heads,T,T]` 送去 SDPA，CPU 上整图慢 ~2.5×，
+        所以默认仍用 maskless 的 cfm_step.onnx；只有要填桶（DirectML）时才加载这张。
+        """
+
+        def forward(self, x, t, static, mask):
+            dit = self.dit
+            x_t = x.transpose(2, 1)
+            seq_len = x_t.shape[1]
+            key_mask = mask > 0.5
+
+            emb = dit.time_embed(t)
+            ie = dit.input_embed
+            h = torch.nn.functional.linear(x_t, ie.proj.weight[:, :x_t.shape[-1]]) + static
+            h = _conv_pos_masked(ie.conv_pos_embed.conv1d, h, key_mask) + h
+
+            cos_sin_rope = self._rope(seq_len)
+            for block in dit.transformer_blocks:
+                h = block(h, emb, mask=key_mask, rope=cos_sin_rope)
+
+            h = dit.norm_out(h, emb)
+            return dit.proj_out(h).transpose(2, 1)
+
     return {
         "RefFrontend": RefFrontend,
         "VqEncoder": VqEncoder,
         "EncpEncoder": EncpEncoder,
         "CfmCond": CfmCond,
         "CfmStep": CfmStep,
+        "CfmStepMasked": CfmStepMasked,
         "VocoderGraph": VocoderGraph,
         "torch": torch,
         "F": F,
@@ -702,6 +744,21 @@ def export_v5(
     # ---------------- CFG / static-cache 等价性门禁 ----------------
     _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], reports)
 
+    # ---------------- 4b. 带 padding mask 的变体（定长桶专用） ----------------
+    cfm_masked = W["CfmStepMasked"](vits.cfm.estimator).eval()
+    _export(
+        cfm_masked, (x0, tt0, st0, m0), str(out / "cfm_step_masked.onnx"),
+        ["x", "t", "static", "mask"], ["velocity"],
+        {
+            "x": {2: "frames"},
+            "static": {1: "frames"},
+            "mask": {1: "frames"},
+            "velocity": {2: "frames"},
+        },
+        opset=18,
+    )
+    _assert_masked_equals_padded(cfm, cfm_masked, W["torch"], reports)
+
     # ---------------- 5. 48 kHz vocoder ----------------
     log.info("[5/5] 导出 vocoder_48k.onnx")
     voc = W["VocoderGraph"](gen).eval()
@@ -716,8 +773,9 @@ def export_v5(
     # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
     if precision == "fp16-weights":
         total_before = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
-        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx"):
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
+            "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx", "cfm_cond.onnx"):
             if name in FP16_WEIGHT_SKIP:
                 continue
             src = out / name
@@ -726,7 +784,8 @@ def export_v5(
             log.info("  %-18s fp16 权重: %d 个 initializer, %.1f -> %.1f MB",
                      name, n, before / 1048576, os.path.getsize(src) / 1048576)
         total_after = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
+            "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
         log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
 
     # ---------------- numeric verification against PyTorch ----------------
@@ -808,6 +867,29 @@ def export_v5(
     return {"version": version, "out_dir": str(out), "reports": reports}
 
 
+def _assert_masked_equals_padded(cfm, cfm_masked, torch, reports) -> None:
+    """masked 变体必须满足：全 1 mask == maskless；而填充分桶 == 不填充（关键）。"""
+    log.info("CFM masked 变体：全 1 等价 + 分桶填充等价性校验")
+    with torch.inference_mode():
+        for frames, pad_to in ((80, 128), (173, 192), (173, 256), (440, 512)):
+            torch.manual_seed(11 + frames)
+            x = torch.randn(1, 100, frames)
+            static = torch.randn(1, frames, 1024)
+            t = torch.full((1,), 0.5)
+            base = cfm(x, t, static)
+
+            ones = torch.ones(1, frames)
+            reports[f"cfm_masked_ones_{frames}"] = _check(
+                "velocity", base.numpy(), cfm_masked(x, t, static, ones).numpy())
+
+            xp = torch.zeros(1, 100, pad_to); xp[..., :frames] = x
+            sp = torch.zeros(1, pad_to, 1024); sp[:, :frames] = static
+            mp = torch.zeros(1, pad_to); mp[:, :frames] = 1.0
+            padded = cfm_masked(xp, t, sp, mp)[..., :frames]
+            reports[f"cfm_pad_{frames}_to_{pad_to}"] = _check(
+                "velocity", base.numpy(), padded.numpy())
+
+
 def _assert_cfm_step_matches_upstream(vits, cond_net, cfm_wrapper, torch, reports) -> None:
     """Prove CfmCond+CfmStep == DiT(static_cache, drop_audio_cond=False/True) exactly.
 
@@ -847,32 +929,6 @@ def _assert_cfm_step_matches_upstream(vits, cond_net, cfm_wrapper, torch, report
             key = f"cfm_upstream_eq_{frames}_{'neg' if drop else 'pos'}"
             reports[key] = _check("velocity", ref.numpy(), got.numpy())
 
-        # 分桶 padding 的现状：直接补零到桶长度会让真实帧的 velocity 变 1e-2 量级
-        # （不是掩码能解决的），所以这里只记录，作为后续做 masked 变体的基线。
-        log.info("CFM 分桶 padding 现状（仅供参考，未启用）")
-        for frames, pad_to, prompt_len in ((173, 192, 61), (173, 256, 61), (80, 128, 20)):
-            torch.manual_seed(11 + frames)
-            x = torch.randn(1, 100, frames)
-            prompt = torch.randn(1, 100, frames)
-            prompt[..., prompt_len:] = 0
-            condition = torch.randn(1, frames, 512)
-            t_batch = torch.full((1,), 0.5)
-            static, _neg = cond_net(prompt, condition)
-            base = cfm_wrapper(x, t_batch, static)
-
-            xp = torch.zeros(1, 100, pad_to)
-            sp = torch.zeros(1, pad_to, static.shape[-1])
-            xp[..., :frames] = x
-            sp[:, :frames] = static
-            padded = cfm_wrapper(xp, t_batch, sp)[..., :frames]
-
-            # 仅记录，不拦截：上游注意力与 conv_pos_embed 的 mask 都存在，但实测
-            # 单帧填充就会让 velocity 变 1e-2 量级，暂时不能用作定长桶依据。
-            num = (base - padded).double().pow(2).sum().sqrt()
-            den = base.double().pow(2).sum().sqrt()
-            r = float(num / den)
-            reports[f"cfm_pad_{frames}_to_{pad_to}"] = r
-            log.info("  pad %d->%d rel=%.3e（仅供参考，分桶 padding 尚未启用）", frames, pad_to, r)
 
 
 # v5 metadata mirrored by AstraTTS.Core.Config.V2ModelConfig.V5Config
@@ -950,6 +1006,7 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
             "vq_encoder": "vq_encoder.onnx",
             "encp": "v5_encp.onnx",
             "cfm_step": "cfm_step.onnx",
+            "cfm_step_masked": "cfm_step_masked.onnx",
             "cfm_cond": "cfm_cond.onnx",
             "vocoder": "vocoder_48k.onnx",
         },

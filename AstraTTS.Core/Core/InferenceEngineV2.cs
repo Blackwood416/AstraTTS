@@ -62,6 +62,8 @@ namespace AstraTTS.Core.Core
         /// <summary>是否使用“条件外提”图（cfm_cond.onnx + 4 输入的 cfm_step.onnx）。</summary>
         private bool _cfmStaticCache;
         private InferenceSession _cfmCondSession;
+        /// <summary>带 padding mask 的 cfm_step 变体（定长桶专用；不存在时不做桶）。</summary>
+        private InferenceSession _cfmStepMaskedSession;
         /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
         private int _cfmBucketFrames;
 
@@ -370,6 +372,12 @@ namespace AstraTTS.Core.Core
                 {
                     _cfmCondSession = LoadSession(condPath, "cfm_cond");
                     Console.WriteLine("[V5] cfm 条件外提：静态条件只算一次/句（steps 内不再跑 text_embed）");
+                    var maskedPath = Path.Combine(modelDir, graphs?.CfmStepMasked ?? "cfm_step_masked.onnx");
+                    if (File.Exists(maskedPath))
+                    {
+                        _cfmStepMaskedSession = LoadSession(maskedPath, "cfm");
+                        Console.WriteLine("[V5] cfm_step_masked 已加载（可用定长桶，padding 数值等价 3e-7）");
+                    }
                 }
                 else
                 {
@@ -388,9 +396,9 @@ namespace AstraTTS.Core.Core
             _cfmBucketFrames = bucketCfg ?? 0;
             if (_cfmBucketFrames > 0)
             {
-                if (!_cfmHasMask)
+                if (_cfmStepMaskedSession == null)
                 {
-                    Console.WriteLine("[V5] ⚠️ 配置了 CfmBucketFrames 但 cfm_step 没有 mask 输入，已忽略（填充会改变输出）");
+                    Console.WriteLine("[V5] ⚠️ 配置了 CfmBucketFrames 但没有 cfm_step_masked.onnx，已忽略（填充会改变输出）");
                     _cfmBucketFrames = 0;
                 }
                 else
@@ -1542,33 +1550,64 @@ namespace AstraTTS.Core.Core
             return real;
         }
 
-        /// <summary>条件外提路径：static / negative_static 已算好，只跑 4 个 Euler 步。</summary>
+        /// <summary>条件外提路径：static / negative_static 已算好，只跑 N 个 Euler 步。
+        /// 开了定长桶时，把 x/static 补到 bucket 长并用 cfm_step_masked（填充帧被 mask 屏蔽，
+        /// 数值与不填充差异 3e-7），算完再裁回真实帧数。</summary>
         private float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
                                                 int melCh, float stepSize)
         {
-            var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
-            for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+            int bucket = _cfmBucketFrames;
+            bool padBucket = bucket > 0 && _cfmStepMaskedSession != null && frames % bucket != 0;
+            int work = padBucket ? (frames + bucket - 1) / bucket * bucket : frames;
 
-            float[] mask = null;   // 恒为 None：目前不做分桶填充（老图仍兼容 5 输入路径）
+            var x = GenerateGaussianNoise(melCh * work, _v5Config.Temperature);
+            for (int c = 0; c < melCh; c++) Array.Clear(x, c * work, promptLen);
+
+            float[] statW = stat, negW = negative, mask = null;
+            var session = _cfmStepSession;
+            if (padBucket)
+            {
+                statW = PadRows(stat, frames, work, 1024);
+                negW = PadRows(negative, frames, work, 1024);
+                mask = new float[work];
+                for (int i = 0; i < frames; i++) mask[i] = 1f;
+                Stats.CfmPaddedFrames += work - frames;
+                session = _cfmStepMaskedSession;
+            }
+
             for (int index = 0; index < steps; index++)
             {
                 float t = index * stepSize;
-                var velocity = RunV5CfmStepStatic(x, t, stat, mask, melCh, frames);
+                var velocity = RunV5CfmStepStatic(session, x, t, statW, mask, melCh, work);
                 if (cfg > 1e-5f)
                 {
-                    var vneg = RunV5CfmStepStatic(x, t, negative, mask, melCh, frames);
+                    var vneg = RunV5CfmStepStatic(session, x, t, negW, mask, melCh, work);
                     for (int i = 0; i < velocity.Length; i++)
                         velocity[i] += cfg * (velocity[i] - vneg[i]);
                 }
                 for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
-                for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+                for (int c = 0; c < melCh; c++) Array.Clear(x, c * work, promptLen);
             }
-            return x;
+
+            if (!padBucket) return x;
+
+            var real = new float[melCh * frames];
+            for (int c = 0; c < melCh; c++)
+                Array.Copy(x, c * work, real, c * frames, frames);
+            return real;
         }
 
-        private float[] RunV5CfmStepStatic(float[] x, float t, float[] staticCond, float[] mask,
-                                           int channels, int frames)
+        /// <summary>把 [frames, cols] 的逐行张量补零到 [work, cols]（尾部填充）。</summary>
+        private static float[] PadRows(float[] src, int frames, int work, int cols)
+        {
+            var dst = new float[work * cols];
+            Array.Copy(src, dst, Math.Min(src.Length, frames * cols));
+            return dst;
+        }
+
+        private float[] RunV5CfmStepStatic(InferenceSession session, float[] x, float t, float[] staticCond,
+                                           float[] mask, int channels, int frames)
         {
             var inputs = new List<NamedOnnxValue>
             {
@@ -1576,7 +1615,7 @@ namespace AstraTTS.Core.Core
                 NamedOnnxValue.CreateFromTensor("t", new DenseTensor<float>(new[] { t }, new[] { 1 })),
                 NamedOnnxValue.CreateFromTensor("static", new DenseTensor<float>(staticCond, new[] { 1, frames, staticCond.Length / frames })),
             };
-            if (_cfmHasMask)
+            if (session == _cfmStepMaskedSession)
             {
                 var m = mask;
                 if (m == null || m.Length != frames)
@@ -1588,7 +1627,7 @@ namespace AstraTTS.Core.Core
             }
 
             long t0 = Stopwatch.GetTimestamp();
-            using var results = _cfmStepSession!.Run(inputs);
+            using var results = session!.Run(inputs);
             var velocity = results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;

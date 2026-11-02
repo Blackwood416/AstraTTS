@@ -53,6 +53,11 @@ UseDirectML: false
 # DirectMLSessions: 哪几张子图上 GPU。留空时默认 cfm / vocoder / encp。
 # gpt_step 是百余次序贯小 kernel，上 GPU 反而慢，不要加。
 # DirectMLSessions: [cfm, vocoder, encp]
+# CfmBucketFrames: cfm_step 的定长桶步长（帧）。留空时开 DirectML 默认 64。
+# 需要模型目录里有 cfm_step_masked.onnx（新导出会带），填充帧会被 mask 屏蔽，
+# 与不填充的数值差异 ~3e-7；DirectML 只按形状编译 shader，命中桶后不再重编译。
+# 注意：masked 图在纯 CPU 上比 maskless 慢 ~2.5 倍，不开 DirectML 就别开桶。
+# CfmBucketFrames: 64
 # UseCoreML: 仅 macOS 有效。默认 false：实测对 GPT-SoVITS 模型 CoreML 反而比纯 CPU 慢
 # (因子图切分 + ANE/CPU 数据搬运开销)。仅在你的模型确实受益时再尝试开启。
 UseCoreML: false
