@@ -64,6 +64,9 @@ namespace AstraTTS.Core.Core
         private InferenceSession _cfmCondSession;
         /// <summary>带 padding mask 的 cfm_step 变体（定长桶专用；不存在时不做桶）。</summary>
         private InferenceSession _cfmStepMaskedSession;
+        /// <summary>声码器定长桶步长（0 = 不填充），以及声码器是否在 GPU 上。</summary>
+        private int _vocoderBucketFrames;
+        private bool _vocoderOnDml;
         /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
         private int _cfmBucketFrames;
 
@@ -406,6 +409,13 @@ namespace AstraTTS.Core.Core
                     Console.WriteLine($"[V5] cfm 定长桶: {_cfmBucketFrames} 帧（DirectML 下可避免每句重编译 shader）");
                 }
             }
+
+            _vocoderOnDml = config.UseDirectML && UseDmlFor("vocoder");
+            int? vocBucketCfg = config.VocoderBucketFrames;
+            if (vocBucketCfg == null && _vocoderOnDml) vocBucketCfg = 64;
+            _vocoderBucketFrames = vocBucketCfg ?? 0;
+            if (_vocoderBucketFrames > 0)
+                Console.WriteLine($"[V5] 声码器定长桶: {_vocoderBucketFrames} 帧（padding 只影响最后 ~100 ms）");
 
             if (_sovitsSession != null)
                 Console.WriteLine("[V2] SoVITS 模型已加载");
@@ -1441,20 +1451,50 @@ namespace AstraTTS.Core.Core
             for (int i = 0; i < total; i++)
                 denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
 
-            var vocoderInputs = new List<NamedOnnxValue>
-            {
-                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(denorm, new[] { 1, melCh, melFrames }))
-            };
-
             long vocT0 = Stopwatch.GetTimestamp();
-            using var vocoderResults = _vocoderSession.Run(vocoderInputs);
-            var audio = vocoderResults.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+            var audio = RunV5Vocoder(denorm, melCh, melFrames);
             Stats.VocoderCalls++;
             Stats.VocoderMs += Stopwatch.GetElapsedTime(vocT0).TotalMilliseconds;
 
             sw.Stop();
             DebugLog($"[V5] 合成完成: {audio.Length} 采样 @ {SamplingRate}Hz ({audio.Length / (double)SamplingRate:F2}s)，总耗时 {sw.ElapsedMilliseconds}ms");
             return audio;
+        }
+
+        /// <summary>
+        /// 声码器推理（含 DirectML 定长桶）。
+        /// 声码器是纯卷积，padding 只影响**最后 ~100 ms**（实测 [0:n-9600] 完全一致，
+        /// [n-4800:n] 才 8e-2），而且补零语义正好是“后面是静音”，所以桶对句尾天然友好。
+        /// </summary>
+        internal float[] RunV5Vocoder(float[] denorm, int melCh, int melFrames)
+        {
+            int bucket = _vocoderBucketFrames;
+            bool pad = bucket > 0 && melFrames % bucket != 0;
+            int work = pad ? (melFrames + bucket - 1) / bucket * bucket : melFrames;
+
+            var melBuf = denorm;
+            if (pad)
+            {
+                melBuf = new float[melCh * work];
+                for (int c = 0; c < melCh; c++)
+                    Array.Copy(denorm, c * melFrames, melBuf, c * work, melFrames);
+                Stats.VocoderPaddedFrames += work - melFrames;
+            }
+
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(melBuf, new[] { 1, melCh, work }))
+            };
+
+            using var results = _vocoderSession!.Run(inputs);
+            var audio = results.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+            if (!pad) return audio;
+
+            int keep = melFrames * (audio.Length / Math.Max(work, 1));
+            if (keep <= 0 || keep >= audio.Length) return audio;
+            var trimmed = new float[keep];
+            Array.Copy(audio, trimmed, keep);
+            return trimmed;
         }
 
         /// <summary>

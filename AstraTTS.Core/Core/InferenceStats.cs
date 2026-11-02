@@ -43,6 +43,9 @@ namespace AstraTTS.Core.Core
         /// <summary>为凑定长桶而多算的帧数（所有调用累加），用于评估桶步长的浪费。</summary>
         public long CfmPaddedFrames { get; set; }
 
+        /// <summary>声码器为凑定长桶而多算的帧数。</summary>
+        public long VocoderPaddedFrames { get; set; }
+
         /// <summary>cfm_cond.onnx（条件外提图）调用次数。</summary>
         public int CfmCondCalls { get; set; }
 
@@ -91,6 +94,7 @@ namespace AstraTTS.Core.Core
             CfmStepCalls = 0;
             CfmStepMs = 0;
             CfmPaddedFrames = 0;
+            VocoderPaddedFrames = 0;
             CfmCondCalls = 0;
             CfmCondMs = 0;
             VocoderMs = 0;

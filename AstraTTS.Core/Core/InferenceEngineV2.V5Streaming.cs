@@ -313,13 +313,8 @@ namespace AstraTTS.Core.Core
             for (int i = 0; i < denorm.Length; i++)
                 denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
 
-            var inputs = new List<NamedOnnxValue>
-            {
-                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(denorm, new[] { 1, _melCh, frames }))
-            };
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            using var results = _engine.VocoderSession.Run(inputs);
-            var audio = results[0].AsTensor<float>().ToArray();
+            var audio = _engine.RunV5Vocoder(denorm, _melCh, frames);
             _engine.Stats.VocoderCalls++;
             _engine.Stats.VocoderMs += System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return audio;

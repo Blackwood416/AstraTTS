@@ -231,6 +231,14 @@ namespace AstraTTS.Core.Config
         public int? CfmBucketFrames { get; set; }
 
         /// <summary>
+        /// 声码器的定长桶步长（帧）。0 = 不填充（默认）。
+        /// 声码器是纯卷积，padding 只影响最后 ~100 ms（实测 [0:n-9600] 完全一致，
+        /// [n-4800:n] 才 8e-2）；补零语义就是“后面是静音”，所以适合定长桶。
+        /// 开了 UseDirectML 且声码器在 DirectMLSessions 里时，默认 64。
+        /// </summary>
+        public int? VocoderBucketFrames { get; set; }
+
+        /// <summary>
         /// 按子图单独指定 intra-op 线程数，例如 <c>{ gpt_step: 8 }</c>。
         /// gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 8 线程最快
         /// （18 线程反而慢 15%：权重 GEMM 只能切 2 个 block，自旋/同步开销占上风）；

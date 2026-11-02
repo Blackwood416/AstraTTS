@@ -58,6 +58,10 @@ UseDirectML: false
 # 与不填充的数值差异 ~3e-7；DirectML 只按形状编译 shader，命中桶后不再重编译。
 # 注意：masked 图在纯 CPU 上比 maskless 慢 ~2.5 倍，不开 DirectML 就别开桶。
 # CfmBucketFrames: 64
+# VocoderBucketFrames: 声码器的定长桶步长（帧）。留空时开 DirectML 默认 64。
+# 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
+# 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
+# VocoderBucketFrames: 64
 # UseCoreML: 仅 macOS 有效。默认 false：实测对 GPT-SoVITS 模型 CoreML 反而比纯 CPU 慢
 # (因子图切分 + ANE/CPU 数据搬运开销)。仅在你的模型确实受益时再尝试开启。
 UseCoreML: false
