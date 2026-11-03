@@ -534,6 +534,20 @@ cfm/声码器形状（进程内第一次要重编译一次，第二次起才能�
 
 **新工具**：`tools/v5_optimize_gpt.py` 一条命令串起"缩容 → int8 → slot"，并保留 30 步回放验证。
 
+**本轮排除项（不要再试）**：
+
+| 尝试 | 结果 |
+| :--- | :--- |
+| DML 会话参数调优（`disable_metacommands` / `enable_graph_capture` / `use_dml_graph_fusion`） | 640 帧 cfm 步 117.4 / 117.0 / 119.6 / 116.3 ms，无差异 |
+| 直接把 fp16-weights 图再 `convert_float_to_float16`（想得到 fp16 计算） | 图里已有 fp16→fp32 Cast，二次转换后 ORT 报类型不匹配；要 fp16 计算必须从 PyTorch 重新导出 |
+| gpt_step 线程数 4 / 6 / 8 / 12（slot+int8+自旋） | 13.5 / 12.8 / 12.3 / 13.4 ms/step，8 最优 |
+
+DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值的 ~12%），
+但每步图上千个小 kernel，再往下要靠 fp16 计算或换执行后端。
+
+**同一个进程连续合成两句**（验证异步管线与预热状态）：首块 2.42 s / 2.25 s，
+总 3.69 s / 2.95 s，RTF 0.79 / 0.79，无泄漏与异常。
+
 ---
 
 ## 7. 还能往哪走
