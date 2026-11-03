@@ -304,6 +304,14 @@ while cursor + core <= safe_end (或 finished):
 `InferStream` 的 v5 分支每步都调 `Push()`（token 不够时内部提前返回，不做多余计算），
 EOS 时以 `finished:true` 冲刷剩余的不足一窗的帧。
 
+**异步重叠（`StreamPipeline`，默认开）**：窗口本身很重（encp + 4 步 CFM + 声码器），
+以前是同步跑的，GPU 干活时 CPU 完全停着。现在 `PushAsync` 把窗口丢到后台线程，
+语义 token 继续生成，块按 FIFO 顺序交出。窗口之间共享游标状态，所以
+**同一时刻只允许一个在途任务**（队列深度 1）；`Stats.StreamOverlapWaitMs` 记录
+"停下来等它落地"的时间（越接近 0 说明 CPU 侧完全压住了声学侧）。
+开 DirectML 时引擎还会把一句话里所有窗口的 cfm/声码器长度补齐到同一个形状
+（DirectML 上小形状并不更快，反而会多编一套着色器），见 `docs/PERFORMANCE_V2.md` §6.8 ②。
+
 **注意：**
 
 1. CFM 从随机噪声出发，**同一句话的流式结果与整句合成不会逐样本相同**（声学帧划分一致）；
@@ -481,8 +489,13 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
 6. **v3 / v4 未接入**：`detect_version()` 会明确拒绝，不会把 v4 误当 v5 导出。
 7. **流式不做整句重试**：音频一旦产出无法回退，v5 流式路径忽略 `MaxRetries`；
    若 AR 提前 EOS 出现漏字，需要调用方重新合成（与非流式行为不同）。
-8. **流式在 CPU 上不实时**：首块需 ~66 个语义 token，且每次窗口都要重跑 `encode_encp`
-   与一次 4 步 ODE；CPU RTF 约 2~3，流式的收益是**降低首音延迟**而不是达到实时。
-   真正实时需要 DirectML/GPU 或更小的 `StreamCoreFrames`（代价是上下文变短、韵律变差）。
+8. **流式在 CPU 上实时性**：首块需 ~66 个语义 token，且每次窗口都要重跑 `encode_encp`
+   与一次 4 步 ODE；纯 CPU 串行时 RTF 约 2~3。开声学窗口异步重叠 + 把 cfm/声码器放 GPU 后，
+   实测 RTF 0.96（4.4 s 短句）/ 0.70（10.5 s 长句），见 `docs/PERFORMANCE_V2.md` §6.8。
+   首块延迟仍由窗口大小决定，想更快得调小 `StreamCoreFrames`（代价是上下文变短）。
 9. **双 worker 串行**：`stream_v5_windows` 的 hybrid 窗口调度（`StreamingWindowSchedule`）
    未移植，AstraTTS 只用固定窗口模式（上游默认也是 `fixed`）。
+10. **gpt_step 的 int8/slot 版是后处理产物**：`tools/v5_optimize_gpt.py` 把导出的模型目录
+   做"cache 缩容 → 动态 INT8（MatMul）→ slot 图改写"三步（带 30 步回放验证），
+   产出的目录引擎会自动识别（`gpt_step` 有 `k_new` 输出即 slot 模式，KV cache 由引擎自持）。
+   纯 fp32 + 整份 cache 的旧目录依然可直接用，只是自回归慢 45%左右。

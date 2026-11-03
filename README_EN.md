@@ -38,6 +38,12 @@
   14.7s → 7.5s), the autoregressive `gpt_step` now gets its own 8-thread limit (−7.6%/step);
   DirectML measured 17–20× faster per graph, but it compiles shaders per concrete shape
   (9–53 s the first time a shape appears), so it is shipped only as an opt-in build.
+- 🚀 **Third performance round (v5 reaches real time)**: streaming acoustic windows now
+  overlap with semantic-token generation on a background thread, one DirectML shape per
+  sentence (fixed buckets), and `tools/v5_optimize_gpt.py` post-processes `gpt_step`
+  (KV shrink + dynamic INT8 + slot graph where the engine owns the KV cache zero-copy),
+  taking `gpt_step` from 23.7 to 12.7 ms/step; streaming RTF **0.96** (4.4 s sentence) /
+  **0.70** (10.5 s sentence), CER 0.000 for both.
 - 📄 See [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md),
   [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) and
   [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md).

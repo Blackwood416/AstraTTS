@@ -23,7 +23,7 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public bool IsShared { get; set; } = false;
 
-        private void DebugLog(string message)
+        internal void DebugLog(string message)
         {
             if (DebugMode) Console.WriteLine($"[V2] {message}");
         }
@@ -56,9 +56,13 @@ namespace AstraTTS.Core.Core
         private bool _isV5 = false;
         /// <summary>DirectML EP 是否真的注册成功（原生库缺失时会降级为 CPU）。</summary>
         private bool _dmlAvailable = true;
+        /// <summary>gpt_step 是否是“只回新帧”的 slot 版（tools/gpt_step_slot.py 产出）。</summary>
+        private bool _gptSlotMode;
         /// <summary>cfm_step 是否带 mask 输入（导出时加了；老模型没有，只能走原形状）。</summary>
         private bool _cfmHasMask;
         private float[] _cfmAllOnesMask;
+        /// <summary>调试用：上一次 cfm 的形状（变化时才打印一次）。</summary>
+        private int _cfmTraceWork = -1;
         /// <summary>是否使用“条件外提”图（cfm_cond.onnx + 4 输入的 cfm_step.onnx）。</summary>
         private bool _cfmStaticCache;
         private InferenceSession _cfmCondSession;
@@ -111,7 +115,8 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // Session 配置
         // ============================================================
-        public SessionOptions CreateSessionOptions(AstraTTS.Core.Config.TTSConfig config, bool? useDmlOverride = null)
+        public SessionOptions CreateSessionOptions(AstraTTS.Core.Config.TTSConfig config, bool? useDmlOverride = null,
+                                                   bool? spinOverride = null)
         {
             var options = new SessionOptions();
             bool useDml = useDmlOverride ?? config.UseDirectML;
@@ -142,9 +147,13 @@ namespace AstraTTS.Core.Core
             }
 
             // mac 调度延迟较大，开启 spinning 反而能降低延迟；其余平台默认关闭（实测开启反而变慢）
-            string spinning = config.IntraOpAllowSpinning.HasValue
-                ? (config.IntraOpAllowSpinning.Value ? "1" : "0")
-                : (isMac ? "1" : "0");
+            // spinOverride 是逐图覆盖（IntraOpSpinningByGraph）：gpt_step 这种百余次微秒级
+            // 串行调用适合自旋，cfm/声码器这种大图不适合。
+            string spinning = spinOverride.HasValue
+                ? (spinOverride.Value ? "1" : "0")
+                : (config.IntraOpAllowSpinning.HasValue
+                    ? (config.IntraOpAllowSpinning.Value ? "1" : "0")
+                    : (isMac ? "1" : "0"));
             options.AddSessionConfigEntry("session.intra_op.allow_spinning", spinning);
 
             if (useDml && System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
@@ -268,7 +277,7 @@ namespace AstraTTS.Core.Core
             bool UseDmlFor(string tag)
                 => config.UseDirectML && dmlTags != null && dmlTags.Contains(tag, StringComparer.OrdinalIgnoreCase);
 
-            var optionsCache = new System.Collections.Concurrent.ConcurrentDictionary<(bool dml, bool basic, int threads), SessionOptions>();
+            var optionsCache = new System.Collections.Concurrent.ConcurrentDictionary<(bool dml, bool basic, int threads, bool? spin), SessionOptions>();
             SessionOptions OptFor(string tag, bool useDml, bool basic)
             {
                 int threads = config.IntraOpNumThreads;
@@ -283,9 +292,19 @@ namespace AstraTTS.Core.Core
                     // 实测本机 18 线程 28.5ms/step、8 线程 24.6ms/step（线程再多只能抢同步）。
                     threads = Math.Min(8, Environment.ProcessorCount);
                 }
-                return optionsCache.GetOrAdd((useDml, basic, threads), k =>
+
+                // 自旋：gpt_step 这种百余次微秒级串行调用能直接接住下一个 Run（13.6 → 11.0 ms/step），
+                // 而 cfm/声码器这种大图自旋会抢核，所以支持逐图覆盖（未列举 = 用全局默认）。
+                bool? spin = null;
+                if (config.IntraOpSpinningByGraph != null &&
+                    config.IntraOpSpinningByGraph.TryGetValue(tag, out bool tagSpin))
                 {
-                    var opt = CreateSessionOptions(config, k.dml);
+                    spin = tagSpin;
+                }
+
+                return optionsCache.GetOrAdd((useDml, basic, threads, spin), k =>
+                {
+                    var opt = CreateSessionOptions(config, k.dml, k.spin);
                     opt.IntraOpNumThreads = k.threads;
                     if (k.basic) opt.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
                     return opt;
@@ -454,6 +473,11 @@ namespace AstraTTS.Core.Core
             // 从 gpt_step 模型获取实际的 KV Cache 形状
             try
             {
+                // slot 版图（tools/gpt_step_slot.py）只回每层新帧，KV cache 由引擎自持
+                _gptSlotMode = _gptStepSession!.OutputMetadata.ContainsKey("k_new");
+                if (_gptSlotMode)
+                    Console.WriteLine("[V2] gpt_step 为 slot 版：每步只回新帧，KV cache 由引擎自持（零拷贝）");
+
                 var kCacheInput = _gptStepSession!.InputMetadata["k_cache"];
                 var dims = kCacheInput.Dimensions;
                 if (dims.Length == 4)
@@ -495,6 +519,7 @@ namespace AstraTTS.Core.Core
             _vqEncoderSession = other._vqEncoderSession;
             _gptEncoderSession = other._gptEncoderSession;
             _gptStepSession = other._gptStepSession;
+            _gptSlotMode = other._gptSlotMode;
             _sovitsSession = other._sovitsSession;
             _svSession = other._svSession;
             _cfmStepSession = other._cfmStepSession;
@@ -909,6 +934,10 @@ namespace AstraTTS.Core.Core
             bool success = false;
 
             V5StreamingSynthesizer? v5Stream = null;
+            // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
+            // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
+            Task<IReadOnlyList<float[]>>? pendingBlocks = null;
+            bool streamPipeline = _config.StreamPipeline ?? true;
             if (_isV5)
             {
                 v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
@@ -925,7 +954,7 @@ namespace AstraTTS.Core.Core
             {
                 retryCount++;
                 generatedTokens.Clear();
-                GPT_KV_Cache? gptKvCache = null;
+                GptStepCache? gptKvCache = null;
                 try
                 {
                     if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
@@ -938,26 +967,12 @@ namespace AstraTTS.Core.Core
                     int maxSteps = GetMaxArSteps(promptLen);
                     const long EOS_TOKEN = 1024;
 
-                    gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape(), Stats);
+                    gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
 
                     for (int step = 0; step < maxSteps; step++)
                     {
-                        var stepInputs = new List<NamedOnnxValue>
-                        {
-                            NamedOnnxValue.CreateFromTensor("samples", new DenseTensor<long>(new[] { currentToken }, new[] { 1, 1 })),
-                            gptKvCache.KCache,
-                            gptKvCache.VCache,
-                            NamedOnnxValue.CreateFromTensor("x_len", new DenseTensor<long>(xLen, new[] { 1 })),
-                            NamedOnnxValue.CreateFromTensor("y_len", new DenseTensor<long>(yLen, new[] { 1 })),
-                            NamedOnnxValue.CreateFromTensor("idx", new DenseTensor<long>(new[] { (long)step }, new[] { 1 }))
-                        };
-
-                        // 不复制 KV Cache：直接把本轮输出的 OrtValue 接管为下一轮输入（见 GPT_KV_Cache）
-                        var stepResults = RunGptStepTimed(stepInputs);
-
-                        var topkValuesNext = stepResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
-                        var topkIndicesNext = stepResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-                        gptKvCache.Advance(stepResults);
+                        // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         generatedTokens.Add(currentToken);
@@ -972,10 +987,35 @@ namespace AstraTTS.Core.Core
                             var tokensForVocoder = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
                             if (tokensForVocoder.Length > 0 && v5Stream != null)
                             {
-                                var blocks = v5Stream.Push(tokensForVocoder, isEOS);
-                                foreach (var block in blocks)
+                                // 先把已完成的后台窗口吐出去（不阻塞）：语义 token 生成越往后走，
+                                // 就越不该停下来等 GPU。
+                                if (pendingBlocks != null && pendingBlocks.IsCompleted)
                                 {
-                                    if (block.Length > 0) yield return block;
+                                    var done = await DrainOverlapAsync(pendingBlocks);
+                                    pendingBlocks = null;
+                                    foreach (var block in done)
+                                    {
+                                        if (block.Length > 0) yield return block;
+                                    }
+                                }
+
+                                // 上一个窗口还在跑时不要压新的（游标状态非线程安全）；
+                                // 也不要把“还凑不满一个窗口”的 Push 丢到后台，那是纯开销。
+                                if (pendingBlocks == null && tokensForVocoder.Length >= v5Stream.TokensNeededToEmit)
+                                {
+                                    if (streamPipeline)
+                                    {
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS);
+                                        Stats.StreamOverlapWindows++;
+                                    }
+                                    else
+                                    {
+                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS);
+                                        foreach (var block in blocks)
+                                        {
+                                            if (block.Length > 0) yield return block;
+                                        }
+                                    }
                                 }
                                 lastEmitPosition = generatedTokens.Count;
                             }
@@ -1017,6 +1057,17 @@ namespace AstraTTS.Core.Core
 
                     if (v5Stream != null)
                     {
+                        // 先把在途窗口等回来（顺序不能乱），再冲出剩余声学帧
+                        if (pendingBlocks != null)
+                        {
+                            var done = await DrainOverlapAsync(pendingBlocks);
+                            pendingBlocks = null;
+                            foreach (var block in done)
+                            {
+                                if (block.Length > 0) yield return block;
+                            }
+                        }
+
                         // EOS / 步数耗尽后把剩余声学帧冲出来（若已经在 Push 中冲完则为空操作）
                         var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
                         if (tailTokens.Length > 0)
@@ -1028,6 +1079,9 @@ namespace AstraTTS.Core.Core
                         }
                         DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
                                  $"{v5Stream.Cursor} 声学帧, {v5Stream.EmittedSamples} 采样");
+                        if (DebugMode)
+                            DebugLog($"[V5] 流式占比: {Stats.Summary} | " +
+                                     $"overlap_wait={Stats.StreamOverlapWaitMs:F0}ms/{Stats.StreamOverlapWindows} 窗口");
                         if (generatedTokens.Count < minExpectedTokens && DebugMode)
                             DebugLog($"[InferStream] V5 token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
                         success = true;
@@ -1054,6 +1108,19 @@ namespace AstraTTS.Core.Core
 
             sw.Stop();
             DebugLog($"推理完成，总耗时: {sw.ElapsedMilliseconds}ms，生成 {generatedTokens.Count} tokens");
+        }
+
+        /// <summary>等在途的声学窗口落地，并记下“停下来等它”的时间。</summary>
+        private async Task<IReadOnlyList<float[]>> DrainOverlapAsync(Task<IReadOnlyList<float[]>> pending)
+        {
+            if (!pending.IsCompleted)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                var blocks = await pending.ConfigureAwait(false);
+                Stats.StreamOverlapWaitMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                return blocks;
+            }
+            return await pending.ConfigureAwait(false);
         }
 
         /// <summary>
@@ -1130,29 +1197,14 @@ namespace AstraTTS.Core.Core
                 long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature);
                 generatedTokens.Add(currentToken);
 
-                using var gptKvCache = new GPT_KV_Cache(kCache, vCache, GetKvCacheShape(), Stats);
+                using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
 
                 int maxSteps = GetMaxArSteps(promptLen);
                 const long EOS_TOKEN = 1024;
 
                 for (int step = 0; step < maxSteps; step++)
                 {
-                    var stepInputs = new List<NamedOnnxValue>
-                    {
-                        NamedOnnxValue.CreateFromTensor("samples", new DenseTensor<long>(new[] { currentToken }, new[] { 1, 1 })),
-                        gptKvCache.KCache,
-                        gptKvCache.VCache,
-                        NamedOnnxValue.CreateFromTensor("x_len", new DenseTensor<long>(xLen, new[] { 1 })),
-                        NamedOnnxValue.CreateFromTensor("y_len", new DenseTensor<long>(yLen, new[] { 1 })),
-                        NamedOnnxValue.CreateFromTensor("idx", new DenseTensor<long>(new[] { (long)step }, new[] { 1 }))
-                    };
-
-                    // 不复制 KV Cache：直接把本轮输出的 OrtValue 接管为下一轮输入（见 GPT_KV_Cache）
-                    var stepResults = RunGptStepTimed(stepInputs);
-
-                    var topkValuesNext = stepResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
-                    var topkIndicesNext = stepResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-                    gptKvCache.Advance(stepResults);
+                    var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
 
                     currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                     if (currentToken >= EOS_TOKEN) break;
@@ -1521,11 +1573,15 @@ namespace AstraTTS.Core.Core
         /// 声码器是纯卷积，padding 只影响**最后 ~100 ms**（实测 [0:n-9600] 完全一致，
         /// [n-4800:n] 才 8e-2），而且补零语义正好是“后面是静音”，所以桶对句尾天然友好。
         /// </summary>
-        internal float[] RunV5Vocoder(float[] denorm, int melCh, int melFrames)
+        internal float[] RunV5Vocoder(float[] denorm, int melCh, int melFrames, int padToFrames = 0)
         {
             int bucket = _vocoderBucketFrames;
-            bool pad = bucket > 0 && melFrames % bucket != 0;
-            int work = pad ? (melFrames + bucket - 1) / bucket * bucket : melFrames;
+            // padToFrames > 0：一整个流式句子强制用同一种声码器形状。DML 上同一会话里
+            // 不同形状的耗时差可达 4 倍（小形状不一定快），所以“帧数少”并不省时间，
+            // 而是多一套着色器要编译。
+            int target = Math.Max(melFrames, padToFrames);
+            bool pad = bucket > 0 && (target > melFrames || target % bucket != 0);
+            int work = pad ? (target + bucket - 1) / bucket * bucket : melFrames;
 
             var melBuf = denorm;
             if (pad)
@@ -1556,7 +1612,7 @@ namespace AstraTTS.Core.Core
         /// 噪声温度 0.875、prompt 区域清零、CFG 负分支用全零 prompt_x 实现。
         /// </summary>
         internal float[] RunV5CfmInference(float[] condition, int frames, float[] prompt, int promptLen,
-                                          int steps, float cfg)
+                                          int steps, float cfg, int padToFrames = 0)
         {
             int melCh = _v5Config.MelChannels;
             float stepSize = 1.0f / steps;
@@ -1582,7 +1638,7 @@ namespace AstraTTS.Core.Core
                 var neg = cres.First(r => r.Name == "negative_static").AsTensor<float>().ToArray();
                 Stats.CfmCondCalls++;
                 Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
-                return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
+                return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, padToFrames);
             }
 
             // 定长桶：DirectML 按具体形状编译着色器，形状每句都变就会每句重编译，
@@ -1649,11 +1705,22 @@ namespace AstraTTS.Core.Core
         /// 数值与不填充差异 3e-7），算完再裁回真实帧数。</summary>
         private float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
-                                                int melCh, float stepSize)
+                                                int melCh, float stepSize, int padToFrames = 0)
         {
             int bucket = _cfmBucketFrames;
-            bool padBucket = bucket > 0 && _cfmStepMaskedSession != null && frames % bucket != 0;
-            int work = padBucket ? (frames + bucket - 1) / bucket * bucket : frames;
+            // padToFrames > 0：一整个流式句子强制用同一种 cfm 形状。DML 同一会话里
+            // 不同形状的耗时差可达 4 倍（640 帧 116ms vs 512 帧 450ms），所以尾部窗口
+            // 即使帧数更少也不省时间，反而多一套着色器要编译。
+            int target = Math.Max(frames, padToFrames);
+            bool padBucket = bucket > 0 && _cfmStepMaskedSession != null &&
+                             (target > frames || frames % bucket != 0);
+            int work = padBucket ? (target + bucket - 1) / bucket * bucket : frames;
+            if (DebugMode && work != _cfmTraceWork)
+            {
+                _cfmTraceWork = work;
+                DebugLog($"[V5] cfm 形状: frames={frames} work={work} 图={(padBucket ? "masked" : "maskless")} " +
+                         $"session={(ReferenceEquals(_cfmStepMaskedSession, _cfmStepSession) ? "同一" : "独立")}");
+            }
 
             var x = GenerateGaussianNoise(melCh * work, _v5Config.Temperature);
             for (int c = 0; c < melCh; c++) Array.Clear(x, c * work, promptLen);
@@ -1939,6 +2006,44 @@ namespace AstraTTS.Core.Core
         /// 所以 Advance 里“先接管、后释放上一轮”， Dispose 时释放最后一轮。
         /// </para>
         /// </summary>
+        private sealed class GptStepCache : IGptStepCache
+        {
+            private readonly InferenceEngineV2 _owner;
+            private readonly InferenceSession _session;
+            private readonly bool _slot;
+            private readonly GPT_KV_Cache? _full;
+            private readonly GPT_KV_SlotCache? _slotCache;
+
+            public GptStepCache(InferenceEngineV2 owner, float[] kData, float[] vData, int topk)
+            {
+                _owner = owner;
+                _session = owner._gptStepSession!;
+                _slot = owner._gptSlotMode;
+                if (_slot)
+                    _slotCache = new GPT_KV_SlotCache(owner, _session, kData, vData, topk);
+                else
+                    _full = new GPT_KV_Cache(kData, vData, owner.GetKvCacheShape(), owner.Stats);
+            }
+
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
+            {
+                if (_slotCache != null) return _slotCache.Step(token, xLen, yLen, step);
+                return _full!.Step(_session, token, xLen, yLen, step);
+            }
+
+            public void Dispose()
+            {
+                _full?.Dispose();
+                _slotCache?.Dispose();
+            }
+        }
+
+        private interface IGptStepCache : IDisposable
+        {
+            /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布。</summary>
+            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step);
+        }
+
         private sealed class GPT_KV_Cache : IDisposable
         {
             private readonly InferenceStats? _stats;
@@ -1961,7 +2066,7 @@ namespace AstraTTS.Core.Core
             /// 而 gpt_step 的容量可以用 <c>tools/shrink_gpt_kv.py</c> 缩到 512 等更小的值。
             /// 这里把多余帧裁掉（[layers, batch, seq, dim] 布局，每段取前 seq 帧）。
             /// </summary>
-            private static float[] TrimCache(float[] data, int[] shape)
+            internal static float[] TrimCache(float[] data, int[] shape)
             {
                 long expected = 1;
                 foreach (var d in shape) expected *= d;
@@ -1982,6 +2087,34 @@ namespace AstraTTS.Core.Core
                         Array.Copy(data, ((long)l * batch + b) * blockSrc,
                                    dst, ((long)l * batch + b) * blockDst, blockDst);
                 return dst;
+            }
+
+            /// <summary>跑一步 gpt_step（输入整份 cache，输出也是整份 cache）。</summary>
+            public (float[] Values, long[] Indices) Step(InferenceSession session, long token,
+                                                        long[] xLen, long[] yLen, int step)
+            {
+                var inputs = new List<NamedOnnxValue>
+                {
+                    NamedOnnxValue.CreateFromTensor("samples", new DenseTensor<long>(new[] { token }, new[] { 1, 1 })),
+                    _k,
+                    _v,
+                    NamedOnnxValue.CreateFromTensor("x_len", new DenseTensor<long>(xLen, new[] { 1 })),
+                    NamedOnnxValue.CreateFromTensor("y_len", new DenseTensor<long>(yLen, new[] { 1 })),
+                    NamedOnnxValue.CreateFromTensor("idx", new DenseTensor<long>(new long[] { step }, new[] { 1 }))
+                };
+
+                long t0 = Stopwatch.GetTimestamp();
+                var results = session.Run(inputs);
+                if (_stats != null)
+                {
+                    _stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    _stats.GptSteps++;
+                }
+
+                var values = results.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
+                var indices = results.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
+                Advance(results);
+                return (values, indices);
             }
 
             /// <summary>把本轮输出接管为下一轮输入（不复制，仅改绑名字）。</summary>
@@ -2005,6 +2138,146 @@ namespace AstraTTS.Core.Core
             {
                 _owner?.Dispose();
                 _owner = null;
+            }
+        }
+
+        /// <summary>
+        /// slot 版 gpt_step（<c>tools/gpt_step_slot.py</c> 改写）：图只回每层的 1 个新帧，
+        /// 引擎把整份 cache 拿在自己手里、每步只改一行。
+        /// <para>
+        /// 原图每步都要把 [24,1,512,512] 的 K/V 各写一遍（共 ~96 MB），而这部分占了
+        /// 单步耗时的 ~70%；slot 版靠 IoBinding 把 cache 直接绑在引擎的托管数组上（零拷贝），
+        /// 加上 int8 权重，实测 18.5 → 10.7 ms/step。
+        /// </para>
+        /// </summary>
+        private sealed class GPT_KV_SlotCache : IDisposable
+        {
+            private readonly InferenceEngineV2 _owner;
+            private readonly InferenceSession _session;
+            private readonly OrtIoBinding _binding;
+            private readonly RunOptions _runOptions = new();
+            private readonly List<OrtValue> _bound = new();
+
+            private readonly float[] _k;
+            private readonly float[] _v;
+            private readonly int _layers;
+            private readonly int _seq;
+            private readonly int _dim;
+
+            private readonly long[] _samples = new long[1];
+            private readonly long[] _xLen = new long[1];
+            private readonly long[] _yLen = new long[1];
+            private readonly long[] _idx = new long[1];
+            private readonly float[] _topkValues;
+            private readonly long[] _topkIndices;
+            private readonly float[] _kNew;
+            private readonly float[] _vNew;
+            private readonly long[] _writeIdx;
+            private readonly int _writeIdxFlat;
+
+            public GPT_KV_SlotCache(InferenceEngineV2 owner, InferenceSession session,
+                                    float[] kData, float[] vData, int topk)
+            {
+                _owner = owner;
+                _session = session;
+                var shape = owner.GetKvCacheShape();
+                _layers = shape[0];
+                _seq = shape[2];
+                _dim = shape[3];
+
+                long expected = (long)_layers * shape[1] * _seq * _dim;
+                _k = GPT_KV_Cache.TrimCache(kData, shape);
+                _v = GPT_KV_Cache.TrimCache(vData, shape);
+
+                _topkValues = new float[topk];
+                _topkIndices = new long[topk];
+                _kNew = new float[(long)_layers * _dim];
+                _vNew = new float[(long)_layers * _dim];
+
+                var wiShape = session.OutputMetadata.TryGetValue("write_idx", out var wiMeta) &&
+                              wiMeta.Dimensions.All(d => d > 0)
+                    ? wiMeta.Dimensions.Select(d => (long)d).ToArray()
+                    : new long[] { 1, 1, _seq };
+                _writeIdxFlat = (int)wiShape.Aggregate(1L, (a, b) => a * b);
+                _writeIdx = new long[_writeIdxFlat];
+
+                _binding = session.CreateIoBinding();
+                Bind(_samples, new long[] { 1, 1 }, "samples");
+                Bind(_k, new long[] { _layers, shape[1], _seq, _dim }, "k_cache");
+                Bind(_v, new long[] { _layers, shape[1], _seq, _dim }, "v_cache");
+                Bind(_xLen, new long[] { 1 }, "x_len");
+                Bind(_yLen, new long[] { 1 }, "y_len");
+                Bind(_idx, new long[] { 1 }, "idx");
+
+                BindOutput(_topkValues, new long[] { 1, topk }, "topk_values");
+                BindOutput(_topkIndices, new long[] { 1, topk }, "topk_indices");
+                BindOutput(_kNew, new long[] { _layers, 1, _dim }, "k_new");
+                BindOutput(_vNew, new long[] { _layers, 1, _dim }, "v_new");
+                BindOutput(_writeIdx, wiShape, "write_idx");
+            }
+
+            private void Bind(long[] buffer, long[] shape, string name)
+            {
+                var value = OrtValue.CreateTensorValueFromMemory(buffer, shape);
+                _bound.Add(value);
+                _binding.BindInput(name, value);
+            }
+
+            private void Bind(float[] buffer, long[] shape, string name)
+            {
+                var value = OrtValue.CreateTensorValueFromMemory(buffer, shape);
+                _bound.Add(value);
+                _binding.BindInput(name, value);
+            }
+
+            private void BindOutput(float[] buffer, long[] shape, string name)
+            {
+                var value = OrtValue.CreateTensorValueFromMemory(buffer, shape);
+                _bound.Add(value);
+                _binding.BindOutput(name, value);
+            }
+
+            private void BindOutput(long[] buffer, long[] shape, string name)
+            {
+                var value = OrtValue.CreateTensorValueFromMemory(buffer, shape);
+                _bound.Add(value);
+                _binding.BindOutput(name, value);
+            }
+
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
+            {
+                _samples[0] = token;
+                _idx[0] = step;
+                Array.Copy(xLen, _xLen, Math.Min(xLen.Length, _xLen.Length));
+                Array.Copy(yLen, _yLen, Math.Min(yLen.Length, _yLen.Length));
+
+                long t0 = Stopwatch.GetTimestamp();
+                _session.RunWithBinding(_runOptions, _binding);
+                _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                _owner.Stats.GptSteps++;
+
+                int w = (int)_writeIdx[0];
+                if (w < 0 || w >= _seq)
+                    throw new InvalidOperationException($"gpt_step slot 版给出的写入位置越界: {w} (seq={_seq})");
+
+                int frameLen = _dim;
+                int rowStride = _seq * _dim;
+                for (int l = 0; l < _layers; l++)
+                {
+                    long dst = (long)l * rowStride + (long)w * frameLen;
+                    Array.Copy(_kNew, (long)l * frameLen, _k, dst, frameLen);
+                    Array.Copy(_vNew, (long)l * frameLen, _v, dst, frameLen);
+                }
+
+                _owner.Stats.KvHandoffs++;
+                return (_topkValues, _topkIndices);
+            }
+
+            public void Dispose()
+            {
+                _binding.Dispose();
+                _runOptions.Dispose();
+                foreach (var v in _bound) v.Dispose();
             }
         }
 

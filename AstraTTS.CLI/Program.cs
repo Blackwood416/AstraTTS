@@ -14,6 +14,7 @@ namespace AstraTTS.CLI
         private static string? _currentReferenceId;
         private static string? _outputPath;
         private static bool _streamingPlayback;
+        private static string? _streamFilePath;
         private static int? _priorityMode;
         private static bool _bench;
         private static int _benchRuns = 3;
@@ -88,6 +89,15 @@ namespace AstraTTS.CLI
                         case "-s":
                         case "--stream":
                             _streamingPlayback = true;
+                            break;
+
+                        case "--stream-file":
+                            if (value == null)
+                            {
+                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
+                                else { Console.WriteLine("Error: Missing value for --stream-file."); ShowUsage(); return; }
+                            }
+                            _streamFilePath = value.Trim('\"');
                             break;
 
                         case "-p":
@@ -298,7 +308,11 @@ namespace AstraTTS.CLI
             {
                 Console.WriteLine($"Synthesizing: {text}");
 
-                if (_streamingPlayback)
+                if (_streamFilePath != null)
+                {
+                    await RunStreamingToFile(sdk, text, _streamFilePath);
+                }
+                else if (_streamingPlayback)
                 {
                     await RunStreamingPlayback(sdk, text);
                 }
@@ -342,7 +356,11 @@ namespace AstraTTS.CLI
                 // Synthesize
                 try
                 {
-                    if (_streamingPlayback)
+                    if (_streamFilePath != null)
+                    {
+                        await RunStreamingToFile(sdk, input, _streamFilePath);
+                    }
+                    else if (_streamingPlayback)
                     {
                         await RunStreamingPlayback(sdk, input);
                     }
@@ -366,6 +384,39 @@ namespace AstraTTS.CLI
                     Console.ResetColor();
                 }
             }
+        }
+
+        /// <summary>
+        /// 无播放的流式合成：把块按顺序写成一个 wav，并打印首块延迟/总耗时/RTF，
+        /// 用于不依赖声卡实时播放实测流式管线（与 GPU 声学窗口重叠）的真实速度。
+        /// </summary>
+        static async Task RunStreamingToFile(AstraTtsSdk sdk, string text, string path)
+        {
+            Console.WriteLine("🎵 Streaming to file...");
+            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
+            var sw = Stopwatch.StartNew();
+            var all = new List<float>();
+            double firstChunkMs = -1;
+            int chunks = 0;
+
+            await foreach (var chunk in sdk.PredictStreamAsync(text, options, avatarId: _currentAvatarId, referenceId: _currentReferenceId))
+            {
+                chunks++;
+                if (firstChunkMs < 0) firstChunkMs = sw.Elapsed.TotalMilliseconds;
+                if (chunk.Length > 0) all.AddRange(chunk);
+                Console.Write($"\r🔊 Chunk {chunks}: +{chunk.Length / (double)sdk.SamplingRate:F2}s " +
+                              $"(累计 {all.Count / (double)sdk.SamplingRate:F2}s, {sw.ElapsedMilliseconds}ms)   ");
+            }
+
+            sw.Stop();
+            Console.WriteLine();
+            EnsureDirectoryExists(path);
+            AudioHelper.SaveWav(path, all.ToArray(), sdk.SamplingRate);
+
+            double audioSecs = all.Count / (double)sdk.SamplingRate;
+            Console.WriteLine($"首块 {firstChunkMs:F0}ms | 总 {sw.ElapsedMilliseconds}ms | " +
+                              $"{chunks} chunks | 音频 {audioSecs:F2}s | RTF {sw.ElapsedMilliseconds / 1000.0 / Math.Max(audioSecs, 1e-6):F3}");
+            Console.WriteLine($"Saved to {path}");
         }
 
         static async Task RunStreamingPlayback(AstraTtsSdk sdk, string text)
@@ -879,6 +930,7 @@ namespace AstraTTS.CLI
             Console.WriteLine("  -c, --config <path>  Path to config.yaml (Default: config.yaml)");
             Console.WriteLine("  -O, --output <path>  Output file or directory path");
             Console.WriteLine("  -s, --stream         Enable real-time streaming playback");
+        Console.WriteLine("      --stream-file P  流式合成写到 wav（不播放），打印首块延迟/RTF");
             Console.WriteLine("  -p, --priority <0|1|2> G2P priority mode (0=DictFirst, 1=DictOnly, 2=ModelFirst)");
             Console.WriteLine("  -L, --langs <l1[,l2]>  Allowed languages (comma separated, e.g. zh,en)");
             Console.WriteLine("  --debug              Enable detailed debug logging");

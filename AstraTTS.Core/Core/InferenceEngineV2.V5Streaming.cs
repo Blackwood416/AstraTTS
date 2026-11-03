@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -67,6 +68,10 @@ namespace AstraTTS.Core.Core
         private readonly int _leftFrames;
         private readonly int _fadeSamples;
         private readonly float[]? _alpha;
+        /// <summary>本句 cfm 的固定帧数（= ref + core + future）：整句只用一个形状。</summary>
+        private readonly int _cfmFixedFrames;
+        /// <summary>本句声码器的固定帧数（= left + core + future），同上。</summary>
+        private readonly int _vocFixedFrames;
 
         private float[] _historyMel = Array.Empty<float>();
         private int _historyFrames;
@@ -128,6 +133,11 @@ namespace AstraTTS.Core.Core
 
             _steps = options.SampleSteps ?? 4;
             _cfg = options.CfgRate ?? 0f;
+
+            // DirectML 上“小形状”并不更快：同一会话里 640 帧 116ms、512 帧 450ms，
+            // 所以尾部窗口即使帧更少也要补齐到整句的同一个形状，否则白白多编译一套着色器。
+            _cfmFixedFrames = (engine.V5BucketedCfm ? _refCount + _coreFrames + _futureFrames : 0);
+            _vocFixedFrames = (engine.V5BucketedVocoder ? _leftFrames + _coreFrames + _futureFrames : 0);
         }
 
         /// <summary>已提交（已产生音频）的声学帧数。</summary>
@@ -139,6 +149,23 @@ namespace AstraTTS.Core.Core
         /// <summary>首次产出音频所需的最小 token 数。</summary>
         public int MinimumTokensForFirstBlock =>
             (int)((_coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+
+        /// <summary>
+        /// 下一次 <see cref="Push"/> 至少需要的 token 数（不足时 Push 会立即返回、什么都不做）。
+        /// 调用方可以先用它做廉价判断，避免把不会产出音频的窗口丢到后台线程。
+        /// </summary>
+        public int TokensNeededToEmit =>
+            (int)((_cursor + _coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+
+        /// <summary>
+        /// 在后台线程执行一次 <see cref="Push"/>，供流式管线与语义 token 生成重叠。
+        /// </summary>
+        /// <remarks>
+        /// 窗口之间共享 <c>_cursor/_historyMel/_pending</c> 状态，所以两次 Push <b>不能并发</b>：
+        /// 调用方必须等上一个任务完成后才能发起下一个（管线里同一时刻只有一个在途任务）。
+        /// </remarks>
+        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished)
+            => Task.Run(() => Push(tokensSoFar, finished));
 
         /// <summary>
         /// 推入「截至目前」的语义 token 序列（上游语义流只增不减）。
@@ -204,7 +231,11 @@ namespace AstraTTS.Core.Core
                 var muChannelsFirst = InferenceEngineV2.ConcatFrames(features, _refCount, targetChunk, segFrames);
                 var condition = InferenceEngineV2.ChannelsToFrames(muChannelsFirst, 512, muFrames);
 
-                var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg);
+                double cfmBefore = _engine.Stats.CfmStepMs;
+                double vocBefore = _engine.Stats.VocoderMs;
+
+                var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg,
+                                                              _cfmFixedFrames);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = InferenceEngineV2.TakeFrames(generatedFull, muFrames, _refCount, segFrames);
 
@@ -223,6 +254,12 @@ namespace AstraTTS.Core.Core
 
                 var current = new float[want];
                 Array.Copy(audio, offset, current, 0, want);
+
+                if (_engine.DebugMode)
+                    _engine.DebugLog($"[V5] 窗口 cursor={_cursor} end={end}/{total} seg={segFrames} " +
+                                     $"cfm={_engine.Stats.CfmStepMs - cfmBefore:F0}ms " +
+                                     $"voc={_engine.Stats.VocoderMs - vocBefore:F0}ms " +
+                                     $"cfmShape={Math.Max(_cfmFixedFrames, muFrames)}");
 
                 bool keepPending = _fadeSamples > 0 && (!finished || end != total);
                 if (_pending == null)
@@ -314,7 +351,7 @@ namespace AstraTTS.Core.Core
                 denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
 
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var audio = _engine.RunV5Vocoder(denorm, _melCh, frames);
+            var audio = _engine.RunV5Vocoder(denorm, _melCh, frames, _vocFixedFrames);
             _engine.Stats.VocoderCalls++;
             _engine.Stats.VocoderMs += System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return audio;
@@ -329,6 +366,12 @@ namespace AstraTTS.Core.Core
         internal int V5ReferSpecLen => _v5ReferSpecLen;
         internal float[]? V5ReferMel => _v5ReferMel;
         internal int V5ReferMelFrames => _v5ReferMelLen;
+
+        /// <summary>cfm 是否启用了定长桶（流式时整句固定一个形状）。</summary>
+        internal bool V5BucketedCfm => _cfmBucketFrames > 0 && _cfmStepMaskedSession != null;
+
+        /// <summary>声码器是否启用了定长桶。</summary>
+        internal bool V5BucketedVocoder => _vocoderBucketFrames > 0;
         internal InferenceSession VocoderSession =>
             _vocoderSession ?? throw new InvalidOperationException("V5 声码器未加载");
 

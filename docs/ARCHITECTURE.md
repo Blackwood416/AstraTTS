@@ -175,8 +175,14 @@ V2 引擎的分阶段计时（`InferenceStats`）与 `astra-cli --bench` 可定�
 * **逐图线程数**（`IntraOpThreadsByGraph`）：`gpt_step` 自动用 `min(8, 核数)`，其余子图用满核；
 * **ONNX Runtime 1.31.1**：声码器 −25%、模型加载 14.7 s → 7.5 s；
 * **DirectML 可选构建**（`-p:OrtDirectML=true`，固定 1.24.4）：单图稳态快 17~20 倍，
-  但它按具体形状编译着色器（新形状首次 9~53 秒），只适合形状会重复的长跑服务。
+  但它按具体形状编译着色器（新形状首次 9~53 秒），所以 v5 用**定长桶 + 一句一个形状**
+  把形状数量压下来（cfm 632→640、声码器 236→256）；
+* **gpt_step 后处理**（`tools/v5_optimize_gpt.py`）：cache 缩容 → 动态 INT8（MatMul 306→84 MB）
+  → slot 版图（只回每层新帧，整份 cache 由引擎自持，`OrtIoBinding` 零拷贝），
+  单步 23.7 → 12.7 ms；
+* **流式异步重叠**（`StreamPipeline`）：声学窗口在后台线程跑，与下一窗口的语义 token 生成重叠。
 
-v5turbo 单句 RTF 2.94 → **1.50**，v2ProPlus 1.28 → **0.90**。
-CPU 侧三张主图已经贴近 roofline（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS、自回归 17 GB/s），
+v5turbo 流式 RTF：串行 1.56 → **0.96**（4.4 s 短句）/ **0.70**（10.5 s 长句），首块 2.9 s；
+非流式 `--bench` RTF **0.66~0.71**；v2ProPlus 1.28 → **0.90**。
+CPU 侧三张主图已经贴近 roofline（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS），
 再往下要靠改导出（见 `docs/PERFORMANCE_V2.md` §7）。

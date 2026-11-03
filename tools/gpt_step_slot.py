@@ -42,7 +42,6 @@ def build_slot_model(src: Path, dst: Path) -> tuple[list[str], list[str]]:
             removed.add(un.name)
             sc = producer[un.input[0]]
             assert sc.op_type == "ScatterElements", f"{un.input[0]} 不是 ScatterElements: {sc.op_type}"
-            removed.add(sc.name)
             ups.append(sc.input[2])          # updates = 新帧
         updates.append(ups)
 
@@ -54,13 +53,14 @@ def build_slot_model(src: Path, dst: Path) -> tuple[list[str], list[str]]:
     new_nodes = []
     new_outputs = []
     for tag, ups in zip(("k_new", "v_new"), updates):
-        inps = []
-        for i, u in enumerate(ups):
-            name = f"/{tag}_u{i}"
-            new_nodes.append(helper.make_node("Unsqueeze", [u], [name], name=f"/{tag}_unsq{i}", axes=[0]))
-            inps.append(name)
-        new_nodes.append(helper.make_node("Concat", inps, [tag], name=f"/{tag}_concat", axis=0))
+        new_nodes.append(helper.make_node("Concat", list(ups), [tag], name=f"/{tag}_concat", axis=0))
         new_outputs.append(tag)
+
+    # 写回位置不是调用方传入的 idx，而是图内算出来的 x_len + y_len + idx：
+    # 直接把 ScatterElements 的 indices 张量拉出来当输出，由引擎读它决定写哪一行。
+    first_scatter = next(n for n in graph.node if n.op_type == "ScatterElements")
+    new_nodes.append(helper.make_node("Identity", [first_scatter.input[1]], ["write_idx"], name="/write_idx"))
+    new_outputs.append("write_idx")
 
     kept = [n for n in graph.node if n.name not in removed]
 
@@ -86,11 +86,11 @@ def build_slot_model(src: Path, dst: Path) -> tuple[list[str], list[str]]:
             g = next(i for i in graph.input if i.name == need)
             kept_inputs.append(copy.deepcopy(g))
 
-    # 新图的输出类型：沿用 velocity/新帧的形状 [layers,1,512] float32
+    # 新图的输出类型：沿用新帧的形状 [layers,1,512] float32；write_idx 用图内原形状
     new_out_vals = [
         helper.make_tensor_value_info(tag, TensorProto.FLOAT, [layers, 1, 512])
-        for tag in new_outputs
-    ]
+        for tag in new_outputs if tag != "write_idx"
+    ] + [helper.make_tensor_value_info("write_idx", TensorProto.INT64, [1, 1, 512])]
     old_out_vals = [o for o in graph.output if o.name in ("topk_values", "topk_indices")]
 
     new_graph = helper.make_graph(
@@ -143,10 +143,11 @@ def verify(src: Path, dst: Path, steps: int, seed: int = 1234) -> None:
 
         sfeed = {"samples": samples, "k_cache": k_slot, "v_cache": v_slot,
                  "x_len": x_len, "y_len": y_len, "idx": idx}
-        sv, si, kn, vn = slot.run(None, sfeed)
-        # 引擎侧写回：位置 idx，逐层 [1,1,512]
-        k_slot[:, 0, step, :] = kn[:, 0, :]
-        v_slot[:, 0, step, :] = vn[:, 0, :]
+        sv, si, kn, vn, widx = slot.run(None, sfeed)
+        # 引擎侧写回：位置 x_len + y_len + idx（图内自己算的），逐层 [1,1,512]
+        w = int(np.ravel(widx)[0])
+        k_slot[:, 0, w, :] = kn[:, 0, :]
+        v_slot[:, 0, w, :] = vn[:, 0, :]
 
         worst_val = max(worst_val, float(np.abs(tv - sv).max()))
         worst_idx = max(worst_idx, float(np.abs(ti.astype(np.int64) - si.astype(np.int64)).max()))

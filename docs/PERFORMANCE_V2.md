@@ -35,6 +35,10 @@ GPU 为 Intel Arc A770（见 §6 DirectML 实测）。
 所以在“每句长度都不同”的在线合成里反而更慢。同时复核了三张主图的 roofline，
 确认 CPU 侧已经没多少余量（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS、自回归 17 GB/s）。
 
+第四轮（§6.8）把那两个“更慢/更慢”反过来用：**定长桶 + 一句一个形状**把 DirectML 的编译代价降下来，
+再加上**流式异步重叠**、**gpt_step 动态 INT8**、**只回新帧的 slot 图（引擎自持 KV cache，`OrtIoBinding` 零拷贝）**
+与**逐图自旋**，端到端从 RTF 1.56（串行）降到 **0.96**（短句）/ **0.70**（10.5 s 长句），ASR CER 均 0.000。
+
 ---
 
 ## 1. 怎么测
@@ -427,11 +431,12 @@ int8 / int4 权重在无 VNNI 的 Haswell 上分别只 1.06~1.17× / 1.21~1.32×
 
 ### 6.7 GPT 侧两个被实测否定的方向 + 桶预热
 
-**① `gpt_step` "只写新 slot" 不成立**（原估 −10~15%）。
-拆图时发现：每层的 `ScatterElements(整份 layer cache, idx, 新帧)` 结果**被本层注意力消费**
-（`ScatterElements → Slice → Reshape → Transpose → MatMul`），也就是说图里本来就必须把
-"更新后的 512×512 layer cache"物化出来才能算注意力。想真省掉这遍历，得把注意力改成
-"读输入 cache + 额外一个一个 token 的 key"，属于重写注意力模式，不是删几个节点的事。
+**① `gpt_step` 每步把整份 cache 重写一遍（后来吃掉了）**。
+拆图后发现：每层的 `ScatterElements(整份 layer cache, idx, 新帧)` 结果**被本层注意力消费**
+（`ScatterElements → Slice → Reshape → Transpose → MatMul`），所以 **scatter 本身删不掉**——
+图里必须物化"更新后的 512×512 layer cache"才能算注意力。但图末尾那 48 路
+`Unsqueeze → Concat` 产出的 `k_cache_new/v_cache_new`（每步 48 MB 写 + 48 MB 下轮读）是可以去掉的，
+**做法见 §6.8**：图只回新帧，整份 cache 由引擎自持并原地打补丁。
 
 **② `gpt_step` 上 GPU 否决**（见 §6.6，142 ms/step vs CPU 24 ms/step）。
 
@@ -458,13 +463,77 @@ D3D 着色器缓存会跨进程保留，所以同一台机器上第二次启动�
 两者 ASR CER 均 = 0.000。短句已在实时以内；长句的瓶颈是 CFM 的多 chunk 与
 新形状编译，不是算力。
 
+### 6.8 第四轮：流式异步重叠 + 一句一个形状 + gpt_step 量化/slot（长句 RTF 1.29 → 0.70）
+
+这一轮四个改动都在**流式**路径上，逐项加起来的实测（同一句话，桶已热）：
+
+| 阶段 | 总耗时 | 首块 | RTF | cfm | gpt_step |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 串行（fp32 整份 cache，句内 2 个 cfm 形状） | 7.10~7.33 s | 3.35 s | 1.56 | 3077~3099 ms/12 | 23.7 ms/step |
+| + 异步重叠（`StreamPipeline`） | 6.24 s | 3.63 s | 1.30 | 3245 ms/12 | 23.7 ms/step |
+| + 一句一个 cfm 形状 | 4.83 s | 3.57 s | 1.09 | 1929 ms/12 | 23.7 ms/step |
+| + gpt_step int8（MatMul） | 4.56 s | 3.29 s | 1.00 | 1908 ms/12 | 19.4 ms/step |
+| + gpt_step slot 版 + 逐图自旋 | **4.14~4.21 s** | **2.86~2.92 s** | **0.85~0.96** | 1886~1897 ms/12 | **12.7~13.5 ms/step** |
+
+**① 流式异步重叠**：声学窗口（encp/CFM/声码器）原来在 `Push` 里同步跑，GPU 跑的时候 CPU 完全闲着。
+现在 `V5StreamingSynthesizer.PushAsync` 把窗口丢到后台线程，语义 token 继续在 CPU 上生成，
+按 FIFO 顺序吐块。窗口之间共享游标状态，所以**同一时刻只允许一个在途任务**（队列深度 1）；
+新增 `StreamPipeline`（默认开）可关掉做对照，`Stats.StreamOverlapWaitMs` 记录"停下来等它落地"的时间。
+单独看只值 −12%（7.1 → 6.2 s），但它让后面两项收益能叠加。
+
+**② 一句只用一个 cfm/声码器形状**（收益最大的一次修正）。DirectML 上**小形状并不更快**：
+同一会话里 640 帧 116 ms、512 帧 450 ms（`test_models/exp_dml/DmlShape` 单独跑时 448 帧 93 ms、
+422 帧 77 ms，但同进程再来一个形状就变 465 ms）。流式窗口是
+`ref(420) + core(200) + future(12) = 632`，尾部窗口只有 500 帧——于是每句都会多编一套着色器、
+而且那套更慢。修法：流式合成器算好整句的固定帧数（cfm 632、声码器 236），
+每个窗口都补齐到这个长度（mask 精确等价，见 §6.5）。一个形状后 cfm 从 270 → 161 ms/call。
+
+**③ gpt_step 动态 INT8**（`tools/quantize_onnx_dynamic.py --graphs gpt_step --op-types MatMul`）：
+权重 306 MB → 84 MB，单步 18.5 → 14.0 ms（隔离测）；引擎内 23.7 → 19.4 ms/step。
+注意 §4 里"INT8 否决"针对的是**声码器/CFM**（Conv 为主、动态量化更慢、误差也大）；
+GPT 的 145 个 MatMul 是另一回事。
+
+**④ gpt_step slot 版 + 引擎自持 cache**（`tools/gpt_step_slot.py`）：
+图只回每层 1 个新帧（`k_new/v_new [24,1,512]`）加一个 `write_idx`，整份 cache 由引擎持有。
+写入位置**不是**调用方传的 `idx`，而是图内部算的 `x_len + y_len + idx`，所以把图里的
+indices 张量直接拉出来当输出（验证 30 步与原图 **bit-exact**：topk/cache maxabs 全 0）。
+引擎侧用 `OrtIoBinding` 把 `k_cache/v_cache` 绑在自己的托管数组上（零拷贝，输出也绑到预分配缓冲），
+每步只 `Array.Copy` 24×512 个 float 进对应行。隔离测 14.0 → 10.7 ms/step。
+
+**⑤ 逐图自旋**（`IntraOpSpinningByGraph: { gpt_step: true }`）：自回归是百余次微秒级串行调用，
+自旋能接住下一个 `Run`：13.6 → 11.0 ms/step（隔离测）；引擎内（Debug）15.5 → 12.3~12.8，
+流式（与 encp 抢核）13.3~13.5。全局开自旋会拖慢 cfm/声码器（§见 6.2 的教训），所以只对 gpt_step 开。
+
+**最终端到端（流式，v5turbo + cfm/vocoder 上 GPU + 桶热）**：
+
+| 句子 | 音频 | 首块 | 总耗时 | RTF | CER |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 今天天气很不错，我们一起去公园散步吧。 | 4.40 s | 2.92 s | **4.21 s** | **0.96** | 0.000 |
+| 在很久很久以前……去采花。 | 10.52 s | 3.38 s | **7.34 s** | **0.70** | 0.000 |
+
+非流式（整句一次 cfm）`--bench`：**RTF 0.66~0.71**（gpt_step 12.3~12.8 ms/step，cfm 638 ms/4，voc 118~136 ms）。
+`dotnet test` 60/60 通过；不带 slot 的模型（整份 cache 往返）仍走原路径，实测 RTF 1.16，只慢不坏。
+
+**新工具**：`tools/v5_optimize_gpt.py` 一条命令串起"缩容 → int8 → slot"，并保留 30 步回放验证。
+
 ---
 
 ## 7. 还能往哪走
 
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
-| 流式下把 cfm/vocoder（GPU）与下一窗口 AR（CPU）异步重叠 | 总耗时 ≈ −(cfm+voc)，短句实测可到 −20% | 需要异步管线，回调与缓冲变复杂 |
-| 重写注意力为"输入 cache + 新 token"模式（去掉每层 scatter 物化） | 自回归 −10~15%（估计） | 要重写图结构，验证量大 |
-| 静态 QDQ int8（VNNI/AMX 机器） | 1.5~2.5× | 需校准集 + 精度门禁 |
-| 首个音频块前移（流式窗口调小） | 首音延迟 | 上下文变短、韵律变差 |
+| 把 encp 也搬到 GPU（现在 CPU 上 145 ms/窗口，还和 gpt_step 抢核） | 流式总耗时 −5~8% | encp 形状随窗口变，要同时定长分桶 |
+| 流式窗口调小（首块 66 token → 更早出声） | 首音延迟 | 上下文变短、韵律变差 |
+| cfm 只算目标帧（注意力是全序列，做不到；只能省输出投影 ~0.5%） | ~0 | 已判死（§6.5） |
+| 静态 QDQ int8（VNNI/AMX 机器；本机 Haswell 只能 AVX2） | gpt_step 再 −20~30% | 需校准集 + 精度门禁 |
+| 把 slot 版/量化直接做进 `v5_export.py`（现在是后处理脚本） | 不省时间，只省步骤 | 导出器改动 + 重跑导出 |
+
+### 已完成（留档）
+
+| 方向 | 结果 |
+| :--- | :--- |
+| 流式下 cfm/vocoder（GPU）与下一窗口 AR（CPU）异步重叠 | 已完成，§6.8 ①：−12%，但让后续两项收益可叠加 |
+| gpt_step 只回新帧 + 引擎自持 cache（`OrtIoBinding` 零拷贝） | 已完成，§6.8 ④：19.4 → 13.5 ms/step |
+| gpt_step 动态 INT8 | 已完成，§6.8 ③：23.7 → 19.4 ms/step |
+| 一句只用一个 DirectML 形状 | 已完成，§6.8 ②：cfm 270 → 161 ms/call |
+| 逐图自旋（gpt_step） | 已完成，§6.8 ⑤：13.6 → 11.0 ms/step |

@@ -34,6 +34,10 @@
 - ⚡ **性能第二轮**：ONNX Runtime 升级到 1.31.1（声码器 −25%、加载 14.7s→7.5s）、
   自回归 `gpt_step` 单独限 8 线程（−7.6%/步）；DirectML 实测单图快 17~20 倍，
   但按形状编译着色器（新形状首次 9~53s），故只做成可选构建。
+- 🚀 **性能第三轮（v5 跑进实时）**：流式声学窗口与语义 token 生成**异步重叠**，
+  一句只用一个 DirectML 形状（定长桶），`tools/v5_optimize_gpt.py` 把 `gpt_step` 做
+  cache 缩容 + 动态 INT8 + slot 版图（引擎自持 KV cache、零拷贝），`gpt_step` 23.7 → 12.7 ms/步；
+  流式 RTF **0.96**（4.4s 短句）/ **0.70**（10.5s 长句），CER 均 0.000。
 - 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md)、
   [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) 与
   [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md)。

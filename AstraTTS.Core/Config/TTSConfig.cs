@@ -247,12 +247,27 @@ namespace AstraTTS.Core.Config
         public int? VocoderBucketFrames { get; set; }
 
         /// <summary>
+        /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。
+        /// 默认开启：GPU 跑窗口时 CPU 继续自回归，实测短句总耗时 6.2s（串行 7.0s）。
+        /// 关掉它可得到“一步一窗口”的对照数据（诊断用）。
+        /// </summary>
+        public bool? StreamPipeline { get; set; }
+
+        /// <summary>
         /// 按子图单独指定 intra-op 线程数，例如 <c>{ gpt_step: 8 }</c>。
         /// gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 8 线程最快
         /// （18 线程反而慢 15%：权重 GEMM 只能切 2 个 block，自旋/同步开销占上风）；
         /// cfm_step / vocoder 则是线程越多越好。未列举的子图仍用 IntraOpNumThreads。
         /// </summary>
         public Dictionary<string, int>? IntraOpThreadsByGraph { get; set; }
+
+        /// <summary>
+        /// 按子图覆盖线程自旋（<c>session.intra_op.allow_spinning</c>），例如 <c>{ gpt_step: true }</c>。
+        /// 自回归每个步都是微秒级串行调用，自旋能接住下一个 Run：slot + int8 下实测
+        /// 13.6 → 11.0 ms/step。但 cfm/声码器这种千帧级大图自旋反而抢核变慢，
+        /// 所以只建议对 gpt_step 开。未列举的子图仍用 IntraOpAllowSpinning。
+        /// </summary>
+        public Dictionary<string, bool>? IntraOpSpinningByGraph { get; set; }
 
         /// <summary>
         /// 启用 DirectML 的子图列表，可选值：

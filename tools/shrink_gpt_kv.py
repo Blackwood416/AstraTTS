@@ -130,6 +130,8 @@ def main(argv=None) -> int:
     old = find_static_len(model)
     if old == args.cache_len:
         print(f"cache_len 已经是 {old}，无需修改")
+        out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_step, out / "gpt_step.onnx")
     else:
         n = rewrite(model, args.cache_len)
         out.mkdir(parents=True, exist_ok=True)

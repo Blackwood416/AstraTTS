@@ -40,8 +40,12 @@ GraphOptimizationLevel: 2
 # IntraOpThreadsByGraph:
 #   gpt_step: 8
 # IntraOpAllowSpinning: 是否允许 intra-op 线程自旋等待。留空时 macOS 开、其余平台关。
-# 实测普通 CPU 上开启会变慢（cfm_step 661→766 ms），一般不要改。
+# 实测普通 CPU 上全局开启会变慢（cfm_step 661→766 ms），一般不要改全局值；
+# 只有 gpt_step 这种“百余次微秒级串行调用”适合自旋（slot+int8 下 13.6 → 11.0 ms/step），
+# 用 IntraOpSpinningByGraph 逐图开即可。
 # IntraOpAllowSpinning: false
+# IntraOpSpinningByGraph:
+#   gpt_step: true
 
 # --- 硬件加速 ---
 # UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)。
@@ -62,6 +66,11 @@ UseDirectML: false
 # 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
 # 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
 # VocoderBucketFrames: 64
+# StreamPipeline: v5 流式时把声学窗口（encp/CFM/声码器）放到后台线程，与语义 token
+# 生成重叠（默认 true）。关掉只用于对照实验。注意：开 DirectML 时引擎会把一句话的
+# cfm/声码器形状都补齐到同一个（DirectML 上小形状并不更快：640 帧 116ms vs 512 帧 450ms），
+# 所以同一句内不会因尾窗口再编一套着色器。
+# StreamPipeline: true
 # DirectMLWarmupFrames: 后台预热这些桶形状（默认空 = 不预热）。
 # 冷缓存下每个桶的编译代价：cfm_step_masked ~2~7 s、vocoder ~19 s，所以只建议
 # 常驻服务启动时预热少数常用桶；D3D 着色器缓存会跨进程保留，二次启动很便宜。
