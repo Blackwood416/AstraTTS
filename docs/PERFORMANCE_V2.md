@@ -541,6 +541,7 @@ cfm/声码器形状（进程内第一次要重编译一次，第二次起才能�
 | DML 会话参数调优（`disable_metacommands` / `enable_graph_capture` / `use_dml_graph_fusion`） | 640 帧 cfm 步 117.4 / 117.0 / 119.6 / 116.3 ms，无差异 |
 | 直接把 fp16-weights 图再 `convert_float_to_float16`（想得到 fp16 计算） | 图里已有 fp16→fp32 Cast，二次转换后 ORT 报类型不匹配（`Cast` 输出 fp16 喂给 `Range` 的输入 Cast） |
 | 从 fp32 导出图整图 `convert_float_to_float16(keep_io_types=True)` | 同上类型不自洽（ORT 拒绝加载）；要 fp16 计算得从 PyTorch 直接 half 导出，time-embedding/RoPE 需统一 dtype |
+| **只把 MatMul 改成 fp16 计算**（`tools/fp16_matmul.py`，133 个 MatMul + 边界 Cast） | DML 640 帧 **112.8 ms vs 117.4 ms（仅 −4%）** — 说明 cfm 单步不是 GEMM 算力瓶颈（CPU 上验证 rel=0 是因为 ORT CPU 会内部 Cast 回 fp32，不可作为精度依据） |
 | gpt_step 线程数 4 / 6 / 8 / 12（slot+int8+自旋） | 13.5 / 12.8 / 12.3 / 13.4 ms/step，8 最优 |
 
 DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值的 ~12%），
@@ -560,7 +561,6 @@ DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值�
 | 流式窗口调大（`stream_core_frames` 300~400） | 总耗时 −5~8%（ref 重算变少） | 首音晚 0.5~0.7 s |
 | cfm 只算目标帧（注意力是全序列，做不到；只能省输出投影 ~0.5%） | ~0 | 已判死（§6.5） |
 | 静态 QDQ int8（VNNI/AMX 机器；本机 Haswell 只能 AVX2） | gpt_step 再 −20~30% | 需校准集 + 精度门禁 |
-| DML 上 fp16 计算（只改 MatMul：激活 Cast→fp16、权重保持 fp16、输出 Cast→fp32） | cfm 单步 ~1.5~2× | 整图转换已验证会导致类型不自洽，需写专门的重写小工具 + 精度门禁 |
 | 把 slot 版/量化直接做进 `v5_export.py`（现在是后处理脚本） | 不省时间，只省步骤 | 导出器改动 + 重跑导出 |
 
 ### 已完成（留档）
