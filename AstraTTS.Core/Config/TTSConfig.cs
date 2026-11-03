@@ -279,6 +279,18 @@ namespace AstraTTS.Core.Config
         public List<string>? DirectMLSessions { get; set; }
 
         /// <summary>
+        /// 启用 Intel OpenVINO 插件 EP 的子图列表，例如 <c>[vocoder, encp]</c>。
+        /// 需要 <c>-p:OrtOpenVino=true</c> 构建（部署 OpenVINO 插件 + 运行时，约 200 MB）。
+        /// 实测（Arc A770）：声码器 440 帧 **11 ms（DML ~145 ms）**，v5_encp 440 token
+        /// **45 ms（CPU 240 ms）**；但 cfm_step（DiT）在 OV 上反而慢 4×（457 vs 115 ms），
+        /// 所以 cfm 仍留给 DirectML。数值：声码器与 CPU 差 maxabs ~3e-2（OV 在 GPU 上用 fp16）。
+        /// </summary>
+        public List<string>? OpenVinoSessions { get; set; }
+
+        /// <summary>OpenVINO 设备类型（GPU / CPU / NPU），默认 GPU。</summary>
+        public string? OpenVinoDevice { get; set; }
+
+        /// <summary>
         /// 是否启用 CoreML 加速（仅 macOS 有效）。
         /// 默认关闭：实测对 GPT-SoVITS 这类带循环控制流的模型，CoreML 子图切分反而比纯 CPU 慢，
         /// 且首次加载需 ANE 编译耗时数十秒。仅在你确认自己的模型受益时开启。

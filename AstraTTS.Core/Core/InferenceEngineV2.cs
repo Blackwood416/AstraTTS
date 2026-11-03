@@ -73,6 +73,11 @@ namespace AstraTTS.Core.Core
         private bool _vocoderOnDml;
         /// <summary>DirectML 会话不是线程安全的：预热线程与合成线程必须串行。</summary>
         private readonly object _dmlGate = new();
+        /// <summary>OpenVINO 插件 EP 的发现状态（进程内一次）。</summary>
+        private static readonly object _ovLock = new();
+        private static bool _ovTried;
+        private static bool _ovReady;
+        private static OrtEpDevice? _ovDevice;
         /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
         private int _cfmBucketFrames;
         /// <summary>流式窗口形状是否已经预热过（进程内一次）。</summary>
@@ -117,6 +122,78 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // Session 配置
         // ============================================================
+        /// <summary>
+        /// 加载 Intel OpenVINO 插件 EP（plugin EP：通过 <c>OrtEnv.RegisterExecutionProviderLibrary</c> 注册），
+        /// 并定位要用的设备（默认 GPU）。只有配置里列了 <c>OpenVinoSessions</c> 才会走到这里。
+        /// 插件原生库（onnxruntime_providers_openvino_plugin.dll + openvino*.dll）
+        /// 由 <c>-p:OrtOpenVino=true</c> 构建拷到输出目录。
+        /// </summary>
+        private static bool EnsureOpenVino(AstraTTS.Core.Config.TTSConfig config)
+        {
+            lock (_ovLock)
+            {
+                if (_ovTried) return _ovReady;
+                _ovTried = true;
+
+                string lib = Path.Combine(AppContext.BaseDirectory, "onnxruntime_providers_openvino_plugin.dll");
+                if (!File.Exists(lib))
+                {
+                    Console.WriteLine($"[V2] ⚠️ 未找到 OpenVINO EP 插件（{lib}）：" +
+                                      "请用 -p:OrtOpenVino=true 构建，或从配置里去掉 OpenVinoSessions");
+                    return false;
+                }
+                try
+                {
+                    var env = OrtEnv.Instance();
+                    env.RegisterExecutionProviderLibrary("openvino_ep", lib);
+
+                    string want = (config.OpenVinoDevice ?? "GPU").Trim().ToUpperInvariant();
+                    var devices = new List<OrtEpDevice>();
+                    foreach (var d in env.GetEpDevices())
+                    {
+                        if (d.EpName.IndexOf("OpenVINO", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        devices.Add(d);
+                    }
+                    if (devices.Count == 0)
+                    {
+                        Console.WriteLine("[V2] ⚠️ OpenVINO EP 已注册但没有报出任何设备，回退 CPU");
+                        return false;
+                    }
+
+                    OrtEpDevice? pick = null;
+                    foreach (var d in devices)
+                    {
+                        bool isGpu = d.HardwareDevice.Type == OrtHardwareDeviceType.GPU;
+                        bool isNpu = d.HardwareDevice.Type == OrtHardwareDeviceType.NPU;
+                        if ((want.StartsWith("GPU") && isGpu) || (want.StartsWith("NPU") && isNpu) ||
+                            (want.StartsWith("CPU") && !isGpu && !isNpu))
+                        {
+                            pick = d;
+                            break;
+                        }
+                    }
+                    pick ??= devices[0];
+                    _ovDevice = pick;
+                    _ovReady = true;
+                    Console.WriteLine($"[V2] OpenVINO 设备: {pick.EpName} type={pick.HardwareDevice.Type} " +
+                                      $"vendor=0x{pick.HardwareDevice.VendorId:X4} device=0x{pick.HardwareDevice.DeviceId:X4}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[V2] ⚠️ OpenVINO EP 不可用，回退 CPU: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>把已发现的 OpenVINO 设备挂到这个 SessionOptions 上。</summary>
+        private static void AttachOpenVino(SessionOptions options, AstraTTS.Core.Config.TTSConfig config)
+        {
+            options.AppendExecutionProvider(OrtEnv.Instance(), new[] { _ovDevice! },
+                                            new Dictionary<string, string>());
+        }
+
         public SessionOptions CreateSessionOptions(AstraTTS.Core.Config.TTSConfig config, bool? useDmlOverride = null,
                                                    bool? spinOverride = null)
         {
@@ -279,8 +356,13 @@ namespace AstraTTS.Core.Core
             bool UseDmlFor(string tag)
                 => config.UseDirectML && dmlTags != null && dmlTags.Contains(tag, StringComparer.OrdinalIgnoreCase);
 
-            var optionsCache = new System.Collections.Concurrent.ConcurrentDictionary<(bool dml, bool basic, int threads, bool? spin), SessionOptions>();
-            SessionOptions OptFor(string tag, bool useDml, bool basic)
+            var ovTags = config.OpenVinoSessions;
+            bool UseOvFor(string tag)
+                => ovTags != null && ovTags.Count > 0 && ovTags.Contains(tag, StringComparer.OrdinalIgnoreCase)
+                   && EnsureOpenVino(config);
+
+            var optionsCache = new System.Collections.Concurrent.ConcurrentDictionary<(bool dml, bool basic, int threads, bool? spin, bool ov), SessionOptions>();
+            SessionOptions OptFor(string tag, bool useDml, bool basic, bool useOv = false)
             {
                 int threads = config.IntraOpNumThreads;
                 if (config.IntraOpThreadsByGraph != null &&
@@ -304,38 +386,43 @@ namespace AstraTTS.Core.Core
                     spin = tagSpin;
                 }
 
-                return optionsCache.GetOrAdd((useDml, basic, threads, spin), k =>
+                bool ov = UseOvFor(tag);
+                return optionsCache.GetOrAdd((useDml, basic, threads, spin, ov), k =>
                 {
                     var opt = CreateSessionOptions(config, k.dml, k.spin);
                     opt.IntraOpNumThreads = k.threads;
                     if (k.basic) opt.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+                    if (k.ov) AttachOpenVino(opt, config);
                     return opt;
                 });
             }
 
             InferenceSession LoadSession(string path, string tag)
             {
+                bool ov = UseOvFor(tag);
                 var attempts = new[]
                 {
-                    (dml: UseDmlFor(tag), basic: false),
-                    (dml: false, basic: false),
-                    (dml: false, basic: true),
+                    (dml: UseDmlFor(tag), basic: false, ov: ov),
+                    (dml: UseDmlFor(tag), basic: false, ov: false),
+                    (dml: false, basic: false, ov: false),
+                    (dml: false, basic: true, ov: false),
                 };
                 Exception last = null;
-                foreach (var (dml, basic) in attempts.Distinct())
+                foreach (var (dml, basic, ovv) in attempts.Distinct())
                 {
-                    var opt = OptFor(tag, dml, basic);
+                    var opt = OptFor(tag, dml, basic, ovv);
                     try
                     {
                         var session = new InferenceSession(path, opt);
                         if (dml && _dmlAvailable) DebugLog($"{tag} 已启用 DirectML");
+                        if (ovv) Console.WriteLine($"[V2] {tag} 已启用 OpenVINO ({config.OpenVinoDevice ?? "GPU"})");
                         return session;
                     }
                     catch (Exception ex)
                     {
                         last = ex;
                         if (basic && !dml) break; // 最后一档，直接抛
-                        Console.WriteLine($"[V2] ⚠️ {tag} 加载失败 (dml={dml}, {opt.GraphOptimizationLevel})，尝试降级: " +
+                        Console.WriteLine($"[V2] ⚠️ {tag} 加载失败 (dml={dml}, ov={ovv}, {opt.GraphOptimizationLevel})，尝试降级: " +
                                           ex.Message.Trim().Split('\n')[0]);
                     }
                 }
@@ -2355,3 +2442,4 @@ namespace AstraTTS.Core.Core
         }
     }
 }
+

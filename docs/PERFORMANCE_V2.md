@@ -610,6 +610,63 @@ DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值�
 `tools/onnx_fuse_mha.py` 仍保留并接入引擎（模型目录里存在 `cfm_step_masked_mha.onnx`
 且 cfm 在 DML 上时自动用它），因为它逐比特等价、无条件安全且确实快 5%。
 
+### 6.10 能不能换掉 DirectML？——WebGPU / OpenVINO 两个 EP 的实测判决（答案：不能）
+
+DirectML 上游 1.24.4 就停止发布了，所以试了两个替代方向。两者都失败，但失败的
+方式不同，且 OpenVINO 的成绩单值得留档。
+
+**① WebGPU EP（`Microsoft.ML.OnnxRuntime.EP.WebGpu` 0.5.0，plugin EP）**
+
+| 图 | WebGPU | DirectML | 结论 |
+| :--- | ---: | ---: | :--- |
+| `cfm_step_masked` @640 帧 | **1016.7 ms** | 114.6 ms | 慢 **8.9×** |
+| `vocoder_48k` @440 帧 | 144.3 ms | ~145 ms | 持平 |
+| `v5_encp` @200 token | **原生崩溃**（exit 0xC0000409） | — | 不可用 |
+
+- 慢的原因不是驱动：EP 自己的优化器就把大量小算子
+  「Force fallback to CPU execution for node … because the CPU execution path is deemed faster」
+  判回 CPU 了——本工程这些图里 shape/RoPE/mask 脚手架占 90%+ 节点，正是它不喜欢的小算子。
+- 会话加载 5549 ms，首跑 4222 ms（比 DML 的 shader 编译更贵）。
+- 打包坑：native 插件（`onnxruntime_providers_webgpu.dll` + `dxcompiler.dll`）
+  不会自动进输出目录，要手动从 nuget 的 `runtimes/win-x64/native` 拷。
+- 另一个坑：EP 工厂「currently only supports one device at a time」，而 Arc A770 被枚举两次，
+  只能传 `devices[0]`。
+
+**② OpenVINO 插件 EP（`Intel.ML.OnnxRuntime.EP.OpenVINO` 1.8.1，plugin EP）**
+
+它能和宿主 1.24.4-DML **共存于同一进程**（否则下面的对比没意义），steady-state 非常猛：
+
+| 图 | OpenVINO GPU（编译后） | DirectML / CPU | 倍数 |
+| :--- | ---: | ---: | ---: |
+| `vocoder_48k` @440 帧 | **10.2 ~ 18 ms** | DML ~145 ms | **8~14×** |
+| `v5_encp` @440 token | **45 ms** | CPU ~240 ms | **5×** |
+| `cfm_step_masked` @640 帧 | 457 ms | DML 114.6 ms | 慢 4× |
+
+数值（GPU 上用 fp16 计算）：声码器 maxabs 3.2e-2（相对平均幅度 7.7e-2）、
+encp 特征 3.7e-3（rel 2.0e-2）——不是逐比特，需要 ASR 验收。
+
+**致命问题：每来一个新输入形状就重新编译一次，9~12 秒。**
+同一 session 内换形状的实测（`vocoder_48k`）：`440 → 10 ms`、`448 → 11101 ms`、
+`440 → 17 ms`、`512 → 12005 ms`、`440 → 18 ms`。这比 DML 的
+「每个形状编译一次 0.15~2 s」贵一个数量级，而 v5 流式的形状本来就是
+**每句变**（encp 的 token 数、声码器的帧数都随句长变）。
+
+端到端实证（cfm 走 DML、vocoder+encp 走 OpenVINO，长句）：
+`首块 34136 ms | 总 61193 ms | RTF 6.047`，其中 `voc=31374 ms/6`（3 次都是编译）、
+`encp=24954 ms/3`——同一句基线是 `总 6318 ms / RTF 0.634`。**慢 10 倍，完全不可用。**
+
+- `CACHE_DIR`（OpenVINO 的模型磁盘缓存）在这个 plugin 版本里**不生效**：
+  两个进程各跑一次 `vocoder` 都是首跑 8.8 s，缓存目录一个文件都没写。
+  `PERFORMANCE_HINT` / `INFERENCE_PRECISION_HINT` 这些键能在 plugin DLL 里找到字符串，
+  但 `OrtEpDevice.EpOptions` 里暴露为空，无法运行时探测。
+
+**结论**：本机（Arc A770）上，DML 仍然是这三个 EP 里唯一能用于 v5 流式链路的 GPU
+后端。OpenVINO 的 steady-state 数字（声码器 8~14×）说明 Intel 的 GPU 软件栈本身不弱，
+但它的形状专门化代价与「每句形状都变」的流式链路根本不兼容——只有**固定形状的服务型
+部署**（声码器钉死一个桶、进程常驻）才可能吃到这几倍收益，而那要先把 9~12 s 的编译
+挪到启动阶段。因此 OpenVINO 接线保留为**默认关闭**的可选项
+（`OpenVinoSessions` + `-p:OrtOpenVino=true`），不作为默认路径。
+
 ---
 
 ## 7. 还能往哪走

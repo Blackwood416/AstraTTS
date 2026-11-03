@@ -61,6 +61,17 @@ UseDirectML: false
 # 需要模型目录里有 cfm_step_masked.onnx（新导出会带），填充帧会被 mask 屏蔽，
 # 与不填充的数值差异 ~3e-7；DirectML 只按形状编译 shader，命中桶后不再重编译。
 # 注意：masked 图在纯 CPU 上比 maskless 慢 ~2.5 倍，不开 DirectML 就别开桶。
+#
+# OpenVinoSessions / OpenVinoDevice: 用 Intel OpenVINO 插件 EP（需构建时加 -p:OrtOpenVino=true，
+# 会把插件 + OpenVINO 运行时约 200 MB 拷进输出目录）。可与 DirectML 共存：典型组合是
+# cfm 给 DirectML、声码器/encp 给 OpenVINO。
+# 实测（Arc A770，编译后的稳态）：vocoder 440 帧 10~18 ms（DML ~145 ms）、
+# v5_encp 440 token 45 ms（CPU ~240 ms）；cfm_step @640 帧 457 ms（DML 115 ms，别给它）。
+# ⚠️ 但 OpenVINO 每遇到一个新的输入形状要重编译 9~12 秒（比 DirectML 贵一个数量级），
+#    而流式的 encp token 数、声码器帧数都是每句变的，所以默认关闭；只有“声码器钉死单桶 +
+#    进程常驻”的服务型部署才可能划算。详见 docs/PERFORMANCE_V2.md §6.10。
+# OpenVinoSessions: [vocoder, encp]
+# OpenVinoDevice: "GPU"   # GPU / CPU / NPU，默认 GPU
 # CfmBucketFrames: 64
 # VocoderBucketFrames: 声码器的定长桶步长（帧）。留空时开 DirectML 默认 64。
 # 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
