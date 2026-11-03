@@ -27,11 +27,6 @@
          DML EP 就不会生效），所以必须互斥。DirectML 包本身已包含 CPU EP。 -->
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="$(OrtVersion)" Condition="'$(OrtDirectML)' != 'true'" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="$(OrtVersion)" Condition="'$(OrtDirectML)' == 'true'" />
-    <!-- OpenVINO 是插件 EP（plugin EP）：宿主 ORT 版本不变，只多一个可注册的原生插件。
-         插件要求 ORT >= 1.24.4，所以 1.31.1（CPU）与 1.24.4（DML）两种构建都能用。
-         性能：声码器 440 帧 11 ms（DML ~145 ms）、v5_encp 45 ms（CPU 240 ms）；
-         cfm_step（DiT）反而慢 4 倍，留给 DirectML。 -->
-    <PackageReference Include="Intel.ML.OnnxRuntime.EP.OpenVINO" Version="1.8.1" Condition="'$(OrtOpenVino)' == 'true'" />
     <PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="NumSharp" Version="0.30.0" />
@@ -39,20 +34,6 @@
     <PackageReference Include="Tokenizers.HuggingFace" Version="2.21.4" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
   </ItemGroup>
-
-  <!--
-    OpenVINO 插件包没有 build/*.targets，runtimes/win-x64/native 下的原生库不会被自动拷贝
-    （插件 + OpenVINO 运行时约 200 MB）。声明成 None + CopyToOutputDirectory，
-    这样引用本项目的 exe（CLI / Web / Tests）也会链式拷到自己的输出目录。
-  -->
-  <ItemGroup Condition="'$(OrtOpenVino)' == 'true'">
-    <None Include="$(NuGetPackageRoot)\intel.ml.onnxruntime.ep.openvino\1.8.1\runtimes\win-x64\native\*">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Visible>false</Visible>
-    </None>
-  </ItemGroup>
-
 <!--
   <ItemGroup>
     <Content Include="mandarin_pinyin.dict">
