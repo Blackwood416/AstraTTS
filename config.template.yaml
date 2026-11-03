@@ -62,6 +62,10 @@ UseDirectML: false
 # 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
 # 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
 # VocoderBucketFrames: 64
+# DirectMLWarmupFrames: 后台预热这些桶形状（默认空 = 不预热）。
+# 冷缓存下每个桶的编译代价：cfm_step_masked ~2~7 s、vocoder ~19 s，所以只建议
+# 常驻服务启动时预热少数常用桶；D3D 着色器缓存会跨进程保留，二次启动很便宜。
+# DirectMLWarmupFrames: [448, 512, 640, 832, 896, 1024]
 # UseCoreML: 仅 macOS 有效。默认 false：实测对 GPT-SoVITS 模型 CoreML 反而比纯 CPU 慢
 # (因子图切分 + ANE/CPU 数据搬运开销)。仅在你的模型确实受益时再尝试开启。
 UseCoreML: false

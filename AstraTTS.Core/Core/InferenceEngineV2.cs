@@ -67,6 +67,8 @@ namespace AstraTTS.Core.Core
         /// <summary>声码器定长桶步长（0 = 不填充），以及声码器是否在 GPU 上。</summary>
         private int _vocoderBucketFrames;
         private bool _vocoderOnDml;
+        /// <summary>DirectML 会话不是线程安全的：预热线程与合成线程必须串行。</summary>
+        private readonly object _dmlGate = new();
         /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
         private int _cfmBucketFrames;
 
@@ -416,6 +418,13 @@ namespace AstraTTS.Core.Core
             _vocoderBucketFrames = vocBucketCfg ?? 0;
             if (_vocoderBucketFrames > 0)
                 Console.WriteLine($"[V5] 声码器定长桶: {_vocoderBucketFrames} 帧（padding 只影响最后 ~100 ms）");
+
+            if (config.UseDirectML && config.DirectMLWarmupFrames is { Count: > 0 } warmup)
+            {
+                var frames = warmup.ToArray();
+                Console.WriteLine($"[V5] DirectML 预热 {frames.Length} 个桶（后台）: {string.Join(", ", frames)}");
+                Task.Run(() => WarmUpDirectML(frames));
+            }
 
             if (_sovitsSession != null)
                 Console.WriteLine("[V2] SoVITS 模型已加载");
@@ -1462,6 +1471,52 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 所有推理调用走同一把锁：DirectML EP 的会话不能被并发 Run，
+        /// 而预热是在后台线程跑的，会和合成线程撞上。串行后成本可忽略（本来也是顺序跑）。
+        /// </summary>
+        private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunLocked(InferenceSession session, List<NamedOnnxValue> inputs)
+        {
+            lock (_dmlGate)
+            {
+                return session.Run(inputs);
+            }
+        }
+
+        /// <summary>
+        /// 后台预热 DirectML 的桶形状：用零输入把每个形状跑一遍，让 DML 把 shader 编译完。
+        /// 只在开了 DirectML 且配置了 DirectMLWarmupFrames 时调用。
+        /// </summary>
+        private void WarmUpDirectML(int[] framesList)
+        {
+            var sw = Stopwatch.StartNew();
+            int melCh = _v5Config?.MelChannels ?? 100;
+            foreach (int frames in framesList)
+            {
+                if (frames <= 0) continue;
+                try
+                {
+                    if (_cfmStepMaskedSession != null)
+                    {
+                        var x = new float[melCh * frames];
+                        var stat = new float[frames * 1024];
+                        var mask = new float[frames];
+                        for (int i = 0; i < frames; i++) mask[i] = 1f;
+                        RunV5CfmStepStatic(_cfmStepMaskedSession, x, 0.5f, stat, mask, melCh, frames);
+                    }
+                    if (_vocoderBucketFrames > 0 && _vocoderSession != null)
+                    {
+                        RunV5Vocoder(new float[melCh * frames], melCh, frames);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[V5] ⚠️ 预热 {frames} 帧失败: {ex.Message.Trim().Split('\n')[0]}");
+                }
+            }
+            Console.WriteLine($"[V5] DirectML 预热完成（{framesList.Length} 个桶，{sw.ElapsedMilliseconds}ms）");
+        }
+
+        /// <summary>
         /// 声码器推理（含 DirectML 定长桶）。
         /// 声码器是纯卷积，padding 只影响**最后 ~100 ms**（实测 [0:n-9600] 完全一致，
         /// [n-4800:n] 才 8e-2），而且补零语义正好是“后面是静音”，所以桶对句尾天然友好。
@@ -1486,8 +1541,7 @@ namespace AstraTTS.Core.Core
                 NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(melBuf, new[] { 1, melCh, work }))
             };
 
-            using var results = _vocoderSession!.Run(inputs);
-            var audio = results.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+            using var results = RunLocked(_vocoderSession!, inputs);            var audio = results.First(r => r.Name == "audio").AsTensor<float>().ToArray();
             if (!pad) return audio;
 
             int keep = melFrames * (audio.Length / Math.Max(work, 1));
@@ -1523,7 +1577,7 @@ namespace AstraTTS.Core.Core
                     NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 })),
                 };
                 long c0 = Stopwatch.GetTimestamp();
-                using var cres = _cfmCondSession.Run(condInputs);
+                using var cres = RunLocked(_cfmCondSession, condInputs);
                 var stat = cres.First(r => r.Name == "static").AsTensor<float>().ToArray();
                 var neg = cres.First(r => r.Name == "negative_static").AsTensor<float>().ToArray();
                 Stats.CfmCondCalls++;
@@ -1667,7 +1721,7 @@ namespace AstraTTS.Core.Core
             }
 
             long t0 = Stopwatch.GetTimestamp();
-            using var results = session!.Run(inputs);
+            using var results = RunLocked(session!, inputs);
             var velocity = results.First(r => r.Name == "velocity").AsTensor<float>().ToArray();
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;

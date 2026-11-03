@@ -231,6 +231,14 @@ namespace AstraTTS.Core.Config
         public int? CfmBucketFrames { get; set; }
 
         /// <summary>
+        /// DirectML 的定长桶预热列表（帧）。DirectML 对每个新形状要编译一次 shader
+        /// （cfm_step_masked 冷启 ~9 s、vocoder 冷启 ~19 s），长句会因为不断命中新桶而变慢。
+        /// 填上常用桶（例如 448/512/640/832/896/1024）后，引擎会在后台线程先跑一遍，
+        /// 让首次真实请求不再付编译代价。留空（默认）= 不预热。
+        /// </summary>
+        public List<int>? DirectMLWarmupFrames { get; set; }
+
+        /// <summary>
         /// 声码器的定长桶步长（帧）。0 = 不填充（默认）。
         /// 声码器是纯卷积，padding 只影响最后 ~100 ms（实测 [0:n-9600] 完全一致，
         /// [n-4800:n] 才 8e-2）；补零语义就是“后面是静音”，所以适合定长桶。
