@@ -594,13 +594,28 @@ DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值�
 **算法层的“减少要算的帧数”更划算**（§6.8 的 `stream_core_frames` 200→400 已经是 −6%，
 而流式窗口重算 `ref(420)` 的那部分占了 cfm 算力的 66%）。
 
+**实际做完第 1 项后的结果（`tools/onnx_fuse_mha.py`，2026-11-03）**：
+
+| 指标 | 结果 |
+| :--- | :--- |
+| 数值 | 与原图**逐比特相等**（全 1 mask 与带 padding 两种情形，rel=0.000e+00） |
+| 节点数 | 8360 → 7698（每层 10~15 个串联算子 → 1 个 DML 原生 kernel） |
+| DML 单步（640 帧） | 120.0 → **114.6 ms（−4.5%）** |
+| 引擎内 cfm（长句，每 call） | 145.8 → **138.2 ms（−5.2%）** |
+| 内容验收 | 4 次流式合成（2 基线 + 2 融合）ASR CER 均 0.000 |
+
+**为什么远不到预估的 −18%**：DML 自己的 `MultiHeadAttention` 也要物化 `[1,16,T,T]`
+的分数矩阵，单层约 1.1 ms（0.38 TFLOPS）——只比拆开的链快 ~0.25 ms/层。
+也就是说 attention 的代价在“按 T² 读写分数矩阵”本身，不在算子个数。
+`tools/onnx_fuse_mha.py` 仍保留并接入引擎（模型目录里存在 `cfm_step_masked_mha.onnx`
+且 cfm 在 DML 上时自动用它），因为它逐比特等价、无条件安全且确实快 5%。
+
 ---
 
 ## 7. 还能往哪走
 
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
-| 把每层 attention 融合成 `com.microsoft.MultiHeadAttention` | cfm 单步 ~−18% | RoPE/mask 重排版 + 数值重验（DML 原生支持该算子，已实测） |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
 | 把 encp 也搬到 GPU（现在 CPU 上 145 ms/窗口，还和 gpt_step 抢核） | 流式总耗时 −5~8% | encp 形状随窗口变，要同时定长分桶 |
 | 流式窗口调小（首块 66 token → 更早出声） | 首音延迟 | 上下文变短、韵律变差、总耗时 +5~8% |
@@ -617,5 +632,6 @@ DML 上 cfm 单步在 640 帧约 117 ms（≈2.5 TFLOPS，仅 A770 fp32 峰值�
 | 流式下 cfm/vocoder（GPU）与下一窗口 AR（CPU）异步重叠 | 已完成，§6.8 ①：−12%，但让后续两项收益可叠加 |
 | gpt_step 只回新帧 + 引擎自持 cache（`OrtIoBinding` 零拷贝） | 已完成，§6.8 ④：19.4 → 13.5 ms/step |
 | gpt_step 动态 INT8 | 已完成，§6.8 ③：23.7 → 19.4 ms/step |
+| attention 融合成 `com.microsoft.MultiHeadAttention` | 已完成，§6.9：逐比特等价，cfm 单步 −5%（预估的 −18% 不成立） |
 | 一句只用一个 DirectML 形状 | 已完成，§6.8 ②：cfm 270 → 161 ms/call |
 | 逐图自旋（gpt_step） | 已完成，§6.8 ⑤：13.6 → 11.0 ms/step |

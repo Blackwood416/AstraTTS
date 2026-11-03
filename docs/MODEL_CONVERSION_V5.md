@@ -499,3 +499,7 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
    做"cache 缩容 → 动态 INT8（MatMul）→ slot 图改写"三步（带 30 步回放验证），
    产出的目录引擎会自动识别（`gpt_step` 有 `k_new` 输出即 slot 模式，KV cache 由引擎自持）。
    纯 fp32 + 整份 cache 的旧目录依然可直接用，只是自回归慢 45%左右。
+11. **cfm 的 attention 融合是可选（DML 专项）优化**：`tools/onnx_fuse_mha.py` 把
+   `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
+   一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
+   产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。

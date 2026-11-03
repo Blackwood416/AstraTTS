@@ -399,7 +399,16 @@ namespace AstraTTS.Core.Core
                     _cfmCondSession = LoadSession(condPath, "cfm_cond");
                     Console.WriteLine("[V5] cfm 条件外提：静态条件只算一次/句（steps 内不再跑 text_embed）");
                     var maskedPath = Path.Combine(modelDir, graphs?.CfmStepMasked ?? "cfm_step_masked.onnx");
-                    if (File.Exists(maskedPath))
+                    // DML 上优先用“attention 已融合成 MultiHeadAttention”的变体：
+                    // 与 mask 版逐比特等价（tools/onnx_fuse_mha.py 验证 rel=0），
+                    // 但把每层 10~15 个串联算子换成 1 个 DML 原生 kernel。
+                    var maskedFusedPath = Path.Combine(modelDir, "cfm_step_masked_mha.onnx");
+                    if (UseDmlFor("cfm") && File.Exists(maskedFusedPath))
+                    {
+                        _cfmStepMaskedSession = LoadSession(maskedFusedPath, "cfm");
+                        Console.WriteLine("[V5] cfm_step_masked_mha 已加载（attention 融合，DirectML 上 −4.5%/步）");
+                    }
+                    else if (File.Exists(maskedPath))
                     {
                         _cfmStepMaskedSession = LoadSession(maskedPath, "cfm");
                         Console.WriteLine("[V5] cfm_step_masked 已加载（可用定长桶，padding 数值等价 3e-7）");
