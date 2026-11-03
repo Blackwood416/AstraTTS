@@ -75,6 +75,8 @@ namespace AstraTTS.Core.Core
         private readonly object _dmlGate = new();
         /// <summary>解析后的 cfm 定长桶步长（0 = 不填充）。</summary>
         private int _cfmBucketFrames;
+        /// <summary>流式窗口形状是否已经预热过（进程内一次）。</summary>
+        private bool _streamShapesWarm;
 
         // ============================================================
         // V5 参考（prompt）状态：由 TtsEngineV2.SetV5Prompt 一次性写入
@@ -2278,6 +2280,42 @@ namespace AstraTTS.Core.Core
                 _binding.Dispose();
                 _runOptions.Dispose();
                 foreach (var v in _bound) v.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 流式窗口的 cfm/声码器形状（= ref+core+future）在首窗时才会撞上 DirectML 编译，
+        /// 这里在合成开始时用零输入先把它们编译掉，让编译与“首批 66 个语义 token 的生成”重叠。
+        /// 进程内只做一次（幂等）。
+        /// </summary>
+        internal void WarmupStreamingShapes(int cfmFrames, int vocFrames)
+        {
+            if (_streamShapesWarm) return;
+            _streamShapesWarm = true;
+            try
+            {
+                int melCh = _v5Config.MelChannels;
+                if (cfmFrames > 0 && _cfmStepMaskedSession != null && _cfmBucketFrames > 0)
+                {
+                    int work = (Math.Max(cfmFrames, 1) + _cfmBucketFrames - 1) / _cfmBucketFrames * _cfmBucketFrames;
+                    var x = new float[(long)melCh * work];
+                    var stat = new float[(long)work * 1024];
+                    var mask = new float[work];
+                    Array.Fill(mask, 1f);
+                    long t0 = Stopwatch.GetTimestamp();
+                    RunV5CfmStepStatic(_cfmStepMaskedSession, x, 0f, stat, mask, melCh, work);
+                    DebugLog($"[V5] 流式形状预热: cfm {work} 帧 {Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F0}ms");
+                }
+                if (vocFrames > 0 && _vocoderSession != null && _vocoderBucketFrames > 0)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    RunV5Vocoder(new float[(long)melCh * Math.Max(vocFrames, 1)], melCh, vocFrames, vocFrames);
+                    DebugLog($"[V5] 流式形状预热: 声码器 {vocFrames} 帧 {Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F0}ms");
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog($"[V5] ⚠️ 流式形状预热失败（忽略）: {ex.Message}");
             }
         }
 

@@ -138,6 +138,14 @@ namespace AstraTTS.Core.Core
             // 所以尾部窗口即使帧更少也要补齐到整句的同一个形状，否则白白多编译一套着色器。
             _cfmFixedFrames = (engine.V5BucketedCfm ? _refCount + _coreFrames + _futureFrames : 0);
             _vocFixedFrames = (engine.V5BucketedVocoder ? _leftFrames + _coreFrames + _futureFrames : 0);
+
+            // DirectML 首窗才撞上编译（本机 cfm ~0.5s、声码器可到数十秒）：
+            // 现在放到后台先编，让编译与首批语义 token 的生成重叠。
+            if (_cfmFixedFrames > 0 || _vocFixedFrames > 0)
+            {
+                int cfmFrames = _cfmFixedFrames, vocFrames = _vocFixedFrames;
+                _ = Task.Run(() => engine.WarmupStreamingShapes(cfmFrames, vocFrames));
+            }
         }
 
         /// <summary>已提交（已产生音频）的声学帧数。</summary>
