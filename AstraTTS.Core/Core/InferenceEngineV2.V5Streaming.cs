@@ -13,8 +13,11 @@ namespace AstraTTS.Core.Core
     /// </summary>
     public sealed class V5StreamOptions
     {
-        /// <summary>核心窗口帧数（100 Hz 帧网格，200 ≈ 2.0 秒）。</summary>
+        /// <summary>核心窗口帧数（100 Hz 帧网格，200 ≈ 2.0 秒），用于首窗。</summary>
         public int? CoreFrames { get; set; }
+
+        /// <summary>首窗后的窗口帧数上限；缺省取模型配置，DML 固定桶模式下自动维持单形状。</summary>
+        public int? MaxCoreFrames { get; set; }
 
         /// <summary>前视帧数：为编码器非因果注意力提供的尾部上下文。</summary>
         public int? LookaheadFrames { get; set; }
@@ -57,6 +60,7 @@ namespace AstraTTS.Core.Core
         private readonly int _vocoderUpsample;
         private readonly int _framesPerToken;
         private readonly int _coreFrames;
+        private readonly int _coreFramesMax;
         private readonly int _futureFrames;
         private readonly int _holdbackFrames;
         private readonly int _historyLimit;
@@ -68,10 +72,13 @@ namespace AstraTTS.Core.Core
         private readonly int _leftFrames;
         private readonly int _fadeSamples;
         private readonly float[]? _alpha;
-        /// <summary>本句 cfm 的固定帧数（= ref + core + future）：整句只用一个形状。</summary>
+        /// <summary>首窗 cfm 的固定帧数（= ref + core + future）。</summary>
         private readonly int _cfmFixedFrames;
-        /// <summary>本句声码器的固定帧数（= left + core + future），同上。</summary>
+        /// <summary>首窗之后大窗口的固定帧数（= ref + maxCore + future）。</summary>
+        private readonly int _cfmFixedFramesMax;
+        /// <summary>本句声码器的固定帧数（= left + core + future）。</summary>
         private readonly int _vocFixedFrames;
+        private readonly int _vocFixedFramesMax;
 
         private float[] _historyMel = Array.Empty<float>();
         private int _historyFrames;
@@ -131,6 +138,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException(
                     $"参考 {_refCount} 帧 + 流式窗口 {_coreFrames}+{_futureFrames} 帧超过 V5 上下文上限 {v5.TotalChunkFrames}");
 
+            int requestedMaxCore = options.MaxCoreFrames ?? v5.StreamCoreFramesMax ?? _coreFrames;
+            int maxCoreCap = v5.TotalChunkFrames - _refCount - _futureFrames;
+            bool hasFixedAcceleratorBuckets = engine.V5BucketedCfm || engine.V5BucketedVocoder;
+            _coreFramesMax = hasFixedAcceleratorBuckets
+                ? _coreFrames
+                : Math.Max(_coreFrames, Math.Min(requestedMaxCore, maxCoreCap));
+
             _steps = options.SampleSteps ?? 4;
             _cfg = options.CfgRate ?? 0f;
 
@@ -138,6 +152,8 @@ namespace AstraTTS.Core.Core
             // 所以尾部窗口即使帧更少也要补齐到整句的同一个形状，否则白白多编译一套着色器。
             _cfmFixedFrames = (engine.V5BucketedCfm ? _refCount + _coreFrames + _futureFrames : 0);
             _vocFixedFrames = (engine.V5BucketedVocoder ? _leftFrames + _coreFrames + _futureFrames : 0);
+            _cfmFixedFramesMax = (engine.V5BucketedCfm ? _refCount + _coreFramesMax + _futureFrames : 0);
+            _vocFixedFramesMax = (engine.V5BucketedVocoder ? _leftFrames + _coreFramesMax + _futureFrames : 0);
 
             // DirectML 首窗才撞上编译（本机 cfm ~0.5s、声码器可到数十秒）：
             // 现在放到后台先编，让编译与首批语义 token 的生成重叠。
@@ -151,6 +167,9 @@ namespace AstraTTS.Core.Core
         /// <summary>已提交（已产生音频）的声学帧数。</summary>
         public int Cursor => _cursor;
 
+        /// <summary>首窗之后实际使用的核心窗口上限（帧）。</summary>
+        public int EffectiveMaxCoreFrames => _coreFramesMax;
+
         /// <summary>已输出的采样总数。</summary>
         public long EmittedSamples { get; private set; }
 
@@ -158,12 +177,14 @@ namespace AstraTTS.Core.Core
         public int MinimumTokensForFirstBlock =>
             (int)((_coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
 
+        private int CoreFramesForNextWindow => _cursor == 0 ? _coreFrames : _coreFramesMax;
+
         /// <summary>
         /// 下一次 <see cref="Push"/> 至少需要的 token 数（不足时 Push 会立即返回、什么都不做）。
         /// 调用方可以先用它做廉价判断，避免把不会产出音频的窗口丢到后台线程。
         /// </summary>
         public int TokensNeededToEmit =>
-            (int)((_cursor + _coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+            (int)((_cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
 
         /// <summary>
         /// 在后台线程执行一次 <see cref="Push"/>，供流式管线与语义 token 生成重叠。
@@ -191,7 +212,7 @@ namespace AstraTTS.Core.Core
             _previousTokens = n;
 
             // 上游: needed = ceil((cursor + core + future + holdback) * speed / 4)，speed 已在 encp 图里折叠为 1
-            long neededFrames = _cursor + _coreFrames + _futureFrames + _holdbackFrames;
+            long neededFrames = _cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames;
             long neededTokens = (neededFrames + _framesPerToken - 1) / _framesPerToken;
             if (!finished && n < neededTokens)
                 return emitted;
@@ -207,9 +228,10 @@ namespace AstraTTS.Core.Core
             int total = feaTodoFrames;
             int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
 
-            while (_cursor < total && (finished || _cursor + _coreFrames <= safeEnd))
+            while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= safeEnd))
             {
-                int end = Math.Min(_cursor + _coreFrames, total);
+                int core = CoreFramesForNextWindow;
+                int end = Math.Min(_cursor + core, total);
 
                 float[] prompt;
                 float[] features;
@@ -243,7 +265,7 @@ namespace AstraTTS.Core.Core
                 double vocBefore = _engine.Stats.VocoderMs;
 
                 var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg,
-                                                              _cfmFixedFrames);
+                                                              _cursor == 0 ? _cfmFixedFrames : _cfmFixedFramesMax);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = InferenceEngineV2.TakeFrames(generatedFull, muFrames, _refCount, segFrames);
 
@@ -267,7 +289,7 @@ namespace AstraTTS.Core.Core
                     _engine.DebugLog($"[V5] 窗口 cursor={_cursor} end={end}/{total} seg={segFrames} " +
                                      $"cfm={_engine.Stats.CfmStepMs - cfmBefore:F0}ms " +
                                      $"voc={_engine.Stats.VocoderMs - vocBefore:F0}ms " +
-                                     $"cfmShape={Math.Max(_cfmFixedFrames, muFrames)}");
+                                     $"cfmShape={Math.Max(_cursor == 0 ? _cfmFixedFrames : _cfmFixedFramesMax, muFrames)}");
 
                 bool keepPending = _fadeSamples > 0 && (!finished || end != total);
                 if (_pending == null)
@@ -359,7 +381,8 @@ namespace AstraTTS.Core.Core
                 denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
 
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var audio = _engine.RunV5Vocoder(denorm, _melCh, frames, _vocFixedFrames);
+            var audio = _engine.RunV5Vocoder(denorm, _melCh, frames,
+                                             _cursor == 0 ? _vocFixedFrames : _vocFixedFramesMax);
             _engine.Stats.VocoderCalls++;
             _engine.Stats.VocoderMs += System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return audio;
@@ -388,7 +411,8 @@ namespace AstraTTS.Core.Core
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 v5，无法使用 V5 流式合成");
-            if (_v5EncpSession == null || _cfmStepSession == null || _vocoderSession == null)
+            if (_v5EncpSession == null || _cfmStepSession == null ||
+                (_vocoderSession == null && _v5VocoderBackend == null))
                 throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / vocoder）");
 
             var opts = options ?? new V5StreamOptions();

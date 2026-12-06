@@ -1,0 +1,64 @@
+using System.Buffers.Binary;
+using System.IO.MemoryMappedFiles;
+using System.Text.Json;
+
+namespace AstraTTS.Inference;
+
+internal sealed record SafeTensor(string Name, int[] Shape, float[] Data);
+
+internal static class SafeTensorFile
+{
+    public static Dictionary<string, SafeTensor> LoadV5Vocoder(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Span<byte> lengthBytes = stackalloc byte[8];
+        stream.ReadExactly(lengthBytes);
+        ulong headerLength = BinaryPrimitives.ReadUInt64LittleEndian(lengthBytes);
+        if (headerLength == 0 || headerLength > 64 * 1024 * 1024 || headerLength > (ulong)(stream.Length - 8))
+            throw new InvalidDataException($"Invalid safetensors header length {headerLength}");
+
+        byte[] headerBytes = new byte[checked((int)headerLength)];
+        stream.ReadExactly(headerBytes);
+        using var json = JsonDocument.Parse(headerBytes);
+        if (!json.RootElement.TryGetProperty("__metadata__", out var metadata) ||
+            metadata.GetProperty("schema").GetString() != "astratts-v5-vocoder-inference-v1" ||
+            metadata.GetProperty("component").GetString() != "vocoder_48k")
+            throw new InvalidDataException("Safetensors metadata does not identify an AstraTTS V5 vocoder bundle");
+        long dataStart = checked(8L + (long)headerLength);
+        var tensors = new Dictionary<string, SafeTensor>(StringComparer.Ordinal);
+
+        using var mapping = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        using var view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        foreach (var property in json.RootElement.EnumerateObject())
+        {
+            if (property.NameEquals("__metadata__")) continue;
+            var item = property.Value;
+            string dtype = item.GetProperty("dtype").GetString()!;
+            if (dtype != "F32") throw new NotSupportedException($"{property.Name}: expected F32, got {dtype}");
+            int[] shape = item.GetProperty("shape").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            long[] offsets = item.GetProperty("data_offsets").EnumerateArray().Select(x => x.GetInt64()).ToArray();
+            if (offsets.Length != 2 || offsets[0] < 0 || offsets[1] < offsets[0])
+                throw new InvalidDataException($"{property.Name}: invalid data_offsets");
+
+            long count = 1;
+            foreach (int dim in shape)
+            {
+                if (dim < 0) throw new InvalidDataException($"{property.Name}: negative dimension");
+                count = checked(count * dim);
+            }
+            long byteCount = checked(count * sizeof(float));
+            if (offsets[1] - offsets[0] != byteCount || dataStart + offsets[1] > stream.Length || byteCount > int.MaxValue)
+                throw new InvalidDataException($"{property.Name}: tensor byte count does not match shape");
+
+            byte[] bytes = new byte[checked((int)byteCount)];
+            int read = view.ReadArray(dataStart + offsets[0], bytes, 0, bytes.Length);
+            if (read != bytes.Length) throw new EndOfStreamException($"Short tensor read: {property.Name}");
+            var values = new float[checked((int)count)];
+            Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+            tensors.Add(property.Name, new SafeTensor(property.Name, shape, values));
+        }
+
+        if (tensors.Count == 0) throw new InvalidDataException("safetensors file has no tensors");
+        return tensors;
+    }
+}

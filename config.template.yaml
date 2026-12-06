@@ -66,6 +66,10 @@ UseDirectML: false
 # 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
 # 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
 # VocoderBucketFrames: 64
+# V5VocoderBackend: 选择 v5 声码器后端，onnx（默认）或 safetensors。
+# safetensors 要求模型目录含 vocoder.safetensors，执行手写 CPU Conv1d/ConvTranspose1d；
+# 可选加 -p:AstraTTSNativeBlas=true 使用通用 OpenBLAS，未启用时托管 SIMD 回退。
+# 当前原型已通过 InferRef 输出对齐，性能优化仍在进行，暂不作为默认。
 # StreamPipeline: v5 流式时把声学窗口（encp/CFM/声码器）放到后台线程，与语义 token
 # 生成重叠（默认 true）。关掉只用于对照实验。注意：开 DirectML 时引擎会把一句话的
 # cfm/声码器形状都补齐到同一个（DirectML 上小形状并不更快：640 帧 116ms vs 512 帧 450ms），
@@ -118,6 +122,8 @@ Inference:
   CfgRate: 0.0
   # 注：v5 的流式窗口（核心窗口 / 前视 / 交叉淡化 / 提前量）在模型 config.json 的
   # v5.stream_* 字段里，默认 200/12/4/50 帧，与上游 TTS.py 一致。
+  # 可选 v5.stream_core_frames_max（如 568）使首窗仍为 200、后窗放大；只在 CPU/native 未定桶路径生效。
+  # 初步 CPU ORT 实测长句总耗时约 −22%，首块延迟基本不变，需在无后台负载下复测；DML 固定桶维持单形状。
 
 # --- 语种与 G2P (文本转音素) 配置 ---
 G2P:

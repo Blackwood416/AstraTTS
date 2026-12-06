@@ -8,6 +8,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AstraTTS.CLI", "AstraTTS.CL
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AstraTTS.Tests", "AstraTTS.Tests\AstraTTS.Tests.csproj", "{8212E555-7D08-4203-B6D6-BB9F239476B6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AstraTTS.Inference", "AstraTTS.Inference\AstraTTS.Inference.csproj", "{C8461098-8588-4679-8FA5-A5970DD3D238}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -66,6 +68,18 @@ Global
 		{8212E555-7D08-4203-B6D6-BB9F239476B6}.Release|x64.Build.0 = Release|Any CPU
 		{8212E555-7D08-4203-B6D6-BB9F239476B6}.Release|x86.ActiveCfg = Release|Any CPU
 		{8212E555-7D08-4203-B6D6-BB9F239476B6}.Release|x86.Build.0 = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|x64.Build.0 = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Debug|x86.Build.0 = Debug|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|x64.ActiveCfg = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|x64.Build.0 = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|x86.ActiveCfg = Release|Any CPU
+		{C8461098-8588-4679-8FA5-A5970DD3D238}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

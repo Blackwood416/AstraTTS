@@ -160,7 +160,7 @@ SplitByLanguage (语种切分与边界识别)
 - `v5dev` 尚无公开权重，代码路径已支持但未做音频验收。
 - **全 fp16 算子**（权重的 fp16 存储已默认开启）：在 `v5_encp` / `cfm_step` 上加载失败，
   ORT CPU 上约慢 2×，需要逐执行提供器（尤其 DirectML）重新评估。
-- hybrid 窗口调度（上游 `StreamingWindowSchedule`）未移植，只用固定窗口模式。
+- 上游 `StreamingWindowSchedule` 的完整 hybrid 调度仍未移植；当前支持默认固定窗口，以及 CPU/native 未定桶路径下通过 `stream_core_frames_max` 设置首窗小、后窗大的两级窗口。
 - `v3` / `v4` 未接入；`detect_version()` 会明确拒绝它们（它们带 `cfm.estimator.d_embed.*`
   step-embedding 参数，与 v5 结构不同）。
 
@@ -180,7 +180,9 @@ V2 引擎的分阶段计时（`InferenceStats`）与 `astra-cli --bench` 可定�
 * **gpt_step 后处理**（`tools/v5_optimize_gpt.py`）：cache 缩容 → 动态 INT8（MatMul 306→84 MB）
   → slot 版图（只回每层新帧，整份 cache 由引擎自持，`OrtIoBinding` 零拷贝），
   单步 23.7 → 12.7 ms；
-* **流式异步重叠**（`StreamPipeline`）：声学窗口在后台线程跑，与下一窗口的语义 token 生成重叠。
+* **流式异步重叠**（`StreamPipeline`）：声学窗口在后台线程跑，与下一窗口的语义 token 生成重叠；
+* **CPU/native 自适应窗口**：V5 模型 `config.json` 可选 `v5.stream_core_frames_max`，首窗保持 `stream_core_frames`，后窗按总上下文上限放大；固定桶加速路径维持单一 core/形状，CPU 未定桶可变形状。单次 CPU ORT A/B 见 `docs/PERFORMANCE_V2.md` §6.11，重复测试待无后台负载时完成；
+* **Safetensors native V5 vocoder（实验）**：新增独立 `AstraTTS.Inference` 模块，运行时不依赖 ORT，C# 手写 Conv1d / ConvTranspose1d + safetensors loader；通过 `V5VocoderBackend: safetensors` 选择，模型目录需放 `vocoder.safetensors`。其余 V5 子图仍走 ONNX，当前 native vocoder 通过 InferRef/ASR 验收但明显慢于 CPU ORT，故默认继续用 ONNX；可选 `-p:AstraTTSNativeBlas=true` 引入通用 OpenBLAS，未启用时托管 SIMD 回退。
 
 v5turbo 流式 RTF：串行 1.56 → **0.96**（4.4 s 短句）/ **0.70**（10.5 s 长句），首块 2.9 s；
 非流式 `--bench` RTF **0.66~0.71**；v2ProPlus 1.28 → **0.90**。

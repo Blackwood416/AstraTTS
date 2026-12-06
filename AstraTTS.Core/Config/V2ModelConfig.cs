@@ -156,8 +156,14 @@ namespace AstraTTS.Core.Config
         /// <summary>最终输出采样率。</summary>
         public int OutputSamplingRate { get; set; } = 48000;
 
-        /// <summary>流式合成核心窗口帧数（100 Hz 帧网格，200 = 2.0 秒）。</summary>
+        /// <summary>流式合成首窗核心帧数（100 Hz 帧网格，200 = 2.0 秒）。</summary>
         public int StreamCoreFrames { get; set; } = 200;
+
+        /// <summary>
+        /// 首窗之后核心窗口帧数上限。留空时每窗都使用 <see cref="StreamCoreFrames"/>；
+        /// 仅在 CPU/native 未定桶路径启用，固定形状加速桶存在时保留单形状。
+        /// </summary>
+        public int? StreamCoreFramesMax { get; set; }
 
         /// <summary>流式合成前视帧数（0.12 秒）。</summary>
         public int StreamLookaheadFrames { get; set; } = 12;

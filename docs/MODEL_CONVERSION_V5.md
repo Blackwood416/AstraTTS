@@ -500,6 +500,12 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
    产出的目录引擎会自动识别（`gpt_step` 有 `k_new` 输出即 slot 模式，KV cache 由引擎自持）。
    纯 fp32 + 整份 cache 的旧目录依然可直接用，只是自回归慢 45%左右。
 11. **cfm 的 attention 融合是可选（DML 专项）优化**：`tools/onnx_fuse_mha.py` 把
-   `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
-   一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
-   产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。
+    `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
+    一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
+    产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。
+12. **Safetensors native vocoder 仍是实验后端**：`AstraTTS.Inference` 不依赖 ORT，首个原生模块是 V5
+    `Generator` 声码器；转换权重用 `tools/converter/v5_vocoder_safetensors.py`，输出
+    `vocoder.safetensors` 放在模型目录，然后在 YAML 设置 `V5VocoderBackend: safetensors`。
+    构建时可选 `-p:AstraTTSNativeBlas=true`（通用 OpenBLAS；否则回退托管 SIMD）。InferRef 对整张
+    声码器图验证通过（8 帧，`atol=rtol=2e-5`，max abs `1.53e-5`），真实短句 ASR CER 0.000；
+    但 440 帧目前约 4.30 s，CPU ORT 约 1.19 s，卷积实现还需优化，ONNX 仍为默认后端。

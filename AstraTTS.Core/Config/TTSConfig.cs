@@ -247,6 +247,13 @@ namespace AstraTTS.Core.Config
         public int? VocoderBucketFrames { get; set; }
 
         /// <summary>
+        /// V5 声码器执行后端。onnx (默认) 使用模型目录的 vocoder_48k.onnx；
+        /// safetensors 使用 vocoder.safetensors 与手写 CPU 算子。后者是实验路径，
+        /// OpenBLAS 可选：dotnet build -p:AstraTTSNativeBlas=true；未提供时回退托管 SIMD。
+        /// </summary>
+        public string V5VocoderBackend { get; set; } = "onnx";
+
+        /// <summary>
         /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。
         /// 默认开启：GPU 跑窗口时 CPU 继续自回归，实测短句总耗时 6.2s（串行 7.0s）。
         /// 关掉它可得到“一步一窗口”的对照数据（诊断用）。

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AstraTTSNativeBlas Condition="'$(AstraTTSNativeBlas)' == ''">false</AstraTTSNativeBlas>
+    <DefineConstants Condition="'$(AstraTTSNativeBlas)' == 'true'">$(DefineConstants);ASTRA_NATIVE_BLAS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AstraTTSNativeBlas)' == 'true'">
+    <PackageReference Include="Spreads.BLAS" Version="2020.0.407" />
+  </ItemGroup>
+</Project>

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Inference;
 
 namespace AstraTTS.Core.Core
 {
@@ -42,6 +43,7 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _svSession;        // sv.onnx (ERes2NetV2, V2ProPlus)
         private InferenceSession? _cfmStepSession;   // cfm_step.onnx (V5 Flow Matching)
         private InferenceSession? _vocoderSession;   // vocoder_48k.onnx / vocoder.onnx (V5 48kHz Vocoder)
+        private IV5Vocoder? _v5VocoderBackend;        // ONNX adapter or safetensors native implementation
         private InferenceSession? _v5FrontendSession; // v5_frontend.onnx (32kHz 线性谱 + v5 mel)
         private InferenceSession? _v5EncpSession;     // v5_encp.onnx (decode_encp)
 
@@ -112,7 +114,9 @@ namespace AstraTTS.Core.Core
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
-        public bool IsLoaded => _sslSession != null && (_sovitsSession != null || (_cfmStepSession != null && _vocoderSession != null && _v5EncpSession != null && _v5FrontendSession != null));
+        public bool IsLoaded => _sslSession != null && (_sovitsSession != null ||
+            (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
+             _v5EncpSession != null && _v5FrontendSession != null));
 
         // ============================================================
         // Session 配置
@@ -252,6 +256,15 @@ namespace AstraTTS.Core.Core
             _v5Config = _modelConfig.V5 ?? new Config.V5Config();
             var graphs = _modelConfig.ExportOptions?.Graphs;
 
+            string vocoderBackend = (config.V5VocoderBackend ?? "onnx").Trim();
+            if (!vocoderBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !vocoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 V5 声码器后端 '{vocoderBackend}'，仅支持 onnx / safetensors");
+            bool useNativeV5Vocoder = _isV5 && vocoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            if (!_isV5 && vocoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("safetensors 声码器后端仅支持 V5 模型");
+            _v5VocoderBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -368,7 +381,21 @@ namespace AstraTTS.Core.Core
             {
                 vocoderPath = Path.Combine(modelDir, "vocoder.onnx");
             }
-            if (File.Exists(vocoderPath))
+            if (useNativeV5Vocoder)
+            {
+                var safetensorsPath = Path.Combine(modelDir, "vocoder.safetensors");
+                if (!File.Exists(safetensorsPath))
+                    throw new FileNotFoundException($"V5 safetensors 后端缺少声码器权重: {safetensorsPath}");
+                int blasThreads = config.IntraOpNumThreads > 0
+                    ? config.IntraOpNumThreads
+                    : Math.Min(8, Environment.ProcessorCount);
+                tasks.Add(() =>
+                {
+                    _v5VocoderBackend = SafetensorsV5Vocoder.Load(safetensorsPath, blasThreads);
+                    Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
+                });
+            }
+            else if (File.Exists(vocoderPath))
             {
                 tasks.Add(() => _vocoderSession = LoadSession(vocoderPath, "vocoder"));
             }
@@ -387,6 +414,9 @@ namespace AstraTTS.Core.Core
             }
 
             Parallel.Invoke(tasks.ToArray());
+
+            if (_isV5 && !useNativeV5Vocoder && _vocoderSession != null)
+                _v5VocoderBackend = new OnnxV5VocoderAdapter(this, _vocoderSession);
 
             // 带 mask 的 cfm_step 才支持定长桶（屏蔽填充帧），老模型只能走原形状
             _cfmHasMask = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("mask");
@@ -442,10 +472,10 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            _vocoderOnDml = config.UseDirectML && UseDmlFor("vocoder");
+            _vocoderOnDml = !useNativeV5Vocoder && config.UseDirectML && UseDmlFor("vocoder");
             int? vocBucketCfg = config.VocoderBucketFrames;
             if (vocBucketCfg == null && _vocoderOnDml) vocBucketCfg = 64;
-            _vocoderBucketFrames = vocBucketCfg ?? 0;
+            _vocoderBucketFrames = useNativeV5Vocoder ? 0 : vocBucketCfg ?? 0;
             if (_vocoderBucketFrames > 0)
                 Console.WriteLine($"[V5] 声码器定长桶: {_vocoderBucketFrames} 帧（padding 只影响最后 ~100 ms）");
 
@@ -460,8 +490,9 @@ namespace AstraTTS.Core.Core
                 Console.WriteLine("[V2] SoVITS 模型已加载");
             if (_isV5)
             {
-                if (_cfmStepSession != null && _vocoderSession != null && _v5EncpSession != null && _v5FrontendSession != null)
-                    Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
+                if (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
+                    _v5EncpSession != null && _v5FrontendSession != null)
+                    Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend?.ComputeBackend ?? "ONNX"} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
                 else
                     Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
             }
@@ -535,6 +566,7 @@ namespace AstraTTS.Core.Core
             _svSession = other._svSession;
             _cfmStepSession = other._cfmStepSession;
             _vocoderSession = other._vocoderSession;
+            _v5VocoderBackend = other._v5VocoderBackend;
             _v5FrontendSession = other._v5FrontendSession;
             _v5EncpSession = other._v5EncpSession;
             _modelConfig = other._modelConfig;
@@ -878,7 +910,8 @@ namespace AstraTTS.Core.Core
             options = ApplyConfig(options);
             if (_gptEncoderSession == null || _gptStepSession == null || (!_isV5 && _sovitsSession == null))
                 throw new InvalidOperationException("模型未加载");
-            if (_isV5 && (_cfmStepSession == null || _vocoderSession == null || _v5EncpSession == null))
+            if (_isV5 && (_cfmStepSession == null || (_vocoderSession == null && _v5VocoderBackend == null) ||
+                          _v5EncpSession == null))
                 throw new InvalidOperationException("V5 子图未完整加载");
 
             var sw = Stopwatch.StartNew();
@@ -956,9 +989,9 @@ namespace AstraTTS.Core.Core
                     SampleSteps = options.SampleSteps,
                     CfgRate = options.CfgRate
                 });
-                DebugLog($"[V5] 窗口流式: core={_v5Config.StreamCoreFrames} future={_v5Config.StreamLookaheadFrames} " +
-                         $"overlap={_v5Config.StreamOverlapFrames} holdback={_v5Config.StreamHoldbackFrames}，" +
-                         $"首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
+                DebugLog($"[V5] 窗口流式: core={_v5Config.StreamCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
+                         $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
+                         $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
             }
 
             while (retryCount < maxRetries)
@@ -1603,12 +1636,9 @@ namespace AstraTTS.Core.Core
                 Stats.VocoderPaddedFrames += work - melFrames;
             }
 
-            var inputs = new List<NamedOnnxValue>
-            {
-                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(melBuf, new[] { 1, melCh, work }))
-            };
-
-            using var results = RunLocked(_vocoderSession!, inputs);            var audio = results.First(r => r.Name == "audio").AsTensor<float>().ToArray();
+            var backend = _v5VocoderBackend
+                ?? throw new InvalidOperationException("V5 声码器后端未加载");
+            var audio = backend.Synthesize(melBuf, work);
             if (!pad) return audio;
 
             int keep = melFrames * (audio.Length / Math.Max(work, 1));
@@ -1616,6 +1646,16 @@ namespace AstraTTS.Core.Core
             var trimmed = new float[keep];
             Array.Copy(audio, trimmed, keep);
             return trimmed;
+        }
+
+        internal float[] RunV5VocoderSession(InferenceSession session, float[] mel, int frames)
+        {
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(mel, new[] { 1, 100, frames }))
+            };
+            using var results = RunLocked(session, inputs);
+            return results.First(r => r.Name == "audio").AsTensor<float>().ToArray();
         }
 
         /// <summary>
