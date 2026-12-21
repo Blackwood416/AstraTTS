@@ -290,6 +290,12 @@ namespace AstraTTS.Core.Config
         public string GptEncoderBackend { get; set; } = "onnx";
 
         /// <summary>
+        /// GPT 自回归单步后端。onnx (默认) 使用 gpt_step.onnx；safetensors 使用
+        /// gpt_step.safetensors 与纯托管动态量化 GPT 单步实现。
+        /// </summary>
+        public string GptStepBackend { get; set; } = "onnx";
+
+        /// <summary>
         /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。
         /// 默认开启：GPU 跑窗口时 CPU 继续自回归，实测短句总耗时 6.2s（串行 7.0s）。
         /// 关掉它可得到“一步一窗口”的对照数据（诊断用）。

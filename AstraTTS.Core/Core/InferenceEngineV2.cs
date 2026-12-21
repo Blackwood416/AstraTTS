@@ -38,6 +38,7 @@ namespace AstraTTS.Core.Core
         private ISslEncoder? _sslBackend;            // native SSL encoder (optional)
         private IBertEncoder? _bertBackend;          // native RoBERTa/BERT encoder (optional)
         private IGptEncoder? _gptEncoderBackend;     // native GPT text encoder (optional)
+        private IGptStep? _gptStepBackend;           // native GPT step decoder (optional)
         private InferenceSession? _bertSession;      // bert.onnx
         private InferenceSession? _vqEncoderSession; // vq_encoder.onnx
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
@@ -317,6 +318,13 @@ namespace AstraTTS.Core.Core
             bool useNativeGptEncoder = gptEncoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _gptEncoderBackend = null;
 
+            string gptStepBackend = (config.GptStepBackend ?? "onnx").Trim();
+            if (!gptStepBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !gptStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 GPT Step 后端 '{gptStepBackend}'，仅支持 onnx / safetensors");
+            bool useNativeGptStep = gptStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            _gptStepBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -407,10 +415,22 @@ namespace AstraTTS.Core.Core
                 throw last!;
             }
 
-            var tasks = new List<Action>
+            var tasks = new List<Action>();
+            if (useNativeGptStep)
             {
-                () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
-            };
+                var gptStepSafetensorsPath = Path.Combine(modelDir, "gpt_step.safetensors");
+                if (!File.Exists(gptStepSafetensorsPath))
+                    throw new FileNotFoundException($"safetensors GPT Step 模型缺少权重: {gptStepSafetensorsPath}");
+                tasks.Add(() =>
+                {
+                    _gptStepBackend = SafetensorsGptStep.Load(gptStepSafetensorsPath);
+                    Console.WriteLine($"[V2] safetensors GPT Step 已加载（{_gptStepBackend.ComputeBackend}）");
+                });
+            }
+            else
+            {
+                tasks.Add(() => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"));
+            }
             if (useNativeGptEncoder)
             {
                 var gptEncoderSafetensorsPath = Path.Combine(modelDir, "gpt_encoder.safetensors");
@@ -653,6 +673,14 @@ namespace AstraTTS.Core.Core
             }
 
             // 从 gpt_step 模型获取实际的 KV Cache 形状
+            if (useNativeGptStep)
+            {
+                _gptSlotMode = true;
+                _kvCacheShape = new[] { 24, 1, 512, 512 };
+                _maxKvLen = 512;
+                Console.WriteLine("[V2] gpt_step 为 native slot 版：每步只回新帧，KV cache 由引擎自持");
+            }
+            else
             try
             {
                 // slot 版图（tools/gpt_step_slot.py）只回每层新帧，KV cache 由引擎自持
@@ -704,6 +732,7 @@ namespace AstraTTS.Core.Core
             _gptEncoderSession = other._gptEncoderSession;
             _gptEncoderBackend = other._gptEncoderBackend;
             _gptStepSession = other._gptStepSession;
+            _gptStepBackend = other._gptStepBackend;
             _gptSlotMode = other._gptSlotMode;
             _sovitsSession = other._sovitsSession;
             _svSession = other._svSession;
@@ -1100,7 +1129,7 @@ namespace AstraTTS.Core.Core
             float speed = 1.0f, int chunkSize = 24)
         {
             options = ApplyConfig(options);
-            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || _gptStepSession == null || (!_isV5 && _sovitsSession == null))
+            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || (_gptStepSession == null && _gptStepBackend == null) || (!_isV5 && _sovitsSession == null))
                 throw new InvalidOperationException("模型未加载");
             if (_isV5 && (_cfmStepSession == null || (_vocoderSession == null && _v5VocoderBackend == null) ||
                           _v5EncpSession == null))
@@ -1362,7 +1391,7 @@ namespace AstraTTS.Core.Core
             int topK = 15, float temperature = 1.0f)
         {
             options = ApplyConfig(options);
-            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || _gptStepSession == null)
+            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || (_gptStepSession == null && _gptStepBackend == null))
                 throw new InvalidOperationException("模型未加载");
 
             // 拼接参考和目标音素
@@ -2238,14 +2267,20 @@ namespace AstraTTS.Core.Core
         private sealed class GptStepCache : IGptStepCache
         {
             private readonly InferenceEngineV2 _owner;
-            private readonly InferenceSession _session;
+            private readonly InferenceSession? _session;
             private readonly bool _slot;
             private readonly GPT_KV_Cache? _full;
             private readonly GPT_KV_SlotCache? _slotCache;
+            private readonly GPT_KV_NativeSlotCache? _nativeCache;
 
             public GptStepCache(InferenceEngineV2 owner, float[] kData, float[] vData, int topk)
             {
                 _owner = owner;
+                if (owner._gptStepBackend != null)
+                {
+                    _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData);
+                    return;
+                }
                 _session = owner._gptStepSession!;
                 _slot = owner._gptSlotMode;
                 if (_slot)
@@ -2256,15 +2291,66 @@ namespace AstraTTS.Core.Core
 
             public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
             {
+                if (_nativeCache != null) return _nativeCache.Step(token, xLen, yLen, step);
                 if (_slotCache != null) return _slotCache.Step(token, xLen, yLen, step);
-                return _full!.Step(_session, token, xLen, yLen, step);
+                return _full!.Step(_session!, token, xLen, yLen, step);
             }
 
             public void Dispose()
             {
                 _full?.Dispose();
                 _slotCache?.Dispose();
+                _nativeCache?.Dispose();
             }
+        }
+
+        /// <summary>Native gpt_step slot cache: keeps the [24,1,512,512] K/V arrays in managed memory.</summary>
+        private sealed class GPT_KV_NativeSlotCache : IDisposable
+        {
+            private readonly InferenceEngineV2 _owner;
+            private readonly IGptStep _step;
+            private readonly float[] _k;
+            private readonly float[] _v;
+            private readonly int _layers;
+            private readonly int _seq;
+            private readonly int _dim;
+
+            public GPT_KV_NativeSlotCache(InferenceEngineV2 owner, IGptStep step, float[] kData, float[] vData)
+            {
+                _owner = owner;
+                _step = step;
+                var shape = owner.GetKvCacheShape();
+                _layers = shape[0];
+                _seq = shape[2];
+                _dim = shape[3];
+                _k = GPT_KV_Cache.TrimCache(kData, shape);
+                _v = GPT_KV_Cache.TrimCache(vData, shape);
+            }
+
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
+            {
+                long xl = xLen.Length > 0 ? xLen[0] : 0;
+                long yl = yLen.Length > 0 ? yLen[0] : 0;
+                long t0 = Stopwatch.GetTimestamp();
+                var output = _step.Step(token, _k, _v, xl, yl, step);
+                _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                _owner.Stats.GptSteps++;
+
+                int w = (int)output.WriteIdx;
+                if (w < 0 || w >= _seq)
+                    throw new InvalidOperationException($"gpt_step slot 写入位置越界: {w} (seq={_seq})");
+                int rowStride = _seq * _dim;
+                for (int l = 0; l < _layers; l++)
+                {
+                    long dst = (long)l * rowStride + (long)w * _dim;
+                    Array.Copy(output.KNew, (long)l * _dim, _k, dst, _dim);
+                    Array.Copy(output.VNew, (long)l * _dim, _v, dst, _dim);
+                }
+                _owner.Stats.KvHandoffs++;
+                return (output.TopkValues, output.TopkIndices);
+            }
+
+            public void Dispose() { }
         }
 
         private interface IGptStepCache : IDisposable

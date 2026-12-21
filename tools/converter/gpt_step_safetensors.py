@@ -1,0 +1,155 @@
+"""Extract the trusted gpt_step.onnx (quantized GPT step) into a native safetensors bundle.
+
+The graph stores 97 MatMulInteger weights as symmetric int8 tensors with per-output-channel
+scales (all zero_points are 0), plus F32 embeddings/biases/LayerNorm weights and the
+[4000,512] sinusoidal position table. Quantized weights are transposed to [out, in] so the
+native GEMV reads each output channel contiguously.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import numpy_helper
+from safetensors.numpy import save_file
+
+LAYERS = 24
+HIDDEN = 512
+FFN = 2048
+AUDIO_VOCAB = 1025
+PREDICT_VOCAB = 1025
+MAX_POS = 4000
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=Path, help="trusted gpt_step.onnx graph")
+    parser.add_argument("--output", required=True, type=Path, help="destination gpt_step.safetensors")
+    parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    args = parser.parse_args()
+
+    source = args.source.resolve()
+    output = args.output.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if output.exists() and not args.force:
+        raise FileExistsError(f"destination exists (pass --force to overwrite): {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    model = onnx.load(str(source), load_external_data=False)
+    graph = model.graph
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+
+    tensors: dict[str, np.ndarray] = {}
+    used: set[str] = set()
+
+    def to_f32(name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
+        if name not in initializers:
+            raise ValueError(f"missing initializer {name}")
+        tensor = initializers[name]
+        if tuple(tensor.dims) != expected_shape:
+            raise ValueError(f"{name}: expected {expected_shape}, got {tuple(tensor.dims)}")
+        arr = numpy_helper.to_array(tensor)
+        if arr.dtype != np.float32:
+            raise ValueError(f"{name}: expected FP32, got {arr.dtype}")
+        arr = np.ascontiguousarray(arr)
+        if not np.isfinite(arr).all():
+            raise ValueError(f"{name}: non-finite values")
+        used.add(name)
+        return arr
+
+    def take_f32(name: str, out_name: str, expected_shape: tuple[int, ...]) -> None:
+        tensors[out_name] = to_f32(name, expected_shape)
+
+    def take_quant(node_name: str, out_name: str, expected_in: int, expected_out: int) -> None:
+        node = next((n for n in graph.node if n.op_type == "MatMulInteger" and n.name == node_name), None)
+        if node is None:
+            raise ValueError(f"MatMulInteger node not found: {node_name}")
+        q_name = node.input[1]
+        if not q_name.endswith("_quantized"):
+            raise ValueError(f"{node_name}: unexpected quantized weight name {q_name}")
+        base = q_name[: -len("_quantized")]
+        scale_name = base + "_scale"
+        zp_name = base + "_zero_point"
+        if q_name not in initializers or scale_name not in initializers or zp_name not in initializers:
+            raise ValueError(f"{node_name}: missing quantized tensors for {base}")
+        q = numpy_helper.to_array(initializers[q_name])
+        if q.dtype != np.int8 or q.shape != (expected_in, expected_out):
+            raise ValueError(f"{q_name}: expected int8 {(expected_in, expected_out)}, got {q.dtype} {q.shape}")
+        scale = numpy_helper.to_array(initializers[scale_name])
+        if scale.dtype != np.float32 or scale.shape != (expected_out,):
+            raise ValueError(f"{scale_name}: unexpected shape/dtype {scale.shape} {scale.dtype}")
+        zp = numpy_helper.to_array(initializers[zp_name])
+        if zp.size != expected_out or np.any(zp != 0):
+            raise ValueError(f"{zp_name}: only symmetric (zero) quantization is supported")
+        used.update((q_name, scale_name, zp_name))
+        tensors[out_name + ".weight"] = np.ascontiguousarray(q.T)  # [out, in] int8
+        tensors[out_name + ".scale"] = np.ascontiguousarray(scale)
+
+    pos_table = None
+    for node in graph.node:
+        if node.op_type == "Constant" and node.output[0] == "/Constant_52_output_0":
+            pos_table = numpy_helper.to_array(node.attribute[0].t).astype(np.float32, copy=False)
+            break
+    if pos_table is None or pos_table.shape != (1, MAX_POS, HIDDEN):
+        raise ValueError(f"unexpected position table: {None if pos_table is None else pos_table.shape}")
+    tensors["position_table"] = np.ascontiguousarray(pos_table.reshape(MAX_POS, HIDDEN))
+    if not np.isfinite(tensors["position_table"]).all():
+        raise ValueError("position_table: non-finite values")
+
+    take_f32("t2s_model.model.ar_audio_position.alpha", "audio_alpha", (1,))
+    take_f32("t2s_model.model.ar_audio_embedding.word_embeddings.weight",
+             "audio_embedding", (AUDIO_VOCAB, HIDDEN))
+
+    for n in range(LAYERS):
+        base = f"t2s_model.model.h.layers.{n}"
+        out = f"layers.{n}"
+        mm_base = 6 * n
+        in_proj_node = "/MatMul_quant" if n == 0 else f"/MatMul_{mm_base}_quant"
+        take_quant(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN)
+        take_quant(f"/MatMul_{mm_base + 3}_quant", f"{out}.out_proj", HIDDEN, HIDDEN)
+        take_quant(f"/MatMul_{mm_base + 4}_quant", f"{out}.linear1", HIDDEN, FFN)
+        take_quant(f"/MatMul_{mm_base + 5}_quant", f"{out}.linear2", FFN, HIDDEN)
+        take_f32(f"{base}.self_attn.in_proj_bias", f"{out}.in_proj.bias", (3 * HIDDEN,))
+        take_f32(f"{base}.self_attn.out_proj.bias", f"{out}.out_proj.bias", (HIDDEN,))
+        take_f32(f"{base}.linear1.bias", f"{out}.linear1.bias", (FFN,))
+        take_f32(f"{base}.linear2.bias", f"{out}.linear2.bias", (HIDDEN,))
+        take_f32(f"{base}.norm1.weight", f"{out}.norm1.weight", (HIDDEN,))
+        take_f32(f"{base}.norm1.bias", f"{out}.norm1.bias", (HIDDEN,))
+        take_f32(f"{base}.norm2.weight", f"{out}.norm2.weight", (HIDDEN,))
+        take_f32(f"{base}.norm2.bias", f"{out}.norm2.bias", (HIDDEN,))
+
+    take_quant("/ar_predict_layer/MatMul_quant", "predict", HIDDEN, PREDICT_VOCAB)
+
+    expected_count = 3 + LAYERS * 16 + 2
+    if len(tensors) != expected_count:
+        raise ValueError(f"expected {expected_count} canonical tensors, got {len(tensors)}")
+    unused = sorted(set(initializers) - used)
+    if unused:
+        raise ValueError(f"unused initializers in gpt_step.onnx: {unused[:8]}")
+
+    save_file(tensors, str(output), metadata={
+        "schema": "astratts-gpt-step-inference-v1",
+        "component": "gpt_step",
+        "architecture": "GPT-SoVITS-V2/V5-AR-Step",
+        "format": "onnx-extracted",
+        "source_sha256": sha256_file(source),
+    })
+    print(f"saved {output}: {len(tensors)} tensors (I8/F32), {output.stat().st_size:,} bytes")
+    print(f"source_sha256={sha256_file(source)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
