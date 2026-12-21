@@ -754,7 +754,22 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    配置项 `V5CfmCondBackend`、`SslBackend`；转换脚本 `cfm_cond_safetensors.py`、`ssl_safetensors.py`。
    全 native 短句（frontend+vq+ssl+cfm_cond+vocoder）端到端 exit 0、ASR CER 0.000
    （首块 5.04 s、总 9.77 s；bert/gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX）。
-7. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
+7. **适配 RoBERTa/BERT 文本编码器**：
+   - 模型为 22 层 RoBERTa-large（hidden 1024、16 头×64、FFN 4096、vocab 21128、
+     最大位置 512、token_type 2、LayerNorm eps 1e-12），共 357 个权重。
+   - `tools/converter/bert_safetensors.py` 同时支持前端 `shared/v1_extra/bert/roberta.onnx`
+     （FP16 权重 + repeats 对齐输出）与引擎 `model_dir/bert.onnx`（F32 权重 + hidden_states）；
+     按消费 MatMul 节点名映射 132 个匿名权重，产出 357 个 F32 tensor（1.197 GB）。
+   - `SafetensorsBertEncoder` 同时提供 `Encode`（[seq,1024] hidden_states）与
+     `EncodePhoneFeatures`（去掉 CLS/SEP 后按 repeats 展开的 [sum(repeats),1024]）。
+   - 验证（seq=32，含 4 个 padding 位置与混合 token_type_ids）：hidden_states 对 `bert.onnx`
+     max abs `6.49e-5`、mean `1.84e-6`、cos `1.0`；phone_features 对 FP16 的 `roberta.onnx`
+     max abs `5.01e-2`、mean `7.98e-4`、cos `0.99999949`（差异来自 ONNX 全程 FP16 计算，
+     原生为 F32）；seq=32 纯托管约 510 ms（18 线程），ORT 约 60–97 ms，待优化。
+   配置项 `BertBackend`；全 native 短句（frontend+vq+ssl+cfm_cond+bert+vocoder）
+   端到端 exit 0、ASR CER 0.000（首块 5.79 s、总 10.79 s，RTF 2.50；
+   gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX）。
+8. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
    [T,C] 布局 + 融合 direct conv；不建议在 Haswell 上对 vocoder 做 fp16/int8；迁移顺序建议
    frontend/vq_encoder → gpt_encoder/gpt_step（引擎自持 KV + M=1 GEMV）→ cfm_cond/cfm_step →
    v5_encp → ssl/bert；通用内核共享 GEMM/GEMV/Attention/Norm，热路径池化缓冲并跟踪 GC。
@@ -766,7 +781,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors 整链（frontend/vq_encoder/ssl/cfm_cond/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；frontend/vq/cfm_cond/ssl 数值通过；短句 ASR CER 0.000 | cfm_cond/ssl 性能仍落后 ORT（约 3–6×），待优化；bert/gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
+| **V5 safetensors 整链（frontend/vq_encoder/ssl/cfm_cond/bert/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；frontend/vq/cfm_cond/ssl/bert 数值通过；短句 ASR CER 0.000 | cfm_cond/ssl/bert 性能仍落后 ORT（约 3–8×），待优化；gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
@@ -792,4 +807,5 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d | 440 帧 4.30 s → **1.157 s**（18 线程，无 BLAS）；OpenBLAS 构建 1.185 s；InferRef 2e-5 通过；§6.12 |
 | V5 frontend + vq_encoder 纯托管实现 | 数值对齐通过；VQ codes 110/110 一致；全 native 短句 ASR CER 0.000；新增两个转换脚本与后端配置 |
 | cfm_cond + ssl（HuBERT）纯托管实现 | cfm_cond maxabs 8.1e-6；ssl maxabs 8.0e-6、cos 1.0；全 native 短句 ASR CER 0.000；性能待优化（§6.12.7） |
+| RoBERTa/BERT 纯托管实现 | hidden maxabs 6.5e-5、cos 1.0；phone_features vs FP16 maxabs 5.0e-2、cos 0.99999949；全 native 短句 ASR CER 0.000；性能待优化（§6.12.7） |
 | CPU 无定长桶时自适应流式 core | 单对实验：200→max568，6 窗→3 窗，总 17.79→13.96 s，首块 5.08→5.16 s，CER 0.000；重复实验遇后台 stress 失败，先作为初步结果 |

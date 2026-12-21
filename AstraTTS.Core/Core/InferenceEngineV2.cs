@@ -36,6 +36,7 @@ namespace AstraTTS.Core.Core
         // ============================================================
         private InferenceSession? _sslSession;       // ssl.onnx (HuBERT)
         private ISslEncoder? _sslBackend;            // native SSL encoder (optional)
+        private IBertEncoder? _bertBackend;          // native RoBERTa/BERT encoder (optional)
         private InferenceSession? _bertSession;      // bert.onnx
         private InferenceSession? _vqEncoderSession; // vq_encoder.onnx
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
@@ -242,7 +243,7 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 模型加载
         // ============================================================
-        public void LoadModels(string modelDir, AstraTTS.Core.Config.TTSConfig config)
+        public void LoadModels(string modelDir, AstraTTS.Core.Config.TTSConfig config, IBertEncoder? sharedBertBackend = null)
         {
             _config = config;
             this.DebugMode = config.DebugMode;
@@ -300,6 +301,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidDataException($"未知的 SSL 后端 '{sslBackend}'，仅支持 onnx / safetensors");
             bool useNativeSsl = sslBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _sslBackend = null;
+
+            string bertBackend = (config.BertBackend ?? "onnx").Trim();
+            if (!bertBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 BERT 后端 '{bertBackend}'，仅支持 onnx / safetensors");
+            bool useNativeBert = bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            _bertBackend = null;
 
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
@@ -393,10 +401,31 @@ namespace AstraTTS.Core.Core
 
             var tasks = new List<Action>
             {
-                () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert"),
                 () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"),
                 () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
             };
+            if (useNativeBert)
+            {
+                tasks.Add(() =>
+                {
+                    if (sharedBertBackend != null)
+                    {
+                        _bertBackend = sharedBertBackend;
+                    }
+                    else
+                    {
+                        var bertSafetensorsPath = Path.Combine(modelDir, "bert.safetensors");
+                        if (!File.Exists(bertSafetensorsPath))
+                            throw new FileNotFoundException($"safetensors BERT 模型缺少权重: {bertSafetensorsPath}");
+                        _bertBackend = SafetensorsBertEncoder.Load(bertSafetensorsPath);
+                        Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{_bertBackend.ComputeBackend}）");
+                    }
+                });
+            }
+            else
+            {
+                tasks.Add(() => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert"));
+            }
             if (useNativeSsl)
             {
                 var sslSafetensorsPath = Path.Combine(modelDir, "ssl.safetensors");
@@ -648,6 +677,7 @@ namespace AstraTTS.Core.Core
             _sslSession = other._sslSession;
             _sslBackend = other._sslBackend;
             _bertSession = other._bertSession;
+            _bertBackend = other._bertBackend;
             _vqEncoderSession = other._vqEncoderSession;
             _gptEncoderSession = other._gptEncoderSession;
             _gptStepSession = other._gptStepSession;
@@ -741,6 +771,12 @@ namespace AstraTTS.Core.Core
         // ============================================================
         public float[] ExtractBERT(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
         {
+            if (_bertBackend != null)
+            {
+                var nativeHidden = _bertBackend.Encode(inputIds, attentionMask, tokenTypeIds);
+                DebugLog($"BERT 输出形状（native）: [1, {inputIds.Length}, {nativeHidden.Length / Math.Max(1, inputIds.Length)}]");
+                return nativeHidden;
+            }
             if (_bertSession == null) throw new InvalidOperationException("BERT 模型未加载");
 
             int seqLen = inputIds.Length;

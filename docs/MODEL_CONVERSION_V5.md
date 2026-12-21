@@ -513,14 +513,19 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     - `cfm_cond.safetensors`：`tools/converter/cfm_cond_safetensors.py`（从 `cfm_cond.onnx` 提取
       ConvNeXtV2 权重与 4096×512 位置嵌入），`V5CfmCondBackend: safetensors`；
     - `ssl.safetensors`：`tools/converter/ssl_safetensors.py`（从 `ssl.onnx` 提取 HuBERT/Wav2Vec2
-      的 210 个 F32 权重，约 377 MB），`SslBackend: safetensors`。
+      的 210 个 F32 权重，约 377 MB），`SslBackend: safetensors`；
+    - `bert.safetensors`：`tools/converter/bert_safetensors.py`（从 `roberta.onnx` 或 `bert.onnx`
+      提取 22 层 RoBERTa 的 357 个 F32 权重，约 1.20 GB），`BertBackend: safetensors`；
+      优先从 `shared/v1_extra/bert/bert.safetensors` 加载（供前端文本特征），也可放在模型目录。
 
     构建时不再需要 BLAS 库：默认是纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d（无 AVX2/FMA
     时回退 `Vector<float>`）；`-p:AstraTTSNativeBlas=true` 只为其它 Sgemm 路径引入通用 OpenBLAS。
     验证：vocoder InferRef region:93 以 `atol=rtol=2e-5` 通过（max abs `1.94e-5`），440 帧
     native vs ONNX max abs `4.11e-5`；frontend spec maxabs `4.6e-5`、mel 余弦 `0.99999999`；
     vq_encoder 随机输入 110/110 codes 与 ONNX 一致；cfm_cond maxabs `8.1e-6`；ssl maxabs `8.0e-6`、
-    余弦 `1.0`；全 native 短句 ASR CER 0.000。440 帧声码器 18 线程中位约 `1.16 s`（纯托管，
-    对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）；cfm_cond/ssl 当前仍比 ORT 慢（约 3–6×），
-    待后续优化。其余 V5 子图（bert/gpt_encoder/gpt_step/cfm_step/v5_encp）仍走 ONNX，默认后端仍是 onnx。
+    余弦 `1.0`；bert hidden_states maxabs `6.49e-5`、余弦 `1.0`，phone_features 对 FP16 ONNX
+    maxabs `5.01e-2`、余弦 `0.99999949`；全 native 短句 ASR CER 0.000。440 帧声码器 18 线程中位约
+    `1.16 s`（纯托管，对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）；cfm_cond/ssl/bert
+    当前仍比 ORT 慢（约 3–8×），待后续优化。其余 V5 子图（gpt_encoder/gpt_step/cfm_step/v5_encp）
+    仍走 ONNX，默认后端仍是 onnx。
     `v5_frontend` 的 mel 在线性幅度上平均相对误差约 `1.4e-4`（float32 FFT 舍入），不影响 ASR 验收。

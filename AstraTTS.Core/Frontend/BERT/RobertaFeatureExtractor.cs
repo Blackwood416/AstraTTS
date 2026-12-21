@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using AstraTTS.Core.Core;
+using AstraTTS.Inference;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -11,18 +12,22 @@ namespace AstraTTS.Core.Frontend.BERT
     public class RobertaFeatureExtractor : IDisposable
     {
         private readonly Tokenizers.HuggingFace.Tokenizer.Tokenizer _tokenizer;
-        private readonly InferenceSession _session;
+        private readonly InferenceSession? _session;
+        private readonly IBertEncoder? _nativeBert;
         public bool DebugMode { get; set; } = false;
 
-        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null)
+        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null)
         {
-            if (!File.Exists(modelPath)) throw new FileNotFoundException(modelPath);
             if (!File.Exists(tokenizerJsonPath)) throw new FileNotFoundException(tokenizerJsonPath);
 
             _tokenizer = Tokenizers.HuggingFace.Tokenizer.Tokenizer.FromFile(tokenizerJsonPath);
-
-            options ??= new SessionOptions();
-            _session = new InferenceSession(modelPath, options);
+            _nativeBert = nativeBert;
+            if (nativeBert == null)
+            {
+                if (!File.Exists(modelPath)) throw new FileNotFoundException(modelPath);
+                options ??= new SessionOptions();
+                _session = new InferenceSession(modelPath, options);
+            }
         }
 
         public float[,] Extract(string text, int[] word2ph)
@@ -88,7 +93,28 @@ namespace AstraTTS.Core.Frontend.BERT
                 Console.WriteLine($"[BERT Debug] Repeats (Content): {string.Join(",", inferenceRepeats)}");
             }
 
-            // 4. ONNX 推理
+            // 4. 推理（native 或 ONNX）
+            if (_nativeBert != null)
+            {
+                var flat = _nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats);
+                int nativeRows = flat.Length / 1024;
+                float[,] nativeFeatures = new float[nativeRows, 1024];
+                if (flat.Length > 0)
+                {
+                    Buffer.BlockCopy(flat, 0, nativeFeatures, 0, flat.Length * sizeof(float));
+                }
+                if (DebugMode)
+                {
+                    float sum = 0, sumSq = 0;
+                    int total = flat.Length;
+                    foreach (var f in flat) { sum += f; sumSq += f * f; }
+                    float mean = total > 0 ? sum / total : 0;
+                    float std = total > 0 ? (float)Math.Sqrt(Math.Max(0, sumSq / total - mean * mean)) : 0;
+                    Console.WriteLine($"[BERT] Native Output Shape: ({nativeRows}, 1024), mean={mean}, std={std}");
+                }
+                return nativeFeatures;
+            }
+
             var inputs = new List<NamedOnnxValue>
             {
                 NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(ids, new[] { 1, ids.Length })),
@@ -96,7 +122,7 @@ namespace AstraTTS.Core.Frontend.BERT
                 NamedOnnxValue.CreateFromTensor("repeats", new DenseTensor<long>(inferenceRepeats, new[] { inferenceRepeats.Length }))
             };
 
-            using var results = _session.Run(inputs);
+            using var results = _session!.Run(inputs);
             var outputValue = results.First().Value;
 
             // 5. 解析输出维度并转换 (模型已内置对齐，直接读取即可)

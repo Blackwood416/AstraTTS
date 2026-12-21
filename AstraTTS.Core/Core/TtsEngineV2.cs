@@ -13,6 +13,7 @@ using AstraTTS.Core.Frontend.G2P.English;
 using AstraTTS.Core.Frontend.G2P.Japanese;
 using AstraTTS.Core.Frontend.TextNorm;
 using AstraTTS.Core.Utils;
+using AstraTTS.Inference;
 
 namespace AstraTTS.Core.Core
 {
@@ -71,14 +72,27 @@ namespace AstraTTS.Core.Core
                 }
 
                 // 并行加载资源
+                IBertEncoder? nativeBert = null;
+                if (string.Equals(config.BertBackend, "safetensors", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sharedBertPath = Path.Combine(Path.GetDirectoryName(config.BertModelPath)!, "bert.safetensors");
+                    string modelBertPath = Path.Combine(config.ModelsV2Dir, "bert.safetensors");
+                    string weightsPath = File.Exists(sharedBertPath) ? sharedBertPath : modelBertPath;
+                    if (!File.Exists(weightsPath))
+                    {
+                        throw new FileNotFoundException($"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）");
+                    }
+                    nativeBert = SafetensorsBertEncoder.Load(weightsPath);
+                    Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}）");
+                }
                 Parallel.Invoke(
-                    () => _engine.LoadModels(config.ModelsV2Dir, config),
+                    () => _engine.LoadModels(config.ModelsV2Dir, config, nativeBert),
                     () =>
                     {
-                        if (File.Exists(config.BertModelPath) && File.Exists(config.TokenizerJsonPath))
+                        if (File.Exists(config.TokenizerJsonPath) && (nativeBert != null || File.Exists(config.BertModelPath)))
                         {
-                            var options = _engine.CreateSessionOptions(config);
-                            _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, options);
+                            var options = nativeBert == null ? _engine.CreateSessionOptions(config) : null;
+                            _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, options, nativeBert);
                         }
                     },
                     () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),

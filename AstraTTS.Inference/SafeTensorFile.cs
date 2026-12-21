@@ -23,6 +23,9 @@ internal static class SafeTensorFile
     public static Dictionary<string, SafeTensor> LoadSslEncoder(string path) =>
         Load(path, "astratts-ssl-inference-v1", "ssl");
 
+    public static Dictionary<string, SafeTensor> LoadBertEncoder(string path) =>
+        Load(path, "astratts-bert-inference-v1", "bert");
+
     public static Dictionary<string, SafeTensor> Load(string path, string expectedSchema, string expectedComponent)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
