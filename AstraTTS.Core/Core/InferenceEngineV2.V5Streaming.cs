@@ -411,7 +411,7 @@ namespace AstraTTS.Core.Core
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 v5，无法使用 V5 流式合成");
-            if (_v5EncpSession == null || (_cfmStepSession == null && _v5CfmStepBackend == null) ||
+            if ((_v5EncpSession == null && _v5EncpBackend == null) || (_cfmStepSession == null && _v5CfmStepBackend == null) ||
                 (_vocoderSession == null && _v5VocoderBackend == null))
                 throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / vocoder）");
 

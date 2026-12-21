@@ -35,6 +35,9 @@ internal static class SafeTensorFile
     public static Dictionary<string, SafeTensor> LoadGptStep(string path) =>
         Load(path, "astratts-gpt-step-inference-v1", "gpt_step");
 
+    public static Dictionary<string, SafeTensor> LoadV5Encp(string path) =>
+        Load(path, "astratts-v5-encp-inference-v1", "v5_encp");
+
     public static Dictionary<string, SafeTensor> Load(string path, string expectedSchema, string expectedComponent)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);

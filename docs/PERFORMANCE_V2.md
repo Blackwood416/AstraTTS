@@ -805,7 +805,24 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      单次约 1.0 s（173 帧，性能待优化）。
    配置项 `V5CfmStepBackend`；全 native 短句（除 v5_encp 外全部 native）端到端 exit 0、
    ASR CER 0.000（首块 10.41 s、总 24.28 s，RTF 4.86，cfm 18861 ms/12 次；仅 v5_encp 仍走 ONNX）。
-11. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
+11. **适配 V5 条件编码器 `v5_encp`（decode_encp）**：
+   - 完整复刻上游 `decode_encp()`：`ref_enc`（MelStyleEncoder：704 通道线性谱 → 128 维谱 MLP +
+     Mish → 2×Conv1dGLU → 2 头自注意力 + 残差 → 512 维 `ge` 均值池化）→ `quantizer.decode`
+     （码本查表 + nearest ×2）→ `enc_p`（`ssl_proj` Conv1d 768→192 → 3 层 Conformer
+     `encoder_ssl` → `text_embedding` + 6 层 Conformer `encoder_text` → MRTE 4 头交叉注意力
+     + `c_pre`/`text_pre`/`c_post` + `ge` 残差 → 3 层 Conformer `encoder2`）→ `bridge`
+     Conv1d 192→512 + LeakyReLU → nearest ×2 → `wns1`（pre/proj Conv1d 512→512 + 8 层
+     WaveNet：Conv1d k5 + cond_layer(512→8192) 分片条件 + tanh×sigmoid 门控 + res/skip）。
+     Conformer 注意力含 2 头×96 维、window=4 相对位置嵌入（key/query 双项）与 LayerNorm eps 1e-6。
+   - `tools/converter/v5_encp_safetensors.py` 提取 292 个 F32 tensor（45,171,584 参数，180.7 MB），
+     匿名 ref_enc MatMul 与 wns1 Conv 权重按节点名映射；`SafetensorsV5Encp` 为纯托管实现。
+   - 验证（Tp=8/Tt=10, Pp=20/Pt=24, Tr=50）：`fea_ref` 对 ONNX max abs `6.19e-5`、
+     mean `9.55e-6`、cos `0.9999999995`；`fea_todo` max abs `6.09e-5`、cos `0.9999999995`；
+     `ge` max abs `9.92e-5`、cos `1.0`。单次约 0.49 s（性能待优化）。
+   配置项 `V5EncpBackend`。全 native 短句（**全部 10 个子图均为 safetensors，无任何 ONNX session**）
+   端到端 exit 0、ASR CER 0.000（首块 11.89 s、总 25.41 s，音频 4.12 s，RTF 6.17，
+   encp 2329 ms/3 次，cfm 18413 ms/12 次；日志中无 ONNX 加载项）。
+12. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
    [T,C] 布局 + 融合 direct conv；不建议在 Haswell 上对 vocoder 做 fp16/int8；迁移顺序建议
    frontend/vq_encoder → gpt_encoder/gpt_step（引擎自持 KV + M=1 GEMV）→ cfm_cond/cfm_step →
    v5_encp → ssl/bert；通用内核共享 GEMM/GEMV/Attention/Norm，热路径池化缓冲并跟踪 GC。
@@ -817,7 +834,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors 整链（除 v5_encp 外全 native）** | cfm_step velocity maxabs 5.6e-6；gpt_step 约 12.6 ms/步；全部数值对齐通过；短句 ASR CER 0.000 | cfm_step/cfm_cond/ssl/bert/gpt_encoder 性能仍落后 ORT，待优化；v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
+| **V5 safetensors 整链（全部 10 个子图 native，无 ONNX）** | cfm_step velocity maxabs 5.6e-6；v5_encp fea maxabs ~6e-5；gpt_step 约 12.6 ms/步；全部数值对齐通过；短句 ASR CER 0.000，无任何 ONNX session | cfm_step/cfm_cond/ssl/bert/gpt_encoder/v5_encp 性能仍落后 ORT，待优化；默认仍是 ONNX 后端 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
