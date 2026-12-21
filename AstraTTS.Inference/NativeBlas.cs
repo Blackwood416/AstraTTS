@@ -22,10 +22,10 @@ internal static class NativeBlas
     private const int NR = 16;
     private const int MC = 128;
     private const int NC = 256;
-    private const int KC = 256;
+    private const int KC = 512;
 
     private static readonly object Gate = new();
-    private static int _threads = Math.Min(8, Environment.ProcessorCount);
+    private static int _threads = Math.Max(1, Environment.ProcessorCount);
     private static bool _initialized;
 #if ASTRA_NATIVE_BLAS
     private static bool _openBlasAvailable = true;
@@ -50,7 +50,7 @@ internal static class NativeBlas
         lock (Gate)
         {
             if (threads.HasValue) _threads = Math.Max(1, threads.Value);
-            else if (!_initialized) _threads = Math.Min(8, Environment.ProcessorCount);
+            else if (!_initialized) _threads = Math.Max(1, Environment.ProcessorCount);
 #if ASTRA_NATIVE_BLAS
             if (!_initialized)
             {
@@ -67,6 +67,144 @@ internal static class NativeBlas
 #endif
             _initialized = true;
         }
+    }
+
+    /// <summary>
+    /// Packs a row-major [k, n] weight matrix into the [n/16][k][16] panel layout used by
+    /// <see cref="SgemmPackedB"/>.  The packed array has the same element count (rounded up to
+    /// a multiple of 16 columns) and can replace the original weight after loading.
+    /// </summary>
+    public static float[] PackWeightB(float[] w, int k, int n)
+    {
+        int nPanels = (n + NR - 1) / NR;
+        var packed = new float[checked(nPanels * k * NR)];
+        for (int jp = 0; jp < nPanels; jp++)
+        {
+            int c0 = jp * NR;
+            int cols = Math.Min(NR, n - c0);
+            long dstBase = (long)jp * k * NR;
+            for (int kk = 0; kk < k; kk++)
+            {
+                long dst = dstBase + (long)kk * NR;
+                int src = kk * n + c0;
+                int j = 0;
+                for (; j < cols; j++) packed[dst + j] = w[src + j];
+                for (; j < NR; j++) packed[dst + j] = 0f;
+            }
+        }
+        return packed;
+    }
+
+    /// <summary>
+    /// Row-major C = A * B (or C += A * B) where B is pre-packed with <see cref="PackWeightB"/>.
+    /// Eliminates runtime B packing and uses a single parallel region per call.
+    /// </summary>
+    public static unsafe void SgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,
+        float[] c, int ldc, bool accumulate = false, int maxThreads = 0)
+    {
+        if (m <= 0 || n <= 0 || k <= 0) return;
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
+        if (Avx2.IsSupported && Fma.IsSupported && n >= NR)
+        {
+            Avx2SgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads);
+            return;
+        }
+        int width = Vector<float>.Count;
+        void Row(int i)
+        {
+            fixed (float* ap = a)
+            fixed (float* bp = packedB)
+            fixed (float* cp = c)
+            {
+                float* aRow = ap + (long)i * lda;
+                float* cRow = cp + (long)i * ldc;
+                for (int j = 0; j < n; j++)
+                {
+                    int panel = j / NR;
+                    int lane = j - panel * NR;
+                    float* bpPanel = bp + (long)panel * k * NR + lane;
+                    float acc = accumulate ? cRow[j] : 0f;
+                    for (int kk = 0; kk < k; kk++) acc += aRow[kk] * bpPanel[(long)kk * NR];
+                    cRow[j] = acc;
+                }
+            }
+        }
+        if (threads <= 1) { for (int i = 0; i < m; i++) Row(i); }
+        else Parallel.For(0, m, new ParallelOptions { MaxDegreeOfParallelism = threads }, Row);
+    }
+
+    private static unsafe void Avx2SgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,
+        float[] c, int ldc, bool accumulate, int threads)
+    {
+        int nPanels = (n + NR - 1) / NR;
+        int totalMPanels = (m + MR - 1) / MR;
+        const int KCP = 256;
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        bool smallM = totalMPanels < Math.Max(2, threads / 2);
+        int tasks = smallM ? Math.Min(threads, nPanels) : Math.Min(threads, totalMPanels);
+        int maxRowsPerTask = smallM ? m : (((totalMPanels + tasks - 1) / tasks) * MR);
+        int packASize = ((maxRowsPerTask + MR - 1) / MR) * KCP * MR;
+
+        void RunTask(int t)
+        {
+            int jp0, jp1, rowStart, rows;
+            if (smallM)
+            {
+                jp0 = t * nPanels / tasks;
+                jp1 = (t + 1) * nPanels / tasks;
+                rowStart = 0;
+                rows = m;
+            }
+            else
+            {
+                int p0 = t * totalMPanels / tasks;
+                int p1 = (t + 1) * totalMPanels / tasks;
+                rowStart = p0 * MR;
+                int rowEnd = Math.Min(m, p1 * MR);
+                rows = rowEnd - rowStart;
+                if (rows <= 0) return;
+                jp0 = 0;
+                jp1 = nPanels;
+            }
+            int mPanels = (rows + MR - 1) / MR;
+            var pa = _threadPackA;
+            if (pa == null || pa.Length < packASize)
+            {
+                pa = new float[packASize];
+                _threadPackA = pa;
+            }
+            fixed (float* ap = a)
+            fixed (float* bp = packedB)
+            fixed (float* cp = c)
+            fixed (float* pap = pa)
+            {
+                for (int pc = 0; pc < k; pc += KCP)
+                {
+                    int kc = Math.Min(KCP, k - pc);
+                    bool first = pc == 0 && !accumulate;
+                    PackAChunk(ap, lda, rowStart, rows, kc, pc, pap);
+                    for (int jp = jp0; jp < jp1; jp++)
+                    {
+                        int col = jp * NR;
+                        int cols = Math.Min(NR, n - col);
+                        float* pbPanel = bp + (long)jp * k * NR + (long)pc * NR;
+                        for (int ip = 0; ip < mPanels; ip++)
+                        {
+                            int row = rowStart + ip * MR;
+                            int valid = Math.Min(MR, rows - ip * MR);
+                            float* paPanel = pap + (long)ip * kc * MR;
+                            float* cTile = cp + (long)row * ldc + col;
+                            if (valid == MR && cols == NR)
+                                Kernel4x16Packed(kc, paPanel, pbPanel, cTile, ldc, first);
+                            else
+                                KernelGenericPacked(kc, paPanel, pbPanel, cTile, ldc, valid, cols, first);
+                        }
+                    }
+                }
+            }
+        }
+        if (threads <= 1) { for (int t = 0; t < tasks; t++) RunTask(t); }
+        else Parallel.For(0, tasks, po, RunTask);
     }
 
     /// <summary>
@@ -116,6 +254,25 @@ internal static class NativeBlas
     // ---------------------------------------------------------------------
 
     [ThreadStatic] private static float[]? _threadPackB;
+    [ThreadStatic] private static float[]? _threadPackA;
+
+    private static unsafe void PackAChunk(float* a, int lda, int rowStart, int rows, int kb, int pc, float* pa)
+    {
+        int panels = (rows + MR - 1) / MR;
+        for (int p = 0; p < panels; p++)
+        {
+            int i0 = p * MR;
+            int valid = Math.Min(MR, rows - i0);
+            float* dst = pa + (long)p * kb * MR;
+            for (int r = 0; r < valid; r++)
+            {
+                float* src = a + (long)(rowStart + i0 + r) * lda + pc;
+                for (int kk = 0; kk < kb; kk++) dst[kk * MR + r] = src[kk];
+            }
+            for (int r = valid; r < MR; r++)
+                for (int kk = 0; kk < kb; kk++) dst[kk * MR + r] = 0f;
+        }
+    }
 
     private static unsafe void Avx2Sgemm(int m, int n, int k, float[] a, int lda, float[] b, int ldb,
         float[] c, int ldc, bool accumulate, int bOffset, int threads)
@@ -123,8 +280,8 @@ internal static class NativeBlas
         int mPad = ((m + MR - 1) / MR) * MR;
         int nPad = ((n + NR - 1) / NR) * NR;
         int mc = MC;
+        int nc = NC;
         int mBlocks = (m + MC - 1) / MC;
-        int nBlocks = (n + NC - 1) / NC;
         if (mBlocks < threads && m > MR)
         {
             int maxPanels = (m + MR - 1) / MR;
@@ -133,8 +290,19 @@ internal static class NativeBlas
             if (candidate < mc) mc = Math.Max(MR, candidate);
             mBlocks = (m + mc - 1) / mc;
         }
+        int nBlocks = (n + NC - 1) / NC;
+        // Shrink NC panels when there are too few of them to feed all workers; both the
+        // parallel-N and parallel-M branches then get a much better thread utilization.
+        if (nBlocks < threads && n > NR)
+        {
+            int target = Math.Min(threads, (n + NR - 1) / NR);
+            int candidate = ((n + target - 1) / target + NR - 1) / NR * NR;
+            if (candidate < nc) nc = Math.Max(NR, candidate);
+            nBlocks = (n + nc - 1) / nc;
+        }
         bool parallelN = nBlocks > mBlocks;
         int kbMax = Math.Min(KC, k);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
         float[]? sharedA = null;
         float[]? sharedB = null;
@@ -157,9 +325,9 @@ internal static class NativeBlas
 
                     void ProcessJ(int jb)
                     {
-                        int j0 = jb * NC;
-                        int ncols = Math.Min(NC, n - j0);
-                        int bSize = NC * kb;
+                        int j0 = jb * nc;
+                        int ncols = Math.Min(nc, n - j0);
+                        int bSize = nc * kb;
                         var tb = _threadPackB;
                         if (tb == null || tb.Length < bSize)
                         {
@@ -181,14 +349,28 @@ internal static class NativeBlas
                     }
                     else
                     {
-                        Parallel.For(0, nBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, ProcessJ);
+                        Parallel.For(0, nBlocks, po, ProcessJ);
                     }
                 }
                 else
                 {
-                    fixed (float* bp = b)
-                    fixed (float* pb = sharedB)
-                        PackB(bp + bOffset, ldb, kb, n, pc, 0, n, pb);
+                    int nPanels = (n + NR - 1) / NR;
+                    void PackOne(int panel)
+                    {
+                        int c0 = panel * NR;
+                        int cols = Math.Min(NR, n - c0);
+                        fixed (float* bp = b)
+                        fixed (float* pb = sharedB)
+                            PackBPanel(bp + bOffset, ldb, kb, n, pc, c0, cols, pb + (long)panel * kb * NR);
+                    }
+                    if (threads <= 1 || nPanels < 2)
+                    {
+                        for (int p = 0; p < nPanels; p++) PackOne(p);
+                    }
+                    else
+                    {
+                        Parallel.For(0, nPanels, po, PackOne);
+                    }
 
                     void ProcessI(int ib)
                     {
@@ -205,7 +387,7 @@ internal static class NativeBlas
                     }
                     else
                     {
-                        Parallel.For(0, mBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, ProcessI);
+                        Parallel.For(0, mBlocks, po, ProcessI);
                     }
                 }
             }
@@ -241,15 +423,19 @@ internal static class NativeBlas
         for (int p = 0; p < panels; p++)
         {
             int c0 = j0 + p * NR;
-            int cols = Math.Min(NR, n - c0);
-            float* dst = pb + (long)p * kb * NR;
-            for (int kk = 0; kk < kb; kk++)
-            {
-                float* src = b + (long)(pc + kk) * ldb + c0;
-                int j = 0;
-                for (; j < cols; j++) dst[kk * NR + j] = src[j];
-                for (; j < NR; j++) dst[kk * NR + j] = 0;
-            }
+            int cols = Math.Min(NR, j0 + ncols - c0);
+            PackBPanel(b, ldb, kb, n, pc, c0, cols, pb + (long)p * kb * NR);
+        }
+    }
+
+    private static unsafe void PackBPanel(float* b, int ldb, int kb, int n, int pc, int c0, int cols, float* dst)
+    {
+        for (int kk = 0; kk < kb; kk++)
+        {
+            float* src = b + (long)(pc + kk) * ldb + c0;
+            int j = 0;
+            for (; j < cols; j++) dst[kk * NR + j] = src[j];
+            for (; j < NR; j++) dst[kk * NR + j] = 0;
         }
     }
 
@@ -282,17 +468,20 @@ internal static class NativeBlas
     {
         int mPanels = (rows + MR - 1) / MR;
         int nPanels = (n + NR - 1) / NR;
-        for (int ip = 0; ip < mPanels; ip++)
+        // Keep each 16-column B panel (kb * 16 floats, <= 16 KB) resident in L1 while
+        // walking all row panels of this block; the old ip-outer order re-read the whole
+        // packed B from L3 once per 4-row panel.
+        for (int jp = 0; jp < nPanels; jp++)
         {
-            int localRow = ip * MR;
-            int row = i0 + localRow;
-            int validRows = Math.Min(MR, rows - localRow);
-            float* aRow = a + (long)row * lda + pc;
-            for (int jp = 0; jp < nPanels; jp++)
+            int col = jp * NR;
+            int cols = Math.Min(NR, n - col);
+            float* pbPanel = pb + (long)jp * kb * NR;
+            for (int ip = 0; ip < mPanels; ip++)
             {
-                int col = jp * NR;
-                int cols = Math.Min(NR, n - col);
-                float* pbPanel = pb + (long)jp * kb * NR;
+                int localRow = ip * MR;
+                int row = i0 + localRow;
+                int validRows = Math.Min(MR, rows - localRow);
+                float* aRow = a + (long)row * lda + pc;
                 float* cTile = c + (long)row * ldc + col;
                 if (validRows == MR && cols == NR)
                     Kernel4x16DirectA(kb, aRow, lda, pbPanel, cTile, ldc, first);

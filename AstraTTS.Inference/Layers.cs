@@ -115,10 +115,57 @@ internal sealed class Conv1d
         int tileStride = (tileFrames + halo + NR - 1) / NR * NR;
         int tileSize = checked(_inChannels * tileStride);
         int tileCount = (frames + tileFrames - 1) / tileFrames;
-        int threads = Math.Min(Math.Max(1, NativeBlas.Threads), Math.Max(1, tileCount));
 
-        Parallel.For(0, tileCount, new ParallelOptions { MaxDegreeOfParallelism = threads }, ti =>
+        // Split output channels into blocks as well as time tiles so small-frame convolutions
+        // (v5_encp Conformer/WaveNet/ref_enc, short parity cases) still use all workers, while
+        // avoiding a tiny second wave when tileCount * outGroups slightly exceeds the thread count.
+        int hwThreads = Math.Max(1, NativeBlas.Threads);
+        int[] taskTile, taskO0, taskO1;
+        if (tileCount >= hwThreads)
         {
+            taskTile = new int[tileCount];
+            taskO0 = new int[tileCount];
+            taskO1 = new int[tileCount];
+            for (int ti = 0; ti < tileCount; ti++)
+            {
+                taskTile[ti] = ti;
+                taskO0[ti] = 0;
+                taskO1[ti] = _outChannels;
+            }
+        }
+        else
+        {
+            int maxGroups = Math.Max(1, _outChannels / MR);
+            int baseTasks = hwThreads / tileCount;
+            int extra = hwThreads % tileCount;
+            var tiles = new List<int>();
+            var o0s = new List<int>();
+            var o1s = new List<int>();
+            for (int ti = 0; ti < tileCount; ti++)
+            {
+                int want = Math.Min(maxGroups, baseTasks + (ti < extra ? 1 : 0));
+                for (int k = 0; k < want; k++)
+                {
+                    int g0 = k * maxGroups / want;
+                    int g1 = (k + 1) * maxGroups / want;
+                    if (g1 <= g0) continue;
+                    tiles.Add(ti);
+                    o0s.Add(g0 * MR);
+                    o1s.Add(Math.Min(_outChannels, g1 * MR));
+                }
+            }
+            taskTile = tiles.ToArray();
+            taskO0 = o0s.ToArray();
+            taskO1 = o1s.ToArray();
+        }
+        int totalTasks = taskTile.Length;
+        int threads = Math.Min(hwThreads, Math.Max(1, totalTasks));
+
+        Parallel.For(0, totalTasks, new ParallelOptions { MaxDegreeOfParallelism = threads }, task =>
+        {
+            int ti = taskTile[task];
+            int oStart = taskO0[task];
+            int oEnd = taskO1[task];
             int t0 = ti * tileFrames;
             int count = Math.Min(tileFrames, frames - t0);
             var tb = _convTile;
@@ -132,10 +179,26 @@ internal sealed class Conv1d
             fixed (float* op = output)
             {
                 FillTile(xp, frames, tile, tileStride, t0, leakySlope);
-                ComputeTile(tile, tileStride, op, frames, t0, count);
+                ComputeTileRange(tile, tileStride, op, frames, t0, count, oStart, oEnd);
             }
         });
         return output;
+    }
+
+    private unsafe void ComputeTileRange(float* tile, int tileStride, float* output, int frames, int t0, int count,
+        int oStart, int oEnd)
+    {
+        for (int o = oStart; o < oEnd; o += MR)
+        {
+            for (int j = 0; j < count; j += NR)
+            {
+                int cols = Math.Min(NR, count - j);
+                if (cols == NR)
+                    KernelConv4x16(tile, tileStride, output, frames, t0 + j, o, j);
+                else
+                    KernelConvGeneric(tile, tileStride, output, frames, t0 + j, o, j, cols);
+            }
+        }
     }
 
     private unsafe void FillTile(float* x, int frames, float* tile, int tileStride, int t0, float leakySlope)
@@ -171,19 +234,7 @@ internal sealed class Conv1d
     }
 
     private unsafe void ComputeTile(float* tile, int tileStride, float* output, int frames, int t0, int count)
-    {
-        for (int o = 0; o < _outChannels; o += MR)
-        {
-            for (int j = 0; j < count; j += NR)
-            {
-                int cols = Math.Min(NR, count - j);
-                if (cols == NR)
-                    KernelConv4x16(tile, tileStride, output, frames, t0 + j, o, j);
-                else
-                    KernelConvGeneric(tile, tileStride, output, frames, t0 + j, o, j, cols);
-            }
-        }
-    }
+        => ComputeTileRange(tile, tileStride, output, frames, t0, count, 0, _outChannels);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private unsafe void KernelConv4x16(float* tile, int tileStride, float* output, int frames, int outCol, int o, int j)

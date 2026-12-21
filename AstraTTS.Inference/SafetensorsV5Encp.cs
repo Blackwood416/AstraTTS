@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace AstraTTS.Inference;
 
@@ -138,9 +141,17 @@ public sealed class SafetensorsV5Encp : IV5Encp
         if (referSpec.Length < 1025 * referSpecLen)
             throw new ArgumentException("referSpec too short for 1025 channels");
 
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
+        var sw = timing ? Stopwatch.StartNew() : null;
         var ge = RefEncode(referSpec, referSpecLen);
-        var feaRef = DecodeEncp(promptSemantic, promptPhones, ge);
-        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge);
+        double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
+        sw?.Restart();
+        var feaRef = DecodeEncp(promptSemantic, promptPhones, ge, timing, "ref");
+        double tRefDec = sw?.Elapsed.TotalMilliseconds ?? 0;
+        sw?.Restart();
+        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, timing, "todo");
+        if (sw != null)
+            Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms refDec={tRefDec:F1}ms todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
         return (feaRef, promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, ge);
     }
 
@@ -266,8 +277,11 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
     // ---------------------------------------------------------------- decode_encp
 
-    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge)
+    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, bool timing = false, string tag = "")
     {
+        var sw = timing ? Stopwatch.StartNew() : null;
+        double tQuant = 0, tSsl = 0, tEncSsl = 0, tText = 0, tMrte = 0, tEnc2 = 0, tBridge = 0, tWn = 0;
+        void Mark(ref double slot) { if (sw != null) { slot = sw.Elapsed.TotalMilliseconds; sw.Restart(); } }
         int codeFrames = codes.Length;
         // quantizer.decode: gather codebook -> channel-major [768, T], then nearest x2.
         var q = new float[768 * codeFrames];
@@ -280,9 +294,12 @@ public sealed class SafetensorsV5Encp : IV5Encp
         }
         var y = Upsample2(q, 768, codeFrames); // [768, 2*T]
         int frames = codeFrames * 2;
+        Mark(ref tQuant);
 
         y = _sslProj.Forward(y, frames);       // [192, 2*T]
+        Mark(ref tSsl);
         y = _encoderSsl.Forward(y, frames);
+        Mark(ref tEncSsl);
 
         int phoneFrames = phones.Length;
         var text = new float[Hidden * phoneFrames];
@@ -294,19 +311,26 @@ public sealed class SafetensorsV5Encp : IV5Encp
             for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
         }
         text = _encoderText.Forward(text, phoneFrames);
+        Mark(ref tText);
 
         y = Mrte(y, frames, text, phoneFrames, ge);
+        Mark(ref tMrte);
         y = _encoder2.Forward(y, frames);
+        Mark(ref tEnc2);
 
         y = _bridge.Forward(y, frames);        // [512, 2*T]
         for (int i = 0; i < y.Length; i++) if (y[i] < 0f) y[i] *= 0.01f; // LeakyReLU(0.01)
 
         y = Upsample2(y, 512, frames);         // [512, 4*T]
         int outFrames = frames * 2;
+        Mark(ref tBridge);
 
         y = _wnPre.Forward(y, outFrames);      // [512, 4*T]
         y = WnForward(y, outFrames, ge);
         y = _wnProj.Forward(y, outFrames);
+        Mark(ref tWn);
+        if (sw != null)
+            Console.WriteLine($"[encp:{tag}] frames={outFrames} quant={tQuant:F1} sslProj={tSsl:F1} encSsl={tEncSsl:F1} encText={tText:F1} mrte={tMrte:F1} enc2={tEnc2:F1} bridge={tBridge:F1} wn={tWn:F1}");
         return y;
     }
 
@@ -365,29 +389,69 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return _cPost.Forward(o, tFrames); // [192, T]
     }
 
-    private float[] WnForward(float[] x, int frames, float[] ge)
+    private unsafe float[] WnForward(float[] x, int frames, float[] ge)
     {
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
+        long tIn = 0, tGate = 0, tSkip = 0;
         var g = _wnCond.Forward(ge, 1); // [8192, 1] -> flattened [8192]
         var output = new float[WnHidden * frames];
         for (int i = 0; i < WnLayers; i++)
         {
+            long t0 = timing ? Stopwatch.GetTimestamp() : 0;
             var xIn = _wnIn[i].Forward(x, frames); // [1024, T]
+            if (timing) tIn += Stopwatch.GetTimestamp() - t0;
+            t0 = timing ? Stopwatch.GetTimestamp() : 0;
             int gOff = i * 2 * WnHidden;
             var acts = new float[WnHidden * frames];
-            for (int c = 0; c < WnHidden; c++)
+            if (MathOps.HasAvx2Fma && frames >= 8)
             {
-                float gt = g[gOff + c];
-                float gs = g[gOff + WnHidden + c];
-                int io = c * frames;
-                int is2 = (WnHidden + c) * frames;
-                for (int t = 0; t < frames; t++)
+                int wnThreads = Math.Max(1, NativeBlas.Threads);
+                Parallel.For(0, WnHidden, new ParallelOptions { MaxDegreeOfParallelism = wnThreads }, c =>
                 {
-                    float a = MathF.Tanh(xIn[io + t] + gt);
-                    float b = MathOps.Sigmoid(xIn[is2 + t] + gs);
-                    acts[io + t] = a * b;
+                    float gt = g[gOff + c];
+                    float gs = g[gOff + WnHidden + c];
+                    int io = c * frames;
+                    int is2 = (WnHidden + c) * frames;
+                    fixed (float* xp = xIn)
+                    fixed (float* ap = acts)
+                    {
+                        float* srcA = xp + io;
+                        float* srcB = xp + is2;
+                        float* dst = ap + io;
+                        var gtV = Vector256.Create(gt);
+                        var gsV = Vector256.Create(gs);
+                        int t = 0;
+                        for (; t + 8 <= frames; t += 8)
+                        {
+                            var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
+                            var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
+                            Avx.Store(dst + t, a * b);
+                        }
+                        for (; t < frames; t++)
+                            dst[t] = MathF.Tanh(srcA[t] + gt) * MathOps.Sigmoid(srcB[t] + gs);
+                    }
+                });
+            }
+            else
+            {
+                for (int c = 0; c < WnHidden; c++)
+                {
+                    float gt = g[gOff + c];
+                    float gs = g[gOff + WnHidden + c];
+                    int io = c * frames;
+                    int is2 = (WnHidden + c) * frames;
+                    for (int t = 0; t < frames; t++)
+                    {
+                        float a = MathF.Tanh(xIn[io + t] + gt);
+                        float b = MathOps.Sigmoid(xIn[is2 + t] + gs);
+                        acts[io + t] = a * b;
+                    }
                 }
             }
+            if (timing) tGate += Stopwatch.GetTimestamp() - t0;
+            t0 = timing ? Stopwatch.GetTimestamp() : 0;
             var rs = _wnResSkip[i].Forward(acts, frames); // [1024,T] or [512,T]
+            if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
             if (i < WnLayers - 1)
             {
                 for (int c = 0; c < WnHidden; c++)
@@ -406,6 +470,8 @@ public sealed class SafetensorsV5Encp : IV5Encp
                 for (int k = 0; k < output.Length; k++) output[k] += rs[k];
             }
         }
+        if (timing)
+            Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
         return output;
     }
 
