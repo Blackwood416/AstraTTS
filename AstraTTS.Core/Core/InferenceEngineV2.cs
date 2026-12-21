@@ -37,6 +37,7 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _sslSession;       // ssl.onnx (HuBERT)
         private ISslEncoder? _sslBackend;            // native SSL encoder (optional)
         private IBertEncoder? _bertBackend;          // native RoBERTa/BERT encoder (optional)
+        private IGptEncoder? _gptEncoderBackend;     // native GPT text encoder (optional)
         private InferenceSession? _bertSession;      // bert.onnx
         private InferenceSession? _vqEncoderSession; // vq_encoder.onnx
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
@@ -309,6 +310,13 @@ namespace AstraTTS.Core.Core
             bool useNativeBert = bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _bertBackend = null;
 
+            string gptEncoderBackend = (config.GptEncoderBackend ?? "onnx").Trim();
+            if (!gptEncoderBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !gptEncoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 GPT Encoder 后端 '{gptEncoderBackend}'，仅支持 onnx / safetensors");
+            bool useNativeGptEncoder = gptEncoderBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            _gptEncoderBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -401,9 +409,23 @@ namespace AstraTTS.Core.Core
 
             var tasks = new List<Action>
             {
-                () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"),
                 () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
             };
+            if (useNativeGptEncoder)
+            {
+                var gptEncoderSafetensorsPath = Path.Combine(modelDir, "gpt_encoder.safetensors");
+                if (!File.Exists(gptEncoderSafetensorsPath))
+                    throw new FileNotFoundException($"safetensors GPT Encoder 模型缺少权重: {gptEncoderSafetensorsPath}");
+                tasks.Add(() =>
+                {
+                    _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderSafetensorsPath);
+                    Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
+                });
+            }
+            else
+            {
+                tasks.Add(() => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"));
+            }
             if (useNativeBert)
             {
                 tasks.Add(() =>
@@ -680,6 +702,7 @@ namespace AstraTTS.Core.Core
             _bertBackend = other._bertBackend;
             _vqEncoderSession = other._vqEncoderSession;
             _gptEncoderSession = other._gptEncoderSession;
+            _gptEncoderBackend = other._gptEncoderBackend;
             _gptStepSession = other._gptStepSession;
             _gptSlotMode = other._gptSlotMode;
             _sovitsSession = other._sovitsSession;
@@ -769,9 +792,37 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // BERT 特征提取
         // ============================================================
-        public float[] ExtractBERT(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
+        private (float[] TopkValues, long[] TopkIndices, float[] KCache, float[] VCache, long[] XLen, long[] YLen)
+            RunGptEncoder(long[] phonemeIds, long[] promptCodes, float[,] bertFeature)
         {
-            if (_bertBackend != null)
+            if (_gptEncoderBackend != null)
+            {
+                var enc = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature));
+                return (enc.TopkValues, enc.TopkIndices, enc.KCache, enc.VCache, enc.XLen, enc.YLen);
+            }
+            if (_gptEncoderSession == null) throw new InvalidOperationException("GPT Encoder 模型未加载");
+            int textLen = phonemeIds.Length;
+            int promptLen = promptCodes.Length;
+            int bertDim = bertFeature.GetLength(0);
+            int totalBertLen = bertFeature.GetLength(1);
+            var encoderInputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("phoneme_ids", new DenseTensor<long>(phonemeIds, new[] { 1, textLen })),
+                NamedOnnxValue.CreateFromTensor("prompts", new DenseTensor<long>(promptCodes, new[] { 1, promptLen })),
+                NamedOnnxValue.CreateFromTensor("bert_feature", new DenseTensor<float>(Flatten(bertFeature), new[] { 1, bertDim, totalBertLen }))
+            };
+            using var encoderResults = _gptEncoderSession.Run(encoderInputs);
+            return (
+                encoderResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray(),
+                encoderResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray(),
+                encoderResults.First(r => r.Name == "k_cache").AsTensor<float>().ToArray(),
+                encoderResults.First(r => r.Name == "v_cache").AsTensor<float>().ToArray(),
+                encoderResults.First(r => r.Name == "x_len").AsTensor<long>().ToArray(),
+                encoderResults.First(r => r.Name == "y_len").AsTensor<long>().ToArray());
+        }
+
+        public float[] ExtractBERT(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
+        {            if (_bertBackend != null)
             {
                 var nativeHidden = _bertBackend.Encode(inputIds, attentionMask, tokenTypeIds);
                 DebugLog($"BERT 输出形状（native）: [1, {inputIds.Length}, {nativeHidden.Length / Math.Max(1, inputIds.Length)}]");
@@ -1049,7 +1100,7 @@ namespace AstraTTS.Core.Core
             float speed = 1.0f, int chunkSize = 24)
         {
             options = ApplyConfig(options);
-            if (_gptEncoderSession == null || _gptStepSession == null || (!_isV5 && _sovitsSession == null))
+            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || _gptStepSession == null || (!_isV5 && _sovitsSession == null))
                 throw new InvalidOperationException("模型未加载");
             if (_isV5 && (_cfmStepSession == null || (_vocoderSession == null && _v5VocoderBackend == null) ||
                           _v5EncpSession == null))
@@ -1087,26 +1138,11 @@ namespace AstraTTS.Core.Core
             int textLen = allPhonemeIds.Length;
             int promptLen = promptCodes.Length;
 
-            var encoderInputs = new List<NamedOnnxValue>
-            {
-                NamedOnnxValue.CreateFromTensor("phoneme_ids", new DenseTensor<long>(allPhonemeIds, new[] { 1, textLen })),
-                NamedOnnxValue.CreateFromTensor("prompts", new DenseTensor<long>(promptCodes, new[] { 1, promptLen })),
-                NamedOnnxValue.CreateFromTensor("bert_feature", new DenseTensor<float>(Flatten(allBertFeature), new[] { 1, bertDim, totalBertLen }))
-            };
-
             float[] topkValues, kCache, vCache;
             long[] topkIndices, xLen, yLen;
 
             long encT0 = Stopwatch.GetTimestamp();
-            using (var encoderResults = _gptEncoderSession.Run(encoderInputs))
-            {
-                topkValues = encoderResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
-                topkIndices = encoderResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-                kCache = encoderResults.First(r => r.Name == "k_cache").AsTensor<float>().ToArray();
-                vCache = encoderResults.First(r => r.Name == "v_cache").AsTensor<float>().ToArray();
-                xLen = encoderResults.First(r => r.Name == "x_len").AsTensor<long>().ToArray();
-                yLen = encoderResults.First(r => r.Name == "y_len").AsTensor<long>().ToArray();
-            }
+            (topkValues, topkIndices, kCache, vCache, xLen, yLen) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
             Stats.GptEncoderMs += Stopwatch.GetElapsedTime(encT0).TotalMilliseconds;
 
             DebugLog($"GPT Encoder 完成，耗时: {sw.ElapsedMilliseconds}ms");
@@ -1326,7 +1362,7 @@ namespace AstraTTS.Core.Core
             int topK = 15, float temperature = 1.0f)
         {
             options = ApplyConfig(options);
-            if (_gptEncoderSession == null || _gptStepSession == null)
+            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || _gptStepSession == null)
                 throw new InvalidOperationException("模型未加载");
 
             // 拼接参考和目标音素
@@ -1349,25 +1385,10 @@ namespace AstraTTS.Core.Core
             int textLen = allPhonemeIds.Length;
             int promptLen = promptCodes.Length;
 
-            var encoderInputs = new List<NamedOnnxValue>
-            {
-                NamedOnnxValue.CreateFromTensor("phoneme_ids", new DenseTensor<long>(allPhonemeIds, new[] { 1, textLen })),
-                NamedOnnxValue.CreateFromTensor("prompts", new DenseTensor<long>(promptCodes, new[] { 1, promptLen })),
-                NamedOnnxValue.CreateFromTensor("bert_feature", new DenseTensor<float>(Flatten(allBertFeature), new[] { 1, bertDim, totalBertLen }))
-            };
-
             float[] topkValues, kCache, vCache;
             long[] topkIndices, xLen, yLen;
 
-            using (var encoderResults = _gptEncoderSession.Run(encoderInputs))
-            {
-                topkValues = encoderResults.First(r => r.Name == "topk_values").AsTensor<float>().ToArray();
-                topkIndices = encoderResults.First(r => r.Name == "topk_indices").AsTensor<long>().ToArray();
-                kCache = encoderResults.First(r => r.Name == "k_cache").AsTensor<float>().ToArray();
-                vCache = encoderResults.First(r => r.Name == "v_cache").AsTensor<float>().ToArray();
-                xLen = encoderResults.First(r => r.Name == "x_len").AsTensor<long>().ToArray();
-                yLen = encoderResults.First(r => r.Name == "y_len").AsTensor<long>().ToArray();
-            }
+            (topkValues, topkIndices, kCache, vCache, xLen, yLen) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
 
             int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
             int maxRetries = options.MaxRetries!.Value;

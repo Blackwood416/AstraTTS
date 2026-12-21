@@ -284,6 +284,12 @@ namespace AstraTTS.Core.Config
         public string BertBackend { get; set; } = "onnx";
 
         /// <summary>
+        /// GPT 文本编码器后端。onnx (默认) 使用 gpt_encoder.onnx；safetensors 使用
+        /// gpt_encoder.safetensors 与纯托管 24 层 GPT 编码器实现。
+        /// </summary>
+        public string GptEncoderBackend { get; set; } = "onnx";
+
+        /// <summary>
         /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。
         /// 默认开启：GPU 跑窗口时 CPU 继续自回归，实测短句总耗时 6.2s（串行 7.0s）。
         /// 关掉它可得到“一步一窗口”的对照数据（诊断用）。
