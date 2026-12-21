@@ -844,6 +844,19 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      ASR CER 0.000；cfm 18413 → **6639 ms/12 次**（约 0.55 s/次，已接近 CPU ORT），encp 2329 → **1098 ms/3 次**，
      gpt_enc 618 → 287 ms，cond 246 → 195 ms，voc 1715 → 1647 ms，gpt_step 1910 ms/108 步，
      overlap_wait 7851 → 2951 ms。
+14. **P1 内核升级（与 agy 协作，agy 直接实现 NativeBlas/MathOps）**：
+   - `MathOps.Exp256` 入口 clamp 到 [-87.336, 88.376] 并在 x≤-88 时 flush 0（修复 -3.4e38f 掩码
+     溢出成 -Inf → NaN 的隐患）；新增 `Erf256` / `Gelu256`（A&S 7.1.26）供 BERT/SSL 使用。
+   - `NativeBlas`：4×16 → **6×16 微内核**（MR=6、12 个 YMM 累加器，MC=120，零寄存器溢出）；
+     `Avx2SgemmPackedB` 增加 NCP=256 L2 分块、2D 任务划分修正小 M 负载不均；旧 `Avx2Sgemm` KC 降回 256。
+   - 实测 `SgemmPackedB(632×1024×1024)`：单核 78.8 / 12 线程 **604.7** / 18 线程 562.8 GFLOPS（上一版 71.8 / 544 / 472）。
+   - 单项提速：cfm_step 632 帧 750 → **539 ms**（-28%，已追平同机 CPU ORT ~0.55 s/次），173 帧 460 → **294 ms**；
+     BERT seq32 510 → **196 ms**（-61%）；SSL 6 s 930 → **538 ms**（-42%）；gpt_encoder 287 → **100 ms**；
+     v5_encp Tp=105/Tr=500 392 → 391 ms（持平）；vocoder 440 帧约 1.21 s。
+   - 数值全部通过（cfm_step maxabs 5.36e-6、encp 6.06e-5、bert 6.49e-5、ssl 8.11e-6、vocoder 4.11e-5、
+     gpt_step 两步 topk 50/50）；`dotnet test` 83/83 通过。
+   - 全 native 短句 e2e：总耗时 11.20 s（RTF 2.69），首块 5.95 s，ASR CER 0.000；cfm 6347 ms/12 次，
+     encp 1088 ms/3 次，gpt_enc 282 ms，gpt_step 1822 ms/104 步，voc 1589 ms/3 次，overlap_wait 2791 ms。
 
 ---
 
