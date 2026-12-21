@@ -793,7 +793,19 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    配置项 `GptStepBackend`；全 native 短句（frontend+vq+ssl+cfm_cond+bert+gpt_encoder+gpt_step+vocoder）
    端到端 exit 0、ASR CER 0.000（首块 6.11 s、总 11.31 s，RTF 2.46，gpt_step 2145 ms/115 步；
    仅 cfm_step/v5_encp 仍走 ONNX）。
-10. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
+10. **适配 V5 CFM DiT `cfm_step`**：
+   - 22 层 DiT（hidden 1024、16 头×64、FFN 2048 + tanh-GELU），正弦时间 MLP + SiLU、
+     AdaLN 六路调制（shift/scale/gate × attn/ff）、输入嵌入（x 的 100 列投影 + static）、
+     两组 16-group depthwise Conv1d（k=31，x·tanh(softplus(x))）、Q/K 前 64 通道 partial RoPE
+     （交错偶奇对，cos/sin 表复制）、最终 AdaLN + proj_out。
+   - `tools/converter/cfm_step_safetensors.py` 提取 323 个 F32 tensor（1.32 GB，含 22 层全部
+     FP16 权重上转 F32、匿名 MatMul 权重按节点名映射）；`SafetensorsV5CfmStep` 实现
+     channel-major mel 输入/输出。
+   - 验证（173 帧，t=0.25）：velocity 对 ONNX max abs `5.60e-6`、mean `6.32e-7`、cos `1.0`；
+     单次约 1.0 s（173 帧，性能待优化）。
+   配置项 `V5CfmStepBackend`；全 native 短句（除 v5_encp 外全部 native）端到端 exit 0、
+   ASR CER 0.000（首块 10.41 s、总 24.28 s，RTF 4.86，cfm 18861 ms/12 次；仅 v5_encp 仍走 ONNX）。
+11. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
    [T,C] 布局 + 融合 direct conv；不建议在 Haswell 上对 vocoder 做 fp16/int8；迁移顺序建议
    frontend/vq_encoder → gpt_encoder/gpt_step（引擎自持 KV + M=1 GEMV）→ cfm_cond/cfm_step →
    v5_encp → ssl/bert；通用内核共享 GEMM/GEMV/Attention/Norm，热路径池化缓冲并跟踪 GC。
@@ -805,7 +817,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors 整链（frontend/vq_encoder/ssl/cfm_cond/bert/gpt_encoder/gpt_step/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；gpt_step 约 12.6 ms/步（快于 ORT ~20 ms）；frontend/vq/cfm_cond/ssl/bert/gpt_encoder/gpt_step 数值通过；短句 ASR CER 0.000 | cfm_cond/ssl/bert/gpt_encoder 性能仍落后 ORT（约 3–8×），待优化；cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
+| **V5 safetensors 整链（除 v5_encp 外全 native）** | cfm_step velocity maxabs 5.6e-6；gpt_step 约 12.6 ms/步；全部数值对齐通过；短句 ASR CER 0.000 | cfm_step/cfm_cond/ssl/bert/gpt_encoder 性能仍落后 ORT，待优化；v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
@@ -834,4 +846,5 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | RoBERTa/BERT 纯托管实现 | hidden maxabs 6.5e-5、cos 1.0；phone_features vs FP16 maxabs 5.0e-2、cos 0.99999949；全 native 短句 ASR CER 0.000；性能待优化（§6.12.7） |
 | GPT Encoder 纯托管实现 | topk_values maxabs 1.8e-5、indices 50/50 一致；k_cache/v_cache maxabs 1.5e-5、cos 1.0；全 native 短句 ASR CER 0.000；性能待优化（§6.12.8） |
 | GPT Step 动态量化纯托管实现 | topk_values maxabs 1.1e-5、indices 50/50 一致；k/v_new maxabs 2.4e-6；约 12.6 ms/步（快于 ORT）；全 native 短句 ASR CER 0.000（§6.12.9） |
+| V5 CFM DiT 纯托管实现 | velocity maxabs 5.6e-6、cos 1.0；全 native 短句 ASR CER 0.000；性能待优化（§6.12.10） |
 | CPU 无定长桶时自适应流式 core | 单对实验：200→max568，6 窗→3 窗，总 17.79→13.96 s，首块 5.08→5.16 s，CER 0.000；重复实验遇后台 stress 失败，先作为初步结果 |

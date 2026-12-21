@@ -20,6 +20,9 @@ internal static class SafeTensorFile
     public static Dictionary<string, SafeTensor> LoadV5CfmCondition(string path) =>
         Load(path, "astratts-cfm-cond-inference-v1", "cfm_cond");
 
+    public static Dictionary<string, SafeTensor> LoadV5CfmStep(string path) =>
+        Load(path, "astratts-cfm-step-inference-v1", "cfm_step");
+
     public static Dictionary<string, SafeTensor> LoadSslEncoder(string path) =>
         Load(path, "astratts-ssl-inference-v1", "ssl");
 

@@ -39,6 +39,7 @@ namespace AstraTTS.Core.Core
         private IBertEncoder? _bertBackend;          // native RoBERTa/BERT encoder (optional)
         private IGptEncoder? _gptEncoderBackend;     // native GPT text encoder (optional)
         private IGptStep? _gptStepBackend;           // native GPT step decoder (optional)
+        private IV5CfmStep? _v5CfmStepBackend;       // native V5 CFM DiT step (optional)
         private InferenceSession? _bertSession;      // bert.onnx
         private InferenceSession? _vqEncoderSession; // vq_encoder.onnx
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
@@ -122,7 +123,7 @@ namespace AstraTTS.Core.Core
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
         public bool IsLoaded => (_sslSession != null || _sslBackend != null) && (_sovitsSession != null ||
-            (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
+            ((_cfmStepSession != null || _v5CfmStepBackend != null) && (_vocoderSession != null || _v5VocoderBackend != null) &&
              _v5EncpSession != null && (_v5FrontendSession != null || _v5FrontendBackend != null)));
 
         // ============================================================
@@ -325,6 +326,15 @@ namespace AstraTTS.Core.Core
             bool useNativeGptStep = gptStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _gptStepBackend = null;
 
+            string cfmStepBackend = (config.V5CfmStepBackend ?? "onnx").Trim();
+            if (!cfmStepBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !cfmStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 cfm_step 后端 '{cfmStepBackend}'，仅支持 onnx / safetensors");
+            bool useNativeCfmStep = _isV5 && cfmStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            if (!_isV5 && cfmStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("safetensors cfm_step 后端仅支持 V5 模型");
+            _v5CfmStepBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -506,7 +516,18 @@ namespace AstraTTS.Core.Core
             }
 
             var cfmPath = Path.Combine(modelDir, graphs?.CfmStep ?? "cfm_step.onnx");
-            if (File.Exists(cfmPath))
+            if (useNativeCfmStep)
+            {
+                var cfmSafetensorsPath = Path.Combine(modelDir, "cfm_step.safetensors");
+                if (!File.Exists(cfmSafetensorsPath))
+                    throw new FileNotFoundException($"safetensors CFM DiT 模型缺少权重: {cfmSafetensorsPath}");
+                tasks.Add(() =>
+                {
+                    _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmSafetensorsPath);
+                    Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                });
+            }
+            else if (File.Exists(cfmPath))
             {
                 tasks.Add(() => _cfmStepSession = LoadSession(cfmPath, "cfm"));
             }
@@ -569,7 +590,7 @@ namespace AstraTTS.Core.Core
 
             // 带 mask 的 cfm_step 才支持定长桶（屏蔽填充帧），老模型只能走原形状
             _cfmHasMask = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("mask");
-            _cfmStaticCache = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("static");
+            _cfmStaticCache = useNativeCfmStep || (_cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("static"));
             if (_cfmStaticCache)
             {
                 if (useNativeCfmCond)
@@ -598,12 +619,12 @@ namespace AstraTTS.Core.Core
                 // 与 mask 版逐比特等价（tools/onnx_fuse_mha.py 验证 rel=0），
                 // 但把每层 10~15 个串联算子换成 1 个 DML 原生 kernel。
                 var maskedFusedPath = Path.Combine(modelDir, "cfm_step_masked_mha.onnx");
-                if (UseDmlFor("cfm") && File.Exists(maskedFusedPath))
+                if (!useNativeCfmStep && UseDmlFor("cfm") && File.Exists(maskedFusedPath))
                 {
                     _cfmStepMaskedSession = LoadSession(maskedFusedPath, "cfm");
                     Console.WriteLine("[V5] cfm_step_masked_mha 已加载（attention 融合，DirectML 上 −4.5%/步）");
                 }
-                else if (File.Exists(maskedPath))
+                else if (!useNativeCfmStep && File.Exists(maskedPath))
                 {
                     _cfmStepMaskedSession = LoadSession(maskedPath, "cfm");
                     Console.WriteLine("[V5] cfm_step_masked 已加载（可用定长桶，padding 数值等价 3e-7）");
@@ -615,8 +636,13 @@ namespace AstraTTS.Core.Core
                     ? "[V5] cfm_step 支持 padding mask（可配合 DirectML 定长桶）"
                     : "[V5] cfm_step 无 mask 输入（旧版导出）：不能填充到定长桶");
             }
+            else if (useNativeCfmStep)
+            {
+                Console.WriteLine("[V5] cfm_step 为 native 后端：不支持 padding mask（走原形状）");
+            }
 
             int? bucketCfg = config.CfmBucketFrames;
+            if (useNativeCfmStep) bucketCfg = 0;
             if (bucketCfg == null && config.UseDirectML && UseDmlFor("cfm")) bucketCfg = 64;
             _cfmBucketFrames = bucketCfg ?? 0;
             if (_cfmBucketFrames > 0)
@@ -650,7 +676,7 @@ namespace AstraTTS.Core.Core
                 Console.WriteLine("[V2] SoVITS 模型已加载");
             if (_isV5)
             {
-                if (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
+                if ((_cfmStepSession != null || _v5CfmStepBackend != null) && (_vocoderSession != null || _v5VocoderBackend != null) &&
                     _v5EncpSession != null && (_v5FrontendSession != null || _v5FrontendBackend != null))
                     Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend?.ComputeBackend ?? "ONNX"} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
                 else
@@ -737,6 +763,7 @@ namespace AstraTTS.Core.Core
             _sovitsSession = other._sovitsSession;
             _svSession = other._svSession;
             _cfmStepSession = other._cfmStepSession;
+            _v5CfmStepBackend = other._v5CfmStepBackend;
             _vocoderSession = other._vocoderSession;
             _v5VocoderBackend = other._v5VocoderBackend;
             _v5FrontendBackend = other._v5FrontendBackend;
@@ -1131,7 +1158,7 @@ namespace AstraTTS.Core.Core
             options = ApplyConfig(options);
             if ((_gptEncoderSession == null && _gptEncoderBackend == null) || (_gptStepSession == null && _gptStepBackend == null) || (!_isV5 && _sovitsSession == null))
                 throw new InvalidOperationException("模型未加载");
-            if (_isV5 && (_cfmStepSession == null || (_vocoderSession == null && _v5VocoderBackend == null) ||
+            if (_isV5 && ((_cfmStepSession == null && _v5CfmStepBackend == null) || (_vocoderSession == null && _v5VocoderBackend == null) ||
                           _v5EncpSession == null))
                 throw new InvalidOperationException("V5 子图未完整加载");
 
@@ -1637,7 +1664,7 @@ namespace AstraTTS.Core.Core
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 V5 版本");
-            if (_v5EncpSession == null || _cfmStepSession == null ||
+            if (_v5EncpSession == null || (_cfmStepSession == null && _v5CfmStepBackend == null) ||
                 (_vocoderSession == null && _v5VocoderBackend == null))
                 throw new InvalidOperationException("V5 子图未完整加载 (v5_encp / cfm_step / vocoder_48k)");
             if (_v5PromptSemantic == null || _v5PromptPhones == null || _v5ReferSpec == null || _v5ReferMel == null)
@@ -2028,6 +2055,14 @@ namespace AstraTTS.Core.Core
         private float[] RunV5CfmStepStatic(InferenceSession session, float[] x, float t, float[] staticCond,
                                            float[] mask, int channels, int frames)
         {
+            if (_v5CfmStepBackend != null)
+            {
+                long t0Native = Stopwatch.GetTimestamp();
+                var nativeVelocity = _v5CfmStepBackend.Step(x, frames, t, staticCond);
+                Stats.CfmStepCalls++;
+                Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0Native).TotalMilliseconds;
+                return nativeVelocity;
+            }
             var inputs = new List<NamedOnnxValue>
             {
                 NamedOnnxValue.CreateFromTensor("x", new DenseTensor<float>(x, new[] { 1, channels, frames })),

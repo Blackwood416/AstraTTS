@@ -521,7 +521,9 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
       提取 24 层 GPT 编码器 296 个 F32 权重/位置表，约 319 MB），`GptEncoderBackend: safetensors`；
     - `gpt_step.safetensors`：`tools/converter/gpt_step_safetensors.py`（从 `gpt_step.onnx`
       提取 389 个 I8/F32 tensor，含 97 个对称 int8 MatMulInteger 权重与 per-channel scale，
-      约 87 MB），`GptStepBackend: safetensors`。
+      约 87 MB），`GptStepBackend: safetensors`；
+    - `cfm_step.safetensors`：`tools/converter/cfm_step_safetensors.py`（从 `cfm_step.onnx`
+      提取 22 层 DiT 的 323 个 F32 tensor，约 1.32 GB），`V5CfmStepBackend: safetensors`。
 
     构建时不再需要 BLAS 库：默认是纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d（无 AVX2/FMA
     时回退 `Vector<float>`）；`-p:AstraTTSNativeBlas=true` 只为其它 Sgemm 路径引入通用 OpenBLAS。
@@ -531,9 +533,9 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     余弦 `1.0`；bert hidden_states maxabs `6.49e-5`、余弦 `1.0`，phone_features 对 FP16 ONNX
     maxabs `5.01e-2`、余弦 `0.99999949`；gpt_encoder topk_values maxabs `1.82e-5`、indices 50/50 一致、
     k_cache/v_cache maxabs `1.49e-5`/`1.32e-5`、余弦 `1.0`；gpt_step 两步 topk_values maxabs
-    `1.14e-5`/`3.34e-6`、indices 50/50 一致、k/v_new maxabs `2.38e-6`/`1.91e-6`；
-    全 native 短句 ASR CER 0.000。440 帧声码器 18 线程中位约 `1.16 s`（纯托管，对比 CPU ORT 约
-    `1.19 s`，旧 im2col 实现 `4.30 s`）；gpt_step 约 `12.6 ms/步`（快于 ORT 约 20 ms/步）；
-    cfm_cond/ssl/bert/gpt_encoder 当前仍比 ORT 慢（约 3–8×），待后续优化。其余 V5 子图
-    （cfm_step/v5_encp）仍走 ONNX，默认后端仍是 onnx。
+    `1.14e-5`/`3.34e-6`、indices 50/50 一致、k/v_new maxabs `2.38e-6`/`1.91e-6`；cfm_step velocity
+    maxabs `5.60e-6`、余弦 `1.0`；全 native 短句 ASR CER 0.000。440 帧声码器 18 线程中位约 `1.16 s`
+    （纯托管，对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）；gpt_step 约 `12.6 ms/步`
+    （快于 ORT 约 20 ms/步）；cfm_cond/ssl/bert/gpt_encoder/cfm_step 当前仍比 ORT 慢，待后续优化。
+    其余 V5 子图仅剩 `v5_encp` 仍走 ONNX，默认后端仍是 onnx。
     `v5_frontend` 的 mel 在线性幅度上平均相对误差约 `1.4e-4`（float32 FFT 舍入），不影响 ASR 验收。
