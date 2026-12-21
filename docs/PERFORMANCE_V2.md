@@ -857,6 +857,15 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      gpt_step 两步 topk 50/50）；`dotnet test` 83/83 通过。
    - 全 native 短句 e2e：总耗时 11.20 s（RTF 2.69），首块 5.95 s，ASR CER 0.000；cfm 6347 ms/12 次，
      encp 1088 ms/3 次，gpt_enc 282 ms，gpt_step 1822 ms/104 步，voc 1589 ms/3 次，overlap_wait 2791 ms。
+15. **P2 `cfm_step` 融合（QKV 合并 + bias/激活/门控残差融合）**：
+   - 每块将 `to_q/to_k/to_v` 预打包权重拼为 `[1024, 3072]`，`ForwardBlock` 用 1 次
+     `SgemmPackedB` + 1 次并行 AVX2 `AddBiasAndRope` 替代 3 次 Sgemm/3 次 AddBias/2 次 RoPE；
+     `AddBias+GateResidual`、`AddBias+GELU-tanh` 合并为单次并行向量循环；
+     `AttentionSgemm` 直接读 `qkv`（PV 用 ldb=3072 + bOffset=2H+col），保留 16 头 ArrayPool 工作区。
+   - 实测 cfm_step 632 帧约 543 ms（与 P1 后 539 ms 持平；分解 qkv 160 / attn 101 / out 51 /
+     ff 207 ms，已基本是 Sgemm 吞吐瓶颈）；173 帧 277–292 ms；velocity maxabs 5.364e-6 不变。
+     第二轮后续 P3–P6（BERT/SSL/GptEncoder 接入预打包、v5_encp 卷积/注意力、vocoder、gpt_step）
+     计划见 `test_outputs/agy_opt_plan2.md`。
 
 ---
 
