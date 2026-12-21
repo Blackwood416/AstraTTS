@@ -24,20 +24,13 @@ internal sealed class ResBlock1
         var x = (float[])input.Clone();
         for (int i = 0; i < 3; i++)
         {
-            var h = Leaky(x, 0.1f);
-            h = _conv1[i].Forward(h, frames);
-            h = Leaky(h, 0.1f);
-            h = _conv2[i].Forward(h, frames);
+            // Apply leaky-ReLU while copying into the convolution's padded input buffer so no
+            // full-size intermediate activation array is allocated.
+            var h = _conv1[i].Forward(x, frames, 0.1f);
+            h = _conv2[i].Forward(h, frames, 0.1f);
             for (int n = 0; n < x.Length; n++) x[n] += h[n];
         }
         return x;
-    }
-
-    private static float[] Leaky(float[] x, float slope)
-    {
-        var y = new float[x.Length];
-        for (int i = 0; i < x.Length; i++) y[i] = x[i] >= 0f ? x[i] : x[i] * slope;
-        return y;
     }
 }
 
@@ -88,12 +81,18 @@ public sealed class SafetensorsV5Vocoder : IV5Vocoder
     {
         if (frames <= 0 || deNormalizedMel.Length != 100 * frames)
             throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_VOCODER_TIMING") == "1";
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var x = _pre.Forward(deNormalizedMel, frames);
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (timing) Console.WriteLine($"[native-vocoder] pre={System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F1}ms");
         int workFrames = frames;
         for (int stage = 0; stage < _ups.Length; stage++)
         {
             LeakyInPlace(x, 0.1f);
+            long s0 = System.Diagnostics.Stopwatch.GetTimestamp();
             x = _ups[stage].Forward(x, workFrames);
+            long s1 = System.Diagnostics.Stopwatch.GetTimestamp();
             workFrames = checked((workFrames - 1) * Rates[stage]
                                  - 2 * ((UpKernels[stage] - Rates[stage]) / 2) + UpKernels[stage]);
             float[]? sum = null;
@@ -105,11 +104,15 @@ public sealed class SafetensorsV5Vocoder : IV5Vocoder
             }
             x = sum!;
             for (int i = 0; i < x.Length; i++) x[i] /= 3f;
+            long s2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (timing) Console.WriteLine($"[native-vocoder] stage={stage} frames={workFrames} ups={System.Diagnostics.Stopwatch.GetElapsedTime(s0, s1).TotalMilliseconds:F1}ms res={System.Diagnostics.Stopwatch.GetElapsedTime(s1, s2).TotalMilliseconds:F1}ms");
         }
 
         LeakyInPlace(x, 0.01f);
+        long p0 = System.Diagnostics.Stopwatch.GetTimestamp();
         x = _post.Forward(x, workFrames);
         for (int i = 0; i < x.Length; i++) x[i] = MathF.Tanh(x[i]);
+        if (timing) Console.WriteLine($"[native-vocoder] post+tanh={System.Diagnostics.Stopwatch.GetElapsedTime(p0).TotalMilliseconds:F1}ms total={System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1}ms");
         if (workFrames != frames * 480 || x.Length != frames * 480)
             throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, output={x.Length}");
         return x;

@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
+    <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
   </ItemGroup>
 
 </Project>

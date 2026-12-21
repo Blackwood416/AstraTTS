@@ -67,9 +67,13 @@ UseDirectML: false
 # 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
 # VocoderBucketFrames: 64
 # V5VocoderBackend: 选择 v5 声码器后端，onnx（默认）或 safetensors。
-# safetensors 要求模型目录含 vocoder.safetensors，执行手写 CPU Conv1d/ConvTranspose1d；
-# 可选加 -p:AstraTTSNativeBlas=true 使用通用 OpenBLAS，未启用时托管 SIMD 回退。
-# 当前原型已通过 InferRef 输出对齐，性能优化仍在进行，暂不作为默认。
+# safetensors 要求模型目录含 vocoder.safetensors，执行纯托管 AVX2/FMA 融合卷积
+# （无需 BLAS；可选 -p:AstraTTSNativeBlas=true 仅为其它 Sgemm 路径引入通用 OpenBLAS）。
+# 已通过 InferRef 输出对齐；440 帧实测约 1.16 s（18 线程，对比 ONNX CPU 约 1.19 s）。
+# V5FrontendBackend: v5 参考音频前端，onnx（默认）或 safetensors（需 v5_frontend.safetensors）。
+# VqEncoderBackend: 语义 VQ 编码器，onnx（默认）或 safetensors（需 vq_encoder.safetensors）。
+# 转换脚本：tools/converter/v5_vocoder_safetensors.py / v5_frontend_safetensors.py /
+# vq_encoder_safetensors.py。
 # StreamPipeline: v5 流式时把声学窗口（encp/CFM/声码器）放到后台线程，与语义 token
 # 生成重叠（默认 true）。关掉只用于对照实验。注意：开 DirectML 时引擎会把一句话的
 # cfm/声码器形状都补齐到同一个（DirectML 上小形状并不更快：640 帧 116ms vs 512 帧 450ms），

@@ -8,7 +8,16 @@ internal sealed record SafeTensor(string Name, int[] Shape, float[] Data);
 
 internal static class SafeTensorFile
 {
-    public static Dictionary<string, SafeTensor> LoadV5Vocoder(string path)
+    public static Dictionary<string, SafeTensor> LoadV5Vocoder(string path) =>
+        Load(path, "astratts-v5-vocoder-inference-v1", "vocoder_48k");
+
+    public static Dictionary<string, SafeTensor> LoadVqEncoder(string path) =>
+        Load(path, "astratts-vq-encoder-inference-v1", "vq_encoder");
+
+    public static Dictionary<string, SafeTensor> LoadV5Frontend(string path) =>
+        Load(path, "astratts-v5-frontend-inference-v1", "v5_frontend");
+
+    public static Dictionary<string, SafeTensor> Load(string path, string expectedSchema, string expectedComponent)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         Span<byte> lengthBytes = stackalloc byte[8];
@@ -21,9 +30,9 @@ internal static class SafeTensorFile
         stream.ReadExactly(headerBytes);
         using var json = JsonDocument.Parse(headerBytes);
         if (!json.RootElement.TryGetProperty("__metadata__", out var metadata) ||
-            metadata.GetProperty("schema").GetString() != "astratts-v5-vocoder-inference-v1" ||
-            metadata.GetProperty("component").GetString() != "vocoder_48k")
-            throw new InvalidDataException("Safetensors metadata does not identify an AstraTTS V5 vocoder bundle");
+            metadata.GetProperty("schema").GetString() != expectedSchema ||
+            metadata.GetProperty("component").GetString() != expectedComponent)
+            throw new InvalidDataException($"Safetensors metadata does not identify an AstraTTS {expectedComponent} bundle");
         long dataStart = checked(8L + (long)headerLength);
         var tensors = new Dictionary<string, SafeTensor>(StringComparer.Ordinal);
 

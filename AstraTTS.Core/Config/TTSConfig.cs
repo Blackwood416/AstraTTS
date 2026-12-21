@@ -248,10 +248,22 @@ namespace AstraTTS.Core.Config
 
         /// <summary>
         /// V5 声码器执行后端。onnx (默认) 使用模型目录的 vocoder_48k.onnx；
-        /// safetensors 使用 vocoder.safetensors 与手写 CPU 算子。后者是实验路径，
-        /// OpenBLAS 可选：dotnet build -p:AstraTTSNativeBlas=true；未提供时回退托管 SIMD。
+        /// safetensors 使用 vocoder.safetensors 与手写 CPU 算子（AVX2/FMA 融合卷积）。
+        /// OpenBLAS 可选：dotnet build -p:AstraTTSNativeBlas=true；未启用时使用纯托管 SIMD。
         /// </summary>
         public string V5VocoderBackend { get; set; } = "onnx";
+
+        /// <summary>
+        /// V5 参考音频前端后端。onnx (默认) 使用 v5_frontend.onnx；safetensors 使用
+        /// v5_frontend.safetensors 与纯托管 STFT/mel 实现（无 ORT 依赖）。
+        /// </summary>
+        public string V5FrontendBackend { get; set; } = "onnx";
+
+        /// <summary>
+        /// 语义 VQ 编码器后端。onnx (默认) 使用 vq_encoder.onnx；safetensors 使用
+        /// vq_encoder.safetensors 与纯托管 Conv1d + 码本查表实现。
+        /// </summary>
+        public string VqEncoderBackend { get; set; } = "onnx";
 
         /// <summary>
         /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。

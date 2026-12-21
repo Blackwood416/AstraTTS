@@ -715,12 +715,49 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 
 ---
 
+### 6.12 去掉 BLAS 依赖：纯托管 AVX2/FMA SGEMM 与融合卷积
+
+第一版原生 V5 声码器用 im2col + Spreads.BLAS(OpenBLAS)，440 帧 4.30 s；纯托管 naive SGEMM
+在 conv_pre 形状 (440×512×700) 只有 33 GFLOPS（9.59 ms）。本轮验证了「不用 BLAS 库」的优化写法：
+
+1. **纯托管 blocked SGEMM**（`AstraTTS.Inference/NativeBlas.cs`）：4×16 寄存器微内核（8 个
+   `Vector256` 累加器 + 2 个 B 向量 + 1 个 A 广播），AVX2+FMA `System.Runtime.Intrinsics`，
+   packA/packB + MC=128/NC=256/KC=256 分块，M/N 方向按块数自适应并行，支持 `accumulate` 与
+   B 偏移；无 AVX2/FMA 时回退 `Vector<float>`。实测 6×16 在 RyuJIT 下寄存器溢出（140–250 GFLOPS），
+   4×32 更差（14 GFLOPS），均否决。代表形状（18 线程 Haswell）：256×26400×256 = 475 GFLOPS、
+   4096×256×2816 = 445 GFLOPS、1024² = 375 GFLOPS，约为同机 OpenBLAS 的 60%–85%、naive 的 5–8 倍。
+2. **融合 direct Conv1d**（`Layers.cs`）：不再物化 im2col，也不按 tap 反复打包激活；每个线程按时间
+   tile（C≥128 用 128 帧、64 用 256、≤32 用 512）把输入连同 halo 一次拷进 L2 常驻缓冲（拷贝时
+   融合 LeakyReLU），累加器在寄存器里跨全部 kernel tap 与输入通道累加，最后一次性加 bias 写回。
+   ResBlock1 去掉两次全尺寸 Leaky 分配；conv_post 用 1..4 通道的时间向量化专用路径；
+   ConvTranspose1d 仍用多相分解 + SGEMM。
+3. **实测（440 帧，Xeon E5-2696 v3，纯托管无 BLAS）**：18 线程中位 **1.157 s** / 8 线程 1.48 s；
+   同代码 OpenBLAS 构建 1.185 s / 1.45 s，纯托管不落后；旧实现 4.30 s（8 线程 OpenBLAS），
+   CPU ORT 基线约 1.19 s（`out_bench.json` 中位 0.95–1.38 s、最好 0.83–1.09 s）。阶段拆分：
+   pre 3.9 ms、ups 各 27–44 ms（合计 188 ms）、resblocks 166/321/190/141/114 ms（合计 932 ms）、
+   post+tanh 3.9 ms。
+4. **数值门禁**：InferRef region:93 以 atol=rtol=2e-5 通过（max abs 1.94e-5、rmse 4.19e-6）；
+   440 帧 native vs ONNX 波形 max abs 4.11e-5、rmse 4.03e-6、cos=1.0000000000。
+5. **新增两个纯托管 V5 模块**：
+   - `v5_frontend`（reflect-pad STFT：2048 基-2 FFT + 1280=5×256 混合基 FFT + mel 矩阵 + 归一化；
+     对 ONNX 的 spec maxabs 4.6e-5、mel 线性相对误差均值 1.4e-4、余弦 0.99999999）；
+   - `vq_encoder`（stride-2 Conv1d + 码本最近邻；随机 SSL 输入 110/110 codes 与 ONNX 完全一致）。
+   两者通过新配置项 `V5FrontendBackend` / `VqEncoderBackend` 与 ONNX 后端并列，转换脚本为
+   `tools/converter/v5_frontend_safetensors.py` / `vq_encoder_safetensors.py`。真实短句全 native
+   （frontend+vq+vocoder）端到端 exit 0、ASR CER 0.000（首块 5.15 s、总 10.26 s；encp/cfm/gpt 仍走 ONNX）。
+6. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
+   [T,C] 布局 + 融合 direct conv；不建议在 Haswell 上对 vocoder 做 fp16/int8；迁移顺序建议
+   frontend/vq_encoder → gpt_encoder/gpt_step（引擎自持 KV + M=1 GEMV）→ cfm_cond/cfm_step →
+   v5_encp → ssl/bert；通用内核共享 GEMM/GEMV/Attention/Norm，热路径池化缓冲并跟踪 GC。
+
+---
+
 ## 7. 还能往哪走
 
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors native vocoder**（`AstraTTS.Inference`） | 真实权重/整图对齐已跑通，短句 ASR CER 0.000 | 当前 440 帧约 4.30 s，CPU ORT 约 1.19 s；需继续优化卷积内核后再扩展整链 |
+| **V5 safetensors 整链（frontend/vq_encoder/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；frontend/vq 数值通过；短句 ASR CER 0.000 | 剩余 ssl/bert/gpt_encoder/gpt_step/cfm_cond/cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
@@ -742,5 +779,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | attention 融合成 `com.microsoft.MultiHeadAttention` | 已完成，§6.9：逐比特等价，cfm 单步 −5%（预估的 −18% 不成立） |
 | 一句只用一个 DirectML 形状 | 已完成，§6.8 ②：cfm 270 → 161 ms/call |
 | 逐图自旋（gpt_step） | 已完成，§6.8 ⑤：13.6 → 11.0 ms/step |
-| V5 vocoder 转 safetensors + 手写 C# Generator | 本轮初版完成：194 个 F32 权重；InferRef full-module 对齐 maxabs 1.53e-5（atol/rtol 2e-5），短句 ASR CER 0.000；440 帧 4.30 s vs CPU ORT 1.19 s，仍需优化；ONNX 仍是默认 |
+| V5 vocoder 转 safetensors + 手写 C# Generator | 194 个 F32 权重；InferRef 对齐通过；短句 ASR CER 0.000 |
+| 纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d | 440 帧 4.30 s → **1.157 s**（18 线程，无 BLAS）；OpenBLAS 构建 1.185 s；InferRef 2e-5 通过；§6.12 |
+| V5 frontend + vq_encoder 纯托管实现 | 数值对齐通过；VQ codes 110/110 一致；全 native 短句 ASR CER 0.000；新增两个转换脚本与后端配置 |
 | CPU 无定长桶时自适应流式 core | 单对实验：200→max568，6 窗→3 窗，总 17.79→13.96 s，首块 5.08→5.16 s，CER 0.000；重复实验遇后台 stress 失败，先作为初步结果 |

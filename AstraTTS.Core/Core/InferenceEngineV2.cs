@@ -44,6 +44,8 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _cfmStepSession;   // cfm_step.onnx (V5 Flow Matching)
         private InferenceSession? _vocoderSession;   // vocoder_48k.onnx / vocoder.onnx (V5 48kHz Vocoder)
         private IV5Vocoder? _v5VocoderBackend;        // ONNX adapter or safetensors native implementation
+        private IV5Frontend? _v5FrontendBackend;      // native STFT/mel frontend (optional)
+        private IVqEncoder? _vqEncoderBackend;        // native VQ encoder (optional)
         private InferenceSession? _v5FrontendSession; // v5_frontend.onnx (32kHz 线性谱 + v5 mel)
         private InferenceSession? _v5EncpSession;     // v5_encp.onnx (decode_encp)
 
@@ -116,7 +118,7 @@ namespace AstraTTS.Core.Core
         public Config.V5Config V5Config => _v5Config;
         public bool IsLoaded => _sslSession != null && (_sovitsSession != null ||
             (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
-             _v5EncpSession != null && _v5FrontendSession != null));
+             _v5EncpSession != null && (_v5FrontendSession != null || _v5FrontendBackend != null)));
 
         // ============================================================
         // Session 配置
@@ -265,6 +267,22 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException("safetensors 声码器后端仅支持 V5 模型");
             _v5VocoderBackend = null;
 
+            string frontendBackend = (config.V5FrontendBackend ?? "onnx").Trim();
+            if (!frontendBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !frontendBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 V5 前端后端 '{frontendBackend}'，仅支持 onnx / safetensors");
+            bool useNativeV5Frontend = _isV5 && frontendBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            if (!_isV5 && frontendBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("safetensors 前端后端仅支持 V5 模型");
+            _v5FrontendBackend = null;
+
+            string vqBackend = (config.VqEncoderBackend ?? "onnx").Trim();
+            if (!vqBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !vqBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 VQ 编码器后端 '{vqBackend}'，仅支持 onnx / safetensors");
+            bool useNativeVqEncoder = vqBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            _vqEncoderBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -359,10 +377,24 @@ namespace AstraTTS.Core.Core
             {
                 () => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl"),
                 () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert"),
-                () => _vqEncoderSession = LoadSession(Path.Combine(modelDir, "vq_encoder.onnx"), "vq"),
                 () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"),
                 () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
             };
+            if (useNativeVqEncoder)
+            {
+                var vqSafetensorsPath = Path.Combine(modelDir, "vq_encoder.safetensors");
+                if (!File.Exists(vqSafetensorsPath))
+                    throw new FileNotFoundException($"safetensors VQ 编码器缺少权重: {vqSafetensorsPath}");
+                tasks.Add(() =>
+                {
+                    _vqEncoderBackend = SafetensorsVqEncoder.Load(vqSafetensorsPath);
+                    Console.WriteLine($"[V2] safetensors VQ 编码器已加载（{_vqEncoderBackend.ComputeBackend}）");
+                });
+            }
+            else
+            {
+                tasks.Add(() => _vqEncoderSession = LoadSession(Path.Combine(modelDir, "vq_encoder.onnx"), "vq"));
+            }
 
             var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
             if (!_isV5 && File.Exists(sovitsPath))
@@ -388,7 +420,7 @@ namespace AstraTTS.Core.Core
                     throw new FileNotFoundException($"V5 safetensors 后端缺少声码器权重: {safetensorsPath}");
                 int blasThreads = config.IntraOpNumThreads > 0
                     ? config.IntraOpNumThreads
-                    : Math.Min(8, Environment.ProcessorCount);
+                    : Environment.ProcessorCount;
                 tasks.Add(() =>
                 {
                     _v5VocoderBackend = SafetensorsV5Vocoder.Load(safetensorsPath, blasThreads);
@@ -402,10 +434,24 @@ namespace AstraTTS.Core.Core
 
             if (_isV5)
             {
-                var frontendPath = Path.Combine(modelDir, graphs?.Frontend ?? "v5_frontend.onnx");
-                if (!File.Exists(frontendPath))
-                    throw new FileNotFoundException($"V5 模型缺少参考音频前端图: {frontendPath}");
-                tasks.Add(() => _v5FrontendSession = LoadSession(frontendPath, "frontend"));
+                if (useNativeV5Frontend)
+                {
+                    var frontendSafetensors = Path.Combine(modelDir, "v5_frontend.safetensors");
+                    if (!File.Exists(frontendSafetensors))
+                        throw new FileNotFoundException($"V5 safetensors 前端缺少权重: {frontendSafetensors}");
+                    tasks.Add(() =>
+                    {
+                        _v5FrontendBackend = SafetensorsV5Frontend.Load(frontendSafetensors);
+                        Console.WriteLine($"[V5] safetensors 参考音频前端已加载（{_v5FrontendBackend.ComputeBackend}）");
+                    });
+                }
+                else
+                {
+                    var frontendPath = Path.Combine(modelDir, graphs?.Frontend ?? "v5_frontend.onnx");
+                    if (!File.Exists(frontendPath))
+                        throw new FileNotFoundException($"V5 模型缺少参考音频前端图: {frontendPath}");
+                    tasks.Add(() => _v5FrontendSession = LoadSession(frontendPath, "frontend"));
+                }
 
                 var encpPath = Path.Combine(modelDir, graphs?.Encp ?? "v5_encp.onnx");
                 if (!File.Exists(encpPath))
@@ -491,7 +537,7 @@ namespace AstraTTS.Core.Core
             if (_isV5)
             {
                 if (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
-                    _v5EncpSession != null && _v5FrontendSession != null)
+                    _v5EncpSession != null && (_v5FrontendSession != null || _v5FrontendBackend != null))
                     Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend?.ComputeBackend ?? "ONNX"} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
                 else
                     Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
@@ -567,6 +613,8 @@ namespace AstraTTS.Core.Core
             _cfmStepSession = other._cfmStepSession;
             _vocoderSession = other._vocoderSession;
             _v5VocoderBackend = other._v5VocoderBackend;
+            _v5FrontendBackend = other._v5FrontendBackend;
+            _vqEncoderBackend = other._vqEncoderBackend;
             _v5FrontendSession = other._v5FrontendSession;
             _v5EncpSession = other._v5EncpSession;
             _modelConfig = other._modelConfig;
@@ -613,6 +661,12 @@ namespace AstraTTS.Core.Core
         // ============================================================
         public long[] EncodeVQ(float[] sslContent)
         {
+            if (_vqEncoderBackend != null)
+            {
+                var nativeCodes = _vqEncoderBackend.Encode(sslContent);
+                DebugLog($"VQ 编码输出（native）: {nativeCodes.Length} tokens");
+                return nativeCodes;
+            }
             if (_vqEncoderSession == null) throw new InvalidOperationException("VQ Encoder 未加载");
 
             int T = sslContent.Length / 768;
@@ -1368,6 +1422,12 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public (float[] Spec, int SpecLen, float[] Mel, int MelLen) RunV5Frontend(float[] audio32k)
         {
+            if (_v5FrontendBackend != null)
+            {
+                var (nSpec, nSpecLen, nMel, nMelLen) = _v5FrontendBackend.Run(audio32k);
+                DebugLog($"[V5] 前端输出（native）: refer_spec=[1,1025,{nSpecLen}], refer_mel=[1,100,{nMelLen}]");
+                return (nSpec, nSpecLen, nMel, nMelLen);
+            }
             if (_v5FrontendSession == null)
                 throw new InvalidOperationException("V5 参考音频前端模型 (v5_frontend.onnx) 未加载");
 
@@ -1440,7 +1500,8 @@ namespace AstraTTS.Core.Core
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 V5 版本");
-            if (_v5EncpSession == null || _cfmStepSession == null || _vocoderSession == null)
+            if (_v5EncpSession == null || _cfmStepSession == null ||
+                (_vocoderSession == null && _v5VocoderBackend == null))
                 throw new InvalidOperationException("V5 子图未完整加载 (v5_encp / cfm_step / vocoder_48k)");
             if (_v5PromptSemantic == null || _v5PromptPhones == null || _v5ReferSpec == null || _v5ReferMel == null)
                 throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");

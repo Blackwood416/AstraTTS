@@ -1,7 +1,17 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace AstraTTS.Inference;
 
+/// <summary>
+/// Dense 1D convolution over channel-major [C, T] buffers.
+/// On AVX2/FMA machines this uses a fused direct convolution: each thread copies a small time tile
+/// of the input (with its halo) into an L2-resident buffer once, then keeps the 4x16 accumulators
+/// in registers across all kernel taps and input channels. This avoids the kernel-times im2col
+/// blowup and avoids re-packing the activation for every tap.
+/// </summary>
 internal sealed class Conv1d
 {
     private readonly int _inChannels;
@@ -9,8 +19,7 @@ internal sealed class Conv1d
     private readonly int _kernel;
     private readonly int _dilation;
     private readonly int _padding;
-    private readonly float[] _weightKciO;
-    private readonly float[]? _weightOciK;
+    private readonly float[][] _weightTaps;
     private readonly float[] _bias;
 
     public Conv1d(Dictionary<string, SafeTensor> tensors, string prefix, int dilation = 1, int? padding = null)
@@ -23,93 +32,291 @@ internal sealed class Conv1d
         _dilation = dilation;
         _padding = padding ?? ((_kernel - 1) * dilation) / 2;
         _bias = tensors[prefix + ".bias"].Data;
-        _weightOciK = weight.Data;
-        _weightKciO = new float[checked(_kernel * _inChannels * _outChannels)];
+        _weightTaps = new float[_kernel][];
+        int tapSize = checked(_outChannels * _inChannels);
         for (int k = 0; k < _kernel; k++)
-            for (int c = 0; c < _inChannels; c++)
-                for (int o = 0; o < _outChannels; o++)
-                    _weightKciO[((k * _inChannels + c) * _outChannels) + o] =
-                        weight.Data[(o * _inChannels + c) * _kernel + k];
+        {
+            var tap = new float[tapSize];
+            for (int o = 0; o < _outChannels; o++)
+            {
+                int oBase = o * _inChannels;
+                for (int c = 0; c < _inChannels; c++)
+                    tap[oBase + c] = weight.Data[(oBase + c) * _kernel + k];
+            }
+            _weightTaps[k] = tap;
+        }
     }
 
     public int InChannels => _inChannels;
     public int OutChannels => _outChannels;
 
-    public float[] Forward(float[] x, int frames)
+    /// <summary>
+    /// Runs leaky-ReLU (when <paramref name="leakySlope"/> != 0) followed by the convolution.
+    /// Applying the activation while copying into the tile buffer avoids a separate full-size
+    /// activation pass and allocation in ResBlock1.
+    /// </summary>
+    public float[] Forward(float[] x, int frames, float leakySlope = 0f)
     {
-        if (_inChannels <= 32 && _outChannels <= 32) return ForwardTimeVector(x, frames);
-        int reduction = checked(_kernel * _inChannels);
-        const int blockFramesMax = 8192;
-        int blockFrames = Math.Min(frames, blockFramesMax);
-        var timeMajor = new float[checked(frames * _inChannels)];
+        if (_outChannels <= 4) return ForwardSmallOutput(x, frames, leakySlope);
+        if (Avx2.IsSupported && Fma.IsSupported && _outChannels % MR == 0)
+            return ForwardFusedAvx(x, frames, leakySlope);
+        return ForwardTapGemm(x, frames, leakySlope);
+    }
+
+    private float[] ForwardTapGemm(float[] x, int frames, float leakySlope)
+    {
+        int paddedFrames = checked(frames + 2 * _padding);
+        var padded = new float[checked(_inChannels * paddedFrames)];
         for (int c = 0; c < _inChannels; c++)
-            for (int t = 0; t < frames; t++) timeMajor[t * _inChannels + c] = x[c * frames + t];
-        var columns = new float[checked(blockFrames * reduction)];
-        var rowMajor = new float[checked(blockFrames * _outChannels)];
-        var output = new float[checked(_outChannels * frames)];
-        for (int start = 0; start < frames; start += blockFrames)
         {
-            int count = Math.Min(blockFrames, frames - start);
-            bool clearColumns = start < _padding || start + count > frames - _padding;
-            if (clearColumns) Array.Clear(columns);
-            for (int local = 0; local < count; local++)
+            int src = c * frames;
+            int dst = c * paddedFrames + _padding;
+            if (leakySlope == 0f)
             {
-                int t = start + local;
-                int colBase = local * reduction;
-                for (int k = 0; k < _kernel; k++)
+                Array.Copy(x, src, padded, dst, frames);
+            }
+            else
+            {
+                for (int t = 0; t < frames; t++)
                 {
-                    int sourceT = t - _padding + k * _dilation;
-                    if ((uint)sourceT >= (uint)frames) continue;
-                    int dstBase = colBase + k * _inChannels;
-                    Array.Copy(timeMajor, sourceT * _inChannels, columns, dstBase, _inChannels);
+                    float v = x[src + t];
+                    padded[dst + t] = v >= 0f ? v : v * leakySlope;
                 }
             }
-            NativeBlas.Sgemm(count, _outChannels, reduction, columns, reduction,
-                             _weightKciO, _outChannels, rowMajor, _outChannels);
-            for (int local = 0; local < count; local++)
-                for (int o = 0; o < _outChannels; o++)
-                    output[o * frames + start + local] = rowMajor[local * _outChannels + o] + _bias[o];
+        }
+
+        var output = new float[checked(_outChannels * frames)];
+        for (int k = 0; k < _kernel; k++)
+        {
+            NativeBlas.Sgemm(_outChannels, frames, _inChannels, _weightTaps[k], _inChannels,
+                             padded, paddedFrames, output, frames,
+                             accumulate: k > 0, bOffset: k * _dilation);
+        }
+        for (int o = 0; o < _outChannels; o++)
+        {
+            float bias = _bias[o];
+            int offset = o * frames;
+            for (int t = 0; t < frames; t++) output[offset + t] += bias;
         }
         return output;
     }
 
-    private float[] ForwardTimeVector(float[] x, int frames)
+    [ThreadStatic] private static float[]? _convTile;
+
+    private const int MR = 4;
+    private const int NR = 16;
+
+    private unsafe float[] ForwardFusedAvx(float[] x, int frames, float leakySlope)
     {
         var output = new float[checked(_outChannels * frames)];
-        int width = Vector<float>.Count;
-        int interiorStart = _padding;
-        int interiorEnd = frames - _padding;
-        int vectorEnd = interiorStart + Math.Max(0, (interiorEnd - interiorStart) / width) * width;
-        void RunOutput(int o)
-        {
-            int yBase = o * frames;
-            int wBase = o * _inChannels * _kernel;
-            int t = 0;
-            for (; t < interiorStart; t++) output[yBase + t] = Scalar(o, t, wBase, x, frames);
-            for (; t < vectorEnd; t += width)
-            {
-                var acc = new Vector<float>(_bias[o]);
-                for (int c = 0; c < _inChannels; c++)
-                    for (int k = 0; k < _kernel; k++)
-                    {
-                        int sourceT = t - _padding + k * _dilation;
-                        var xv = new Vector<float>(x, c * frames + sourceT);
-                        var wv = new Vector<float>(_weightOciK![wBase + c * _kernel + k]);
-                        acc = Vector.Add(acc, Vector.Multiply(xv, wv));
-                    }
-                acc.CopyTo(output, yBase + t);
-            }
-            for (; t < frames; t++) output[yBase + t] = Scalar(o, t, wBase, x, frames);
-        }
+        int tileFrames = _inChannels <= 32 ? 512 : _inChannels <= 64 ? 256 : 128;
+        if (frames < tileFrames) tileFrames = Math.Max(NR, (frames + NR - 1) / NR * NR);
+        int halo = (_kernel - 1) * _dilation;
+        int tileStride = (tileFrames + halo + NR - 1) / NR * NR;
+        int tileSize = checked(_inChannels * tileStride);
+        int tileCount = (frames + tileFrames - 1) / tileFrames;
+        int threads = Math.Min(Math.Max(1, NativeBlas.Threads), Math.Max(1, tileCount));
 
-        if (frames >= 512 && _outChannels >= 8)
-            Parallel.For(0, _outChannels, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, _outChannels) }, RunOutput);
-        else
-            for (int o = 0; o < _outChannels; o++) RunOutput(o);
+        Parallel.For(0, tileCount, new ParallelOptions { MaxDegreeOfParallelism = threads }, ti =>
+        {
+            int t0 = ti * tileFrames;
+            int count = Math.Min(tileFrames, frames - t0);
+            var tb = _convTile;
+            if (tb == null || tb.Length < tileSize)
+            {
+                tb = new float[tileSize];
+                _convTile = tb;
+            }
+            fixed (float* tile = tb)
+            fixed (float* xp = x)
+            fixed (float* op = output)
+            {
+                FillTile(xp, frames, tile, tileStride, t0, leakySlope);
+                ComputeTile(tile, tileStride, op, frames, t0, count);
+            }
+        });
         return output;
     }
 
-    private float Scalar(int o, int t, int wBase, float[] x, int frames)
+    private unsafe void FillTile(float* x, int frames, float* tile, int tileStride, int t0, float leakySlope)
+    {
+        int start = t0 - _padding;
+        int copyStart = Math.Max(0, start);
+        int copyEnd = Math.Min(frames, start + tileStride);
+        int dstOffset = copyStart - start;
+        int copyCount = Math.Max(0, copyEnd - copyStart);
+        for (int c = 0; c < _inChannels; c++)
+        {
+            float* dst = tile + (long)c * tileStride;
+            if (dstOffset > 0) new Span<float>(dst, dstOffset).Clear();
+            int tailStart = dstOffset + copyCount;
+            if (tailStart < tileStride) new Span<float>(dst + tailStart, tileStride - tailStart).Clear();
+            float* src = x + (long)c * frames + copyStart;
+            if (copyCount > 0)
+            {
+                if (leakySlope == 0f)
+                {
+                    new ReadOnlySpan<float>(src, copyCount).CopyTo(new Span<float>(dst + dstOffset, copyCount));
+                }
+                else
+                {
+                    for (int i = 0; i < copyCount; i++)
+                    {
+                        float v = src[i];
+                        dst[dstOffset + i] = v >= 0f ? v : v * leakySlope;
+                    }
+                }
+            }
+        }
+    }
+
+    private unsafe void ComputeTile(float* tile, int tileStride, float* output, int frames, int t0, int count)
+    {
+        for (int o = 0; o < _outChannels; o += MR)
+        {
+            for (int j = 0; j < count; j += NR)
+            {
+                int cols = Math.Min(NR, count - j);
+                if (cols == NR)
+                    KernelConv4x16(tile, tileStride, output, frames, t0 + j, o, j);
+                else
+                    KernelConvGeneric(tile, tileStride, output, frames, t0 + j, o, j, cols);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private unsafe void KernelConv4x16(float* tile, int tileStride, float* output, int frames, int outCol, int o, int j)
+    {
+        var c00 = Vector256.Create(_bias[o]);
+        var c01 = c00;
+        var c10 = Vector256.Create(_bias[o + 1]);
+        var c11 = c10;
+        var c20 = Vector256.Create(_bias[o + 2]);
+        var c21 = c20;
+        var c30 = Vector256.Create(_bias[o + 3]);
+        var c31 = c30;
+
+        for (int k = 0; k < _kernel; k++)
+        {
+            fixed (float* wt = _weightTaps[k])
+            {
+                float* w = wt + (long)o * _inChannels;
+                float* w0 = w;
+                float* w1 = w + _inChannels;
+                float* w2 = w + 2 * _inChannels;
+                float* w3 = w + 3 * _inChannels;
+                float* bBase = tile + j + k * _dilation;
+                for (int c = 0; c < _inChannels; c++)
+                {
+                    float* bp = bBase + (long)c * tileStride;
+                    var b0 = Avx.LoadVector256(bp);
+                    var b1 = Avx.LoadVector256(bp + 8);
+                    var a0 = Avx.BroadcastScalarToVector256(w0 + c);
+                    c00 = Fma.MultiplyAdd(a0, b0, c00);
+                    c01 = Fma.MultiplyAdd(a0, b1, c01);
+                    var a1 = Avx.BroadcastScalarToVector256(w1 + c);
+                    c10 = Fma.MultiplyAdd(a1, b0, c10);
+                    c11 = Fma.MultiplyAdd(a1, b1, c11);
+                    var a2 = Avx.BroadcastScalarToVector256(w2 + c);
+                    c20 = Fma.MultiplyAdd(a2, b0, c20);
+                    c21 = Fma.MultiplyAdd(a2, b1, c21);
+                    var a3 = Avx.BroadcastScalarToVector256(w3 + c);
+                    c30 = Fma.MultiplyAdd(a3, b0, c30);
+                    c31 = Fma.MultiplyAdd(a3, b1, c31);
+                }
+            }
+        }
+        Avx.Store(output + (long)o * frames + outCol, c00);
+        Avx.Store(output + (long)o * frames + outCol + 8, c01);
+        Avx.Store(output + (long)(o + 1) * frames + outCol, c10);
+        Avx.Store(output + (long)(o + 1) * frames + outCol + 8, c11);
+        Avx.Store(output + (long)(o + 2) * frames + outCol, c20);
+        Avx.Store(output + (long)(o + 2) * frames + outCol + 8, c21);
+        Avx.Store(output + (long)(o + 3) * frames + outCol, c30);
+        Avx.Store(output + (long)(o + 3) * frames + outCol + 8, c31);
+    }
+
+    private unsafe void KernelConvGeneric(float* tile, int tileStride, float* output, int frames, int outCol, int o, int j, int cols)
+    {
+        Span<float> acc = stackalloc float[MR * NR];
+        for (int r = 0; r < MR; r++)
+        {
+            float b = _bias[o + r];
+            for (int q = 0; q < cols; q++) acc[r * NR + q] = b;
+        }
+        for (int k = 0; k < _kernel; k++)
+        {
+            fixed (float* wt = _weightTaps[k])
+            {
+                float* w = wt + (long)o * _inChannels;
+                float* bBase = tile + j + k * _dilation;
+                for (int c = 0; c < _inChannels; c++)
+                {
+                    float* bp = bBase + (long)c * tileStride;
+                    for (int r = 0; r < MR; r++)
+                    {
+                        float av = w[(long)r * _inChannels + c];
+                        for (int q = 0; q < cols; q++) acc[r * NR + q] += av * bp[q];
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < MR; r++)
+            for (int q = 0; q < cols; q++)
+                output[(long)(o + r) * frames + outCol + q] = acc[r * NR + q];
+    }
+
+    /// <summary>SIMD-over-time path for 1..4 output channels (e.g. the final conv_post).</summary>
+    private float[] ForwardSmallOutput(float[] x, int frames, float leakySlope)
+    {
+        var output = new float[checked(_outChannels * frames)];
+        const int chunk = 4096;
+        int chunks = (frames + chunk - 1) / chunk;
+        int width = Vector<float>.Count;
+        void RunChunk(int chunkIndex)
+        {
+            int start = chunkIndex * chunk;
+            int end = Math.Min(frames, start + chunk);
+            for (int o = 0; o < _outChannels; o++)
+            {
+                int yBase = o * frames;
+                int wBase = o * _inChannels;
+                int interiorStart = Math.Max(start, _padding);
+                int interiorEnd = Math.Min(end, frames - _padding);
+                int vectorStart = interiorStart;
+                int vectorEnd = interiorStart + Math.Max(0, (interiorEnd - interiorStart) / width) * width;
+                for (int t = start; t < Math.Min(end, interiorStart); t++)
+                    output[yBase + t] = Scalar(o, t, wBase, x, frames, leakySlope);
+                for (int t = vectorStart; t < vectorEnd; t += width)
+                {
+                    var acc = new Vector<float>(_bias[o]);
+                    for (int c = 0; c < _inChannels; c++)
+                        for (int k = 0; k < _kernel; k++)
+                        {
+                            int sourceT = t - _padding + k * _dilation;
+                            var xv = new Vector<float>(x, c * frames + sourceT);
+                            if (leakySlope != 0f)
+                            {
+                                var zero = Vector<float>.Zero;
+                                var slope = new Vector<float>(leakySlope);
+                                xv = Vector.ConditionalSelect(Vector.GreaterThanOrEqual(xv, zero), xv, Vector.Multiply(xv, slope));
+                            }
+                            var wv = new Vector<float>(_weightTaps[k][wBase + c]);
+                            acc = Vector.Add(acc, Vector.Multiply(xv, wv));
+                        }
+                    acc.CopyTo(output, yBase + t);
+                }
+                for (int t = Math.Max(start, vectorEnd); t < end; t++)
+                    output[yBase + t] = Scalar(o, t, wBase, x, frames, leakySlope);
+            }
+        }
+        if (frames >= 8192) Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, chunks) }, RunChunk);
+        else for (int i = 0; i < chunks; i++) RunChunk(i);
+        return output;
+    }
+
+    private float Scalar(int o, int t, int wBase, float[] x, int frames, float leakySlope)
     {
         float sum = _bias[o];
         for (int c = 0; c < _inChannels; c++)
@@ -117,7 +324,11 @@ internal sealed class Conv1d
             {
                 int sourceT = t - _padding + k * _dilation;
                 if ((uint)sourceT < (uint)frames)
-                    sum += x[c * frames + sourceT] * _weightOciK![wBase + c * _kernel + k];
+                {
+                    float v = x[c * frames + sourceT];
+                    if (leakySlope != 0f && v < 0f) v *= leakySlope;
+                    sum += v * _weightTaps[k][wBase + c];
+                }
             }
         return sum;
     }

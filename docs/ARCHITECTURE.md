@@ -182,7 +182,7 @@ V2 引擎的分阶段计时（`InferenceStats`）与 `astra-cli --bench` 可定�
   单步 23.7 → 12.7 ms；
 * **流式异步重叠**（`StreamPipeline`）：声学窗口在后台线程跑，与下一窗口的语义 token 生成重叠；
 * **CPU/native 自适应窗口**：V5 模型 `config.json` 可选 `v5.stream_core_frames_max`，首窗保持 `stream_core_frames`，后窗按总上下文上限放大；固定桶加速路径维持单一 core/形状，CPU 未定桶可变形状。单次 CPU ORT A/B 见 `docs/PERFORMANCE_V2.md` §6.11，重复测试待无后台负载时完成；
-* **Safetensors native V5 vocoder（实验）**：新增独立 `AstraTTS.Inference` 模块，运行时不依赖 ORT，C# 手写 Conv1d / ConvTranspose1d + safetensors loader；通过 `V5VocoderBackend: safetensors` 选择，模型目录需放 `vocoder.safetensors`。其余 V5 子图仍走 ONNX，当前 native vocoder 通过 InferRef/ASR 验收但明显慢于 CPU ORT，故默认继续用 ONNX；可选 `-p:AstraTTSNativeBlas=true` 引入通用 OpenBLAS，未启用时托管 SIMD 回退。
+* **Safetensors 原生 V5 模块（实验）**：独立 `AstraTTS.Inference` 模块运行时不依赖 ORT，已覆盖 `vocoder`（纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d / ConvTranspose1d）、`v5_frontend`（STFT/mel）与 `vq_encoder`（Conv1d + 码本查表）。分别用 `V5VocoderBackend` / `V5FrontendBackend` / `VqEncoderBackend: safetensors` 选择，模型目录需放对应 `.safetensors`（转换脚本在 `tools/converter/`）。默认不需要任何 BLAS 库；`-p:AstraTTSNativeBlas=true` 仅为其它 SGEMM 路径引入通用 OpenBLAS。440 帧声码器 18 线程实测约 1.16 s（与 CPU ORT 约 1.19 s 相当，旧实现 4.30 s）；InferRef / ASR 验收通过。其余 V5 子图仍走 ONNX，默认后端仍是 onnx。
 
 v5turbo 流式 RTF：串行 1.56 → **0.96**（4.4 s 短句）/ **0.70**（10.5 s 长句），首块 2.9 s；
 非流式 `--bench` RTF **0.66~0.71**；v2ProPlus 1.28 → **0.90**。

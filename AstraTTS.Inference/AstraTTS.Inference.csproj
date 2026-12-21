@@ -7,6 +7,9 @@
     <AstraTTSNativeBlas Condition="'$(AstraTTSNativeBlas)' == ''">false</AstraTTSNativeBlas>
     <DefineConstants Condition="'$(AstraTTSNativeBlas)' == 'true'">$(DefineConstants);ASTRA_NATIVE_BLAS</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Tests" />
+  </ItemGroup>
   <ItemGroup Condition="'$(AstraTTSNativeBlas)' == 'true'">
     <PackageReference Include="Spreads.BLAS" Version="2020.0.407" />
   </ItemGroup>
