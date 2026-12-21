@@ -75,9 +75,10 @@ internal static class NativeBlas
     /// C is [m, n] with row stride ldc.
     /// </summary>
     public static unsafe void Sgemm(int m, int n, int k, float[] a, int lda, float[] b, int ldb,
-        float[] c, int ldc, bool accumulate = false, int bOffset = 0)
+        float[] c, int ldc, bool accumulate = false, int bOffset = 0, int maxThreads = 0)
     {
         if (m <= 0 || n <= 0 || k <= 0) return;
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
 #if ASTRA_NATIVE_BLAS
         if (_openBlasAvailable)
         {
@@ -98,10 +99,10 @@ internal static class NativeBlas
 #endif
         if (Avx2.IsSupported && Fma.IsSupported && n >= NR)
         {
-            Avx2Sgemm(m, n, k, a, lda, b, ldb, c, ldc, accumulate, bOffset);
+            Avx2Sgemm(m, n, k, a, lda, b, ldb, c, ldc, accumulate, bOffset, threads);
             return;
         }
-        ManagedSgemm(m, n, k, a, lda, b, ldb, c, ldc, accumulate, bOffset);
+        ManagedSgemm(m, n, k, a, lda, b, ldb, c, ldc, accumulate, bOffset, threads);
     }
 
 #if ASTRA_NATIVE_BLAS
@@ -117,12 +118,21 @@ internal static class NativeBlas
     [ThreadStatic] private static float[]? _threadPackB;
 
     private static unsafe void Avx2Sgemm(int m, int n, int k, float[] a, int lda, float[] b, int ldb,
-        float[] c, int ldc, bool accumulate, int bOffset)
+        float[] c, int ldc, bool accumulate, int bOffset, int threads)
     {
         int mPad = ((m + MR - 1) / MR) * MR;
         int nPad = ((n + NR - 1) / NR) * NR;
+        int mc = MC;
         int mBlocks = (m + MC - 1) / MC;
         int nBlocks = (n + NC - 1) / NC;
+        if (mBlocks < threads && m > MR)
+        {
+            int maxPanels = (m + MR - 1) / MR;
+            int target = Math.Min(threads, maxPanels);
+            int candidate = ((m + target - 1) / target + MR - 1) / MR * MR;
+            if (candidate < mc) mc = Math.Max(MR, candidate);
+            mBlocks = (m + mc - 1) / mc;
+        }
         bool parallelN = nBlocks > mBlocks;
         int kbMax = Math.Min(KC, k);
 
@@ -145,7 +155,7 @@ internal static class NativeBlas
                     fixed (float* pa = sharedA)
                         PackA(ap, lda, m, kb, pc, pa);
 
-                    Parallel.For(0, nBlocks, new ParallelOptions { MaxDegreeOfParallelism = _threads }, jb =>
+                    void ProcessJ(int jb)
                     {
                         int j0 = jb * NC;
                         int ncols = Math.Min(NC, n - j0);
@@ -164,7 +174,15 @@ internal static class NativeBlas
                             PackB(bp + bOffset, ldb, kb, n, pc, j0, ncols, pb);
                             ComputePackedA(m, j0, ncols, kb, pa, pb, cp, ldc, first);
                         }
-                    });
+                    }
+                    if (threads <= 1)
+                    {
+                        for (int jb = 0; jb < nBlocks; jb++) ProcessJ(jb);
+                    }
+                    else
+                    {
+                        Parallel.For(0, nBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, ProcessJ);
+                    }
                 }
                 else
                 {
@@ -172,15 +190,23 @@ internal static class NativeBlas
                     fixed (float* pb = sharedB)
                         PackB(bp + bOffset, ldb, kb, n, pc, 0, n, pb);
 
-                    Parallel.For(0, mBlocks, new ParallelOptions { MaxDegreeOfParallelism = _threads }, ib =>
+                    void ProcessI(int ib)
                     {
-                        int i0 = ib * MC;
-                        int rows = Math.Min(MC, m - i0);
+                        int i0 = ib * mc;
+                        int rows = Math.Min(mc, m - i0);
                         fixed (float* ap = a)
                         fixed (float* cp = c)
                         fixed (float* pb = sharedB)
                             ComputeDirectA(ap, lda, pc, i0, rows, n, kb, pb, cp, ldc, first);
-                    });
+                    }
+                    if (threads <= 1)
+                    {
+                        for (int ib = 0; ib < mBlocks; ib++) ProcessI(ib);
+                    }
+                    else
+                    {
+                        Parallel.For(0, mBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, ProcessI);
+                    }
                 }
             }
         }
@@ -427,12 +453,12 @@ internal static class NativeBlas
     // ---------------------------------------------------------------------
 
     private static unsafe void ManagedSgemm(int m, int n, int k, float[] a, int lda, float[] b, int ldb,
-        float[] c, int ldc, bool accumulate, int bOffset)
+        float[] c, int ldc, bool accumulate, int bOffset, int threads)
     {
         if (!accumulate) Array.Clear(c);
         int width = Vector<float>.Count;
         int vectorN = n / width * width;
-        Parallel.For(0, m, new ParallelOptions { MaxDegreeOfParallelism = _threads }, i =>
+        void ProcessRow(int i)
         {
             fixed (float* ap = a)
             fixed (float* bp = b)
@@ -456,6 +482,14 @@ internal static class NativeBlas
                     for (; j < n; j++) cRow[j] += aValue * bRow[j];
                 }
             }
-        });
+        }
+        if (threads <= 1)
+        {
+            for (int i = 0; i < m; i++) ProcessRow(i);
+        }
+        else
+        {
+            Parallel.For(0, m, new ParallelOptions { MaxDegreeOfParallelism = threads }, ProcessRow);
+        }
     }
 }

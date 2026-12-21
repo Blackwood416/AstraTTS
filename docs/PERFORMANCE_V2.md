@@ -745,7 +745,16 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    两者通过新配置项 `V5FrontendBackend` / `VqEncoderBackend` 与 ONNX 后端并列，转换脚本为
    `tools/converter/v5_frontend_safetensors.py` / `vq_encoder_safetensors.py`。真实短句全 native
    （frontend+vq+vocoder）端到端 exit 0、ASR CER 0.000（首块 5.15 s、总 10.26 s；encp/cfm/gpt 仍走 ONNX）。
-6. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
+6. **继续适配 `cfm_cond` 与 `ssl`（HuBERT）**：
+   - `cfm_cond`（ConvNeXtV2 文本条件 + prompt mel 投影）：43 个 F32 权重（含 4096×512 位置嵌入）；
+     对 ONNX max abs 8.1e-6、cos 1.0；173 帧约 37–75 ms（纯托管），ORT 约 6.3 ms，后续可优化。
+   - `ssl`（Wav2Vec2/HuBERT：7 层卷积特征提取 + 分组位置卷积 + 12 层 post-norm Transformer）：
+     210 个 F32 权重（377 MB）；6 s 16 kHz 输入对 ONNX max abs 8.0e-6、cos 1.0；
+     8 线程约 0.93 s，ORT 18 线程约 0.30 s，后续可优化。
+   配置项 `V5CfmCondBackend`、`SslBackend`；转换脚本 `cfm_cond_safetensors.py`、`ssl_safetensors.py`。
+   全 native 短句（frontend+vq+ssl+cfm_cond+vocoder）端到端 exit 0、ASR CER 0.000
+   （首块 5.04 s、总 9.77 s；bert/gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX）。
+7. **与 agy（Gemini Helium XHigh）的只读讨论**：建议 AVX2/FMA 寄存器分块 + 权重预打包 +
    [T,C] 布局 + 融合 direct conv；不建议在 Haswell 上对 vocoder 做 fp16/int8；迁移顺序建议
    frontend/vq_encoder → gpt_encoder/gpt_step（引擎自持 KV + M=1 GEMV）→ cfm_cond/cfm_step →
    v5_encp → ssl/bert；通用内核共享 GEMM/GEMV/Attention/Norm，热路径池化缓冲并跟踪 GC。
@@ -757,7 +766,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors 整链（frontend/vq_encoder/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；frontend/vq 数值通过；短句 ASR CER 0.000 | 剩余 ssl/bert/gpt_encoder/gpt_step/cfm_cond/cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
+| **V5 safetensors 整链（frontend/vq_encoder/ssl/cfm_cond/vocoder）** | vocoder 440 帧 1.16 s（纯托管无 BLAS，18 线程）≈ ORT 1.19 s；frontend/vq/cfm_cond/ssl 数值通过；短句 ASR CER 0.000 | cfm_cond/ssl 性能仍落后 ORT（约 3–6×），待优化；bert/gpt_encoder/gpt_step/cfm_step/v5_encp 仍走 ONNX；默认仍是 ONNX 后端 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
@@ -782,4 +791,5 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | V5 vocoder 转 safetensors + 手写 C# Generator | 194 个 F32 权重；InferRef 对齐通过；短句 ASR CER 0.000 |
 | 纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d | 440 帧 4.30 s → **1.157 s**（18 线程，无 BLAS）；OpenBLAS 构建 1.185 s；InferRef 2e-5 通过；§6.12 |
 | V5 frontend + vq_encoder 纯托管实现 | 数值对齐通过；VQ codes 110/110 一致；全 native 短句 ASR CER 0.000；新增两个转换脚本与后端配置 |
+| cfm_cond + ssl（HuBERT）纯托管实现 | cfm_cond maxabs 8.1e-6；ssl maxabs 8.0e-6、cos 1.0；全 native 短句 ASR CER 0.000；性能待优化（§6.12.7） |
 | CPU 无定长桶时自适应流式 core | 单对实验：200→max568，6 窗→3 窗，总 17.79→13.96 s，首块 5.08→5.16 s，CER 0.000；重复实验遇后台 stress 失败，先作为初步结果 |

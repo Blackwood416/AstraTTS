@@ -35,6 +35,7 @@ namespace AstraTTS.Core.Core
         // ONNX Sessions
         // ============================================================
         private InferenceSession? _sslSession;       // ssl.onnx (HuBERT)
+        private ISslEncoder? _sslBackend;            // native SSL encoder (optional)
         private InferenceSession? _bertSession;      // bert.onnx
         private InferenceSession? _vqEncoderSession; // vq_encoder.onnx
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
@@ -46,6 +47,7 @@ namespace AstraTTS.Core.Core
         private IV5Vocoder? _v5VocoderBackend;        // ONNX adapter or safetensors native implementation
         private IV5Frontend? _v5FrontendBackend;      // native STFT/mel frontend (optional)
         private IVqEncoder? _vqEncoderBackend;        // native VQ encoder (optional)
+        private IV5CfmCondition? _cfmCondBackend;     // native cfm_cond (optional)
         private InferenceSession? _v5FrontendSession; // v5_frontend.onnx (32kHz 线性谱 + v5 mel)
         private InferenceSession? _v5EncpSession;     // v5_encp.onnx (decode_encp)
 
@@ -116,7 +118,7 @@ namespace AstraTTS.Core.Core
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
-        public bool IsLoaded => _sslSession != null && (_sovitsSession != null ||
+        public bool IsLoaded => (_sslSession != null || _sslBackend != null) && (_sovitsSession != null ||
             (_cfmStepSession != null && (_vocoderSession != null || _v5VocoderBackend != null) &&
              _v5EncpSession != null && (_v5FrontendSession != null || _v5FrontendBackend != null)));
 
@@ -283,6 +285,22 @@ namespace AstraTTS.Core.Core
             bool useNativeVqEncoder = vqBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _vqEncoderBackend = null;
 
+            string cfmCondBackend = (config.V5CfmCondBackend ?? "onnx").Trim();
+            if (!cfmCondBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !cfmCondBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 cfm_cond 后端 '{cfmCondBackend}'，仅支持 onnx / safetensors");
+            bool useNativeCfmCond = _isV5 && cfmCondBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            if (!_isV5 && cfmCondBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("safetensors cfm_cond 后端仅支持 V5 模型");
+            _cfmCondBackend = null;
+
+            string sslBackend = (config.SslBackend ?? "onnx").Trim();
+            if (!sslBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !sslBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 SSL 后端 '{sslBackend}'，仅支持 onnx / safetensors");
+            bool useNativeSsl = sslBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            _sslBackend = null;
+
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
             // fp16 权重图靠 ORT 在加载时把 Cast(fp16->fp32) 常量折叠。
@@ -375,11 +393,25 @@ namespace AstraTTS.Core.Core
 
             var tasks = new List<Action>
             {
-                () => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl"),
                 () => _bertSession = LoadSession(Path.Combine(modelDir, "bert.onnx"), "bert"),
                 () => _gptEncoderSession = LoadSession(Path.Combine(modelDir, "gpt_encoder.onnx"), "gpt"),
                 () => _gptStepSession = LoadSession(Path.Combine(modelDir, "gpt_step.onnx"), "gpt_step"),
             };
+            if (useNativeSsl)
+            {
+                var sslSafetensorsPath = Path.Combine(modelDir, "ssl.safetensors");
+                if (!File.Exists(sslSafetensorsPath))
+                    throw new FileNotFoundException($"safetensors SSL 模型缺少权重: {sslSafetensorsPath}");
+                tasks.Add(() =>
+                {
+                    _sslBackend = SafetensorsSslEncoder.Load(sslSafetensorsPath);
+                    Console.WriteLine($"[V2] safetensors SSL (HuBERT) 已加载（{_sslBackend.ComputeBackend}）");
+                });
+            }
+            else
+            {
+                tasks.Add(() => _sslSession = LoadSession(Path.Combine(modelDir, "ssl.onnx"), "ssl"));
+            }
             if (useNativeVqEncoder)
             {
                 var vqSafetensorsPath = Path.Combine(modelDir, "vq_encoder.safetensors");
@@ -469,30 +501,41 @@ namespace AstraTTS.Core.Core
             _cfmStaticCache = _cfmStepSession != null && _cfmStepSession.InputMetadata.ContainsKey("static");
             if (_cfmStaticCache)
             {
-                var condPath = Path.Combine(modelDir, graphs?.CfmCond ?? "cfm_cond.onnx");
-                if (File.Exists(condPath))
+                if (useNativeCfmCond)
                 {
-                    _cfmCondSession = LoadSession(condPath, "cfm_cond");
-                    Console.WriteLine("[V5] cfm 条件外提：静态条件只算一次/句（steps 内不再跑 text_embed）");
-                    var maskedPath = Path.Combine(modelDir, graphs?.CfmStepMasked ?? "cfm_step_masked.onnx");
-                    // DML 上优先用“attention 已融合成 MultiHeadAttention”的变体：
-                    // 与 mask 版逐比特等价（tools/onnx_fuse_mha.py 验证 rel=0），
-                    // 但把每层 10~15 个串联算子换成 1 个 DML 原生 kernel。
-                    var maskedFusedPath = Path.Combine(modelDir, "cfm_step_masked_mha.onnx");
-                    if (UseDmlFor("cfm") && File.Exists(maskedFusedPath))
-                    {
-                        _cfmStepMaskedSession = LoadSession(maskedFusedPath, "cfm");
-                        Console.WriteLine("[V5] cfm_step_masked_mha 已加载（attention 融合，DirectML 上 −4.5%/步）");
-                    }
-                    else if (File.Exists(maskedPath))
-                    {
-                        _cfmStepMaskedSession = LoadSession(maskedPath, "cfm");
-                        Console.WriteLine("[V5] cfm_step_masked 已加载（可用定长桶，padding 数值等价 3e-7）");
-                    }
+                    var condSafetensors = Path.Combine(modelDir, "cfm_cond.safetensors");
+                    if (!File.Exists(condSafetensors))
+                        throw new FileNotFoundException($"safetensors cfm_cond 缺少权重: {condSafetensors}");
+                    _cfmCondBackend = SafetensorsV5CfmCondition.Load(condSafetensors);
+                    Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
                 }
                 else
                 {
-                    throw new FileNotFoundException($"cfm_step 需要 cfm_cond.onnx 预计算条件: {condPath}");
+                    var condPath = Path.Combine(modelDir, graphs?.CfmCond ?? "cfm_cond.onnx");
+                    if (File.Exists(condPath))
+                    {
+                        _cfmCondSession = LoadSession(condPath, "cfm_cond");
+                        Console.WriteLine("[V5] cfm 条件外提：静态条件只算一次/句（steps 内不再跑 text_embed）");
+                    }
+                    else
+                    {
+                        throw new FileNotFoundException($"cfm_step 需要 cfm_cond.onnx 预计算条件: {condPath}");
+                    }
+                }
+                var maskedPath = Path.Combine(modelDir, graphs?.CfmStepMasked ?? "cfm_step_masked.onnx");
+                // DML 上优先用“attention 已融合成 MultiHeadAttention”的变体：
+                // 与 mask 版逐比特等价（tools/onnx_fuse_mha.py 验证 rel=0），
+                // 但把每层 10~15 个串联算子换成 1 个 DML 原生 kernel。
+                var maskedFusedPath = Path.Combine(modelDir, "cfm_step_masked_mha.onnx");
+                if (UseDmlFor("cfm") && File.Exists(maskedFusedPath))
+                {
+                    _cfmStepMaskedSession = LoadSession(maskedFusedPath, "cfm");
+                    Console.WriteLine("[V5] cfm_step_masked_mha 已加载（attention 融合，DirectML 上 −4.5%/步）");
+                }
+                else if (File.Exists(maskedPath))
+                {
+                    _cfmStepMaskedSession = LoadSession(maskedPath, "cfm");
+                    Console.WriteLine("[V5] cfm_step_masked 已加载（可用定长桶，padding 数值等价 3e-7）");
                 }
             }
             if (_cfmStepSession != null)
@@ -603,6 +646,7 @@ namespace AstraTTS.Core.Core
         public void ShareModelsFrom(InferenceEngineV2 other)
         {
             _sslSession = other._sslSession;
+            _sslBackend = other._sslBackend;
             _bertSession = other._bertSession;
             _vqEncoderSession = other._vqEncoderSession;
             _gptEncoderSession = other._gptEncoderSession;
@@ -615,6 +659,7 @@ namespace AstraTTS.Core.Core
             _v5VocoderBackend = other._v5VocoderBackend;
             _v5FrontendBackend = other._v5FrontendBackend;
             _vqEncoderBackend = other._vqEncoderBackend;
+            _cfmCondBackend = other._cfmCondBackend;
             _v5FrontendSession = other._v5FrontendSession;
             _v5EncpSession = other._v5EncpSession;
             _modelConfig = other._modelConfig;
@@ -639,6 +684,12 @@ namespace AstraTTS.Core.Core
         // ============================================================
         public float[] ExtractSSL(float[] audio16k)
         {
+            if (_sslBackend != null)
+            {
+                var nativeSsl = _sslBackend.Extract(audio16k);
+                DebugLog($"SSL 输出（native）: [1, 768, {nativeSsl.Length / 768}]");
+                return nativeSsl;
+            }
             if (_sslSession == null) throw new InvalidOperationException("SSL 模型未加载");
 
             var inputTensor = new DenseTensor<float>(audio16k, new[] { 1, audio16k.Length });
@@ -1731,7 +1782,7 @@ namespace AstraTTS.Core.Core
 
             // 条件外提：cfm_cond.onnx 在真实长度上把 text_embed(ConvNeXtV2)+proj 算一次，
             // 4 个 Euler 步共用。与上游 DiT.prepare_static_cache 完全一致（导出器有比特级门禁）。
-            if (_cfmStaticCache && _cfmCondSession != null)
+            if (_cfmStaticCache && (_cfmCondSession != null || _cfmCondBackend != null))
             {
                 // cfm_cond 需要完整长度 [1, melCh, frames] 的 prompt_x（promptLen 之后补 0），
                 // 与上游 prepare_static_cache(cond0=prompt_x) 一致。
@@ -1739,15 +1790,24 @@ namespace AstraTTS.Core.Core
                 for (int c = 0; c < melCh; c++)
                     Array.Copy(prompt, c * promptLen, promptFull, c * frames, promptLen);
 
-                var condInputs = new List<NamedOnnxValue>
-                {
-                    NamedOnnxValue.CreateFromTensor("prompt_x", new DenseTensor<float>(promptFull, new[] { 1, melCh, frames })),
-                    NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 })),
-                };
                 long c0 = Stopwatch.GetTimestamp();
-                using var cres = RunLocked(_cfmCondSession, condInputs);
-                var stat = cres.First(r => r.Name == "static").AsTensor<float>().ToArray();
-                var neg = cres.First(r => r.Name == "negative_static").AsTensor<float>().ToArray();
+                float[] stat;
+                float[] neg;
+                if (_cfmCondBackend != null)
+                {
+                    (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition);
+                }
+                else
+                {
+                    var condInputs = new List<NamedOnnxValue>
+                    {
+                        NamedOnnxValue.CreateFromTensor("prompt_x", new DenseTensor<float>(promptFull, new[] { 1, melCh, frames })),
+                        NamedOnnxValue.CreateFromTensor("condition", new DenseTensor<float>(condition, new[] { 1, frames, 512 })),
+                    };
+                    using var cres = RunLocked(_cfmCondSession, condInputs);
+                    stat = cres.First(r => r.Name == "static").AsTensor<float>().ToArray();
+                    neg = cres.First(r => r.Name == "negative_static").AsTensor<float>().ToArray();
+                }
                 Stats.CfmCondCalls++;
                 Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
                 return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, padToFrames);

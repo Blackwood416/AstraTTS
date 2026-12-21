@@ -17,6 +17,12 @@ internal static class SafeTensorFile
     public static Dictionary<string, SafeTensor> LoadV5Frontend(string path) =>
         Load(path, "astratts-v5-frontend-inference-v1", "v5_frontend");
 
+    public static Dictionary<string, SafeTensor> LoadV5CfmCondition(string path) =>
+        Load(path, "astratts-cfm-cond-inference-v1", "cfm_cond");
+
+    public static Dictionary<string, SafeTensor> LoadSslEncoder(string path) =>
+        Load(path, "astratts-ssl-inference-v1", "ssl");
+
     public static Dictionary<string, SafeTensor> Load(string path, string expectedSchema, string expectedComponent)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);

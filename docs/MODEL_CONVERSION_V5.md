@@ -503,19 +503,24 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
     一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
     产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。
-12. **Safetensors 原生后端仍是可选路径**：`AstraTTS.Inference` 不依赖 ORT，目前覆盖 V5 的三个模块：
+12. **Safetensors 原生后端仍是可选路径**：`AstraTTS.Inference` 不依赖 ORT，目前覆盖以下模块：
     - `vocoder.safetensors`：`tools/converter/v5_vocoder_safetensors.py`（从可信 `vocoder.pth` 转换），
       `V5VocoderBackend: safetensors`；
     - `v5_frontend.safetensors`：`tools/converter/v5_frontend_safetensors.py`（从 `v5_frontend.onnx`
       提取 Hann 窗与 mel 滤波器），`V5FrontendBackend: safetensors`；
     - `vq_encoder.safetensors`：`tools/converter/vq_encoder_safetensors.py`（从 `vq_encoder.onnx`
-      提取 FP16 权重并转为运行时使用的 F32），`VqEncoderBackend: safetensors`。
+      提取 FP16 权重并转为运行时使用的 F32），`VqEncoderBackend: safetensors`；
+    - `cfm_cond.safetensors`：`tools/converter/cfm_cond_safetensors.py`（从 `cfm_cond.onnx` 提取
+      ConvNeXtV2 权重与 4096×512 位置嵌入），`V5CfmCondBackend: safetensors`；
+    - `ssl.safetensors`：`tools/converter/ssl_safetensors.py`（从 `ssl.onnx` 提取 HuBERT/Wav2Vec2
+      的 210 个 F32 权重，约 377 MB），`SslBackend: safetensors`。
 
     构建时不再需要 BLAS 库：默认是纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d（无 AVX2/FMA
     时回退 `Vector<float>`）；`-p:AstraTTSNativeBlas=true` 只为其它 Sgemm 路径引入通用 OpenBLAS。
     验证：vocoder InferRef region:93 以 `atol=rtol=2e-5` 通过（max abs `1.94e-5`），440 帧
     native vs ONNX max abs `4.11e-5`；frontend spec maxabs `4.6e-5`、mel 余弦 `0.99999999`；
-    vq_encoder 随机输入 110/110 codes 与 ONNX 一致；全 native 短句 ASR CER 0.000。
-    440 帧声码器 18 线程中位约 `1.16 s`（纯托管，对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）。
-    其余 V5 子图（ssl/bert/gpt_encoder/gpt_step/cfm_cond/cfm_step/v5_encp）仍走 ONNX，默认后端仍是 onnx。
+    vq_encoder 随机输入 110/110 codes 与 ONNX 一致；cfm_cond maxabs `8.1e-6`；ssl maxabs `8.0e-6`、
+    余弦 `1.0`；全 native 短句 ASR CER 0.000。440 帧声码器 18 线程中位约 `1.16 s`（纯托管，
+    对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）；cfm_cond/ssl 当前仍比 ORT 慢（约 3–6×），
+    待后续优化。其余 V5 子图（bert/gpt_encoder/gpt_step/cfm_step/v5_encp）仍走 ONNX，默认后端仍是 onnx。
     `v5_frontend` 的 mel 在线性幅度上平均相对误差约 `1.4e-4`（float32 FFT 舍入），不影响 ASR 验收。
