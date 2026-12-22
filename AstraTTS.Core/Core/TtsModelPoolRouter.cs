@@ -379,6 +379,7 @@ namespace AstraTTS.Core.Core
 
                 EnableAdminEndpoints = source.EnableAdminEndpoints,
                 AdminApiKey = source.AdminApiKey,
+                OpenAIApiKey = source.OpenAIApiKey,
                 AllowedBrowseRoots = source.AllowedBrowseRoots != null
                     ? new List<string>(source.AllowedBrowseRoots)
                     : null,
