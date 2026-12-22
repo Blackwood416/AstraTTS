@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M5（V5 全部子图含 gpt_encoder 已迁移到 Vulkan F32；gpt_encoder 优化、RCS 队列族修复、BF16/FP16 评估与小首窗复测已完成）**
+> 状态：**M6（V5 cfm_step FP16 混合精度 + attention 优化；v2ProPlus sovits 已迁移到 Vulkan F32，非流式与流式均接入引擎）**
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -345,7 +345,71 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - vocoder stage 3/4 小通道多 tap F32 Conv1d 直算；
 - 迁移 v2ProPlus `sovits` 到 Vulkan。
 
-## 11. 下一步（M5 续 / M6）
+## 11. M5 剩余项（M6 已完成）
 
-- `cfm_step` FP16 混合精度生产接入与 `cfm_attention` 优化；vocoder stage 3/4 专用 Conv1d；
-- 迁移 v2ProPlus `sovits` 到 Vulkan（复用 encp Conformer/MRTE/WaveNet 与 vocoder ConvT/ResBlock 算子）。
+- `cfm_step` FP16 混合精度生产接入与 `cfm_attention` 优化：见第 12 节；
+- vocoder stage 3/4 专用 Conv1d：仍待优化（见 12.5）；
+- v2ProPlus `sovits` 迁移到 Vulkan：见 12.2。
+
+## 12. M6：cfm_step FP16 混合精度、attention 优化与 v2ProPlus SoVITS
+
+### 12.1 `VulkanV5CfmStep` FP16 混合精度（fp16_io_f32）与 `cfm_attention` 优化
+
+- **API**：保留 `Load(path, runtime)` 默认 `"f32"`；新增 `Load(path, runtime, string precision)` 支持 `"f32"` / `"fp16"`（`"bf16"` 抛出 `NotSupportedException`）；新增 `SupportsFp16Mixed(VulkanDeviceInfo)`；`ComputeBackend` 为 `Vulkan F32` 或 `Vulkan FP16-mixed`。
+- **fp16_io_f32**：`input_embed.proj` 与 `proj_out` 保持 F32；22 层 DiT 共 132 个 GEMM 走 `gemm_fp16_cm`（权重加载期 clamp [-65504,65504] 转 FP16，F32 累加）；LayerNorm/Modulate/RoPE/Attention/Conv/GELU/Gate 保持 F32；`pad_f32_to_fp16` 对激活 clamp + 零填充至 64 行对齐；支持任意 `T>=1`。权重显存：F32 1400 MiB 预留（实占 ~1.30 GB）→ FP16-mixed 1024 MiB 预留（实占 ~958 MB：554 MB F32 attn_norm + 369 MB FP16 DiT + ~35 MB conv/io）。
+- **数值门禁（真实 v5opt vs CPU F32，严格 `rel<2e-4 && cos>0.999999`）**：
+
+| T | max abs | rel L2 | cos |
+|---:|---:|---:|---:|
+| 1 | `8.118e-5` | `1.489e-4` | `0.99999999` |
+| 173 | `7.491e-4` | `6.811e-5` | `1.00000000` |
+| 632 | `8.669e-4` | `7.418e-5` | `1.00000000` |
+| 832 | `6.771e-4` | `7.569e-5` | `1.00000000` |
+
+- **`cfm_attention` 优化**：subgroup-32 SLM 分块 K/V（`local_size_x=512`, `BK=16`, `vec2` 合并访存，预乘 `0.125*log2(e)`）；`T<=256` 走 2 queries/SG（`cfm_attention_f32`），`T>256` 走 4 queries/SG + lazy-max online softmax（`cfm_attention_q4_f32`）；非 32 subgroup 或 maxWG<512 回退 `cfm_attention_portable_f32`。22 层 back-to-back attention GPU 耗时：T=173 `4.21→0.82 ms（5.13×）`、T=632 `15.20→7.21 ms（2.11×）`、T=832 `19.90→11.30 ms（1.76×）`；F32 cfm_step 精度保持 `rel 7.13e-7..7.25e-7`。
+- **整步 cfm_step 耗时（含 H2D/D2H/CPU time_mlp，7 次中位）**：
+
+| T | CPU | Vulkan F32 | Vulkan FP16-mixed | vs CPU |
+|---:|---:|---:|---:|---:|
+| 173 | 227.9 ms | 38.6 ms | **20.2 ms** | **11.3×** |
+| 632 | 377.9 ms | 64.3 ms | **35.4 ms** | **10.7×** |
+| 832 | 480.6 ms | 80.6 ms | **44.2 ms** | **10.9×** |
+
+- **引擎接线**：`VulkanPrecision: f32（默认）/ fp16 / auto`；`fp16`/`auto` 仅作用于 V5 `cfm_step`（其余 Vulkan 模块保持 F32）；设备不支持时按 `VulkanFallbackToCpu` 先回退 Vulkan F32 再回退 CPU；`WarmUpNativeV5` 无需修改（自动编译/缓存 FP16 管线并预分配 padded workspace）。
+
+### 12.2 v2ProPlus SoVITS Vulkan 后端（非流式 + 流式）
+
+- **新增**：`AstraTTS.Vulkan/Models/VulkanSovits.cs`（实现 `ISovits`，内部 `SovitsStream : IThreadedVitsStream`）、`Kernels/VulkanSovitsOps.cs`、6 个新 shader（SPIR-V 总数 55）：`sovits_flip_f32`、`sovits_split_half_f32`、`sovits_sub_half_f32`、`sovits_wn_gate_f32`、`sovits_wn_add_split_f32`、`sovits_add_cond_f32`；复用 `encp_attention_f32` / `bias_mish_f32` / `glu_add_f32` / `vocoder_convt_f32` / `pad_time_f32` / `gemm_f32` / `gemm_f32_offset_acc` 等。
+- **实现**：全部激活 time-major `[T,C]`；权重 ~190 MB 上传常驻（WeightArena 320 MiB），`sv_emb.weight`（1024×20480，~84 MB）保留 CPU 并行投影并缓存；codebook/text embedding gather、ge 均值（double）、PReLU、ge_to512、Gaussian 噪声（非流式 seed 0x5EED1234；流式按绝对帧确定性 Box-Muller，与 CPU 完全一致）在 CPU 完成；
+  - `RefEncode`：704→128 Mish×2 → 2×Conv1dGLU(k5) → 2 头×64 自注意力（scale 1/√128）→ fc 残差 → 128→1024 → double 均值 ge1024；加 sv + PReLU + ge512；缓存 spec/svEmb 与 textSeq；
+  - `enc_p`：codebook ×2 → ssl_proj → 3 层 Conformer encoder_ssl → MRTE（4 头×128 交叉注意力 + `o+c_pre+ge512`）→ 6 层 encoder_text / 3 层 encoder2 → proj 192→384 → 噪声得 z；
+  - `flow`：4 个 ResidualCoupling block（Flip + pre k1 96→192 + WaveNet 4 层 k5 192 通道 + cond ge1024→1536 + post k1 192→96 减法）；
+  - `decoder`：conv_pre k7 192→768 + cond ge1024→768；5 级 ConvT（rates 10/8/2/2/2，kernels 20/16/8/2/2，taps 2/2/4/1/1）与 15 个三分支 ResBlock（k3/7/11，dilation 1/3/5）三分支平均；LeakyReLU(0.01) + conv_post k7 24→1 + tanh；输出 32 kHz。
+  - 流式 `SovitsStream` 与 CPU 版同算法：全前缀 EncodeZ + 仅 decoder 滑窗 + 重叠交叉淡化（`ASTRATTS_V2_STREAM_CONTEXT/OVERLAP/LOOKAHEAD` 默认 12/2/0）；`MaxThreads` 属性兼容引擎。
+- **引擎接线**：`VulkanModules: sovits`（V2 默认模块集合已含 sovits）；`VulkanFallbackToCpu` 回退 `SafetensorsSovits`；`WarmUpNativeV2` 调用 `VulkanSovits.Warmup()`；`ShareModelsFrom`/`Dispose` 复用现有路径。
+- **数值对齐（`ASTRATTS_VK_VALIDATION=1`，Validation Error = 0）**：随机 codes=12/phones=8/refFrames=32/svEmb，noiseScale=0：
+  - 非流式：len=15360，max `9.168e-6`，rel `1.197e-3`，cos `0.99999951`；
+  - 流式（两次 Push + overlap crossfade）：len=15360，max `8.121e-6`，rel `1.128e-3`，cos `0.99999956`。
+- **端到端 v2ProPlus（`resources/models_v2/default`，`VulkanModules: [sovits]`）**：
+  - 非流式短句（4.40 s）：总 **1765 ms**，ASR CER **0.000**；CPU native 对照 2311 ms（CER 0.000）；
+  - 流式短句（4.24 s）：首块 **973 ms**，总 **1892 ms，RTF 0.446**，SoVITS **486 ms/5 calls**，ASR CER **0.000**；
+  - 流式长句（10.36 s）：首块 **1141 ms**，总 **3527 ms，RTF 0.340**，SoVITS **1062 ms/11 calls**，ASR CER **0.000**；CPU native 对照：首块 1181 ms、总 5006 ms、RTF 0.469、SoVITS 3814 ms/5 calls（CER 0.000）→ SoVITS 约 **3.6×**，总耗时 RTF 0.469→0.340。
+
+### 12.3 端到端 V5（全部 Vulkan + `VulkanPrecision: fp16`，core=568）
+
+- **流式短句**（4.68 s）：总 **1324 ms，RTF 0.283**，首块 1322 ms；gpt_enc 28 ms、gpt_step 543 ms/117、encp 129 ms/2、cfm **230 ms/4**、cond 15 ms/1、voc 174 ms/1；ASR CER **0.000**。
+- **流式长句**（3 次，9.32–10.12 s）：总 **2190–2234 ms，RTF 0.221–0.231**，首块 **1821–1876 ms**；gpt_enc 33–35 ms、gpt_step 1210–1362 ms/240–253、encp 183–209 ms/3、cfm **419–436 ms/8**、cond 21–27 ms/2、voc 342–363 ms/2；ASR CER **0.000（3/3）**（另一次早先运行 CER 0.0286 但 passed）。
+- 对比 M5 F32（同 core=568）：短句 RTF 0.333 → **0.283**；长句 RTF 0.283 → **0.221–0.231**，cfm 耗时约减半。
+
+### 12.4 测试与验收
+
+- Release 构建：0 错误；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）：**103/103 通过**（新增 `VulkanCfmStep_Fp16Mixed_MatchesCpu` 与 `VulkanSovitsTests`）。
+- `ASTRATTS_VK_VALIDATION=1` 下全部 **19** 个 Vulkan 测试通过，**Validation Error = 0**。
+
+### 12.5 M6 后续优化方向
+
+- `VulkanV5CfmStep.Step()` 仍有 3 次独立 staging 分配/提交 + CPU time_mlp（约 7–10 ms/step）：改常驻映射 staging + 单 command buffer 有望压到 ~12 / 26 / 34 ms；
+- `attn_norm.weight` 554 MB F32 若改 FP16 + `matvec_fp16_bias` 可再省 ~277 MB 显存；
+- vocoder stage 3/4（C=32/16）小通道多 tap F32 直算 Conv1d（占 conv GEMM 约 49%）；
+- SoVITS：与 agy 优化 Vulkan 内核（Conformer attention、decoder ResBlock/ConvT、多 tap 融合、流式调用次数/窗口开销）；
+- V5 默认配置是否将 `VulkanPrecision` 切为 `auto`（当前默认仍 `f32`）与 `stream_core_frames=160/568` 推荐配置的落地评估。

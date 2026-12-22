@@ -1,0 +1,1184 @@
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using AstraTTS.Inference;
+
+namespace AstraTTS.Vulkan;
+
+/// <summary>
+/// Vulkan (F32) implementation of v2ProPlus SoVITS (VITS posterior-free decode path):
+/// MelStyleEncoder ref_enc + sv_emb/PReLU/ge_to512, codebook + enc_p (Conformer SSL/text/encoder2
+/// + MRTE), 4-block ResidualCouplingBlock flow and VITS Generator decoder (32 kHz).
+/// All activations are time-major [frames, channels] on GPU.
+/// </summary>
+public sealed class VulkanSovits : ISovits, IDisposable
+{
+    private const int Hidden = 192;
+    private const int Heads = 2;
+    private const int HeadDim = 96;
+    private const int Window = 4;
+    private const int MrteHidden = 512;
+    private const int MrteHeads = 4;
+    private const int MrteHeadDim = 128;
+    private const int FlowHidden = 192;
+    private const int FlowLayers = 4;
+    private const int Gin = 1024;
+    private const int RefStyleDim = 1024;
+    private const int SvDim = 20480;
+    private const int DecChannels = 768;
+    private const int TextVocab = 732;
+    private const int SamplesPerCode = 1280;
+
+    private static readonly int[] Rates = [10, 8, 2, 2, 2];
+    private static readonly int[] UpKernels = [20, 16, 8, 2, 2];
+    private static readonly int[] Dilations = [1, 3, 5];
+
+    private sealed class ConvW
+    {
+        public required VulkanBufferSlice Weight;
+        public required VulkanBufferSlice Bias;
+        public int InC, OutC, Kernel, Dilation, Pad, TapStrideBytes;
+
+        public VulkanBufferSlice Tap(int k)
+            => new(Weight.Buffer, Weight.Offset + (ulong)k * (ulong)TapStrideBytes,
+                   (ulong)InC * (ulong)OutC * 4UL);
+    }
+
+    private sealed class UpW
+    {
+        public required VulkanBufferSlice Weight;
+        public required VulkanBufferSlice Bias;
+        public int InC, OutC, Rate, Kernel, Pad, Taps;
+    }
+
+    private sealed class ResBlockW
+    {
+        public required ConvW[] Conv1;
+        public required ConvW[] Conv2;
+    }
+
+    private sealed class FlowW
+    {
+        public required ConvW Pre, Post, Cond;
+        public required ConvW[] InLayers;
+        public required ConvW[] ResSkip;
+    }
+
+    private sealed class ConformerLayerW
+    {
+        public required ConvW Q, K, V, O, Ffn1, Ffn2;
+        public required VulkanBufferSlice RelK, RelV;
+        public required VulkanBufferSlice Norm1G, Norm1B, Norm2G, Norm2B;
+    }
+
+    private sealed class ConformerW
+    {
+        public required ConformerLayerW[] Layers;
+    }
+
+    private readonly VulkanRuntime _runtime;
+    private readonly bool _ownsRuntime;
+    private readonly VulkanArena _weights;
+    private readonly VulkanArena _workspace;
+    private readonly VulkanGraphRecorder _recorder;
+
+    // CPU-side tensors (codebook/text/speaker embedding).
+    private readonly float[] _codebook;
+    private readonly float[] _textEmbedding;
+    private readonly float[] _svWeight;
+    private readonly float[] _svBias;
+    private readonly float[] _preluSlope;
+    private readonly float[] _geTo512Weight;
+    private readonly float[] _geTo512Bias;
+
+    // Reference encoder weights.
+    private readonly ConvW _refW0, _refW3, _refWq, _refWk, _refWv, _refWfc, _refWout;
+    private readonly ConvW _refTemporal0, _refTemporal1;
+
+    // enc_p weights.
+    private readonly ConvW _sslProj;
+    private readonly ConformerW _encoderSsl, _encoderText, _encoder2;
+    private readonly ConvW _cPre, _textPre, _crossQ, _crossK, _crossV, _crossO, _cPost;
+    private readonly ConvW _proj;
+
+    // flow weights.
+    private readonly FlowW[] _flows = new FlowW[4];
+
+    // decoder weights.
+    private readonly ConvW _decPre, _decCond, _decPost;
+    private readonly UpW[] _ups = new UpW[5];
+    private readonly ResBlockW[] _resblocks = new ResBlockW[15];
+
+    private readonly object _cacheLock = new();
+    private float[]? _cachedSpec;
+    private int _cachedSpecLen;
+    private bool _cachedHasSv;
+    private float[]? _cachedSv;
+    private float[]? _cachedGe;
+    private float[]? _cachedGe512;
+    private long[]? _cachedTextSeq;
+    private float[]? _cachedTextEnc;
+
+    private bool _disposed;
+
+    public string ComputeBackend => "Vulkan F32";
+
+    public static VulkanSovits Load(string path, VulkanRuntime runtime)
+    {
+        var tensors = SafeTensorFile.LoadSovits(path);
+        return new VulkanSovits(tensors, runtime, ownsRuntime: false);
+    }
+
+    public static VulkanSovits Load(string path)
+    {
+        var runtime = VulkanRuntime.Create();
+        try
+        {
+            var tensors = SafeTensorFile.LoadSovits(path);
+            return new VulkanSovits(tensors, runtime, ownsRuntime: true);
+        }
+        catch
+        {
+            runtime.Dispose();
+            throw;
+        }
+    }
+
+    private static float[] Get(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        if (!tensors.TryGetValue(name, out var st))
+            throw new InvalidDataException($"sovits bundle missing tensor {name}");
+        if (st.Shape.Length != shape.Length)
+            throw new InvalidDataException($"{name}: rank {st.Shape.Length} != {shape.Length}");
+        for (int i = 0; i < shape.Length; i++)
+            if (st.Shape[i] != shape[i])
+                throw new InvalidDataException($"{name}: shape [{string.Join(",", st.Shape)}] != [{string.Join(",", shape)}]");
+        return st.Data;
+    }
+
+    private VulkanBufferSlice Upload(float[] data)
+    {
+        var slice = _weights.Allocate((ulong)data.Length * 4UL);
+        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        return slice;
+    }
+
+    private static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+
+    private ConvW UploadConv(Dictionary<string, SafeTensor> t, string prefix, int dilation = 1)
+    {
+        if (!t.TryGetValue(prefix + ".weight", out var w) || !t.TryGetValue(prefix + ".bias", out var b))
+            throw new InvalidDataException($"Missing sovits tensor: {prefix}");
+        if (w.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        int outC = w.Shape[0], inC = w.Shape[1], kernel = w.Shape[2];
+        if (b.Shape.Length != 1 || b.Shape[0] != outC)
+            throw new InvalidDataException($"{prefix}.bias shape mismatch");
+        int strideBytes = checked((int)Align256((ulong)inC * (ulong)outC * 4UL));
+        int strideFloats = strideBytes / 4;
+        var packed = new float[checked(kernel * strideFloats)];
+        for (int k = 0; k < kernel; k++)
+            for (int c = 0; c < inC; c++)
+                for (int o = 0; o < outC; o++)
+                    packed[k * strideFloats + c * outC + o] = w.Data[(o * inC + c) * kernel + k];
+        return new ConvW
+        {
+            Weight = Upload(packed),
+            Bias = Upload(b.Data),
+            InC = inC,
+            OutC = outC,
+            Kernel = kernel,
+            Dilation = dilation,
+            Pad = (kernel - 1) * dilation / 2,
+            TapStrideBytes = strideBytes,
+        };
+    }
+
+    private ConvW UploadLinearRaw(Dictionary<string, SafeTensor> t, string weightName, string biasName, int inC, int outC)
+    {
+        var w = Get(t, weightName, inC, outC);
+        var b = Get(t, biasName, outC);
+        return new ConvW
+        {
+            Weight = Upload(w),
+            Bias = Upload(b),
+            InC = inC,
+            OutC = outC,
+            Kernel = 1,
+            Dilation = 1,
+            Pad = 0,
+            TapStrideBytes = checked(inC * outC * 4),
+        };
+    }
+
+    private UpW UploadUp(Dictionary<string, SafeTensor> t, int stage)
+    {
+        string prefix = $"dec.ups.{stage}";
+        if (!t.TryGetValue(prefix + ".weight", out var w) || !t.TryGetValue(prefix + ".bias", out var b))
+            throw new InvalidDataException($"Missing sovits tensor: {prefix}");
+        if (w.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        int inC = w.Shape[0], outC = w.Shape[1], kernel = w.Shape[2];
+        int rate = Rates[stage];
+        int padding = (kernel - rate) / 2;
+        if (kernel % rate != 0) throw new InvalidDataException($"{prefix}: kernel {kernel} not divisible by rate {rate}");
+        int taps = kernel / rate;
+        var packed = new float[checked(rate * taps * inC * outC)];
+        for (int phase = 0; phase < rate; phase++)
+        {
+            int k0 = ((phase + padding) % rate + rate) % rate;
+            for (int j = 0; j < taps; j++)
+            {
+                int k = k0 + j * rate;
+                int dstBase = (phase * taps + j) * inC * outC;
+                for (int c = 0; c < inC; c++)
+                    for (int o = 0; o < outC; o++)
+                        packed[dstBase + c * outC + o] = w.Data[(c * outC + o) * kernel + k];
+            }
+        }
+        return new UpW
+        {
+            Weight = Upload(packed),
+            Bias = Upload(b.Data),
+            InC = inC,
+            OutC = outC,
+            Rate = rate,
+            Kernel = kernel,
+            Pad = padding,
+            Taps = taps,
+        };
+    }
+
+    private ConformerW UploadConformer(Dictionary<string, SafeTensor> t, string prefix, int layers)
+    {
+        var arr = new ConformerLayerW[layers];
+        for (int i = 0; i < layers; i++)
+        {
+            string a = $"{prefix}.attn_layers.{i}";
+            arr[i] = new ConformerLayerW
+            {
+                Q = UploadConv(t, a + ".conv_q"),
+                K = UploadConv(t, a + ".conv_k"),
+                V = UploadConv(t, a + ".conv_v"),
+                O = UploadConv(t, a + ".conv_o"),
+                RelK = Upload(Get(t, a + ".emb_rel_k", 1, 9, HeadDim)),
+                RelV = Upload(Get(t, a + ".emb_rel_v", 1, 9, HeadDim)),
+                Norm1G = Upload(Get(t, $"{prefix}.norm_layers_1.{i}.gamma", Hidden)),
+                Norm1B = Upload(Get(t, $"{prefix}.norm_layers_1.{i}.beta", Hidden)),
+                Norm2G = Upload(Get(t, $"{prefix}.norm_layers_2.{i}.gamma", Hidden)),
+                Norm2B = Upload(Get(t, $"{prefix}.norm_layers_2.{i}.beta", Hidden)),
+                Ffn1 = UploadConv(t, $"{prefix}.ffn_layers.{i}.conv_1"),
+                Ffn2 = UploadConv(t, $"{prefix}.ffn_layers.{i}.conv_2"),
+            };
+        }
+        return new ConformerW { Layers = arr };
+    }
+
+    private VulkanSovits(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime)
+    {
+        _runtime = runtime;
+        _ownsRuntime = ownsRuntime;
+        if (tensors.Count != 543)
+            throw new InvalidDataException($"Expected 543 sovits tensors, found {tensors.Count}");
+        _weights = new VulkanArena(runtime.Context, "sovits_weights", preserveOnGrow: true, initialCapacity: 320UL << 20);
+        _workspace = new VulkanArena(runtime.Context, "sovits_workspace", preserveOnGrow: false);
+        _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        try
+        {
+            _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
+            _textEmbedding = Get(tensors, "enc_p.text_embedding.weight", TextVocab, Hidden);
+            _svWeight = Get(tensors, "sv_emb.weight", Gin, SvDim);
+            _svBias = Get(tensors, "sv_emb.bias", Gin);
+            _preluSlope = Get(tensors, "prelu.weight", Gin, 1);
+            _geTo512Weight = Get(tensors, "ge_to512.weight", Gin, 512);
+            _geTo512Bias = Get(tensors, "ge_to512.bias", 512);
+
+            _refW0 = UploadLinearRaw(tensors, "ref_enc.spectral.0.fc.weight", "ref_enc.spectral.0.fc.bias", 704, 128);
+            _refW3 = UploadLinearRaw(tensors, "ref_enc.spectral.3.fc.weight", "ref_enc.spectral.3.fc.bias", 128, 128);
+            _refTemporal0 = UploadConv(tensors, "ref_enc.temporal.0.conv1.conv");
+            _refTemporal1 = UploadConv(tensors, "ref_enc.temporal.1.conv1.conv");
+            _refWq = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_qs.weight", "ref_enc.slf_attn.w_qs.bias", 128, 128);
+            _refWk = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_ks.weight", "ref_enc.slf_attn.w_ks.bias", 128, 128);
+            _refWv = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_vs.weight", "ref_enc.slf_attn.w_vs.bias", 128, 128);
+            _refWfc = UploadLinearRaw(tensors, "ref_enc.slf_attn.fc.weight", "ref_enc.slf_attn.fc.bias", 128, 128);
+            _refWout = UploadLinearRaw(tensors, "ref_enc.fc.fc.weight", "ref_enc.fc.fc.bias", 128, RefStyleDim);
+
+            _sslProj = UploadConv(tensors, "enc_p.ssl_proj");
+            _encoderSsl = UploadConformer(tensors, "enc_p.encoder_ssl", 3);
+            _encoderText = UploadConformer(tensors, "enc_p.encoder_text", 6);
+            _encoder2 = UploadConformer(tensors, "enc_p.encoder2", 3);
+            _cPre = UploadConv(tensors, "enc_p.mrte.c_pre");
+            _textPre = UploadConv(tensors, "enc_p.mrte.text_pre");
+            _crossQ = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_q");
+            _crossK = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_k");
+            _crossV = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_v");
+            _crossO = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_o");
+            _cPost = UploadConv(tensors, "enc_p.mrte.c_post");
+            _proj = UploadConv(tensors, "enc_p.proj");
+
+            for (int i = 0; i < 4; i++)
+            {
+                string p = $"flow.flows.{i * 2}";
+                var f = new FlowW
+                {
+                    Pre = UploadConv(tensors, p + ".pre"),
+                    Post = UploadConv(tensors, p + ".post"),
+                    Cond = UploadConv(tensors, p + ".enc.cond_layer"),
+                    InLayers = new ConvW[FlowLayers],
+                    ResSkip = new ConvW[FlowLayers],
+                };
+                for (int l = 0; l < FlowLayers; l++)
+                {
+                    f.InLayers[l] = UploadConv(tensors, $"{p}.enc.in_layers.{l}");
+                    f.ResSkip[l] = UploadConv(tensors, $"{p}.enc.res_skip_layers.{l}");
+                }
+                _flows[i] = f;
+            }
+
+            _decPre = UploadConv(tensors, "dec.conv_pre");
+            _decCond = UploadConv(tensors, "dec.cond");
+            for (int stage = 0; stage < 5; stage++)
+                _ups[stage] = UploadUp(tensors, stage);
+            for (int block = 0; block < 15; block++)
+            {
+                var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
+                for (int i = 0; i < 3; i++)
+                {
+                    rb.Conv1[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs1.{i}", Dilations[i]);
+                    rb.Conv2[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs2.{i}", 1);
+                }
+                _resblocks[block] = rb;
+            }
+            _decPost = UploadConv(tensors, "dec.conv_post");
+        }
+        catch
+        {
+            _workspace.Dispose();
+            _weights.Dispose();
+            throw;
+        }
+    }
+
+    private VulkanBufferSlice[] AllocWs(ulong[] elems)
+    {
+        ulong total = 0;
+        foreach (var e in elems) total += Align256(e * 4UL);
+        _workspace.EnsureCapacity(total);
+        _workspace.Reset();
+        var slices = new VulkanBufferSlice[elems.Length];
+        for (int i = 0; i < elems.Length; i++)
+            slices[i] = _workspace.Allocate(elems[i] * 4UL);
+        return slices;
+    }
+
+    private static VulkanBufferSlice Sub(VulkanBufferSlice s, ulong elemOffset, ulong elemCount)
+        => new(s.Buffer, s.Offset + elemOffset * 4UL, elemCount * 4UL);
+
+    private static void DownloadFloats(VulkanBufferSlice slice, float[] dst)
+        => slice.Buffer.Download(MemoryMarshal.AsBytes(dst.AsSpan()), slice.Offset);
+
+    private static void RecordConv(VulkanGraphRecorder rec, ConvW conv, VulkanBufferSlice input, VulkanBufferSlice output,
+        VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
+        VulkanActivation activation = VulkanActivation.None, float param = 0f)
+    {
+        if (conv.Kernel == 1)
+        {
+            VulkanCfmOps.GemmF32(rec, input, conv.Tap(0), convTmp, frames, (uint)conv.OutC, (uint)conv.InC);
+        }
+        else
+        {
+            VulkanVocoderOps.PadTime(rec, input, padded, frames, (uint)conv.InC, (uint)conv.Pad, leakySlope);
+            for (int k = 0; k < conv.Kernel; k++)
+                VulkanVocoderOps.GemmOffsetAcc(rec, padded, conv.Tap(k), convTmp,
+                    frames, (uint)conv.OutC, (uint)conv.InC, (uint)(k * conv.Dilation), k > 0);
+        }
+        VulkanCfmOps.BiasAct(rec, convTmp, conv.Bias, output, frames, (uint)conv.OutC, activation, param);
+    }
+
+    private static void RecordConformer(VulkanGraphRecorder rec, ConformerW enc, VulkanBufferSlice x,
+        uint frames, VulkanBufferSlice tq, VulkanBufferSlice tk, VulkanBufferSlice tv, VulkanBufferSlice tAttn,
+        VulkanBufferSlice ty, VulkanBufferSlice tNorm, VulkanBufferSlice tFf,
+        VulkanBufferSlice convTmp, VulkanBufferSlice padded, VulkanBufferSlice dummy)
+    {
+        uint count = checked(frames * Hidden);
+        float scale = 1f / MathF.Sqrt(HeadDim);
+        foreach (var layer in enc.Layers)
+        {
+            RecordConv(rec, layer.Q, x, tq, convTmp, padded, frames);
+            RecordConv(rec, layer.K, x, tk, convTmp, padded, frames);
+            RecordConv(rec, layer.V, x, tv, convTmp, padded, frames);
+            VulkanEncpOps.Attention(rec, tq, tk, tv, tAttn, layer.RelK, layer.RelV,
+                frames, frames, HeadDim, Hidden, Heads, Window, scale);
+            RecordConv(rec, layer.O, tAttn, ty, convTmp, padded, frames);
+            VulkanVocoderOps.AddInPlace(rec, x, ty, count);
+            VulkanCfmOps.LayerNorm(rec, x, layer.Norm1G, layer.Norm1B, tNorm, frames, Hidden, 1e-6f);
+
+            RecordConv(rec, layer.Ffn1, tNorm, tFf, convTmp, padded, frames,
+                1f, VulkanActivation.LeakyRelu, 0f);
+            RecordConv(rec, layer.Ffn2, tFf, ty, convTmp, padded, frames);
+            VulkanVocoderOps.AddInPlace(rec, tNorm, ty, count);
+            VulkanCfmOps.LayerNorm(rec, tNorm, layer.Norm2G, layer.Norm2B, x, frames, Hidden, 1e-6f);
+        }
+    }
+
+    private static void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice x,
+        VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
+        uint frames, uint channels)
+    {
+        var cur = x;
+        var alt = resAlt;
+        uint count = checked(frames * channels);
+        for (int i = 0; i < 3; i++)
+        {
+            var c1 = block.Conv1[i];
+            VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
+            for (int k = 0; k < c1.Kernel; k++)
+                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
+                    frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
+            VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+
+            var c2 = block.Conv2[i];
+            VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
+            for (int k = 0; k < c2.Kernel; k++)
+                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
+                    frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
+            VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+            (cur, alt) = (alt, cur);
+        }
+        VulkanVocoderOps.Copy(rec, cur, x, count);
+    }
+
+    // ---------------------------------------------------------------- CPU helpers
+
+    private static double NextUnit(ref ulong state)
+    {
+        state += 0x9E3779B97F4A7C15UL;
+        ulong z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        z ^= z >> 31;
+        return ((z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    }
+
+    private static float[] GaussianNoise(int count, ulong seed)
+    {
+        var result = new float[count];
+        ulong state = seed;
+        int i = 0;
+        while (i < count)
+        {
+            double u1 = NextUnit(ref state);
+            double u2 = NextUnit(ref state);
+            double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
+            double theta = 2.0 * Math.PI * u2;
+            result[i++] = (float)(r * Math.Cos(theta));
+            if (i < count) result[i++] = (float)(r * Math.Sin(theta));
+        }
+        return result;
+    }
+
+    private static float[] GaussianNoiseFrames(int frameStart, int frameCount, int channels)
+    {
+        var result = new float[checked(frameCount * channels)];
+        int pos = 0;
+        for (int f = 0; f < frameCount; f++)
+        {
+            ulong state = 0x5EED1234UL + (ulong)(frameStart + f) * 0x9E3779B97F4A7C15UL;
+            for (int c = 0; c < channels; c += 2)
+            {
+                double u1 = NextUnit(ref state);
+                double u2 = NextUnit(ref state);
+                double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
+                double theta = 2.0 * Math.PI * u2;
+                result[pos + c] = (float)(r * Math.Cos(theta));
+                if (c + 1 < channels) result[pos + c + 1] = (float)(r * Math.Sin(theta));
+            }
+            pos += channels;
+        }
+        return result;
+    }
+
+    private static float DotVector(float[] a, float[] b, int bOffset, int count)
+    {
+        int vl = Vector<float>.Count;
+        var acc = Vector<float>.Zero;
+        int j = 0;
+        for (; j + vl <= count; j += vl)
+            acc += new Vector<float>(a, j) * new Vector<float>(b, bOffset + j);
+        float sum = Vector.Sum(acc);
+        for (; j < count; j++) sum += a[j] * b[bOffset + j];
+        return sum;
+    }
+
+    private float[] ComputeSvProjection(float[]? svEmb)
+    {
+        var sv = new float[Gin];
+        if (svEmb == null)
+        {
+            Array.Copy(_svBias, sv, Gin);
+            return sv;
+        }
+        var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount) };
+        Parallel.For(0, Gin, po, o =>
+        {
+            sv[o] = DotVector(svEmb, _svWeight, o * SvDim, SvDim) + _svBias[o];
+        });
+        return sv;
+    }
+
+    private float[] ComputeGe512(float[] ge)
+    {
+        var ge512 = new float[512];
+        var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount) };
+        Parallel.For(0, 512, po, o =>
+        {
+            float sum = _geTo512Bias[o];
+            for (int k = 0; k < Gin; k++) sum += ge[k] * _geTo512Weight[k * 512 + o];
+            ge512[o] = sum;
+        });
+        return ge512;
+    }
+
+    // ---------------------------------------------------------------- RefEncode / ge
+
+    private float[] RefEncode(float[] referSpec, int frames)
+    {
+        var specTM = new float[frames * 704];
+        for (int t = 0; t < frames; t++)
+        {
+            for (int c = 0; c < 704; c++)
+                specTM[t * 704 + c] = referSpec[c * frames + t];
+        }
+
+        var ws = AllocWs(new ulong[]
+        {
+            (ulong)frames * 704,     // 0 spec
+            (ulong)frames * 128,     // 1 h
+            (ulong)frames * 256,     // 2 tmp (temporal out)
+            (ulong)frames * 128,     // 3 q
+            (ulong)frames * 128,     // 4 k
+            (ulong)frames * 128,     // 5 v
+            (ulong)frames * 128,     // 6 attn
+            (ulong)frames * 128,     // 7 proj
+            (ulong)frames * 1024,    // 8 feats
+            (ulong)frames * 1024,    // 9 convTmp
+            (ulong)(frames + 4) * 128, // 10 padded (temporal k5)
+            64,                      // 11 dummy
+        });
+        var spec = ws[0]; var h = ws[1]; var tmp = ws[2];
+        var q = ws[3]; var k = ws[4]; var v = ws[5]; var attn = ws[6]; var proj = ws[7];
+        var feats = ws[8]; var convTmp = ws[9]; var padded = ws[10]; var dummy = ws[11];
+
+        var ctx = _runtime.Context;
+        lock (ctx.SyncRoot)
+        {
+            _workspace.Upload(spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
+            var rec = _recorder;
+            rec.Begin();
+            uint uR = (uint)frames;
+            VulkanCfmOps.GemmF32(rec, spec, _refW0.Tap(0), convTmp, uR, 128, 704);
+            VulkanEncpOps.MishBias(rec, convTmp, _refW0.Bias, h, uR, 128);
+            VulkanCfmOps.GemmF32(rec, h, _refW3.Tap(0), convTmp, uR, 128, 128);
+            VulkanEncpOps.MishBias(rec, convTmp, _refW3.Bias, h, uR, 128);
+
+            RecordConv(rec, _refTemporal0, h, tmp, convTmp, padded, uR);
+            VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
+            RecordConv(rec, _refTemporal1, h, tmp, convTmp, padded, uR);
+            VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
+
+            RecordConv(rec, _refWq, h, q, convTmp, padded, uR);
+            RecordConv(rec, _refWk, h, k, convTmp, padded, uR);
+            RecordConv(rec, _refWv, h, v, convTmp, padded, uR);
+            VulkanEncpOps.Attention(rec, q, k, v, attn, dummy, dummy,
+                uR, uR, 64, 128, 2, 0, 1f / MathF.Sqrt(128f));
+            RecordConv(rec, _refWfc, attn, proj, convTmp, padded, uR);
+            VulkanVocoderOps.AddInPlace(rec, h, proj, checked(uR * 128));
+            RecordConv(rec, _refWout, h, feats, convTmp, padded, uR);
+            rec.EndAndWait();
+
+            var featsCpu = new float[frames * 1024];
+            DownloadFloats(feats, featsCpu);
+            var sum = new double[1024];
+            for (int t = 0; t < frames; t++)
+            {
+                int off = t * 1024;
+                for (int c = 0; c < 1024; c++) sum[c] += featsCpu[off + c];
+            }
+            double inv = 1.0 / frames;
+            var ge = new float[1024];
+            for (int c = 0; c < 1024; c++) ge[c] = (float)(sum[c] * inv);
+            return ge;
+        }
+    }
+
+    private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb)
+    {
+        int specElems = checked(704 * referSpecLen);
+        lock (_cacheLock)
+        {
+            if (_cachedSpec != null && _cachedSpecLen == referSpecLen &&
+                _cachedSpec.AsSpan(0, specElems).SequenceEqual(referSpec.AsSpan(0, specElems)) &&
+                _cachedHasSv == (svEmb != null) &&
+                (!_cachedHasSv || (_cachedSv != null && _cachedSv.AsSpan().SequenceEqual(svEmb!))))
+            {
+                return (_cachedGe!, _cachedGe512!);
+            }
+        }
+
+        var ge = RefEncode(referSpec, referSpecLen);
+        var sv = ComputeSvProjection(svEmb);
+        for (int i = 0; i < Gin; i++) ge[i] += sv[i];
+        for (int i = 0; i < Gin; i++)
+            if (ge[i] < 0f) ge[i] *= _preluSlope[i];
+        var ge512 = ComputeGe512(ge);
+
+        lock (_cacheLock)
+        {
+            _cachedSpec = referSpec.AsSpan(0, specElems).ToArray();
+            _cachedSpecLen = referSpecLen;
+            _cachedHasSv = svEmb != null;
+            _cachedSv = svEmb != null ? (float[])svEmb.Clone() : null;
+            _cachedGe = ge;
+            _cachedGe512 = ge512;
+        }
+        return (ge, ge512);
+    }
+
+    // ---------------------------------------------------------------- text encoder
+
+    private float[] GetTextEnc(long[] textSeq)
+    {
+        lock (_cacheLock)
+        {
+            if (_cachedTextSeq != null && _cachedTextEnc != null &&
+                _cachedTextSeq.AsSpan().SequenceEqual(textSeq.AsSpan()))
+                return _cachedTextEnc;
+        }
+
+        int p = textSeq.Length;
+        var textTM = new float[p * Hidden];
+        for (int i = 0; i < p; i++)
+        {
+            long id = textSeq[i];
+            if (id < 0 || id >= TextVocab)
+                throw new ArgumentOutOfRangeException(nameof(textSeq), $"phone id out of range: {id}");
+            Array.Copy(_textEmbedding, (int)id * Hidden, textTM, i * Hidden, Hidden);
+        }
+
+        var ws = AllocWs(new ulong[]
+        {
+            (ulong)p * Hidden,             // 0 x
+            (ulong)p * Hidden,             // 1 tq
+            (ulong)p * Hidden,             // 2 tk
+            (ulong)p * Hidden,             // 3 tv
+            (ulong)p * Hidden,             // 4 tAttn
+            (ulong)p * Hidden,             // 5 ty
+            (ulong)p * Hidden,             // 6 tNorm
+            (ulong)p * 768,                // 7 tFf
+            (ulong)p * 768,                // 8 convTmp
+            (ulong)(p + 2) * 768,          // 9 padded
+            64,                            // 10 dummy
+        });
+        var x = ws[0]; var tq = ws[1]; var tk = ws[2]; var tv = ws[3]; var tAttn = ws[4];
+        var ty = ws[5]; var tNorm = ws[6]; var tFf = ws[7]; var convTmp = ws[8]; var padded = ws[9]; var dummy = ws[10];
+
+        var ctx = _runtime.Context;
+        float[] result;
+        lock (ctx.SyncRoot)
+        {
+            _workspace.Upload(x, MemoryMarshal.AsBytes(textTM.AsSpan()));
+            var rec = _recorder;
+            rec.Begin();
+            RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+            rec.EndAndWait();
+            result = new float[p * Hidden];
+            DownloadFloats(x, result);
+        }
+        lock (_cacheLock)
+        {
+            _cachedTextSeq = (long[])textSeq.Clone();
+            _cachedTextEnc = result;
+        }
+        return result;
+    }
+
+    // ---------------------------------------------------------------- EncodeZ (enc_p + noise + flow)
+
+    private float[] EncodeZ(ReadOnlySpan<long> codes, float[] textEnc, int phoneFrames,
+        float[] ge1024, float[] ge512, float noiseScale, bool perFrameNoise, int frameOffset,
+        out int frames)
+    {
+        int codeFrames = codes.Length;
+        frames = checked(codeFrames * 2);
+        int p = phoneFrames;
+
+        var qTM = new float[frames * 768];
+        for (int t = 0; t < codeFrames; t++)
+        {
+            long id = codes[t];
+            if (id < 0 || id >= 1024) throw new ArgumentException($"semantic code out of range: {id}");
+            int src = (int)id * 768;
+            Array.Copy(_codebook, src, qTM, (2 * t) * 768, 768);
+            Array.Copy(_codebook, src, qTM, (2 * t + 1) * 768, 768);
+        }
+
+        int maxCF = Math.Max(frames, p);
+        var ws = AllocWs(new ulong[]
+        {
+            (ulong)frames * 768,           // 0 qTM
+            (ulong)frames * Hidden,        // 1 y
+            (ulong)p * Hidden,             // 2 text
+            (ulong)maxCF * Hidden,         // 3 tq
+            (ulong)maxCF * Hidden,         // 4 tk
+            (ulong)maxCF * Hidden,         // 5 tv
+            (ulong)maxCF * Hidden,         // 6 tAttn
+            (ulong)maxCF * Hidden,         // 7 ty
+            (ulong)maxCF * Hidden,         // 8 tNorm
+            (ulong)maxCF * 768,            // 9 tFf
+            (ulong)maxCF * 768,            // 10 convTmp
+            (ulong)(maxCF + 2) * 768,      // 11 padded
+            (ulong)frames * 512,           // 12 cPre
+            (ulong)p * 512,                // 13 textPre
+            (ulong)frames * 512,           // 14 dq
+            (ulong)p * 512,                // 15 dk
+            (ulong)p * 512,                // 16 dv
+            (ulong)frames * 512,           // 17 dAttn
+            (ulong)frames * 512,           // 18 crossO
+            (ulong)frames * 512,           // 19 mrte
+            (ulong)frames * 384,           // 20 stats
+            512,                           // 21 ge512
+            1024,                          // 22 ge1024
+            64,                            // 23 dummy
+        });
+        var q = ws[0]; var y = ws[1]; var text = ws[2];
+        var tq = ws[3]; var tk = ws[4]; var tv = ws[5]; var tAttn = ws[6];
+        var ty = ws[7]; var tNorm = ws[8]; var tFf = ws[9]; var convTmp = ws[10]; var padded = ws[11];
+        var cPre = ws[12]; var textPre = ws[13]; var dq = ws[14]; var dk = ws[15]; var dv = ws[16];
+        var dAttn = ws[17]; var crossO = ws[18]; var mrte = ws[19]; var stats = ws[20];
+        var ge512Slice = ws[21]; var ge1024Slice = ws[22]; var dummy = ws[23];
+
+        float[] zTM;
+        var ctx = _runtime.Context;
+        lock (ctx.SyncRoot)
+        {
+            _workspace.Upload(q, MemoryMarshal.AsBytes(qTM.AsSpan()));
+            _workspace.Upload(text, MemoryMarshal.AsBytes(textEnc.AsSpan()));
+            _workspace.Upload(ge512Slice, MemoryMarshal.AsBytes(ge512.AsSpan()));
+
+            var rec = _recorder;
+            rec.Begin();
+            uint uF = (uint)frames;
+            uint uP = (uint)p;
+            RecordConv(rec, _sslProj, q, y, convTmp, padded, uF);
+            RecordConformer(rec, _encoderSsl, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+
+            RecordConv(rec, _cPre, y, cPre, convTmp, padded, uF);
+            RecordConv(rec, _textPre, text, textPre, convTmp, padded, uP);
+            RecordConv(rec, _crossQ, cPre, dq, convTmp, padded, uF);
+            RecordConv(rec, _crossK, textPre, dk, convTmp, padded, uP);
+            RecordConv(rec, _crossV, textPre, dv, convTmp, padded, uP);
+            VulkanEncpOps.Attention(rec, dq, dk, dv, dAttn, dummy, dummy,
+                uF, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
+            RecordConv(rec, _crossO, dAttn, crossO, convTmp, padded, uF);
+            VulkanCfmOps.CfmResidualBias(rec, crossO, cPre, ge512Slice, mrte, checked(uF * 512), 512);
+            RecordConv(rec, _cPost, mrte, y, convTmp, padded, uF);
+            RecordConformer(rec, _encoder2, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+            RecordConv(rec, _proj, y, stats, convTmp, padded, uF);
+            rec.EndAndWait();
+
+            var statsCpu = new float[frames * 384];
+            DownloadFloats(stats, statsCpu);
+            zTM = new float[frames * Hidden];
+            if (noiseScale != 0f)
+            {
+                var noise = perFrameNoise
+                    ? GaussianNoiseFrames(frameOffset, frames, Hidden)
+                    : GaussianNoise(frames * Hidden, 0x5EED1234UL);
+                for (int t = 0; t < frames; t++)
+                {
+                    int sBase = t * 384;
+                    int zBase = t * Hidden;
+                    for (int c = 0; c < Hidden; c++)
+                    {
+                        float n = perFrameNoise ? noise[zBase + c] : noise[c * frames + t];
+                        float logVar = statsCpu[sBase + Hidden + c];
+                        zTM[zBase + c] = statsCpu[sBase + c] + n * MathF.Exp(logVar) * noiseScale;
+                    }
+                }
+            }
+            else
+            {
+                for (int t = 0; t < frames; t++)
+                    Array.Copy(statsCpu, t * 384, zTM, t * Hidden, Hidden);
+            }
+        }
+
+        // Flow reverse: 4 blocks, each preceded by FlipChannels.
+        var fws = AllocWs(new ulong[]
+        {
+            (ulong)frames * Hidden,        // 0 z
+            (ulong)frames * 96,            // 1 x0
+            (ulong)frames * Hidden,        // 2 h
+            (ulong)frames * Hidden,        // 3 out
+            (ulong)frames * 384,           // 4 xIn
+            (ulong)frames * Hidden,        // 5 acts
+            (ulong)frames * 384,           // 6 rs
+            (ulong)frames * 96,            // 7 postOut
+            1024,                          // 8 ge1024
+            1536,                          // 9 g
+            Math.Max((ulong)frames * 384, 1536UL), // 10 convTmp
+            (ulong)(frames + 4) * Hidden,  // 11 padded
+        });
+        var z = fws[0]; var x0 = fws[1]; var h = fws[2]; var outBuf = fws[3];
+        var xIn = fws[4]; var acts = fws[5]; var rs = fws[6]; var postOut = fws[7];
+        var geIn = fws[8]; var gBuf = fws[9]; var fConvTmp = fws[10]; var fPadded = fws[11];
+
+        lock (ctx.SyncRoot)
+        {
+            _workspace.Upload(z, MemoryMarshal.AsBytes(zTM.AsSpan()));
+            _workspace.Upload(geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
+            var rec = _recorder;
+            rec.Begin();
+            uint uF = (uint)frames;
+            for (int i = 3; i >= 0; i--)
+            {
+                var flow = _flows[i];
+                VulkanSovitsOps.FlipChannels(rec, z, uF, Hidden);
+                VulkanSovitsOps.SplitHalf(rec, z, x0, uF, Hidden, 96);
+                RecordConv(rec, flow.Pre, x0, h, fConvTmp, fPadded, uF);
+                RecordConv(rec, flow.Cond, geIn, gBuf, fConvTmp, fPadded, 1);
+                VulkanEncpOps.Fill(rec, outBuf, checked(uF * Hidden), 0f);
+                for (int l = 0; l < FlowLayers; l++)
+                {
+                    RecordConv(rec, flow.InLayers[l], h, xIn, fConvTmp, fPadded, uF);
+                    var gt = Sub(gBuf, (ulong)(l * 2 * FlowHidden), FlowHidden);
+                    var gs = Sub(gBuf, (ulong)(l * 2 * FlowHidden + FlowHidden), FlowHidden);
+                    VulkanSovitsOps.WnGate(rec, xIn, gt, gs, acts, uF, FlowHidden);
+                    RecordConv(rec, flow.ResSkip[l], acts, rs, fConvTmp, fPadded, uF);
+                    if (l < FlowLayers - 1)
+                        VulkanSovitsOps.WnAddSplit(rec, h, outBuf, rs, uF, FlowHidden);
+                    else
+                        VulkanVocoderOps.AddInPlace(rec, outBuf, rs, checked(uF * FlowHidden));
+                }
+                RecordConv(rec, flow.Post, outBuf, postOut, fConvTmp, fPadded, uF);
+                VulkanSovitsOps.SubHalf(rec, z, postOut, uF, Hidden, 96);
+            }
+            rec.EndAndWait();
+            var zOut = new float[frames * Hidden];
+            DownloadFloats(z, zOut);
+            return zOut;
+        }
+    }
+
+    // ---------------------------------------------------------------- decoder
+
+    private float[] Decode(float[] zTM, int frames, float[] ge1024)
+    {
+        if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
+        int maxLen = checked(DecChannels * frames);
+        int curFrames = frames;
+        int maxPadded = checked((frames + 2 * _decPre.Pad) * DecChannels);
+        int outFramesFinal = 0;
+        for (int stage = 0; stage < 5; stage++)
+        {
+            curFrames = checked(curFrames * Rates[stage]);
+            int stageLen = checked((DecChannels >> (stage + 1)) * curFrames);
+            if (stageLen > maxLen) maxLen = stageLen;
+            int maxPadStage = 0;
+            for (int b = 0; b < 3; b++)
+            {
+                int block = stage * 3 + b;
+                for (int i = 0; i < 3; i++)
+                {
+                    int p1 = _resblocks[block].Conv1[i].Pad;
+                    int p2 = _resblocks[block].Conv2[i].Pad;
+                    if (p1 > maxPadStage) maxPadStage = p1;
+                    if (p2 > maxPadStage) maxPadStage = p2;
+                }
+            }
+            int stageCh = DecChannels >> (stage + 1);
+            int paddedStage = checked((curFrames + 2 * maxPadStage) * stageCh);
+            if (paddedStage > maxPadded) maxPadded = paddedStage;
+        }
+        outFramesFinal = curFrames;
+        int postPad = _decPost.Pad;
+        int postPadded = checked((outFramesFinal + 2 * postPad) * 24);
+        if (postPadded > maxPadded) maxPadded = postPadded;
+
+        var ws = AllocWs(new ulong[]
+        {
+            (ulong)frames * Hidden,        // 0 zIn
+            1024,                          // 1 geIn
+            (ulong)maxLen,                 // 2 A
+            (ulong)maxLen,                 // 3 U
+            (ulong)maxLen,                 // 4 B1
+            (ulong)maxLen,                 // 5 temp
+            (ulong)maxLen,                 // 6 convTmp
+            (ulong)maxLen,                 // 7 resAlt
+            (ulong)maxPadded,              // 8 padded
+            (ulong)outFramesFinal,         // 9 postOut
+            768,                           // 10 cond
+        });
+        var zIn = ws[0]; var geIn = ws[1]; var A = ws[2]; var U = ws[3]; var B1 = ws[4];
+        var temp = ws[5]; var convTmp = ws[6]; var resAlt = ws[7]; var padded = ws[8];
+        var postOut = ws[9]; var cond = ws[10];
+
+        var ctx = _runtime.Context;
+        lock (ctx.SyncRoot)
+        {
+            _workspace.Upload(zIn, MemoryMarshal.AsBytes(zTM.AsSpan()));
+            _workspace.Upload(geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
+            var rec = _recorder;
+            rec.Begin();
+            uint uF = (uint)frames;
+            RecordConv(rec, _decPre, zIn, A, convTmp, padded, uF);
+            RecordConv(rec, _decCond, geIn, cond, convTmp, padded, 1);
+            VulkanSovitsOps.AddCond(rec, A, cond, uF, DecChannels);
+
+            int curF = frames;
+            int curC = DecChannels;
+            for (int stage = 0; stage < 5; stage++)
+            {
+                var up = _ups[stage];
+                int outFrames = checked(curF * up.Rate);
+                int outCh = up.OutC;
+                uint outCount = checked((uint)outFrames * (uint)outCh);
+                VulkanVocoderOps.ConvT(rec, A, up.Weight, up.Bias, U,
+                    (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
+                    (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+
+                VulkanVocoderOps.Copy(rec, U, A, outCount);
+                RecordResBlock(rec, _resblocks[stage * 3], A, temp, convTmp, resAlt, padded,
+                    (uint)outFrames, (uint)outCh);
+                VulkanVocoderOps.Copy(rec, U, B1, outCount);
+                RecordResBlock(rec, _resblocks[stage * 3 + 1], B1, temp, convTmp, resAlt, padded,
+                    (uint)outFrames, (uint)outCh);
+                VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
+                RecordResBlock(rec, _resblocks[stage * 3 + 2], U, temp, convTmp, resAlt, padded,
+                    (uint)outFrames, (uint)outCh);
+                VulkanVocoderOps.AddScaleInPlace(rec, A, U, outCount, 1f / 3f);
+
+                curF = outFrames;
+                curC = outCh;
+            }
+            if (curF != outFramesFinal || curC != 24)
+                throw new InvalidDataException($"SoVITS decoder length mismatch: frames={frames}, workFrames={curF}, channels={curC}");
+            RecordConv(rec, _decPost, A, postOut, convTmp, padded, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+            rec.EndAndWait();
+
+            var audio = new float[outFramesFinal];
+            DownloadFloats(postOut, audio);
+            return audio;
+        }
+    }
+
+    // ---------------------------------------------------------------- public API
+
+    public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
+        if (codes == null || codes.Length == 0) throw new ArgumentException("semantic codes empty", nameof(codes));
+        if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
+        if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive", nameof(referSpecLen));
+        if (referSpec == null || referSpec.Length < 1025 * referSpecLen)
+            throw new ArgumentException("referSpec too short for 1025 channels", nameof(referSpec));
+        if (svEmb != null && svEmb.Length != SvDim)
+            throw new ArgumentException($"svEmb must have {SvDim} floats", nameof(svEmb));
+
+        var (ge, ge512) = GetGe(referSpec, referSpecLen, svEmb);
+        var textEnc = GetTextEnc(textSeq);
+        var zTM = EncodeZ(codes, textEnc, textSeq.Length, ge, ge512, noiseScale,
+            perFrameNoise: false, frameOffset: 0, out int frames);
+        return Decode(zTM, frames, ge);
+    }
+
+    public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
+        if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
+        if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive", nameof(referSpecLen));
+        if (referSpec == null || referSpec.Length < 1025 * referSpecLen)
+            throw new ArgumentException("referSpec too short for 1025 channels", nameof(referSpec));
+        if (svEmb != null && svEmb.Length != SvDim)
+            throw new ArgumentException($"svEmb must have {SvDim} floats", nameof(svEmb));
+        return new SovitsStream(this, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+    }
+
+    /// <summary>Prewarms pipelines and workspace with tiny synthetic inputs.</summary>
+    public void Warmup()
+    {
+        var codes = new long[] { 0, 0 };
+        var phones = new long[] { 0, 0 };
+        var spec = new float[1025 * 4];
+        Synthesize(codes, phones, spec, 4, null, 0f);
+    }
+
+    private sealed class SovitsStream : IThreadedVitsStream
+    {
+        private readonly VulkanSovits _owner;
+        private readonly float[] _textEnc;
+        private readonly int _phoneFrames;
+        private readonly float[] _ge;
+        private readonly float[] _ge512;
+        private readonly float _noiseScale;
+        private readonly List<long> _allCodes = new();
+        private readonly int _contextCodes;
+        private readonly int _overlapCodes;
+        private readonly int _lookaheadCodes;
+        private readonly bool _timing;
+        private readonly float[] _winIn;
+        private readonly float[] _winOut;
+        private float[] _held = Array.Empty<float>();
+        private int _processedCodes;
+        private int _maxThreads;
+        private bool _disposed;
+
+        public int MaxThreads
+        {
+            get => _maxThreads;
+            set => _maxThreads = Math.Max(0, value);
+        }
+
+        public SovitsStream(VulkanSovits owner, long[] textSeq, float[] referSpec, int referSpecLen,
+            float[]? svEmb, float noiseScale)
+        {
+            _owner = owner;
+            _noiseScale = noiseScale;
+            _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
+            long ti0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            (_ge, _ge512) = owner.GetGe(referSpec, referSpecLen, svEmb);
+            double tGe = _timing ? System.Diagnostics.Stopwatch.GetElapsedTime(ti0).TotalMilliseconds : 0;
+            long ti1 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            _phoneFrames = textSeq.Length;
+            _textEnc = owner.GetTextEnc(textSeq);
+            if (_timing)
+                Console.WriteLine($"[sovits-vk-stream-init] ge={tGe:F1}ms text={System.Diagnostics.Stopwatch.GetElapsedTime(ti1).TotalMilliseconds:F1}ms");
+            _contextCodes = ParseEnvInt("ASTRATTS_V2_STREAM_CONTEXT", 12, 0, 64);
+            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 2, 0, 16), _contextCodes);
+            _lookaheadCodes = ParseEnvInt("ASTRATTS_V2_STREAM_LOOKAHEAD", 0, 0, 64);
+
+            int maxOverlapSamples = _overlapCodes * SamplesPerCode;
+            _winIn = new float[maxOverlapSamples];
+            _winOut = new float[maxOverlapSamples];
+            for (int j = 0; j < maxOverlapSamples; j++)
+            {
+                float t = (j + 0.5f) / maxOverlapSamples;
+                _winIn[j] = MathF.Sin(0.5f * MathF.PI * t);
+                _winOut[j] = MathF.Cos(0.5f * MathF.PI * t);
+            }
+        }
+
+        private static int ParseEnvInt(string name, int def, int min, int max)
+        {
+            string? s = Environment.GetEnvironmentVariable(name);
+            return int.TryParse(s, out int v) ? Math.Clamp(v, min, max) : def;
+        }
+
+        public float[] Push(long[] newCodes, bool isFinal)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
+            int newLen = newCodes?.Length ?? 0;
+            if (newLen > 0)
+            {
+                for (int i = 0; i < newLen; i++)
+                {
+                    long id = newCodes![i];
+                    if (id < 0 || id >= 1024) throw new ArgumentException($"semantic code out of range: {id}");
+                }
+                _allCodes.AddRange(newCodes!);
+            }
+            int total = _allCodes.Count;
+            int S = _processedCodes;
+            int E = isFinal ? total : total - _lookaheadCodes;
+            if (E <= S)
+            {
+                if (!isFinal || _held.Length == 0) return Array.Empty<float>();
+                var flush = _held;
+                _held = Array.Empty<float>();
+                return flush;
+            }
+
+            int winStart = Math.Max(0, S - _contextCodes);
+            int winEnd = Math.Min(total, E + _lookaheadCodes);
+            int winLen = winEnd - winStart;
+            long t0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+
+            var zFull = _owner.EncodeZ(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_allCodes),
+                _textEnc, _phoneFrames, _ge, _ge512, _noiseScale, perFrameNoise: true, frameOffset: 0,
+                out int totalFrames);
+            int winStartFrame = winStart * 2;
+            int winFrames = winLen * 2;
+            var zSlice = new float[winFrames * Hidden];
+            Array.Copy(zFull, winStartFrame * Hidden, zSlice, 0, zSlice.Length);
+            long td0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            var audioWin = _owner.Decode(zSlice, winFrames, _ge);
+            if (_timing)
+            {
+                double tDec = System.Diagnostics.Stopwatch.GetElapsedTime(td0).TotalMilliseconds;
+                double ms = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                Console.WriteLine($"[sovits-vk-stream] new={newLen} region={S}..{E} win={winStart}..{winEnd} final={isFinal} dec={tDec:F1} ms={ms:F1}");
+            }
+
+            int regionCodes = E - S;
+            int regionSamples = regionCodes * SamplesPerCode;
+            int offsetS = (S - winStart) * SamplesPerCode;
+            int holdCodes = isFinal ? 0 : Math.Min(_overlapCodes, regionCodes);
+            int holdSamples = holdCodes * SamplesPerCode;
+            int heldLen = _held.Length;
+            var output = new float[heldLen + regionSamples - holdSamples];
+            int outPos = 0;
+            if (heldLen > 0)
+            {
+                int heldOffset = offsetS - heldLen;
+                if (heldOffset >= 0 && heldLen == _winIn.Length)
+                {
+                    for (int j = 0; j < heldLen; j++)
+                        output[outPos + j] = _held[j] * _winOut[j] + audioWin[heldOffset + j] * _winIn[j];
+                }
+                else if (heldOffset >= 0)
+                {
+                    for (int j = 0; j < heldLen; j++)
+                    {
+                        float t = (j + 0.5f) / heldLen;
+                        output[outPos + j] = _held[j] * MathF.Cos(0.5f * MathF.PI * t) + audioWin[heldOffset + j] * MathF.Sin(0.5f * MathF.PI * t);
+                    }
+                }
+                else
+                {
+                    Array.Copy(_held, 0, output, outPos, heldLen);
+                }
+                outPos += heldLen;
+            }
+            int copyNew = regionSamples - holdSamples;
+            Array.Copy(audioWin, offsetS, output, outPos, copyNew);
+            if (holdSamples > 0)
+            {
+                if (_held.Length != holdSamples) _held = new float[holdSamples];
+                Array.Copy(audioWin, offsetS + copyNew, _held, 0, holdSamples);
+            }
+            else
+            {
+                _held = Array.Empty<float>();
+            }
+            _processedCodes = E;
+            return output;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _held = Array.Empty<float>();
+            _allCodes.Clear();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _workspace.Dispose(); } catch { }
+        try { _weights.Dispose(); } catch { }
+        if (_ownsRuntime) _runtime.Dispose();
+    }
+}

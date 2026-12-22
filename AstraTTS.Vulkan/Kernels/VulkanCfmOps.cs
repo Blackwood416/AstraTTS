@@ -20,8 +20,28 @@ public static class VulkanCfmOps
 
     public static void GemmF32(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
         uint m, uint n, uint k)
+        => GemmF32(r, a, b, c, m, n, k, barrierAfter: true);
+
+    public static void GemmF32(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
+        uint m, uint n, uint k, bool barrierAfter)
     {
-        r.Dispatch("gemm_f32", 12, 3, new[] { a, b, c }, Push(m, n, k), (n + 63) / 64, (m + 63) / 64);
+        r.Dispatch("gemm_f32", 12, 3, new[] { a, b, c }, Push(m, n, k), (n + 63) / 64, (m + 63) / 64,
+            barrierAfter: barrierAfter);
+    }
+
+    public static void PadF32ToFp16(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst,
+        uint m, uint k, uint mPadded, uint kPadded)
+    {
+        uint total = checked(mPadded * (kPadded >> 1));
+        r.Dispatch("pad_f32_to_fp16", 16, 2, new[] { src, dst },
+            Push(m, k, mPadded, kPadded), (total + 255) / 256);
+    }
+
+    public static void GemmFp16Cm(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
+        uint mPadded, uint nPadded, uint kPadded, bool barrierAfter = true)
+    {
+        r.Dispatch("gemm_fp16_cm", 12, 3, new[] { a, b, c }, Push(mPadded, nPadded, kPadded),
+            nPadded / 64, mPadded / 64, barrierAfter: barrierAfter);
     }
 
     public static void LayerNorm(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice gamma, VulkanBufferSlice beta,
@@ -116,8 +136,22 @@ public static class VulkanCfmOps
 
     public static void CfmAttention(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
         VulkanBufferSlice output, uint frames)
+        => CfmAttention(r, q, k, v, output, frames, useSubgroup32: true);
+
+    public static void CfmAttention(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice output, uint frames, bool useSubgroup32)
     {
-        r.Dispatch("cfm_attention_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 127) / 128, 16);
+        if (useSubgroup32)
+        {
+            if (frames <= 256)
+                r.Dispatch("cfm_attention_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 31) / 32, 16);
+            else
+                r.Dispatch("cfm_attention_q4_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 63) / 64, 16);
+        }
+        else
+        {
+            r.Dispatch("cfm_attention_portable_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 127) / 128, 16);
+        }
     }
 
     public static void CfmGateResidual(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice bias,

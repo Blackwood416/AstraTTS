@@ -353,14 +353,14 @@ namespace AstraTTS.Core.Config
         /// <summary>
         /// 启用 Vulkan 加速的子图列表，可选值：cfm（cfm_step）/ cfm_cond / vocoder / encp /
         /// gpt_encoder / sovits。留空时使用默认集合（V5: cfm, cfm_cond, vocoder, encp, gpt_encoder；
-        /// v2ProPlus: sovits）；M5 已支持 V5 全部模块与 gpt_encoder（v2ProPlus 可用 gpt_encoder），其余自动回退 CPU。
+        /// v2ProPlus: sovits）；M6 已支持 V5 全部模块与 v2ProPlus sovits，其余自动回退 CPU。
         /// </summary>
         public List<string>? VulkanModules { get; set; }
 
         /// <summary>Vulkan 初始化/执行失败时是否回退到 CPU native 后端（默认 true）。</summary>
         public bool VulkanFallbackToCpu { get; set; } = true;
 
-        /// <summary>Vulkan 计算精度：f32（默认，M5 对齐阶段）/ bf16 / fp16（后续阶段）。</summary>
+        /// <summary>Vulkan 计算精度：f32（默认）/ fp16（仅 V5 cfm_step 混合精度 fp16_io_f32）/ auto（设备支持则 cfm_step 用 fp16）；其余模块保持 F32。</summary>
         public string VulkanPrecision { get; set; } = "f32";
 
         /// <summary>

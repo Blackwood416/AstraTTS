@@ -1,0 +1,42 @@
+#version 460
+// Portable fallback V5 CFM DiT self-attention for GPUs with subgroupSize != 32 or maxWG < 512.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint T; } pc;
+shared float sQ[64][128];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+    uint qi = gl_WorkGroupID.x * 128u + tid;
+    if (qi >= pc.T) return;
+    uint col = head * 64u;
+    uint qBase = qi * 1024u + col;
+    for (uint d = 0u; d < 64u; d++) sQ[d][tid] = q[qBase + d] * 0.125;
+    float acc[64];
+    for (uint d = 0u; d < 64u; d++) acc[d] = 0.0;
+    float m = -1e30;
+    float s = 0.0;
+    for (uint j = 0u; j < pc.T; j++) {
+        uint kvBase = j * 1024u + col;
+        float dot = 0.0;
+        for (uint d = 0u; d < 64u; d++) dot = fma(sQ[d][tid], k[kvBase + d], dot);
+        if (j == 0u) {
+            m = dot;
+            s = 1.0;
+            for (uint d = 0u; d < 64u; d++) acc[d] = v[kvBase + d];
+        } else {
+            float nm = max(m, dot);
+            float e = exp(dot - nm);
+            float alpha = exp(m - nm);
+            s = s * alpha + e;
+            for (uint d = 0u; d < 64u; d++) acc[d] = acc[d] * alpha + e * v[kvBase + d];
+            m = nm;
+        }
+    }
+    float inv = 1.0 / s;
+    uint oBase = qi * 1024u + col;
+    for (uint d = 0u; d < 64u; d++) outData[oBase + d] = acc[d] * inv;
+}

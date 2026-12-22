@@ -1,0 +1,17 @@
+#version 460
+// Generic WaveNet residual/skip split (channels C):
+// x[t,c] += rs[t,c]; out[t,c] += rs[t,C+c].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Out { float outData[]; };
+layout(set = 0, binding = 2) readonly buffer Rs { float rs[]; };
+layout(push_constant) uniform PC { uint T; uint C; } pc;
+void main() {
+    uint total = pc.T * pc.C;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+    uint t = i / pc.C;
+    uint c = i - t * pc.C;
+    x[i] += rs[t * 2u * pc.C + c];
+    outData[i] += rs[t * 2u * pc.C + pc.C + c];
+}

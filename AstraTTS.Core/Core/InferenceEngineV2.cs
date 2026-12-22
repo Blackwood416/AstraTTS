@@ -161,20 +161,26 @@ namespace AstraTTS.Core.Core
             bool vkVocoder = _isV5 && useVulkan && vulkanModules.Contains("vocoder");
             bool vkEncp = _isV5 && useVulkan && (vulkanModules.Contains("encp") || vulkanModules.Contains("v5_encp"));
             bool vkGptEncoder = useVulkan && (vulkanModules.Contains("gpt_encoder") || vulkanModules.Contains("gpt_enc"));
+            bool vkSovits = !_isV5 && useVulkan && vulkanModules.Contains("sovits");
+            string vkPrecision = "f32";
             if (useVulkan)
             {
-                string precision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
-                if (precision != "f32")
+                vkPrecision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
+                if (vkPrecision != "f32" && vkPrecision != "fp16" && vkPrecision != "auto")
                 {
                     if (config.VulkanFallbackToCpu)
                     {
-                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M5 尚不支持，回退 CPU native");
-                        vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false;
+                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M6 尚不支持，回退 CPU native");
+                        vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
                     }
-                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M5 尚不支持，仅支持 f32");
+                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M6 尚不支持，仅支持 f32 / fp16 / auto");
+                }
+                else if (vkPrecision != "f32")
+                {
+                    Console.WriteLine($"[V2] VulkanPrecision='{config.VulkanPrecision}'：仅 V5 cfm_step 使用 FP16 混合精度（fp16_io_f32），其余 Vulkan 模块保持 F32");
                 }
             }
-            if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder)
+            if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder || vkSovits)
             {
                 try
                 {
@@ -186,9 +192,9 @@ namespace AstraTTS.Core.Core
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
                     _vulkanRuntime = null;
-                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false;
+                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
                 }
-                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; }
+                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false; }
             }
 
             static string RequireFile(string path, string what)
@@ -265,8 +271,25 @@ namespace AstraTTS.Core.Core
                 int sovitsThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
                 tasks.Add(() =>
                 {
-                    _sovitsBackend = SafetensorsSovits.Load(sovitsPath, sovitsThreads);
-                    Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
+                    if (vkSovits && _vulkanRuntime != null)
+                    {
+                        try
+                        {
+                            _sovitsBackend = VulkanSovits.Load(sovitsPath, _vulkanRuntime);
+                            Console.WriteLine($"[V2] Vulkan SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
+                        }
+                        catch (Exception ex) when (config.VulkanFallbackToCpu)
+                        {
+                            Console.WriteLine($"[V2] ⚠️ Vulkan SoVITS 加载失败，回退 CPU：{ex.Message}");
+                            _sovitsBackend = SafetensorsSovits.Load(sovitsPath, sovitsThreads);
+                            Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
+                        }
+                    }
+                    else
+                    {
+                        _sovitsBackend = SafetensorsSovits.Load(sovitsPath, sovitsThreads);
+                        Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
+                    }
                 });
             }
             else
@@ -276,16 +299,36 @@ namespace AstraTTS.Core.Core
                 {
                     if (vkCfm && _vulkanRuntime != null)
                     {
+                        string requested = vkPrecision == "auto"
+                            ? (VulkanV5CfmStep.SupportsFp16Mixed(_vulkanRuntime.Context.DeviceInfo) ? "fp16" : "f32")
+                            : vkPrecision;
                         try
                         {
-                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime);
+                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, requested);
                             Console.WriteLine($"[V5] Vulkan CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
                         {
-                            Console.WriteLine($"[V5] ⚠️ Vulkan CFM DiT 加载失败，回退 CPU：{ex.Message}");
-                            _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
-                            Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                            Console.WriteLine($"[V5] ⚠️ Vulkan CFM DiT ({requested}) 加载失败：{ex.Message}");
+                            if (requested != "f32")
+                            {
+                                try
+                                {
+                                    _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, "f32");
+                                    Console.WriteLine($"[V5] Vulkan CFM DiT 回退 F32 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                                }
+                                catch (Exception ex2)
+                                {
+                                    Console.WriteLine($"[V5] ⚠️ Vulkan CFM DiT F32 加载失败，回退 CPU：{ex2.Message}");
+                                    _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                                    Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                                }
+                            }
+                            else
+                            {
+                                _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                                Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                            }
                         }
                     }
                     else
@@ -1461,6 +1504,10 @@ namespace AstraTTS.Core.Core
                 Array.Fill(referSpec, 1f);
                 var sv = new float[20480];
                 TryWarm("sovits", () => sovits.Synthesize(codes, phones, referSpec, 4, sv, 0f));
+            }
+            else if (_sovitsBackend is VulkanSovits vkSovits)
+            {
+                TryWarm("sovits", () => vkSovits.Warmup());
             }
             if (_sslBackend is SafetensorsSslEncoder ssl)
                 TryWarm("ssl", () => ssl.Extract(new float[16000]));

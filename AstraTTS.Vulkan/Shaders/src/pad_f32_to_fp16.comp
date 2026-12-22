@@ -1,0 +1,20 @@
+#version 460
+// Convert & zero-pad F32 [M, K] -> FP16 [Mp, Kp] (Kp must be even; packed as uint pairs via packHalf2x16).
+// Clamps finite values to [-65504, 65504] to prevent FP16 Inf/NaN overflow.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float srcData[]; };
+layout(set = 0, binding = 1) buffer Dst { uint dstData[]; };
+layout(push_constant) uniform PC { uint M; uint K; uint Mp; uint Kp; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint kp2 = pc.Kp >> 1u;
+    uint total = pc.Mp * kp2;
+    if (i >= total) return;
+    uint r = i / kp2;
+    uint c2 = i - r * kp2;
+    uint c0 = c2 << 1u;
+    uint c1 = c0 + 1u;
+    float v0 = (r < pc.M && c0 < pc.K) ? clamp(srcData[r * pc.K + c0], -65504.0, 65504.0) : 0.0;
+    float v1 = (r < pc.M && c1 < pc.K) ? clamp(srcData[r * pc.K + c1], -65504.0, 65504.0) : 0.0;
+    dstData[i] = packHalf2x16(vec2(v0, v1));
+}

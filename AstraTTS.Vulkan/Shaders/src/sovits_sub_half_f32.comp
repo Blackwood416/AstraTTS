@@ -1,0 +1,14 @@
+#version 460
+// Subtract second half: x[t, half+c] -= y[t,c] in-place (time-major [T,C]).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint frames; uint channels; uint halfC; } pc;
+void main() {
+    uint total = pc.frames * pc.halfC;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+    uint t = i / pc.halfC;
+    uint c = i - t * pc.halfC;
+    x[t * pc.channels + pc.halfC + c] -= y[i];
+}

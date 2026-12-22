@@ -96,6 +96,7 @@ namespace AstraTTS.Tests
             string path = Path.Combine(models!, "cfm_step.safetensors");
             var cpu = SafetensorsV5CfmStep.Load(path);
             using var vk = VulkanV5CfmStep.Load(path, runtime);
+            Assert.Equal("Vulkan F32", vk.ComputeBackend);
             const int T = 173;
             var x = Rand(100 * T, 21);
             var cond = Rand(T * 1024, 22);
@@ -104,6 +105,33 @@ namespace AstraTTS.Tests
             var c = Compare(cpuVel, vkVel);
             Console.WriteLine($"[VulkanCfmStep] T={T} velocity max={c.MaxAbs:E3} rel={c.RelL2:E3} cos={c.Cos:F8}");
             Assert.True(c.RelL2 < 1e-3 && c.Cos > 0.99999, $"velocity parity failed: rel={c.RelL2:E3} max={c.MaxAbs:E3} cos={c.Cos:F8}");
+        }
+
+        [SkippableFact]
+        public void VulkanCfmStep_Fp16Mixed_MatchesCpu()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "cfm_step.safetensors")), "cfm_step weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+            Skip.If(!VulkanV5CfmStep.SupportsFp16Mixed(runtime.Context.DeviceInfo), "FP16 8x8x16 cooperative matrix (subgroupSize=32) unavailable");
+
+            string path = Path.Combine(models!, "cfm_step.safetensors");
+            var cpu = SafetensorsV5CfmStep.Load(path);
+            using var vk = VulkanV5CfmStep.Load(path, runtime, "fp16");
+            Assert.Equal("Vulkan FP16-mixed", vk.ComputeBackend);
+
+            foreach (int T in new[] { 173, 632 })
+            {
+                var x = Rand(100 * T, 21);
+                var cond = Rand(T * 1024, 22);
+                var cpuVel = cpu.Step(x, T, 0.25f, cond);
+                var vkVel = vk.Step(x, T, 0.25f, cond);
+                var c = Compare(cpuVel, vkVel);
+                Console.WriteLine($"[VulkanCfmStep FP16-mixed] T={T} velocity max={c.MaxAbs:E3} rel={c.RelL2:E3} cos={c.Cos:F8}");
+                Assert.True(c.RelL2 < 2e-4 && c.Cos > 0.999999,
+                    $"FP16-mixed T={T} parity failed: rel={c.RelL2:E3} max={c.MaxAbs:E3} cos={c.Cos:F8}");
+            }
         }
     }
 }

@@ -1,41 +1,61 @@
 #version 460
-layout(local_size_x = 128) in;
-layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
-layout(set = 0, binding = 1) readonly buffer K { float k[]; };
-layout(set = 0, binding = 2) readonly buffer V { float v[]; };
-layout(set = 0, binding = 3) buffer Out { float outData[]; };
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// V5 CFM DiT self-attention (16 heads x 64, hidden 1024, bidirectional, scale = 0.125).
+// Optimized for subgroupSize == 32 & maxWorkGroupInvocations >= 512 (T <= 256 path):
+// 16 subgroups/workgroup (512 threads), 2 queries/subgroup (32 queries/WG), BK=16 SLM K/V tile,
+// vec2 coalesced loads (2 floats/lane = 64 dims), exp2 pre-scaled Q, online softmax.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec2 qBuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec2 kBuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec2 vBuf[]; };
+layout(set = 0, binding = 3) buffer Out { vec2 outBuf[]; };
 layout(push_constant) uniform PC { uint T; } pc;
-shared float sQ[64][128];
+shared vec2 sK[16][32];
+shared vec2 sV[16][32];
 void main() {
-    uint tid = gl_LocalInvocationID.x;
+    uint d = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
     uint head = gl_WorkGroupID.y;
-    uint qi = gl_WorkGroupID.x * 128u + tid;
-    if (qi >= pc.T) return;
-    uint col = head * 64u;
-    uint qBase = qi * 1024u + col;
-    for (uint d = 0u; d < 64u; d++) sQ[d][tid] = q[qBase + d] * 0.125;
-    float acc[64];
-    for (uint d = 0u; d < 64u; d++) acc[d] = 0.0;
-    float m = -1e30;
-    float s = 0.0;
-    for (uint j = 0u; j < pc.T; j++) {
-        uint kvBase = j * 1024u + col;
-        float dot = 0.0;
-        for (uint d = 0u; d < 64u; d++) dot = fma(sQ[d][tid], k[kvBase + d], dot);
-        if (j == 0u) {
-            m = dot;
-            s = 1.0;
-            for (uint d = 0u; d < 64u; d++) acc[d] = v[kvBase + d];
-        } else {
-            float nm = max(m, dot);
-            float e = exp(dot - nm);
-            float alpha = exp(m - nm);
-            s = s * alpha + e;
-            for (uint d = 0u; d < 64u; d++) acc[d] = acc[d] * alpha + e * v[kvBase + d];
-            m = nm;
+    uint wgQ0 = gl_WorkGroupID.x * 32u;
+    uint qb = wgQ0 + sg * 2u;
+    uint hOff = head * 32u;
+    vec2 q0 = (qb < pc.T)      ? qBuf[qb * 512u + hOff + d] * (0.125 * 1.4426950408889634) : vec2(0.0);
+    vec2 q1 = (qb + 1u < pc.T) ? qBuf[(qb + 1u) * 512u + hOff + d] * (0.125 * 1.4426950408889634) : vec2(0.0);
+    vec2 acc0 = vec2(0.0), acc1 = vec2(0.0);
+    float m0 = -3.4e38, m1 = -3.4e38;
+    float s0 = 0.0, s1 = 0.0;
+    for (uint j0 = 0u; j0 < pc.T; j0 += 16u) {
+        uint j = j0 + sg;
+        if (j < pc.T) {
+            uint kvIdx = j * 512u + hOff + d;
+            sK[sg][d] = kBuf[kvIdx];
+            sV[sg][d] = vBuf[kvIdx];
         }
+        barrier();
+        uint tileLen = min(16u, pc.T - j0);
+        if (qb < pc.T) {
+            for (uint r = 0u; r < tileLen; r++) {
+                vec2 kv = sK[r][d];
+                vec2 vv = sV[r][d];
+                float d0 = subgroupAdd(fma(q0.x, kv.x, q0.y * kv.y));
+                float nm0 = max(m0, d0);
+                float e0 = exp2(d0 - nm0);
+                float a0 = exp2(m0 - nm0);
+                s0 = s0 * a0 + e0;
+                acc0 = fma(acc0, vec2(a0), e0 * vv);
+                m0 = nm0;
+
+                float d1 = subgroupAdd(fma(q1.x, kv.x, q1.y * kv.y));
+                float nm1 = max(m1, d1);
+                float e1 = exp2(d1 - nm1);
+                float a1 = exp2(m1 - nm1);
+                s1 = s1 * a1 + e1;
+                acc1 = fma(acc1, vec2(a1), e1 * vv);
+                m1 = nm1;
+            }
+        }
+        barrier();
     }
-    float inv = 1.0 / s;
-    uint oBase = qi * 1024u + col;
-    for (uint d = 0u; d < 64u; d++) outData[oBase + d] = acc[d] * inv;
+    if (qb < pc.T)      outBuf[qb * 512u + hOff + d] = acc0 * (1.0 / s0);
+    if (qb + 1u < pc.T) outBuf[(qb + 1u) * 512u + hOff + d] = acc1 * (1.0 / s1);
 }

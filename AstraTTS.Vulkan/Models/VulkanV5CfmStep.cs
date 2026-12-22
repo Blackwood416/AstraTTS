@@ -1,11 +1,15 @@
 using System.Runtime.InteropServices;
 using AstraTTS.Inference;
+using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
 
 /// <summary>
-/// Vulkan (F32) implementation of the V5 CFM DiT single-step velocity estimator.
-/// One call records the full 22-block DiT graph into a single command buffer.
+/// Vulkan implementation of the V5 CFM DiT single-step velocity estimator.
+/// Supports full F32 ("f32", default) and mixed precision FP16 ("fp16": fp16_io_f32, where
+/// input_embed.proj and proj_out stay F32, the 22 DiT blocks' 132 GEMMs run on FP16
+/// cooperative matrix with F32 accumulation, and LayerNorm/Modulate/RoPE/Attention/Conv/
+/// GELU/Gate stay F32). One call records the full 22-block DiT graph into one command buffer.
 /// </summary>
 public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
 {
@@ -19,6 +23,7 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private const int ConvChannels = 64;
     private const int ConvKernel = 31;
     private const float LayerNormEps = 1e-6f;
+    private const float Fp16Max = 65504f;
 
     private sealed class Block
     {
@@ -34,6 +39,8 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly bool _useFp16;
+    private readonly bool _useSubgroup32Attn;
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
@@ -58,16 +65,42 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
 
     private VulkanBufferSlice _xT, _hidden, _hiddenAlt, _conv1, _norm, _normMod;
     private VulkanBufferSlice _q, _k, _v, _attn, _proj, _inter, _inter2, _ffOut;
+    private VulkanBufferSlice _aLow1024, _aLow2048;
     private VulkanBufferSlice _velT, _velOut, _mod, _modOut, _timeEmb;
     private int _wsFrames;
     private bool _disposed;
 
-    public string ComputeBackend => "Vulkan F32";
+    public string ComputeBackend => _useFp16 ? "Vulkan FP16-mixed" : "Vulkan F32";
+
+    public static bool SupportsFp16Mixed(VulkanDeviceInfo info)
+    {
+        if (!info.HasCooperativeMatrix || !info.HasShaderFloat16 || !info.HasStorageBuffer16Bit)
+            return false;
+        if (info.SubgroupSize != 32)
+            return false;
+        foreach (var cm in info.CooperativeMatrix)
+        {
+            if (cm.M == 8 && cm.N == 8 && cm.K == 16 &&
+                cm.AType == VkComponentTypeKHR.Float16 &&
+                cm.BType == VkComponentTypeKHR.Float16 &&
+                cm.ResultType == VkComponentTypeKHR.Float32 &&
+                cm.Scope == VkScopeKHR.Subgroup)
+                return true;
+        }
+        return false;
+    }
 
     public static VulkanV5CfmStep Load(string weightsPath, VulkanRuntime runtime)
+        => Load(weightsPath, runtime, "f32");
+
+    public static VulkanV5CfmStep Load(string weightsPath, VulkanRuntime runtime, string precision)
     {
+        bool useFp16 = ParsePrecision(precision);
+        if (useFp16 && !SupportsFp16Mixed(runtime.Context.DeviceInfo))
+            throw new NotSupportedException(
+                $"Vulkan device '{runtime.Context.DeviceInfo.Name}' does not support FP16 8x8x16 cooperative matrix with subgroupSize=32.");
         var tensors = SafeTensorFile.LoadV5CfmStep(weightsPath);
-        return new VulkanV5CfmStep(tensors, runtime, ownsRuntime: false);
+        return new VulkanV5CfmStep(tensors, runtime, ownsRuntime: false, useFp16);
     }
 
     public static VulkanV5CfmStep Load(string weightsPath)
@@ -76,13 +109,25 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
         try
         {
             var tensors = SafeTensorFile.LoadV5CfmStep(weightsPath);
-            return new VulkanV5CfmStep(tensors, runtime, ownsRuntime: true);
+            return new VulkanV5CfmStep(tensors, runtime, ownsRuntime: true, useFp16: false);
         }
         catch
         {
             runtime.Dispose();
             throw;
         }
+    }
+
+    private static bool ParsePrecision(string? precision)
+    {
+        string p = string.IsNullOrWhiteSpace(precision) ? "f32" : precision.Trim().ToLowerInvariant();
+        return p switch
+        {
+            "f32" => false,
+            "fp16" => true,
+            "bf16" => throw new NotSupportedException("VulkanV5CfmStep does not enable bf16 (fails numerical gate; use fp16 or f32)."),
+            _ => throw new ArgumentException($"Unsupported VulkanV5CfmStep precision '{precision}'. Expected 'f32' or 'fp16'.", nameof(precision)),
+        };
     }
 
     private static float[] Get(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
@@ -105,6 +150,30 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
         return slice;
     }
 
+    private VulkanBufferSlice UploadFp16Clamped(float[] data, int k, int n)
+    {
+        if ((k & 15) != 0 || (n & 63) != 0)
+            throw new InvalidDataException($"FP16 CoopMat weight requires K%16==0 and N%64==0, got [{k},{n}]");
+        if (data.Length != checked(k * n))
+            throw new InvalidDataException($"Expected {k * n} elements, got {data.Length}");
+        var packed = new ushort[data.Length];
+        for (int i = 0; i < data.Length; i++)
+        {
+            float v = data[i];
+            if (!float.IsNaN(v)) v = Math.Clamp(v, -Fp16Max, Fp16Max);
+            packed[i] = BitConverter.HalfToUInt16Bits((Half)v);
+        }
+        var slice = _weights.Allocate((ulong)packed.Length * 2UL);
+        _weights.Upload(slice, MemoryMarshal.AsBytes(packed.AsSpan()));
+        return slice;
+    }
+
+    private VulkanBufferSlice UploadDitWeight(Dictionary<string, SafeTensor> tensors, string name, int k, int n)
+    {
+        var data = Get(tensors, name, k, n);
+        return _useFp16 ? UploadFp16Clamped(data, k, n) : Upload(data);
+    }
+
     private static float[] BuildConvWeight(Dictionary<string, SafeTensor> tensors, string prefix)
     {
         var w = Get(tensors, prefix + ".weight", 1024, ConvChannels, ConvKernel);
@@ -122,13 +191,21 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
         return taps;
     }
 
-    private VulkanV5CfmStep(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime)
+    private VulkanV5CfmStep(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime, bool useFp16)
     {
         _runtime = runtime;
         _ownsRuntime = ownsRuntime;
+        _useFp16 = useFp16;
+        var info = runtime.Context.DeviceInfo;
+        _useSubgroup32Attn = info.SubgroupSize == 32 && info.MaxComputeWorkGroupInvocations >= 512;
         if (tensors.Count != 323)
             throw new InvalidDataException($"Expected 323 cfm_step tensors, found {tensors.Count}");
-        _weights = new VulkanArena(runtime.Context, "cfm_step_weights", preserveOnGrow: true, initialCapacity: 1400UL << 20);
+        // F32: ~1.30 GB (554 MB attn_norm + 738 MB DiT + ~35 MB conv/io).
+        // FP16-mixed: ~960 MB (554 MB F32 attn_norm + 369 MB FP16 DiT + ~35 MB F32 conv/io).
+        // Must fit without arena growth so previously handed-out VulkanBufferSlices remain valid.
+        ulong weightCap = useFp16 ? (1024UL << 20) : (1400UL << 20);
+        _weights = new VulkanArena(runtime.Context, useFp16 ? "cfm_step_weights_fp16" : "cfm_step_weights",
+            preserveOnGrow: false, initialCapacity: weightCap);
         _workspace = new VulkanArena(runtime.Context, "cfm_step_workspace", preserveOnGrow: false);
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
         try
@@ -140,6 +217,7 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
             _timeW2 = Get(tensors, "time_mlp.2.weight", 1024, 1024);
             _timeB2 = Get(tensors, "time_mlp.2.bias", 1024);
 
+            // input_embed.proj and proj_out always stay F32 (fp16_io_f32 mixed precision).
             _inputProjW = Upload(Get(tensors, "input_embed.proj.weight", Mel, Hidden));
             _conv0W = Upload(BuildConvWeight(tensors, "conv_pos.0"));
             _conv0B = Upload(Get(tensors, "conv_pos.0.bias", Hidden));
@@ -155,6 +233,7 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
             _ones = Upload(ones);
             _zeros = Upload(new float[Hidden]);
 
+            var initialWeightsBuf = _weights.Buffer;
             for (int n = 0; n < Blocks; n++)
             {
                 string p = $"blocks.{n}.";
@@ -162,20 +241,22 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 {
                     AttnNormWeight = Upload(Get(tensors, p + "attn_norm.weight", 6 * Hidden, Hidden)),
                     AttnNormBias = Upload(Get(tensors, p + "attn_norm.bias", 6 * Hidden)),
-                    QWeight = Upload(Get(tensors, p + "to_q.weight", Hidden, Hidden)),
+                    QWeight = UploadDitWeight(tensors, p + "to_q.weight", Hidden, Hidden),
                     QBias = Upload(Get(tensors, p + "to_q.bias", Hidden)),
-                    KWeight = Upload(Get(tensors, p + "to_k.weight", Hidden, Hidden)),
+                    KWeight = UploadDitWeight(tensors, p + "to_k.weight", Hidden, Hidden),
                     KBias = Upload(Get(tensors, p + "to_k.bias", Hidden)),
-                    VWeight = Upload(Get(tensors, p + "to_v.weight", Hidden, Hidden)),
+                    VWeight = UploadDitWeight(tensors, p + "to_v.weight", Hidden, Hidden),
                     VBias = Upload(Get(tensors, p + "to_v.bias", Hidden)),
-                    OutWeight = Upload(Get(tensors, p + "to_out.weight", Hidden, Hidden)),
+                    OutWeight = UploadDitWeight(tensors, p + "to_out.weight", Hidden, Hidden),
                     OutBias = Upload(Get(tensors, p + "to_out.bias", Hidden)),
-                    Ff1Weight = Upload(Get(tensors, p + "ff1.weight", Hidden, Ffn)),
+                    Ff1Weight = UploadDitWeight(tensors, p + "ff1.weight", Hidden, Ffn),
                     Ff1Bias = Upload(Get(tensors, p + "ff1.bias", Ffn)),
-                    Ff2Weight = Upload(Get(tensors, p + "ff2.weight", Ffn, Hidden)),
+                    Ff2Weight = UploadDitWeight(tensors, p + "ff2.weight", Ffn, Hidden),
                     Ff2Bias = Upload(Get(tensors, p + "ff2.bias", Hidden)),
                 };
             }
+            if (!ReferenceEquals(initialWeightsBuf, _weights.Buffer))
+                throw new InvalidOperationException("cfm_step weight arena resized during load, invalidating slices.");
         }
         catch
         {
@@ -186,57 +267,67 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
     }
 
     private static ulong Align(ulong v) => (v + 255UL) & ~255UL;
+    private static int PadUp64(int v) => (v + 63) & ~63;
 
     private void EnsureWorkspace(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
         if (frames == _wsFrames && _workspace.Used > 0) return;
         int t = frames;
-        ulong[] elems =
+        int tGemm = _useFp16 ? PadUp64(frames) : frames;
+        ulong[] bytes =
         {
-            (ulong)t * Mel,        // xT
-            (ulong)t * Hidden,     // hidden
-            (ulong)t * Hidden,     // hiddenAlt
-            (ulong)t * Hidden,     // conv1
-            (ulong)t * Hidden,     // norm
-            (ulong)t * Hidden,     // normMod
-            (ulong)t * Hidden,     // q
-            (ulong)t * Hidden,     // k
-            (ulong)t * Hidden,     // v
-            (ulong)t * Hidden,     // attn
-            (ulong)t * Hidden,     // proj
-            (ulong)t * Ffn,        // inter
-            (ulong)t * Ffn,        // inter2
-            (ulong)t * Hidden,     // ffOut
-            (ulong)t * Mel,        // velT
-            (ulong)t * Mel,        // velOut
-            (ulong)(6 * Hidden),   // mod
-            (ulong)(2 * Hidden),   // modOut
-            (ulong)Hidden,         // timeEmb
+            (ulong)t * Mel * 4UL,           // xT
+            (ulong)t * Hidden * 4UL,        // hidden
+            (ulong)t * Hidden * 4UL,        // hiddenAlt
+            (ulong)t * Hidden * 4UL,        // conv1
+            (ulong)t * Hidden * 4UL,        // norm
+            (ulong)t * Hidden * 4UL,        // normMod
+            (ulong)tGemm * Hidden * 4UL,    // q
+            (ulong)tGemm * Hidden * 4UL,    // k
+            (ulong)tGemm * Hidden * 4UL,    // v
+            (ulong)t * Hidden * 4UL,        // attn
+            (ulong)tGemm * Hidden * 4UL,    // proj
+            (ulong)tGemm * Ffn * 4UL,       // inter
+            (ulong)t * Ffn * 4UL,           // inter2
+            (ulong)tGemm * Hidden * 4UL,    // ffOut
+            (ulong)t * Mel * 4UL,           // velT
+            (ulong)t * Mel * 4UL,           // velOut
+            (ulong)(6 * Hidden) * 4UL,      // mod
+            (ulong)(2 * Hidden) * 4UL,      // modOut
+            (ulong)Hidden * 4UL,            // timeEmb
+            _useFp16 ? (ulong)tGemm * Hidden * 2UL : 0UL, // aLow1024
+            _useFp16 ? (ulong)tGemm * Ffn * 2UL : 0UL,    // aLow2048
         };
         ulong total = 0;
-        foreach (var e in elems) total += Align(e * 4UL);
+        foreach (var b in bytes)
+            if (b > 0) total += Align(b);
         _workspace.EnsureCapacity(total);
         _workspace.Reset();
-        _xT = _workspace.Allocate(elems[0] * 4UL);
-        _hidden = _workspace.Allocate(elems[1] * 4UL);
-        _hiddenAlt = _workspace.Allocate(elems[2] * 4UL);
-        _conv1 = _workspace.Allocate(elems[3] * 4UL);
-        _norm = _workspace.Allocate(elems[4] * 4UL);
-        _normMod = _workspace.Allocate(elems[5] * 4UL);
-        _q = _workspace.Allocate(elems[6] * 4UL);
-        _k = _workspace.Allocate(elems[7] * 4UL);
-        _v = _workspace.Allocate(elems[8] * 4UL);
-        _attn = _workspace.Allocate(elems[9] * 4UL);
-        _proj = _workspace.Allocate(elems[10] * 4UL);
-        _inter = _workspace.Allocate(elems[11] * 4UL);
-        _inter2 = _workspace.Allocate(elems[12] * 4UL);
-        _ffOut = _workspace.Allocate(elems[13] * 4UL);
-        _velT = _workspace.Allocate(elems[14] * 4UL);
-        _velOut = _workspace.Allocate(elems[15] * 4UL);
-        _mod = _workspace.Allocate(elems[16] * 4UL);
-        _modOut = _workspace.Allocate(elems[17] * 4UL);
-        _timeEmb = _workspace.Allocate(elems[18] * 4UL);
+        _xT = _workspace.Allocate(bytes[0]);
+        _hidden = _workspace.Allocate(bytes[1]);
+        _hiddenAlt = _workspace.Allocate(bytes[2]);
+        _conv1 = _workspace.Allocate(bytes[3]);
+        _norm = _workspace.Allocate(bytes[4]);
+        _normMod = _workspace.Allocate(bytes[5]);
+        _q = _workspace.Allocate(bytes[6]);
+        _k = _workspace.Allocate(bytes[7]);
+        _v = _workspace.Allocate(bytes[8]);
+        _attn = _workspace.Allocate(bytes[9]);
+        _proj = _workspace.Allocate(bytes[10]);
+        _inter = _workspace.Allocate(bytes[11]);
+        _inter2 = _workspace.Allocate(bytes[12]);
+        _ffOut = _workspace.Allocate(bytes[13]);
+        _velT = _workspace.Allocate(bytes[14]);
+        _velOut = _workspace.Allocate(bytes[15]);
+        _mod = _workspace.Allocate(bytes[16]);
+        _modOut = _workspace.Allocate(bytes[17]);
+        _timeEmb = _workspace.Allocate(bytes[18]);
+        if (_useFp16)
+        {
+            _aLow1024 = _workspace.Allocate(bytes[19]);
+            _aLow2048 = _workspace.Allocate(bytes[20]);
+        }
         _wsFrames = frames;
     }
 
@@ -263,8 +354,8 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
         if (buf == null || buf.Size < needed)
         {
             buf?.Dispose();
-            buf = _runtime.Context.CreateBuffer(needed, Vortice.Vulkan.VkBufferUsageFlags.StorageBuffer,
-                Vortice.Vulkan.VkMemoryPropertyFlags.DeviceLocal);
+            buf = _runtime.Context.CreateBuffer(needed, VkBufferUsageFlags.StorageBuffer,
+                VkMemoryPropertyFlags.DeviceLocal);
             _staticSlots[slot] = buf;
         }
         buf.Upload(MemoryMarshal.AsBytes(cond.AsSpan()), 0);
@@ -338,10 +429,21 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
             var staticSlice = GetStaticSlice(staticCond, frames);
 
             uint uT = (uint)frames;
+            uint tPad = (uint)PadUp64(frames);
             uint hiddenCount = checked(uT * Hidden);
+            ulong hiddenBytes = (ulong)hiddenCount * 4UL;
+            ulong ffnBytes = checked((ulong)uT * Ffn * 4UL);
             ulong modBytes = Hidden * 4UL;
             var hidden = _hidden;
             var hiddenAlt = _hiddenAlt;
+
+            // Exact-sized [T, C] views for downstream F32 ops when FP16 GEMM outputs are row-padded.
+            var qView = _useFp16 ? Sub(_q, 0, hiddenBytes) : _q;
+            var kView = _useFp16 ? Sub(_k, 0, hiddenBytes) : _k;
+            var vView = _useFp16 ? Sub(_v, 0, hiddenBytes) : _v;
+            var projView = _useFp16 ? Sub(_proj, 0, hiddenBytes) : _proj;
+            var interView = _useFp16 ? Sub(_inter, 0, ffnBytes) : _inter;
+            var ffOutView = _useFp16 ? Sub(_ffOut, 0, hiddenBytes) : _ffOut;
 
             var rec = _recorder;
             rec.Begin();
@@ -360,23 +462,57 @@ public sealed class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 VulkanCfmOps.LayerNorm(rec, hidden, _ones, _zeros, _norm, uT, Hidden, LayerNormEps);
                 VulkanCfmOps.Modulate(rec, _norm, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
                     _normMod, uT, Hidden);
-                VulkanCfmOps.GemmF32(rec, _normMod, block.QWeight, _q, uT, Hidden, Hidden);
-                VulkanCfmOps.GemmF32(rec, _normMod, block.KWeight, _k, uT, Hidden, Hidden);
-                VulkanCfmOps.GemmF32(rec, _normMod, block.VWeight, _v, uT, Hidden, Hidden);
-                VulkanCfmOps.CfmBiasRope(rec, _q, _k, _v, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
-                VulkanCfmOps.CfmAttention(rec, _q, _k, _v, _attn, uT);
-                VulkanCfmOps.GemmF32(rec, _attn, block.OutWeight, _proj, uT, Hidden, Hidden);
-                VulkanCfmOps.CfmGateResidual(rec, _proj, block.OutBias, Sub(_mod, 2 * modBytes, modBytes),
+                if (_useFp16)
+                {
+                    VulkanCfmOps.PadF32ToFp16(rec, _normMod, _aLow1024, uT, Hidden, tPad, Hidden);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow1024, block.QWeight, _q, tPad, Hidden, Hidden, barrierAfter: false);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow1024, block.KWeight, _k, tPad, Hidden, Hidden, barrierAfter: false);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow1024, block.VWeight, _v, tPad, Hidden, Hidden, barrierAfter: true);
+                }
+                else
+                {
+                    VulkanCfmOps.GemmF32(rec, _normMod, block.QWeight, _q, uT, Hidden, Hidden, barrierAfter: false);
+                    VulkanCfmOps.GemmF32(rec, _normMod, block.KWeight, _k, uT, Hidden, Hidden, barrierAfter: false);
+                    VulkanCfmOps.GemmF32(rec, _normMod, block.VWeight, _v, uT, Hidden, Hidden, barrierAfter: true);
+                }
+                VulkanCfmOps.CfmBiasRope(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
+                VulkanCfmOps.CfmAttention(rec, qView, kView, vView, _attn, uT, _useSubgroup32Attn);
+                if (_useFp16)
+                {
+                    VulkanCfmOps.PadF32ToFp16(rec, _attn, _aLow1024, uT, Hidden, tPad, Hidden);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow1024, block.OutWeight, _proj, tPad, Hidden, Hidden);
+                }
+                else
+                {
+                    VulkanCfmOps.GemmF32(rec, _attn, block.OutWeight, _proj, uT, Hidden, Hidden);
+                }
+                VulkanCfmOps.CfmGateResidual(rec, projView, block.OutBias, Sub(_mod, 2 * modBytes, modBytes),
                     hidden, hiddenAlt, uT, Hidden);
                 (hidden, hiddenAlt) = (hiddenAlt, hidden);
 
                 VulkanCfmOps.LayerNorm(rec, hidden, _ones, _zeros, _norm, uT, Hidden, LayerNormEps);
                 VulkanCfmOps.Modulate(rec, _norm, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
                     _normMod, uT, Hidden);
-                VulkanCfmOps.GemmF32(rec, _normMod, block.Ff1Weight, _inter, uT, Ffn, Hidden);
-                VulkanCfmOps.BiasAct(rec, _inter, block.Ff1Bias, _inter2, uT, Ffn, VulkanActivation.GeluTanh);
-                VulkanCfmOps.GemmF32(rec, _inter2, block.Ff2Weight, _ffOut, uT, Hidden, Ffn);
-                VulkanCfmOps.CfmGateResidual(rec, _ffOut, block.Ff2Bias, Sub(_mod, 5 * modBytes, modBytes),
+                if (_useFp16)
+                {
+                    VulkanCfmOps.PadF32ToFp16(rec, _normMod, _aLow1024, uT, Hidden, tPad, Hidden);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow1024, block.Ff1Weight, _inter, tPad, Ffn, Hidden);
+                }
+                else
+                {
+                    VulkanCfmOps.GemmF32(rec, _normMod, block.Ff1Weight, _inter, uT, Ffn, Hidden);
+                }
+                VulkanCfmOps.BiasAct(rec, interView, block.Ff1Bias, _inter2, uT, Ffn, VulkanActivation.GeluTanh);
+                if (_useFp16)
+                {
+                    VulkanCfmOps.PadF32ToFp16(rec, _inter2, _aLow2048, uT, Ffn, tPad, Ffn);
+                    VulkanCfmOps.GemmFp16Cm(rec, _aLow2048, block.Ff2Weight, _ffOut, tPad, Hidden, Ffn);
+                }
+                else
+                {
+                    VulkanCfmOps.GemmF32(rec, _inter2, block.Ff2Weight, _ffOut, uT, Hidden, Ffn);
+                }
+                VulkanCfmOps.CfmGateResidual(rec, ffOutView, block.Ff2Bias, Sub(_mod, 5 * modBytes, modBytes),
                     hidden, hiddenAlt, uT, Hidden);
                 (hidden, hiddenAlt) = (hiddenAlt, hidden);
             }

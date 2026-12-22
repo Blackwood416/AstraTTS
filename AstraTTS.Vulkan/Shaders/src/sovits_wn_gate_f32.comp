@@ -1,0 +1,20 @@
+#version 460
+// Generic WaveNet gated activation (channels C):
+// acts[t,c] = tanh(xIn[t,c] + gt[c]) * sigmoid(xIn[t,C+c] + gs[c]) with subnormal flush.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer XIn { float xIn[]; };
+layout(set = 0, binding = 1) readonly buffer Gt { float gt[]; };
+layout(set = 0, binding = 2) readonly buffer Gs { float gs[]; };
+layout(set = 0, binding = 3) buffer Acts { float acts[]; };
+layout(push_constant) uniform PC { uint T; uint C; } pc;
+void main() {
+    uint total = pc.T * pc.C;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+    uint t = i / pc.C;
+    uint c = i - t * pc.C;
+    float v1 = xIn[t * 2u * pc.C + c] + gt[c];
+    float v2 = xIn[t * 2u * pc.C + pc.C + c] + gs[c];
+    float p = tanh(clamp(v1, -20.0, 20.0)) / (1.0 + exp(-v2));
+    acts[i] = (abs(p) >= 1.17549435e-38) ? p : 0.0;
+}
