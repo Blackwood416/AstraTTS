@@ -508,8 +508,8 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
       `V5VocoderBackend: safetensors`；
     - `v5_frontend.safetensors`：`tools/converter/v5_frontend_safetensors.py`（从 `v5_frontend.onnx`
       提取 Hann 窗与 mel 滤波器），`V5FrontendBackend: safetensors`；
-    - `vq_encoder.safetensors`：`tools/converter/vq_encoder_safetensors.py`（从 `vq_encoder.onnx`
-      提取 FP16 权重并转为运行时使用的 F32），`VqEncoderBackend: safetensors`；
+    - `vq_encoder.safetensors`：`tools/converter/vq_encoder_safetensors.py`（兼容 V5 FP16 与
+      v2ProPlus F32 两种 `vq_encoder.onnx` 命名/精度，输出运行时 F32），`VqEncoderBackend: safetensors`；
     - `cfm_cond.safetensors`：`tools/converter/cfm_cond_safetensors.py`（从 `cfm_cond.onnx` 提取
       ConvNeXtV2 权重与 4096×512 位置嵌入），`V5CfmCondBackend: safetensors`；
     - `ssl.safetensors`：`tools/converter/ssl_safetensors.py`（从 `ssl.onnx` 提取 HuBERT/Wav2Vec2
@@ -519,13 +519,21 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
       优先从 `shared/v1_extra/bert/bert.safetensors` 加载（供前端文本特征），也可放在模型目录。
     - `gpt_encoder.safetensors`：`tools/converter/gpt_encoder_safetensors.py`（从 `gpt_encoder.onnx`
       提取 24 层 GPT 编码器 296 个 F32 权重/位置表，约 319 MB），`GptEncoderBackend: safetensors`；
-    - `gpt_step.safetensors`：`tools/converter/gpt_step_safetensors.py`（从 `gpt_step.onnx`
-      提取 389 个 I8/F32 tensor，含 97 个对称 int8 MatMulInteger 权重与 per-channel scale，
-      约 87 MB），`GptStepBackend: safetensors`；
+    - `gpt_step.safetensors`：`tools/converter/gpt_step_safetensors.py`（自动识别 V5 的 389 个
+      I8/F32 动态量化权重或 v2ProPlus 的 292 个 F32 权重；v2ProPlus 权重按 `[out,in]` 存储供
+      F32 GEMV，约 315 MB），`GptStepBackend: safetensors`；
     - `cfm_step.safetensors`：`tools/converter/cfm_step_safetensors.py`（从 `cfm_step.onnx`
       提取 22 层 DiT 的 323 个 F32 tensor，约 1.32 GB），`V5CfmStepBackend: safetensors`；
     - `v5_encp.safetensors`：`tools/converter/v5_encp_safetensors.py`（从 `v5_encp.onnx`
       提取 decode_encp 的 292 个 F32 tensor，约 45.17 M 参数 / 180.7 MB），`V5EncpBackend: safetensors`。
+    - `sovits.safetensors`（v2ProPlus）：`tools/converter/sovits_safetensors.py`（从 `sovits.onnx`
+      提取并折叠 weight_norm 后共 543 个 F32 tensor / 84.3 M 参数 / 337 MB），`SovitsBackend: safetensors`；
+      纯托管实现 `SafetensorsSovits` 覆盖 MelStyleEncoder ref_enc + sv_emb/PReLU/ge_to512、
+      codebook 查表 ×2、Conformer enc_p + MRTE、4 层 weight-norm ResidualCouplingBlock flow、
+      VITS Generator（32 kHz）。与 ONNX（`noise_scale=0`）对拍：ge maxabs `1.1e-5`、ge512 `1.8e-5`、
+      enc_p m/logs `9.3e-6`/`8.3e-7`、flow out、decoder 全部一致，最终 audio maxabs `4.9e-6`、cos 1.0；
+      GPT Step F32 两步 topk indices 50/50 一致、k/v_new maxabs `7.6e-6`/`5.2e-6`；
+      SSL `9.8e-6`、VQ 24/24 codes 一致。
 
     构建时不再需要 BLAS 库：默认是纯托管 AVX2/FMA SGEMM + 融合 direct Conv1d（无 AVX2/FMA
     时回退 `Vector<float>`）；`-p:AstraTTSNativeBlas=true` 只为其它 Sgemm 路径引入通用 OpenBLAS。
@@ -542,4 +550,14 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     （快于 ORT 约 20 ms/步）；cfm_cond/ssl/bert/gpt_encoder/cfm_step/v5_encp 当前仍比 ORT 慢，待后续优化。
     V5 的 10 个子图（frontend/vq_encoder/ssl/cfm_cond/cfm_step/bert/gpt_encoder/gpt_step/v5_encp/vocoder）
     均已支持 safetensors 后端，全部切换后不再加载任何 ONNX session；默认后端仍是 onnx。
+    v2ProPlus 的 6 个子图（ssl/vq_encoder/bert/gpt_encoder/gpt_step F32/sovits）也已全部支持 safetensors：
+    模型目录放入对应 `.safetensors`，并配置 `SslBackend/BertBackend/VqEncoderBackend/GptEncoderBackend/
+    GptStepBackend/SovitsBackend: safetensors` 后，非流式 `PredictAsync` 全程不创建任何 ONNX session。
+    实测（`test_models/exp_native/config.v2native.yaml`，短句“今天天气很不错，我们一起去公园散步吧。”）：
+    非流式 `--bench 1` 总 2427 ms / 音频 4.40 s / **RTF 0.552**；长句 5434 ms / 10.36 s / **RTF 0.525**；
+    `--bench` 之外的 `PredictAsync` 单次 2950 ms（短句）/ 5795 ms（长句），ASR CER 均为 0.000；
+    同机同句全 ONNX 基线单次 6266 ms。拆解（短句）：frontend 81 ms、gpt_step 871 ms（110 步，7.92 ms/步）、
+    sovits 1255 ms；长句 gpt_step 2566 ms（259 步，9.91 ms/步）、sovits 2490 ms。
+    v2ProPlus native 转换产物在 `resources/models_v2/default/`（vq/ssl/gpt_encoder/gpt_step/sovits.safetensors；
+    BERT 复用 `resources/shared/v1_extra/bert/bert.safetensors`）。
     `v5_frontend` 的 mel 在线性幅度上平均相对误差约 `1.4e-4`（float32 FFT 舍入），不影响 ASR 验收。

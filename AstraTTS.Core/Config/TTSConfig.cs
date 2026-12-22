@@ -291,9 +291,15 @@ namespace AstraTTS.Core.Config
 
         /// <summary>
         /// GPT 自回归单步后端。onnx (默认) 使用 gpt_step.onnx；safetensors 使用
-        /// gpt_step.safetensors 与纯托管动态量化 GPT 单步实现。
+        /// gpt_step.safetensors 与纯托管 GPT 单步实现（自动识别 V5 int8 或 v2ProPlus F32 权重）。
         /// </summary>
         public string GptStepBackend { get; set; } = "onnx";
+
+        /// <summary>
+        /// v2ProPlus SoVITS 声码器后端。onnx (默认) 使用 sovits.onnx；safetensors 使用
+        /// sovits.safetensors 与纯托管 decode 链路（ref_enc + enc_p + MRTE + flow + 32kHz Generator）。
+        /// </summary>
+        public string SovitsBackend { get; set; } = "onnx";
 
         /// <summary>
         /// V5 CFM DiT 单步后端。onnx (默认) 使用 cfm_step.onnx；safetensors 使用

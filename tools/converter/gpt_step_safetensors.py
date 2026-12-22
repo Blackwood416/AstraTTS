@@ -97,6 +97,25 @@ def main() -> int:
         tensors[out_name + ".weight"] = np.ascontiguousarray(q.T)  # [out, in] int8
         tensors[out_name + ".scale"] = np.ascontiguousarray(scale)
 
+    def take_dense(node_name: str, out_name: str, expected_in: int, expected_out: int) -> None:
+        node = next((n for n in graph.node if n.op_type == "MatMul" and n.name == node_name), None)
+        if node is None:
+            raise ValueError(f"MatMul node not found: {node_name}")
+        w_name = node.input[1]
+        if w_name not in initializers:
+            raise ValueError(f"{node_name}: weight {w_name} is not an initializer")
+        w = numpy_helper.to_array(initializers[w_name])
+        if w.dtype != np.float32 or w.shape != (expected_in, expected_out):
+            raise ValueError(f"{w_name}: expected F32 {(expected_in, expected_out)}, got {w.dtype} {w.shape}")
+        if not np.isfinite(w).all():
+            raise ValueError(f"{w_name}: non-finite values")
+        used.add(w_name)
+        # Native F32 GEMV reads each output row contiguously.
+        tensors[out_name + ".weight"] = np.ascontiguousarray(w.T)  # [out, in] F32
+
+    quantized_graph = any(n.op_type == "MatMulInteger" for n in graph.node)
+    take_weight = take_quant if quantized_graph else take_dense
+
     pos_table = None
     for node in graph.node:
         if node.op_type == "Constant" and node.output[0] == "/Constant_52_output_0":
@@ -116,11 +135,11 @@ def main() -> int:
         base = f"t2s_model.model.h.layers.{n}"
         out = f"layers.{n}"
         mm_base = 6 * n
-        in_proj_node = "/MatMul_quant" if n == 0 else f"/MatMul_{mm_base}_quant"
-        take_quant(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN)
-        take_quant(f"/MatMul_{mm_base + 3}_quant", f"{out}.out_proj", HIDDEN, HIDDEN)
-        take_quant(f"/MatMul_{mm_base + 4}_quant", f"{out}.linear1", HIDDEN, FFN)
-        take_quant(f"/MatMul_{mm_base + 5}_quant", f"{out}.linear2", FFN, HIDDEN)
+        in_proj_node = "/MatMul_quant" if (quantized_graph and n == 0) else ("/MatMul" if n == 0 else f"/MatMul_{mm_base}_quant" if quantized_graph else f"/MatMul_{mm_base}")
+        take_weight(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN)
+        take_weight(f"/MatMul_{mm_base + 3}_quant" if quantized_graph else f"/MatMul_{mm_base + 3}", f"{out}.out_proj", HIDDEN, HIDDEN)
+        take_weight(f"/MatMul_{mm_base + 4}_quant" if quantized_graph else f"/MatMul_{mm_base + 4}", f"{out}.linear1", HIDDEN, FFN)
+        take_weight(f"/MatMul_{mm_base + 5}_quant" if quantized_graph else f"/MatMul_{mm_base + 5}", f"{out}.linear2", FFN, HIDDEN)
         take_f32(f"{base}.self_attn.in_proj_bias", f"{out}.in_proj.bias", (3 * HIDDEN,))
         take_f32(f"{base}.self_attn.out_proj.bias", f"{out}.out_proj.bias", (HIDDEN,))
         take_f32(f"{base}.linear1.bias", f"{out}.linear1.bias", (FFN,))
@@ -130,23 +149,24 @@ def main() -> int:
         take_f32(f"{base}.norm2.weight", f"{out}.norm2.weight", (HIDDEN,))
         take_f32(f"{base}.norm2.bias", f"{out}.norm2.bias", (HIDDEN,))
 
-    take_quant("/ar_predict_layer/MatMul_quant", "predict", HIDDEN, PREDICT_VOCAB)
+    take_weight("/ar_predict_layer/MatMul_quant" if quantized_graph else "/ar_predict_layer/MatMul", "predict", HIDDEN, PREDICT_VOCAB)
 
-    expected_count = 3 + LAYERS * 16 + 2
+    expected_count = 3 + LAYERS * (16 if quantized_graph else 12) + (2 if quantized_graph else 1)
     if len(tensors) != expected_count:
         raise ValueError(f"expected {expected_count} canonical tensors, got {len(tensors)}")
     unused = sorted(set(initializers) - used)
     if unused:
         raise ValueError(f"unused initializers in gpt_step.onnx: {unused[:8]}")
 
+    schema = "astratts-gpt-step-inference-v1" if quantized_graph else "astratts-gpt-step-f32-inference-v1"
     save_file(tensors, str(output), metadata={
-        "schema": "astratts-gpt-step-inference-v1",
+        "schema": schema,
         "component": "gpt_step",
         "architecture": "GPT-SoVITS-V2/V5-AR-Step",
         "format": "onnx-extracted",
         "source_sha256": sha256_file(source),
     })
-    print(f"saved {output}: {len(tensors)} tensors (I8/F32), {output.stat().st_size:,} bytes")
+    print(f"saved {output}: {len(tensors)} tensors ({'I8/F32' if quantized_graph else 'F32'}), {output.stat().st_size:,} bytes")
     print(f"source_sha256={sha256_file(source)}")
     return 0
 

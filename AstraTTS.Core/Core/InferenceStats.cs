@@ -58,6 +58,12 @@ namespace AstraTTS.Core.Core
         /// <summary>声码器调用次数。</summary>
         public int VocoderCalls { get; set; }
 
+        /// <summary>v2ProPlus SoVITS 原生合成累计耗时。</summary>
+        public double SovitsMs { get; set; }
+
+        /// <summary>v2ProPlus SoVITS 合成调用次数。</summary>
+        public int SovitsCalls { get; set; }
+
         /// <summary>流式管线里等待在途声学窗口的累计耗时（越接近 0 说明 CPU 侧完全压住了 GPU）。</summary>
         public double StreamOverlapWaitMs { get; set; }
 
@@ -86,7 +92,8 @@ namespace AstraTTS.Core.Core
             $"gpt_step={GptStepMs:F0}ms/{GptSteps} kv={KvUpdateMs:F0}ms | " +
             $"encp={EncpMs:F0}ms/{EncpCalls} cfm={CfmStepMs:F0}ms/{CfmStepCalls} " +
             $"cond={CfmCondMs:F0}ms/{CfmCondCalls} " +
-            $"voc={VocoderMs:F0}ms/{VocoderCalls}";
+            $"voc={VocoderMs:F0}ms/{VocoderCalls}" +
+            (SovitsCalls > 0 ? $" sovits={SovitsMs:F0}ms/{SovitsCalls}" : "");
 
         public void Reset()
         {
@@ -106,6 +113,8 @@ namespace AstraTTS.Core.Core
             CfmCondMs = 0;
             VocoderMs = 0;
             VocoderCalls = 0;
+            SovitsMs = 0;
+            SovitsCalls = 0;
             StreamOverlapWaitMs = 0;
             StreamOverlapWindows = 0;
             TotalMs = 0;
@@ -133,6 +142,8 @@ namespace AstraTTS.Core.Core
             if (CfmCondCalls > 0)
                 Line("cfm_cond", CfmCondMs, $"{CfmCondCalls} calls（条件外提，每句 1 次）");
             Line("vocoder", VocoderMs, $"{VocoderCalls} calls");
+            if (SovitsCalls > 0)
+                Line("sovits", SovitsMs, $"{SovitsCalls} calls");
             if (StreamOverlapWindows > 0)
                 Line("overlap_wait", StreamOverlapWaitMs,
                      $"{StreamOverlapWindows} windows 后台跑（此为等它落地的时间，越小越好）");

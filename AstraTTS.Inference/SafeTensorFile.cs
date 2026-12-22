@@ -35,8 +35,31 @@ internal static class SafeTensorFile
     public static Dictionary<string, SafeTensor> LoadGptStep(string path) =>
         Load(path, "astratts-gpt-step-inference-v1", "gpt_step");
 
+    public static Dictionary<string, SafeTensor> LoadGptStepF32(string path) =>
+        Load(path, "astratts-gpt-step-f32-inference-v1", "gpt_step");
+
     public static Dictionary<string, SafeTensor> LoadV5Encp(string path) =>
         Load(path, "astratts-v5-encp-inference-v1", "v5_encp");
+
+    public static Dictionary<string, SafeTensor> LoadSovits(string path) =>
+        Load(path, "astratts-sovits-v2-inference-v1", "sovits");
+
+    public static string ReadSchema(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Span<byte> lengthBytes = stackalloc byte[8];
+        stream.ReadExactly(lengthBytes);
+        ulong headerLength = BinaryPrimitives.ReadUInt64LittleEndian(lengthBytes);
+        if (headerLength == 0 || headerLength > 64 * 1024 * 1024 || headerLength > (ulong)(stream.Length - 8))
+            throw new InvalidDataException($"Invalid safetensors header length {headerLength}");
+        byte[] headerBytes = new byte[checked((int)headerLength)];
+        stream.ReadExactly(headerBytes);
+        using var json = JsonDocument.Parse(headerBytes);
+        if (!json.RootElement.TryGetProperty("__metadata__", out var metadata) ||
+            !metadata.TryGetProperty("schema", out var schema))
+            return "";
+        return schema.GetString() ?? "";
+    }
 
     public static Dictionary<string, SafeTensor> Load(string path, string expectedSchema, string expectedComponent)
     {

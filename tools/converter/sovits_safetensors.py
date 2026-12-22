@@ -1,0 +1,299 @@
+"""Extract v2ProPlus sovits.onnx into a native safetensors bundle.
+
+The ONNX graph contains:
+  * MelStyleEncoder (ref_enc) + sv_emb Gemm + PReLU + ge_to512 projection
+  * ResidualVectorQuantizer codebook lookup (1024 x 768) + nearest x2 resize
+  * TextEncoder enc_p (Conformer SSL/text/encoder2, MRTE cross-attention, proj 192->384)
+  * ResidualCouplingBlock flow (4 weight-normed WaveNet coupling layers)
+  * VITS Generator dec (weight-normed ConvTranspose1d + ResBlock1 stacks + conv_post)
+
+Weight normalization (weight_g / weight_v) is folded into a plain .weight tensor using the
+same L2 norm over dims (1, 2) as the ONNX ReduceL2 nodes.  All names are canonicalized by
+stripping the ``vq_model.`` prefix; anonymous MatMul weights are mapped through the node
+names that consume them.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import numpy_helper
+from safetensors.numpy import save_file
+
+SCHEMA = "astratts-sovits-v2-inference-v1"
+COMPONENT = "sovits"
+
+LAYERS = 6
+HIDDEN = 192
+HEADS = 2
+HEAD_DIM = 96
+FFN = 768
+TEXT_VOCAB = 732
+REF_STYLE_DIM = 1024
+SV_DIM = 20480
+GIN_CHANNELS = 1024
+FLOW_COUNT = 4
+FLOW_HIDDEN = 192
+FLOW_KERNEL = 5
+FLOW_LAYERS = 4
+DEC_CHANNELS = 768
+UPSAMPLE_RATES = (10, 8, 2, 2, 2)
+UPSAMPLE_KERNELS = (20, 16, 8, 2, 2)
+RESBLOCK_KERNELS = (3, 7, 11)
+
+# Anonymous MatMul weights -> canonical tensor names.
+_MATMUL_MAP = {
+    "/ref_enc/spectral/spectral.0/fc/MatMul": "ref_enc.spectral.0.fc.weight",
+    "/ref_enc/spectral/spectral.3/fc/MatMul": "ref_enc.spectral.3.fc.weight",
+    "/ref_enc/slf_attn/w_qs/MatMul": "ref_enc.slf_attn.w_qs.weight",
+    "/ref_enc/slf_attn/w_ks/MatMul": "ref_enc.slf_attn.w_ks.weight",
+    "/ref_enc/slf_attn/w_vs/MatMul": "ref_enc.slf_attn.w_vs.weight",
+    "/ref_enc/slf_attn/fc/MatMul": "ref_enc.slf_attn.fc.weight",
+    "/ref_enc/fc/fc/MatMul": "ref_enc.fc.fc.weight",
+    "/ge_to512/MatMul": "ge_to512.weight",
+}
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _take_initializer(initializers, name, tensors, used, out_name=None):
+    if name not in initializers:
+        raise ValueError(f"missing initializer {name}")
+    used.add(name)
+    arr = numpy_helper.to_array(initializers[name]).astype(np.float32, copy=False)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name}: non-finite values")
+    tensors[out_name or name] = np.ascontiguousarray(arr)
+
+
+def _fold_weight_norm(initializers, base, tensors, used):
+    """Fold weight_v / weight_g -> weight (ONNX ReduceL2 over dims 1,2)."""
+    g_name = base + ".weight_g"
+    v_name = base + ".weight_v"
+    if g_name not in initializers or v_name not in initializers:
+        raise ValueError(f"missing weight_norm tensors for {base}")
+    g = numpy_helper.to_array(initializers[g_name]).astype(np.float32, copy=False)
+    v = numpy_helper.to_array(initializers[v_name]).astype(np.float32, copy=False)
+    if g.ndim != 3 or v.ndim != 3 or g.shape[1:] != (1, 1) or g.shape[0] != v.shape[0]:
+        raise ValueError(f"{base}: unexpected weight_norm shapes g={g.shape} v={v.shape}")
+    norm = np.sqrt(np.sum(v * v, axis=(1, 2), keepdims=True))
+    if np.any(norm == 0):
+        raise ValueError(f"{base}: zero weight_norm norm")
+    w = v * (g / norm)
+    if not np.isfinite(w).all():
+        raise ValueError(f"{base}: non-finite folded weight")
+    used.add(g_name)
+    used.add(v_name)
+    out_base = base[len("vq_model."):] if base.startswith("vq_model.") else base
+    tensors[out_base + ".weight"] = np.ascontiguousarray(w)
+
+
+def convert(source: Path, output: Path, force: bool = False) -> dict:
+    if output.exists() and not force:
+        raise SystemExit(f"refusing to overwrite {output} (use --force)")
+    raw = source.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    model = onnx.load_model_from_string(raw)
+    graph = model.graph
+    initializers = {t.name: t for t in graph.initializer}
+    used: set[str] = set()
+    tensors: dict[str, np.ndarray] = {}
+
+    # 1. Fold all weight_norm pairs into plain Conv1d / ConvTranspose1d weights.
+    wn_bases: set[str] = set()
+    for name in initializers:
+        if name.endswith(".weight_v"):
+            wn_bases.add(name[: -len(".weight_v")])
+    for base in sorted(wn_bases):
+        if not base.startswith("vq_model."):
+            raise ValueError(f"unexpected weight_norm prefix: {base}")
+        _fold_weight_norm(initializers, base, tensors, used)
+
+    # 2. Copy all remaining named initializers, stripping the vq_model. prefix.
+    for t in graph.initializer:
+        if t.name in used:
+            continue
+        if t.name.startswith("onnx::"):
+            continue
+        if t.name in ("vq_model.flow.flows.1.pre.weight",):
+            # Flip nodes have no weights; nothing to copy.
+            continue
+        if not t.name.startswith("vq_model."):
+            raise ValueError(f"unexpected named initializer: {t.name}")
+        out_name = t.name[len("vq_model."):]
+        _take_initializer(initializers, t.name, tensors, used, out_name)
+
+    # 3. Anonymous weights consumed by MatMul / PRelu.
+    for node in graph.node:
+        if node.op_type == "MatMul" and node.name in _MATMUL_MAP:
+            w_name = node.input[1]
+            if w_name not in initializers:
+                raise ValueError(f"{node.name}: weight {w_name} is not an initializer")
+            out_name = _MATMUL_MAP[node.name]
+            _take_initializer(initializers, w_name, tensors, used, out_name)
+        elif node.op_type == "PRelu" and node.name == "/prelu/PRelu":
+            w_name = node.input[1]
+            out_name = "prelu.weight"
+            _take_initializer(initializers, w_name, tensors, used, out_name)
+
+    # 4. dec.conv_post has no bias in PyTorch (is_bias=False); provide an explicit zero bias
+    #    so the shared Conv1d layer can consume a uniform .weight/.bias contract.
+    if "dec.conv_post.bias" not in tensors:
+        w = tensors.get("dec.conv_post.weight")
+        if w is None:
+            raise ValueError("missing dec.conv_post.weight")
+        tensors["dec.conv_post.bias"] = np.zeros((w.shape[0],), dtype=np.float32)
+
+    # 5. Validate the canonical contract.
+    expected: dict[str, tuple[int, ...]] = {
+        "quantizer.vq.layers.0._codebook.embed": (1024, 768),
+        "enc_p.ssl_proj.weight": (HIDDEN, 768, 1),
+        "enc_p.ssl_proj.bias": (HIDDEN,),
+        "enc_p.text_embedding.weight": (TEXT_VOCAB, HIDDEN),
+        "enc_p.proj.weight": (HIDDEN * 2, HIDDEN, 1),
+        "enc_p.proj.bias": (HIDDEN * 2,),
+        "enc_p.mrte.c_pre.weight": (512, HIDDEN, 1),
+        "enc_p.mrte.c_pre.bias": (512,),
+        "enc_p.mrte.text_pre.weight": (512, HIDDEN, 1),
+        "enc_p.mrte.text_pre.bias": (512,),
+        "enc_p.mrte.c_post.weight": (HIDDEN, 512, 1),
+        "enc_p.mrte.c_post.bias": (HIDDEN,),
+        "enc_p.mrte.cross_attention.conv_q.weight": (512, 512, 1),
+        "enc_p.mrte.cross_attention.conv_q.bias": (512,),
+        "enc_p.mrte.cross_attention.conv_k.weight": (512, 512, 1),
+        "enc_p.mrte.cross_attention.conv_k.bias": (512,),
+        "enc_p.mrte.cross_attention.conv_v.weight": (512, 512, 1),
+        "enc_p.mrte.cross_attention.conv_v.bias": (512,),
+        "enc_p.mrte.cross_attention.conv_o.weight": (512, 512, 1),
+        "enc_p.mrte.cross_attention.conv_o.bias": (512,),
+        "ref_enc.spectral.0.fc.weight": (704, 128),
+        "ref_enc.spectral.0.fc.bias": (128,),
+        "ref_enc.spectral.3.fc.weight": (128, 128),
+        "ref_enc.spectral.3.fc.bias": (128,),
+        "ref_enc.temporal.0.conv1.conv.weight": (256, 128, 5),
+        "ref_enc.temporal.0.conv1.conv.bias": (256,),
+        "ref_enc.temporal.1.conv1.conv.weight": (256, 128, 5),
+        "ref_enc.temporal.1.conv1.conv.bias": (256,),
+        "ref_enc.slf_attn.w_qs.weight": (128, 128),
+        "ref_enc.slf_attn.w_qs.bias": (128,),
+        "ref_enc.slf_attn.w_ks.weight": (128, 128),
+        "ref_enc.slf_attn.w_ks.bias": (128,),
+        "ref_enc.slf_attn.w_vs.weight": (128, 128),
+        "ref_enc.slf_attn.w_vs.bias": (128,),
+        "ref_enc.slf_attn.fc.weight": (128, 128),
+        "ref_enc.slf_attn.fc.bias": (128,),
+        "ref_enc.fc.fc.weight": (128, REF_STYLE_DIM),
+        "ref_enc.fc.fc.bias": (REF_STYLE_DIM,),
+        "sv_emb.weight": (GIN_CHANNELS, SV_DIM),
+        "sv_emb.bias": (GIN_CHANNELS,),
+        "prelu.weight": (GIN_CHANNELS, 1),
+        "ge_to512.weight": (GIN_CHANNELS, 512),
+        "ge_to512.bias": (512,),
+        "dec.conv_pre.weight": (DEC_CHANNELS, HIDDEN, 7),
+        "dec.conv_pre.bias": (DEC_CHANNELS,),
+        "dec.cond.weight": (DEC_CHANNELS, GIN_CHANNELS, 1),
+        "dec.cond.bias": (DEC_CHANNELS,),
+        "dec.conv_post.weight": (1, 24, 7),
+        "dec.conv_post.bias": (1,),
+    }
+    for i, rate in enumerate(UPSAMPLE_RATES):
+        in_c = DEC_CHANNELS >> i
+        out_c = DEC_CHANNELS >> (i + 1)
+        k = UPSAMPLE_KERNELS[i]
+        expected[f"dec.ups.{i}.weight"] = (in_c, out_c, k)
+        expected[f"dec.ups.{i}.bias"] = (out_c,)
+        for j in range(3):
+            ch = out_c
+            rk = RESBLOCK_KERNELS[j]
+            for grp in ("convs1", "convs2"):
+                for l in range(3):
+                    expected[f"dec.resblocks.{i * 3 + j}.{grp}.{l}.weight"] = (ch, ch, rk)
+                    expected[f"dec.resblocks.{i * 3 + j}.{grp}.{l}.bias"] = (ch,)
+    for fi in range(FLOW_COUNT):
+        idx = fi * 2
+        p = f"flow.flows.{idx}"
+        expected[f"{p}.pre.weight"] = (FLOW_HIDDEN, HIDDEN // 2, 1)
+        expected[f"{p}.pre.bias"] = (FLOW_HIDDEN,)
+        expected[f"{p}.post.weight"] = (HIDDEN // 2, FLOW_HIDDEN, 1)
+        expected[f"{p}.post.bias"] = (HIDDEN // 2,)
+        expected[f"{p}.enc.cond_layer.weight"] = (FLOW_LAYERS * 2 * FLOW_HIDDEN, GIN_CHANNELS, 1)
+        expected[f"{p}.enc.cond_layer.bias"] = (FLOW_LAYERS * 2 * FLOW_HIDDEN,)
+        for l in range(FLOW_LAYERS):
+            expected[f"{p}.enc.in_layers.{l}.weight"] = (FLOW_HIDDEN * 2, FLOW_HIDDEN, FLOW_KERNEL)
+            expected[f"{p}.enc.in_layers.{l}.bias"] = (FLOW_HIDDEN * 2,)
+            out_c = FLOW_HIDDEN * 2 if l < FLOW_LAYERS - 1 else FLOW_HIDDEN
+            expected[f"{p}.enc.res_skip_layers.{l}.weight"] = (out_c, FLOW_HIDDEN, 1)
+            expected[f"{p}.enc.res_skip_layers.{l}.bias"] = (out_c,)
+    for i in range(LAYERS):
+        for prefix, layers in (("encoder_ssl", 3), ("encoder_text", 6), ("encoder2", 3)):
+            if i >= layers:
+                continue
+            p = f"enc_p.{prefix}"
+            a = f"{p}.attn_layers.{i}"
+            for q in ("conv_q", "conv_k", "conv_v", "conv_o"):
+                expected[f"{a}.{q}.weight"] = (HIDDEN, HIDDEN, 1)
+                expected[f"{a}.{q}.bias"] = (HIDDEN,)
+            expected[f"{a}.emb_rel_k"] = (1, 9, HEAD_DIM)
+            expected[f"{a}.emb_rel_v"] = (1, 9, HEAD_DIM)
+            expected[f"{p}.ffn_layers.{i}.conv_1.weight"] = (FFN, HIDDEN, 3)
+            expected[f"{p}.ffn_layers.{i}.conv_1.bias"] = (FFN,)
+            expected[f"{p}.ffn_layers.{i}.conv_2.weight"] = (HIDDEN, FFN, 3)
+            expected[f"{p}.ffn_layers.{i}.conv_2.bias"] = (HIDDEN,)
+            for norm in ("norm_layers_1", "norm_layers_2"):
+                expected[f"{p}.{norm}.{i}.gamma"] = (HIDDEN,)
+                expected[f"{p}.{norm}.{i}.beta"] = (HIDDEN,)
+
+    missing = sorted(set(expected) - set(tensors))
+    unexpected = sorted(set(tensors) - set(expected))
+    if missing or unexpected:
+        raise ValueError(f"sovits tensor contract mismatch: missing={missing[:12]}, unexpected={unexpected[:12]}")
+    for name, shape in expected.items():
+        if tuple(tensors[name].shape) != shape:
+            raise ValueError(f"{name}: expected {shape}, got {tuple(tensors[name].shape)}")
+        if not np.isfinite(tensors[name]).all():
+            raise ValueError(f"{name}: non-finite values")
+
+    unused = sorted(set(initializers) - used)
+    if unused:
+        raise ValueError(f"unused initializers in sovits.onnx: {unused[:8]}")
+
+    save_file(tensors, str(output), metadata={
+        "schema": SCHEMA,
+        "component": COMPONENT,
+        "architecture": "GPT-SoVITS-V2ProPlus-SoVITS",
+        "format": "onnx-extracted",
+        "source_sha256": sha,
+        "sampling_rate": "32000",
+    })
+    print(f"saved {output}: {len(tensors)} F32 tensors, {output.stat().st_size:,} bytes")
+    print(f"source_sha256={sha}")
+    return {"tensors": len(tensors), "source_sha256": sha}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=Path, help="trusted sovits.onnx graph")
+    parser.add_argument("--output", required=True, type=Path, help="destination sovits.safetensors")
+    parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    args = parser.parse_args()
+    source = args.source.resolve()
+    output = args.output.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    convert(source, output, args.force)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

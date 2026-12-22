@@ -16,15 +16,24 @@ from onnx import numpy_helper
 from safetensors.numpy import save_file
 
 EXPECTED = {
-    "ssl_proj.weight__fp16": (768, 768, 2),
-    "ssl_proj.bias__fp16": (768,),
-    "onnx::MatMul_53__fp16": (768, 1024),
+    "ssl_proj.weight": (768, 768, 2),
+    "ssl_proj.bias": (768,),
+    "codebook": (768, 1024),
 }
-RENAMED = {
-    "ssl_proj.weight__fp16": "ssl_proj.weight",
-    "ssl_proj.bias__fp16": "ssl_proj.bias",
-    "onnx::MatMul_53__fp16": "quantizer.codebook",
-}
+
+
+def _resolve(initializers, names):
+    for name in names:
+        if name in initializers:
+            return name
+    raise ValueError(f"missing initializer; looked for {names}")
+
+
+def _find_by_shape(initializers, used, shape):
+    for name, tensor in initializers.items():
+        if name not in used and tuple(tensor.dims) == shape:
+            return name
+    raise ValueError(f"no initializer with shape {shape}")
 
 
 def sha256_file(path: Path) -> str:
@@ -52,13 +61,30 @@ def main() -> int:
 
     model = onnx.load(str(source))
     initializers = {tensor.name: tensor for tensor in model.graph.initializer}
-    if set(initializers) != set(EXPECTED):
-        missing = sorted(set(EXPECTED) - set(initializers))
-        unexpected = sorted(set(initializers) - set(EXPECTED))
-        raise ValueError(f"vq_encoder initializer mismatch: missing={missing}, unexpected={unexpected}")
+    if len(initializers) != 3:
+        raise ValueError(f"vq_encoder expected 3 initializers, got {len(initializers)}")
+
+    # V5 stores FP16 weights with a __fp16 suffix; v2ProPlus stores F32 weights
+    # with the original PyTorch names and an anonymous MatMul codebook weight.
+    weight_names = [n for n in initializers if n.endswith("ssl_proj.weight") or n.endswith("ssl_proj.weight__fp16")]
+    bias_names = [n for n in initializers if n.endswith("ssl_proj.bias") or n.endswith("ssl_proj.bias__fp16")]
+    if len(weight_names) != 1 or len(bias_names) != 1:
+        raise ValueError(f"unexpected vq_encoder initializers: {sorted(initializers)}")
+    used = {weight_names[0], bias_names[0]}
+    codebook_name = _find_by_shape(initializers, used, (768, 1024))
+    mapping = {
+        weight_names[0]: "ssl_proj.weight",
+        bias_names[0]: "ssl_proj.bias",
+        codebook_name: "quantizer.codebook",
+    }
+    shapes = {
+        weight_names[0]: (768, 768, 2),
+        bias_names[0]: (768,),
+        codebook_name: (768, 1024),
+    }
 
     tensors: dict[str, np.ndarray] = {}
-    for source_name, shape in EXPECTED.items():
+    for source_name, shape in shapes.items():
         tensor = initializers[source_name]
         if tuple(tensor.dims) != shape:
             raise ValueError(f"{source_name}: expected shape {shape}, got {tuple(tensor.dims)}")
@@ -68,7 +94,7 @@ def main() -> int:
         converted = np.ascontiguousarray(array.astype(np.float32))
         if not np.isfinite(converted).all():
             raise ValueError(f"{source_name}: non-finite values")
-        tensors[RENAMED[source_name]] = converted
+        tensors[mapping[source_name]] = converted
 
     save_file(tensors, str(output), metadata={
         "schema": "astratts-vq-encoder-inference-v1",

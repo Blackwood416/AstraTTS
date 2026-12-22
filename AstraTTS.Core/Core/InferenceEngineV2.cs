@@ -45,6 +45,7 @@ namespace AstraTTS.Core.Core
         private InferenceSession? _gptEncoderSession;// gpt_encoder.onnx
         private InferenceSession? _gptStepSession;   // gpt_step.onnx
         private InferenceSession? _sovitsSession;    // sovits.onnx
+        private ISovits? _sovitsBackend;             // native v2ProPlus SoVITS (optional)
         private InferenceSession? _svSession;        // sv.onnx (ERes2NetV2, V2ProPlus)
         private InferenceSession? _cfmStepSession;   // cfm_step.onnx (V5 Flow Matching)
         private InferenceSession? _vocoderSession;   // vocoder_48k.onnx / vocoder.onnx (V5 48kHz Vocoder)
@@ -123,7 +124,7 @@ namespace AstraTTS.Core.Core
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
-        public bool IsLoaded => (_sslSession != null || _sslBackend != null) && (_sovitsSession != null ||
+        public bool IsLoaded => (_sslSession != null || _sslBackend != null) && (_sovitsSession != null || _sovitsBackend != null ||
             ((_cfmStepSession != null || _v5CfmStepBackend != null) && (_vocoderSession != null || _v5VocoderBackend != null) &&
              (_v5EncpSession != null || _v5EncpBackend != null) && (_v5FrontendSession != null || _v5FrontendBackend != null)));
 
@@ -327,6 +328,15 @@ namespace AstraTTS.Core.Core
             bool useNativeGptStep = gptStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
             _gptStepBackend = null;
 
+            string sovitsBackend = (config.SovitsBackend ?? "onnx").Trim();
+            if (!sovitsBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
+                !sovitsBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"未知的 SoVITS 后端 '{sovitsBackend}'，仅支持 onnx / safetensors");
+            bool useNativeSovits = !_isV5 && sovitsBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase);
+            if (_isV5 && sovitsBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("safetensors SoVITS 后端仅支持 v2ProPlus/v2 模型");
+            _sovitsBackend = null;
+
             string cfmStepBackend = (config.V5CfmStepBackend ?? "onnx").Trim();
             if (!cfmStepBackend.Equals("onnx", StringComparison.OrdinalIgnoreCase) &&
                 !cfmStepBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
@@ -443,7 +453,7 @@ namespace AstraTTS.Core.Core
                     throw new FileNotFoundException($"safetensors GPT Step 模型缺少权重: {gptStepSafetensorsPath}");
                 tasks.Add(() =>
                 {
-                    _gptStepBackend = SafetensorsGptStep.Load(gptStepSafetensorsPath);
+                    _gptStepBackend = SafetensorsGptStepLoader.LoadAny(gptStepSafetensorsPath);
                     Console.WriteLine($"[V2] safetensors GPT Step 已加载（{_gptStepBackend.ComputeBackend}）");
                 });
             }
@@ -520,9 +530,26 @@ namespace AstraTTS.Core.Core
             }
 
             var sovitsPath = Path.Combine(modelDir, "sovits.onnx");
-            if (!_isV5 && File.Exists(sovitsPath))
+            if (!_isV5)
             {
-                tasks.Add(() => _sovitsSession = LoadSession(sovitsPath, "sovits"));
+                if (useNativeSovits)
+                {
+                    var sovitsSafetensors = Path.Combine(modelDir, "sovits.safetensors");
+                    if (!File.Exists(sovitsSafetensors))
+                        throw new FileNotFoundException($"safetensors SoVITS 模型缺少权重: {sovitsSafetensors}");
+                    int sovitsThreads = config.IntraOpNumThreads > 0
+                        ? config.IntraOpNumThreads
+                        : Environment.ProcessorCount;
+                    tasks.Add(() =>
+                    {
+                        _sovitsBackend = SafetensorsSovits.Load(sovitsSafetensors, sovitsThreads);
+                        Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
+                    });
+                }
+                else if (File.Exists(sovitsPath))
+                {
+                    tasks.Add(() => _sovitsSession = LoadSession(sovitsPath, "sovits"));
+                }
             }
 
             var cfmPath = Path.Combine(modelDir, graphs?.CfmStep ?? "cfm_step.onnx");
@@ -696,7 +723,7 @@ namespace AstraTTS.Core.Core
                 Task.Run(() => WarmUpDirectML(frames));
             }
 
-            if (_sovitsSession != null)
+            if (_sovitsSession != null || _sovitsBackend != null)
                 Console.WriteLine("[V2] SoVITS 模型已加载");
             if (_isV5)
             {
@@ -770,6 +797,11 @@ namespace AstraTTS.Core.Core
                 (useNativeCfmStep || useNativeV5Encp || useNativeV5Vocoder || useNativeCfmCond || useNativeGptEncoder);
             if (nativeWarmup)
                 WarmUpNativeV5(useNativeV5Vocoder, sharedBertBackend != null);
+            bool nativeWarmupV2 = !_isV5 &&
+                !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase) &&
+                (useNativeSovits || useNativeGptStep || useNativeGptEncoder || useNativeSsl || useNativeVqEncoder || useNativeBert);
+            if (nativeWarmupV2)
+                WarmUpNativeV2(useNativeSovits, useNativeGptStep, useNativeGptEncoder, useNativeSsl, useNativeVqEncoder, useNativeBert, sharedBertBackend != null);
 
             sw.Stop();
             Console.WriteLine($"[V2] 模型加载完成，耗时: {sw.ElapsedMilliseconds}ms");
@@ -791,6 +823,7 @@ namespace AstraTTS.Core.Core
             _gptStepBackend = other._gptStepBackend;
             _gptSlotMode = other._gptSlotMode;
             _sovitsSession = other._sovitsSession;
+            _sovitsBackend = other._sovitsBackend;
             _svSession = other._svSession;
             _cfmStepSession = other._cfmStepSession;
             _v5CfmStepBackend = other._v5CfmStepBackend;
@@ -1187,7 +1220,7 @@ namespace AstraTTS.Core.Core
             float speed = 1.0f, int chunkSize = 24)
         {
             options = ApplyConfig(options);
-            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || (_gptStepSession == null && _gptStepBackend == null) || (!_isV5 && _sovitsSession == null))
+            if ((_gptEncoderSession == null && _gptEncoderBackend == null) || (_gptStepSession == null && _gptStepBackend == null) || (!_isV5 && _sovitsSession == null && _sovitsBackend == null))
                 throw new InvalidOperationException("模型未加载");
             if (_isV5 && ((_cfmStepSession == null && _v5CfmStepBackend == null) || (_vocoderSession == null && _v5VocoderBackend == null) ||
                           (_v5EncpSession == null && _v5EncpBackend == null)))
@@ -1547,6 +1580,19 @@ namespace AstraTTS.Core.Core
                 return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate);
             }
 
+            if (_sovitsBackend != null)
+            {
+                int nativeSpecDim = referSpec.GetLength(0);
+                int nativeSpecLen = referSpec.GetLength(1);
+                var flatSpec = new float[checked(nativeSpecDim * nativeSpecLen)];
+                Buffer.BlockCopy(referSpec, 0, flatSpec, 0, flatSpec.Length * sizeof(float));
+                long st0 = Stopwatch.GetTimestamp();
+                var nativeAudio = _sovitsBackend.Synthesize(predSemantic, textSeq, flatSpec, nativeSpecLen, svEmb, noiseScale);
+                Stats.SovitsMs += Stopwatch.GetElapsedTime(st0).TotalMilliseconds;
+                Stats.SovitsCalls++;
+                return nativeAudio;
+            }
+
             if (_sovitsSession == null) throw new InvalidOperationException("SoVITS 模型未加载 (或 V5 CFM/Vocoder 缺失)");
 
             int specDim = referSpec.GetLength(0);
@@ -1877,6 +1923,48 @@ namespace AstraTTS.Core.Core
                 }
             }
             Console.WriteLine($"[V5] DirectML 预热完成（{framesList.Length} 个桶，{sw.ElapsedMilliseconds}ms）");
+        }
+
+        private void WarmUpNativeV2(bool warmSovits, bool warmGptStep, bool warmGptEncoder, bool warmSsl, bool warmVq, bool warmBert, bool sharedBert)
+        {
+            var wsw = Stopwatch.StartNew();
+            void TryWarm(string name, Action action)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[V2] ⚠️ native 预热 {name} 失败: {ex.Message.Trim().Split('\n')[0]}");
+                }
+            }
+
+            if (warmGptEncoder && _gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+                TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
+            if (warmGptStep && _gptStepBackend != null)
+            {
+                var kCache = new float[24 * 512 * 512];
+                var vCache = new float[24 * 512 * 512];
+                TryWarm("gpt_step", () => _gptStepBackend.Step(0, kCache, vCache, 1, 1, 0));
+            }
+            if (warmSovits && _sovitsBackend is SafetensorsSovits sovits)
+            {
+                var codes = new long[] { 0, 0, 0, 0 };
+                var phones = new long[] { 0, 0, 0, 0 };
+                var referSpec = new float[1025 * 4];
+                Array.Fill(referSpec, 1f);
+                var sv = new float[20480];
+                TryWarm("sovits", () => sovits.Synthesize(codes, phones, referSpec, 4, sv, 0f));
+            }
+            if (warmSsl && _sslBackend is SafetensorsSslEncoder ssl)
+                TryWarm("ssl", () => ssl.Extract(new float[16000]));
+            if (warmVq && _vqEncoderBackend is SafetensorsVqEncoder vq)
+                TryWarm("vq_encoder", () => vq.Encode(new float[768 * 50]));
+            if (warmBert && !sharedBert && _bertBackend is SafetensorsBertEncoder bert)
+                TryWarm("bert", () => bert.Encode(new long[] { 101, 100, 100, 102 }, new long[] { 1, 1, 1, 1 }, new long[] { 0, 0, 0, 0 }));
+
+            Console.WriteLine($"[V2] native 预热完成（{wsw.ElapsedMilliseconds}ms）");
         }
 
         private void WarmUpNativeV5(bool warmVocoder, bool sharedBert)
@@ -2777,6 +2865,7 @@ namespace AstraTTS.Core.Core
             _gptEncoderSession?.Dispose();
             _gptStepSession?.Dispose();
             _sovitsSession?.Dispose();
+            (_sovitsBackend as IDisposable)?.Dispose();
             _svSession?.Dispose();
             _cfmStepSession?.Dispose();
             _vocoderSession?.Dispose();
