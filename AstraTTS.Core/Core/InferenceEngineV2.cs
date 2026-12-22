@@ -765,6 +765,12 @@ namespace AstraTTS.Core.Core
                 Console.WriteLine($"[V2] ⚠️ 无法从模型读取 KV Cache 形状，使用默认值: {ex.Message}");
             }
 
+            bool nativeWarmup = _isV5 &&
+                !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase) &&
+                (useNativeCfmStep || useNativeV5Encp || useNativeV5Vocoder || useNativeCfmCond || useNativeGptEncoder);
+            if (nativeWarmup)
+                WarmUpNativeV5(useNativeV5Vocoder, sharedBertBackend != null);
+
             sw.Stop();
             Console.WriteLine($"[V2] 模型加载完成，耗时: {sw.ElapsedMilliseconds}ms");
         }
@@ -1871,6 +1877,37 @@ namespace AstraTTS.Core.Core
                 }
             }
             Console.WriteLine($"[V5] DirectML 预热完成（{framesList.Length} 个桶，{sw.ElapsedMilliseconds}ms）");
+        }
+
+        private void WarmUpNativeV5(bool warmVocoder, bool sharedBert)
+        {
+            var wsw = Stopwatch.StartNew();
+            void TryWarm(string name, Action action)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[V5] ⚠️ native 预热 {name} 失败: {ex.Message.Trim().Split('\n')[0]}");
+                }
+            }
+
+            if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+                TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
+            if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
+                TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 32], 32, new float[512 * 32]));
+            if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
+                TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 32], 32, 0.5f, new float[32 * 1024]));
+            if (_v5EncpBackend is SafetensorsV5Encp encp)
+                TryWarm("encp", () => encp.Compute(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new float[1025 * 8], 8));
+            if (warmVocoder && _v5VocoderBackend is SafetensorsV5Vocoder vocoder)
+                TryWarm("vocoder", () => vocoder.Synthesize(new float[100 * 16], 16));
+            if (!sharedBert && _bertBackend is SafetensorsBertEncoder bert)
+                TryWarm("bert", () => bert.Encode(new long[] { 101, 100, 100, 102 }, new long[] { 1, 1, 1, 1 }, new long[] { 0, 0, 0, 0 }));
+
+            Console.WriteLine($"[V5] native 预热完成（{wsw.ElapsedMilliseconds}ms）");
         }
 
         /// <summary>

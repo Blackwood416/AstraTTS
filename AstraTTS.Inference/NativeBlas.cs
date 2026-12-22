@@ -24,7 +24,6 @@ internal static class NativeBlas
     private const int NC = 256;
     private const int KC = 256;
     private const int KCP = 256;
-    private const int NCP = 256;
 
     private static readonly object Gate = new();
     private static int _threads = Math.Max(1, Environment.ProcessorCount);
@@ -140,52 +139,72 @@ internal static class NativeBlas
     {
         int nPanels = (n + NR - 1) / NR;
         int totalMPanels = (m + MR - 1) / MR;
-        int ncPanels = NCP / NR; // 16 panels = 256 columns
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
-        bool use2D = totalMPanels < threads * 2;
-        if (use2D && threads > 1)
-        {
-            int nBlocks = (nPanels + ncPanels - 1) / ncPanels;
-            while (totalMPanels * nBlocks < threads * 2 && ncPanels > 1)
-            {
-                ncPanels = Math.Max(1, ncPanels / 2);
-                nBlocks = (nPanels + ncPanels - 1) / ncPanels;
-            }
-            int mBlocks = Math.Min(totalMPanels, Math.Max(1, (threads * 2 + nBlocks - 1) / nBlocks));
-            int totalTasks = mBlocks * nBlocks;
-            int maxRowsPerTask = ((totalMPanels + mBlocks - 1) / mBlocks) * MR;
-            int packASize = ((maxRowsPerTask + MR - 1) / MR) * KCP * MR;
+        int envMb = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_SGEMM_MBLOCKS"), out int emb) ? emb : 0;
+        int envNb = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_SGEMM_NBLOCKS"), out int enb) ? enb : 0;
 
-            Parallel.For(0, totalTasks, po, task =>
+        int mBlocks, nBlocks;
+        if (threads <= 1)
+        {
+            mBlocks = 1;
+            nBlocks = 1;
+        }
+        else if (envMb > 0 && envNb > 0 && envMb <= totalMPanels && envNb <= nPanels)
+        {
+            mBlocks = envMb;
+            nBlocks = envNb;
+        }
+        else
+        {
+            (mBlocks, nBlocks) = Choose2DGrid(m, n, totalMPanels, nPanels, threads);
+        }
+
+        int totalTasks = mBlocks * nBlocks;
+        int maxRowsPerTask = ((totalMPanels + mBlocks - 1) / mBlocks) * MR;
+        // Avoid splitting a slightly-over-120 row block (e.g. 162 rows in 4x4 on m=632,
+        // or 173 rows in 1x16 on m=173) into 120+tail, which re-reads the entire B slice.
+        int mcSub = maxRowsPerTask <= 180 ? maxRowsPerTask : MC;
+        int packASize = ((mcSub + MR - 1) / MR) * KCP * MR;
+
+        void RunTask(int task)
+        {
+            int mb = task / nBlocks;
+            int nb = task % nBlocks;
+            int p0 = mb * totalMPanels / mBlocks;
+            int p1 = (mb + 1) * totalMPanels / mBlocks;
+            int rowStart = p0 * MR;
+            int rows = Math.Min(m, p1 * MR) - rowStart;
+            if (rows <= 0) return;
+            int jp0 = nb * nPanels / nBlocks;
+            int jp1 = (nb + 1) * nPanels / nBlocks;
+            if (jp1 <= jp0) return;
+
+            var pa = _threadPackA;
+            if (pa == null || pa.Length < packASize)
             {
-                int mb = task / nBlocks;
-                int nb = task % nBlocks;
-                int p0 = mb * totalMPanels / mBlocks;
-                int p1 = (mb + 1) * totalMPanels / mBlocks;
-                int rowStart = p0 * MR;
-                int rows = Math.Min(m, p1 * MR) - rowStart;
-                if (rows <= 0) return;
-                int jp0 = nb * ncPanels;
-                int jp1 = Math.Min(nPanels, jp0 + ncPanels);
-                if (jp1 <= jp0) return;
-                int mPanels = (rows + MR - 1) / MR;
-                var pa = _threadPackA;
-                if (pa == null || pa.Length < packASize)
+                pa = new float[packASize];
+                _threadPackA = pa;
+            }
+            fixed (float* ap = a)
+            fixed (float* bp = packedB)
+            fixed (float* cp = c)
+            fixed (float* pap = pa)
+            {
+                // Loop order within each disjoint 2D tile:
+                // pc (KCP=256) -> ic (MC=120) -> jp -> ip.
+                // Each worker already owns a narrow N slice, so packing A once per (pc, ic)
+                // avoids redundant PackA work while keeping packed A (<=120 KB) and B panel (16 KB) hot.
+                for (int pc = 0; pc < k; pc += KCP)
                 {
-                    pa = new float[packASize];
-                    _threadPackA = pa;
-                }
-                fixed (float* ap = a)
-                fixed (float* bp = packedB)
-                fixed (float* cp = c)
-                fixed (float* pap = pa)
-                {
-                    for (int pc = 0; pc < k; pc += KCP)
+                    int kc = Math.Min(KCP, k - pc);
+                    bool first = pc == 0 && !accumulate;
+                    for (int rOff = 0; rOff < rows; rOff += mcSub)
                     {
-                        int kc = Math.Min(KCP, k - pc);
-                        bool first = pc == 0 && !accumulate;
-                        PackAChunk(ap, lda, rowStart, rows, kc, pc, pap);
+                        int subRowStart = rowStart + rOff;
+                        int subRows = Math.Min(mcSub, rows - rOff);
+                        int mPanels = (subRows + MR - 1) / MR;
+                        PackAChunk(ap, lda, subRowStart, subRows, kc, pc, pap);
                         for (int jp = jp0; jp < jp1; jp++)
                         {
                             int col = jp * NR;
@@ -193,8 +212,8 @@ internal static class NativeBlas
                             float* pbPanel = bp + (long)jp * k * NR + (long)pc * NR;
                             for (int ip = 0; ip < mPanels; ip++)
                             {
-                                int row = rowStart + ip * MR;
-                                int valid = Math.Min(MR, rows - ip * MR);
+                                int row = subRowStart + ip * MR;
+                                int valid = Math.Min(MR, subRows - ip * MR);
                                 float* paPanel = pap + (long)ip * kc * MR;
                                 float* cTile = cp + (long)row * ldc + col;
                                 if (valid == MR && cols == NR)
@@ -205,74 +224,79 @@ internal static class NativeBlas
                         }
                     }
                 }
-            });
-            return;
+            }
         }
 
-        int tasks = Math.Min(threads, totalMPanels);
-        int maxRows = ((totalMPanels + tasks - 1) / tasks) * MR;
-        int subRowsMax = Math.Min(maxRows, MC);
-        int subPackASize = ((subRowsMax + MR - 1) / MR) * KCP * MR;
-
-        void RunTask(int t)
+        if (threads <= 1 || totalTasks == 1)
         {
-            int p0 = t * totalMPanels / tasks;
-            int p1 = (t + 1) * totalMPanels / tasks;
-            int rowStart = p0 * MR;
-            int rows = Math.Min(m, p1 * MR) - rowStart;
-            if (rows <= 0) return;
+            for (int t = 0; t < totalTasks; t++) RunTask(t);
+        }
+        else
+        {
+            Parallel.For(0, totalTasks, po, RunTask);
+        }
+    }
 
-            var pa = _threadPackA;
-            if (pa == null || pa.Length < subPackASize)
+    private static (int mBlocks, int nBlocks) Choose2DGrid(int m, int n, int totalMPanels, int nPanels, int threads)
+    {
+        if (totalMPanels == 1)
+            return (1, Math.Min(threads, nPanels));
+        if (nPanels == 1)
+            return (Math.Min(threads, totalMPanels), 1);
+
+        // Minimize total A+B memory/packing traffic across workers:
+        // B is read mBlocks times (proportional to mBlocks * n);
+        // A is read & packed nBlocks times (weighted 2x for strided PackA cost).
+        // Multiply by panel-rounding imbalance so uneven splits are penalized.
+        int bestM = Math.Min(threads, totalMPanels);
+        int bestN = 1;
+        double bestScore = double.MaxValue;
+        double idealTotal = (double)totalMPanels * nPanels;
+
+        int maxM = Math.Min(threads, totalMPanels);
+        int maxN = Math.Min(threads, nPanels);
+
+        // Prefer exact thread-filling factorizations (e.g. 2x8, 4x4, 1x16 for t=16; 2x9, 3x6 for t=18).
+        bool found = false;
+        for (int mb = 1; mb <= maxM; mb++)
+        {
+            if (threads % mb != 0) continue;
+            int nb = threads / mb;
+            if (nb < 1 || nb > maxN) continue;
+            found = true;
+            double roundedM = ((totalMPanels + mb - 1) / mb) * mb;
+            double roundedN = ((nPanels + nb - 1) / nb) * nb;
+            double imbalance = (roundedM * roundedN) / idealTotal;
+            double traffic = (double)mb * n + 2.0 * nb * m;
+            double score = traffic * imbalance;
+            if (score < bestScore)
             {
-                pa = new float[subPackASize];
-                _threadPackA = pa;
-            }
-            fixed (float* ap = a)
-            fixed (float* bp = packedB)
-            fixed (float* cp = c)
-            fixed (float* pap = pa)
-            {
-                // Sub-block rows (<= 24 when N >= 1024 so C sub-strip [24, N] fits in 256 KB L2 across pc loops)
-                // and tile columns by NCP inside pc so C stays L2-resident without re-packing A per N block.
-                int mcSub = n > NCP ? 24 : subRowsMax;
-                for (int rOff = 0; rOff < rows; rOff += mcSub)
-                {
-                    int subRowStart = rowStart + rOff;
-                    int subRows = Math.Min(mcSub, rows - rOff);
-                    int mPanels = (subRows + MR - 1) / MR;
-                    for (int pc = 0; pc < k; pc += KCP)
-                    {
-                        int kc = Math.Min(KCP, k - pc);
-                        bool first = pc == 0 && !accumulate;
-                        PackAChunk(ap, lda, subRowStart, subRows, kc, pc, pap);
-                        for (int jpBase = 0; jpBase < nPanels; jpBase += ncPanels)
-                        {
-                            int jpEnd = Math.Min(nPanels, jpBase + ncPanels);
-                            for (int jp = jpBase; jp < jpEnd; jp++)
-                            {
-                                int col = jp * NR;
-                                int cols = Math.Min(NR, n - col);
-                                float* pbPanel = bp + (long)jp * k * NR + (long)pc * NR;
-                                for (int ip = 0; ip < mPanels; ip++)
-                                {
-                                    int row = subRowStart + ip * MR;
-                                    int valid = Math.Min(MR, subRows - ip * MR);
-                                    float* paPanel = pap + (long)ip * kc * MR;
-                                    float* cTile = cp + (long)row * ldc + col;
-                                    if (valid == MR && cols == NR)
-                                        Kernel6x16Packed(kc, paPanel, pbPanel, cTile, ldc, first);
-                                    else
-                                        KernelGenericPacked(kc, paPanel, pbPanel, cTile, ldc, valid, cols, first);
-                                }
-                            }
-                        }
-                    }
-                }
+                bestScore = score;
+                bestM = mb;
+                bestN = nb;
             }
         }
-        if (threads <= 1) { for (int t = 0; t < tasks; t++) RunTask(t); }
-        else Parallel.For(0, tasks, po, RunTask);
+        if (found) return (bestM, bestN);
+
+        // Fallback when no exact divisor pair fits (e.g. prime thread count or very small matrix).
+        int targetTasks = Math.Min(threads * 2, totalMPanels * nPanels);
+        for (int mb = 1; mb <= Math.Min(targetTasks, totalMPanels); mb++)
+        {
+            int nb = Math.Min(nPanels, Math.Max(1, targetTasks / mb));
+            if (mb * nb < Math.Min(threads, totalMPanels * nPanels)) continue;
+            double roundedM = ((totalMPanels + mb - 1) / mb) * mb;
+            double roundedN = ((nPanels + nb - 1) / nb) * nb;
+            double imbalance = (roundedM * roundedN) / idealTotal;
+            double traffic = (double)mb * n + 2.0 * nb * m;
+            double score = traffic * imbalance;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestM = mb;
+                bestN = nb;
+            }
+        }
+        return (bestM, bestN);
     }
 
     /// <summary>

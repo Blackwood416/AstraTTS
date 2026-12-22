@@ -931,6 +931,22 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    - 单模块对比 ORT：vocoder 440 帧 588 ms vs ORT ~1190 ms（2.02×）；cfm_step 632 帧 454 ms vs
      ORT ~550 ms；SSL 263 ms vs ORT ~300 ms；BERT 88.7 ms vs ORT ~60–97 ms；gpt_step 13.8 ms/步 vs
      ORT ~28 ms/步；v5_encp 212 ms/次。
+22. **P6 2D SGEMM 通用化 + CPU 拓扑调查 + 加载期 warmup（agy 实现）**：
+   - `NativeBlas.Avx2SgemmPackedB` 改为通用 2D `(mBlocks × nBlocks)` 划分，按 `mb*n + 2*nb*m`
+     流量模型选格点（2×8/4×4 等），块内 `pc -> ic(MC=120) -> jp -> ip` 保持 packed A/B 在缓存；
+     小 M 2D 逻辑保留。
+   - 实测：cfm_step T=632 547.6 → **422.0 ms**（qkv 139→122、ff 185→150）；T=173 266.8 → **151–154 ms**；
+     encp Tp=8/Tt=10 67 → 55 ms；SSL 347.5 → 278.3 ms。18 线程 2D 下 632×3072×1024 可达 885–908 GFLOPS，
+     但 cfm 全链仍以 16 线程（419 ms）优于 18 线程（487 ms）。
+   - CPU 拓扑：18 物理核无 HT、单 NUMA、统一 45 MB L3；实测双 ring 延迟差（核 0..8 互访 73–87 ns，
+     跨到 11..17 约 100–136 ns），但单 ring 9 核仅 ~570–600 GFLOPS，不如 16 核 ~785–827 GFLOPS；
+     2D 分块已隔离跨线程写共享，不强制线程亲和性，保留 OS 全核调度。
+   - 加载期 `WarmUpNativeV5`（默认开，`ASTRATTS_NATIVE_WARMUP=0` 关闭）：对 gpt_encoder/cfm_cond/
+     cfm_step/encp/vocoder/bert 小输入预热，约 405–439 ms；短句首窗 cfm 1887 → 1820 ms、首块 4516 → 4379 ms，
+     稳态 1606–1659 ms（~402–415 ms/步）。
+   - 短句 adaptive max=568 实测：总 **6.74 s**，RTF **1.547**，首块 **4.39 s**（已快于 ORT 4.485 s），
+     ASR CER 0.000；长句 10.28 s 音频总 **12.20 s**，RTF **1.187**，首块 4.93 s，CER 0.000。
+   - 数值与 P5 后逐比特一致，`dotnet test` 83/83 通过。
 
 ---
 
