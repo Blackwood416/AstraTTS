@@ -222,14 +222,14 @@ const Converter = {
             const py = document.getElementById('conv-python').value.trim();
             if (!isV1 && py) query.set('python', py);
 
-            const eventSource = new EventSource('/api/tts/converter/run?' + query.toString());
-            eventSource.onmessage = (e) => {
+            const controller = new AbortController();
+            const onSseEvent = (payload) => {
                 try {
-                    const msg = JSON.parse(e.data);
+                    const msg = JSON.parse(payload);
                     const { type, data } = msg;
 
                     if (type === 'done') {
-                        eventSource.close();
+                        controller.abort();
                         clearInterval(timerTask);
                         document.getElementById('converter-post-actions').style.display = 'flex';
                         document.getElementById('import-hint').style.display = 'block';
@@ -252,15 +252,21 @@ const Converter = {
 
                     logEl.scrollTop = logEl.scrollHeight;
                 } catch (err) {
-                    console.error('SSE Error:', err, e.data);
+                    console.error('SSE Error:', err, payload);
                 }
             };
-            eventSource.onerror = (err) => { 
-                console.error('SSE Connection Error:', err);
-                eventSource.close(); 
-                clearInterval(timerTask); 
-            };
-        } catch (err) { App.showToast('启动转换失败: ' + err.message, 'error'); clearInterval(timerTask); }
+
+            try {
+                await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, { signal: controller.signal });
+            } catch (err) {
+                if (!err || err.name !== 'AbortError') throw err;
+            } finally {
+                clearInterval(timerTask);
+            }
+        } catch (err) {
+            clearInterval(timerTask);
+            App.showToast(err && err.isAdminAuthError ? err.message : ('启动转换失败: ' + (err && err.message ? err.message : err)), 'error');
+        }
     }
 };
 

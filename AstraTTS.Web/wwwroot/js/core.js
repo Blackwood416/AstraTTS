@@ -3,6 +3,9 @@
 // 全局状态管理、工具函数、导航、主题、Toast
 // ============================================================
 
+const ADMIN_KEY_STORAGE_KEY = 'astratts_admin_key';
+const ADMIN_KEY_HEADER = 'X-Admin-Key';
+
 const App = {
     state: {
         config: null,
@@ -38,11 +41,209 @@ const App = {
 
     showToast(msg, type = 'success') {
         const toast = document.getElementById('toast');
+        if (!toast) {
+            console.warn('[App] Toast:', msg);
+            return;
+        }
         toast.textContent = msg;
         toast.style.background = type === 'error' ? 'linear-gradient(135deg, #ef4444, #b91c1c)' :
                                  (type === 'info' ? 'linear-gradient(135deg, #3b82f6, #1d4ed8)' : '#1e293b');
         toast.style.display = 'block';
         setTimeout(() => toast.style.display = 'none', 3000);
+    },
+
+    // --- Admin API Key / Fetch wrapper ---
+
+    getAdminKey() {
+        try {
+            return localStorage.getItem(ADMIN_KEY_STORAGE_KEY) || '';
+        } catch (e) {
+            console.warn('[App] Unable to read admin key from localStorage:', e);
+            return '';
+        }
+    },
+
+    setAdminKey(key) {
+        const trimmed = (key || '').trim();
+        try {
+            if (trimmed) localStorage.setItem(ADMIN_KEY_STORAGE_KEY, trimmed);
+            else localStorage.removeItem(ADMIN_KEY_STORAGE_KEY);
+        } catch (e) {
+            console.warn('[App] Unable to persist admin key in localStorage:', e);
+        }
+        this.updateAdminKeyUi();
+    },
+
+    updateAdminKeyUi() {
+        const hasKey = !!this.getAdminKey();
+        const btn = document.getElementById('admin-key-btn');
+        if (btn) {
+            btn.classList.toggle('has-key', hasKey);
+            btn.title = hasKey ? '管理 API Key（已设置）' : '管理 API Key（未设置）';
+        }
+        const status = document.getElementById('admin-key-status');
+        if (status) {
+            status.textContent = hasKey ? '当前已保存密钥（仅存于浏览器 localStorage）' : '当前未设置密钥';
+        }
+    },
+
+    openAdminKeyModal() {
+        const modal = document.getElementById('admin-key-modal');
+        if (!modal) return;
+        const input = document.getElementById('admin-key-input');
+        if (input) input.value = this.getAdminKey();
+        modal.style.display = 'flex';
+        this.updateAdminKeyUi();
+    },
+
+    closeAdminKeyModal() {
+        const modal = document.getElementById('admin-key-modal');
+        if (modal) modal.style.display = 'none';
+    },
+
+    setupAdminKey() {
+        const btn = document.getElementById('admin-key-btn');
+        if (btn) btn.addEventListener('click', () => this.openAdminKeyModal());
+        const close = document.getElementById('admin-key-close');
+        if (close) close.addEventListener('click', () => this.closeAdminKeyModal());
+        const modal = document.getElementById('admin-key-modal');
+        if (modal) {
+            modal.addEventListener('click', (e) => {
+                if (e.target === modal) this.closeAdminKeyModal();
+            });
+        }
+        const save = document.getElementById('admin-key-save');
+        if (save) {
+            save.addEventListener('click', async () => {
+                const input = document.getElementById('admin-key-input');
+                this.setAdminKey(input ? input.value : '');
+                this.showToast(this.getAdminKey() ? '管理 API Key 已保存（仅存于浏览器 localStorage）' : '管理 API Key 已清除');
+                this.closeAdminKeyModal();
+                await this.fetchAllWithRetry(2, 1000).catch(() => {});
+            });
+        }
+        const clear = document.getElementById('admin-key-clear');
+        if (clear) {
+            clear.addEventListener('click', async () => {
+                const input = document.getElementById('admin-key-input');
+                if (input) input.value = '';
+                this.setAdminKey('');
+                this.showToast('管理 API Key 已清除');
+                this.closeAdminKeyModal();
+                await this.fetchAllWithRetry(2, 1000).catch(() => {});
+            });
+        }
+        this.updateAdminKeyUi();
+    },
+
+    isSameOriginApiTts(input) {
+        try {
+            let url;
+            if (typeof input === 'string') url = input;
+            else if (input instanceof URL) url = input.href;
+            else if (input && typeof input.url === 'string') url = input.url;
+            else return false;
+            const resolved = new URL(url, window.location.href);
+            if (resolved.origin !== window.location.origin) return false;
+            return resolved.pathname === '/api/tts' || resolved.pathname.startsWith('/api/tts/');
+        } catch {
+            return false;
+        }
+    },
+
+    applyAdminKeyHeader(input, init) {
+        if (!this.isSameOriginApiTts(input)) return init;
+        const key = this.getAdminKey();
+        if (!key) return init;
+        const nextInit = { ...(init || {}) };
+        const baseHeaders = init && init.headers !== undefined
+            ? init.headers
+            : (input && typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined);
+        const headers = new Headers(baseHeaders || undefined);
+        if (!headers.has(ADMIN_KEY_HEADER)) headers.set(ADMIN_KEY_HEADER, key);
+        nextInit.headers = headers;
+        return nextInit;
+    },
+
+    async classifyAdminAuthFailure(response) {
+        if (response.status === 401) {
+            return '需要管理 API Key：请在右上角「API Key」中填写并保存 config.yaml 中的 AdminApiKey。';
+        }
+        if (response.status !== 403) return null;
+        try {
+            const text = await response.clone().text();
+            if (/invalid admin api key/i.test(text)) {
+                return '管理 API Key 无效：请在右上角「API Key」中检查并更新密钥。';
+            }
+            if (/admin endpoints are disabled/i.test(text)) {
+                return '管理端点已被禁用（EnableAdminEndpoints=false），无法从 WebUI 调用管理接口。';
+            }
+        } catch { /* ignore body read errors */ }
+        return null;
+    },
+
+    installFetchWrapper() {
+        if (window.__astrattsFetchWrapped) return;
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+            const requestInit = this.applyAdminKeyHeader(input, init);
+            const response = await nativeFetch(input, requestInit);
+            if (this.isSameOriginApiTts(input) && (response.status === 401 || response.status === 403)) {
+                const authMessage = await this.classifyAdminAuthFailure(response);
+                if (authMessage) {
+                    const err = new Error(authMessage);
+                    err.isAdminAuthError = true;
+                    err.status = response.status;
+                    this.showToast(authMessage, 'error');
+                    throw err;
+                }
+            }
+            return response;
+        };
+        window.__astrattsFetchWrapped = true;
+    },
+
+    // --- SSE helper (fetch-based so X-Admin-Key can be attached; EventSource cannot send headers) ---
+
+    async fetchSse(url, onEvent, options = {}) {
+        const resp = await fetch(url, {
+            method: 'GET',
+            headers: { 'Accept': 'text/event-stream' },
+            signal: options.signal,
+            cache: 'no-cache'
+        });
+        if (!resp.ok || !resp.body) {
+            throw new Error('SSE 请求失败: HTTP ' + resp.status);
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+                let idx;
+                while ((idx = buffer.indexOf('\n\n')) >= 0) {
+                    const rawEvent = buffer.slice(0, idx);
+                    buffer = buffer.slice(idx + 2);
+                    const dataLines = rawEvent.split('\n')
+                        .filter(line => line.startsWith('data:'))
+                        .map(line => line.slice(5).trimStart());
+                    if (dataLines.length === 0) continue;
+                    if (onEvent) onEvent(dataLines.join('\n'));
+                }
+            }
+            const tail = buffer.trim();
+            if (tail && onEvent) {
+                const dataLines = tail.split('\n')
+                    .filter(line => line.startsWith('data:'))
+                    .map(line => line.slice(5).trimStart());
+                if (dataLines.length > 0) onEvent(dataLines.join('\n'));
+            }
+        } finally {
+            try { reader.releaseLock(); } catch { /* ignore */ }
+        }
     },
 
     // --- Data Fetching ---
@@ -74,7 +275,7 @@ const App = {
             console.error('[App] fetchAll Error:', e);
             this.state.status = null;
             if (typeof Dashboard !== 'undefined') Dashboard.updateStatus();
-            this.showToast('数据同步失败，请检查控制台获取详情', 'error');
+            this.showToast(e && e.isAdminAuthError ? e.message : '数据同步失败，请检查控制台获取详情', 'error');
             throw e;
         }
     },
@@ -85,6 +286,7 @@ const App = {
                 await this.fetchAll();
                 return;
             } catch (e) {
+                if (e && e.isAdminAuthError) throw e;
                 if (i < maxRetries - 1) {
                     await new Promise(r => setTimeout(r, delayMs));
                 }
@@ -145,6 +347,7 @@ const App = {
     // --- Init ---
 
     init() {
+        this.setupAdminKey();
         this.setupNavigation();
         this.setupTheme();
 
@@ -159,7 +362,11 @@ const App = {
                 if (resp.ok) {
                     this.showToast('引擎重载成功');
                     await this.fetchAllWithRetry();
+                } else {
+                    this.showToast('引擎重载失败: HTTP ' + resp.status, 'error');
                 }
+            } catch (e) {
+                this.showToast(e && e.isAdminAuthError ? e.message : '引擎重载失败: ' + (e && e.message ? e.message : e), 'error');
             } finally { btn.disabled = false; this.hideLoading(); }
         });
 
@@ -167,6 +374,8 @@ const App = {
         setInterval(() => this.pollStatus(), 5000);
     }
 };
+
+App.installFetchWrapper();
 
 document.addEventListener('DOMContentLoaded', () => {
     App.init();

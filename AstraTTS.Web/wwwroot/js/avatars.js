@@ -189,7 +189,8 @@ const Avatars = {
                             if (extracted && !textInput.value.trim()) textInput.value = extracted;
                         };
                     });
-                });
+                })
+                .catch(err => console.warn('[Avatars] Failed to load reference files:', err));
         }
 
         container.querySelectorAll('.ref-path-hint').forEach(hint => {
