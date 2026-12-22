@@ -21,10 +21,11 @@ Avatars:
     Text: "良宵方始，不必心急。"
     Language: zh                 # 参考音频的语言 (zh/en/ja)
 
-# 全局引擎设置：false 使用AstraTTS V1系列模型
-UseEngineV2: false
+# 全局引擎设置：true 使用 AstraTTS V2 引擎（纯托管 safetensors，无 ONNX Runtime）；
+# false 仅用于兼容旧 V1 ONNX 模型。
+UseEngineV2: true
 
-# --- ONNX Runtime 性能与并行配置 ---
+# --- ONNX Runtime 性能与并行配置（仅旧 V1 引擎使用；V2 引擎为纯托管 safetensors，无 ORT）---
 # IntraOpNumThreads: 算子内部并行线程数。建议设为物理核心数(如 4, 8, 16)，0 代表自动
 # (macOS 自动模式会智能选择性能核数 P-Core，避免能效核拖累性能)
 IntraOpNumThreads: 0
@@ -47,7 +48,7 @@ GraphOptimizationLevel: 2
 # IntraOpSpinningByGraph:
 #   gpt_step: true
 
-# --- 硬件加速 ---
+# --- 硬件加速（仅旧 V1 引擎使用；V2 引擎无 ORT/DirectML 路径）---
 # UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)。
 # 需要带 DirectML 的构建：dotnet build -c Release -p:OrtDirectML=true（固定 ORT 1.24.4，
 # 上游自 1.24.4 之后已停发 DirectML 包）。
@@ -66,31 +67,30 @@ UseDirectML: false
 # 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
 # 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
 # VocoderBucketFrames: 64
-# V5VocoderBackend: 选择 v5 声码器后端，onnx（默认）或 safetensors。
-# safetensors 要求模型目录含 vocoder.safetensors，执行纯托管 AVX2/FMA 融合卷积
-# （无需 BLAS；可选 -p:AstraTTSNativeBlas=true 仅为其它 Sgemm 路径引入通用 OpenBLAS）。
-# 已通过 InferRef 输出对齐；440 帧实测约 1.16 s（18 线程，对比 ONNX CPU 约 1.19 s）。
-# V5FrontendBackend: v5 参考音频前端，onnx（默认）或 safetensors（需 v5_frontend.safetensors）。
-# VqEncoderBackend: 语义 VQ 编码器，onnx（默认）或 safetensors（需 vq_encoder.safetensors）。
-# V5CfmCondBackend: CFM 静态条件编码器，onnx（默认）或 safetensors（需 cfm_cond.safetensors）。
-# SslBackend: HuBERT SSL 特征提取，onnx（默认）或 safetensors（需 ssl.safetensors）。
-# BertBackend: RoBERTa/BERT 文本编码，onnx（默认）或 safetensors（需 bert.safetensors，
-#   优先放在 shared/v1_extra/bert/ 或模型目录下）。
-# GptEncoderBackend: GPT 文本编码器，onnx（默认）或 safetensors（需 gpt_encoder.safetensors）。
-# GptStepBackend: GPT 自回归单步，onnx（默认）或 safetensors（需 gpt_step.safetensors；
-#   V5 使用 int8 权重，v2ProPlus 使用 F32 权重，加载器按 schema 自动识别）。
-# SovitsBackend: v2ProPlus SoVITS 声码器，onnx（默认）或 safetensors（需 sovits.safetensors；
-#   纯托管 ref_enc + enc_p/MRTE + flow + 32kHz Generator，无 ORT 依赖）。
-# V5CfmStepBackend: V5 CFM DiT 单步，onnx（默认）或 safetensors（需 cfm_step.safetensors）。
-# V5EncpBackend: V5 条件编码器 decode_encp，onnx（默认）或 safetensors（需 v5_encp.safetensors）。
+# V2 引擎后端：已移除 ONNX Runtime 路径，全部模型固定为 safetensors（以下配置项保留用于兼容，
+# 默认值均为 safetensors；若显式设为 onnx 会直接报错）。模型目录需包含以下 .safetensors 文件：
+#   V5:      vocoder / v5_frontend / vq_encoder / cfm_cond / ssl / bert / gpt_encoder /
+#            gpt_step / cfm_step / v5_encp
+#   v2ProPlus: ssl / vq_encoder / bert / gpt_encoder / gpt_step / sovits（+ sv_emb.npy）
+# BERT 权重优先从 shared/v1_extra/bert/bert.safetensors 加载，其次模型目录。
 # 转换脚本：tools/converter/v5_vocoder_safetensors.py / v5_frontend_safetensors.py /
 # vq_encoder_safetensors.py / cfm_cond_safetensors.py / ssl_safetensors.py / bert_safetensors.py /
 # gpt_encoder_safetensors.py / gpt_step_safetensors.py / cfm_step_safetensors.py /
 # v5_encp_safetensors.py / sovits_safetensors.py。
-# StreamPipeline: v5 流式时把声学窗口（encp/CFM/声码器）放到后台线程，与语义 token
-# 生成重叠（默认 true）。关掉只用于对照实验。注意：开 DirectML 时引擎会把一句话的
-# cfm/声码器形状都补齐到同一个（DirectML 上小形状并不更快：640 帧 116ms vs 512 帧 450ms），
-# 所以同一句内不会因尾窗口再编一套着色器。
+# 以下旧开关仅用于显式声明 safetensors（可全部删除使用默认值）：
+# V5VocoderBackend: safetensors
+# V5FrontendBackend: safetensors
+# VqEncoderBackend: safetensors
+# V5CfmCondBackend: safetensors
+# SslBackend: safetensors
+# BertBackend: safetensors
+# GptEncoderBackend: safetensors
+# GptStepBackend: safetensors
+# SovitsBackend: safetensors
+# V5CfmStepBackend: safetensors
+# V5EncpBackend: safetensors
+# StreamPipeline: 流式时把声学窗口放到后台线程，与语义 token 生成重叠（V5 与 v2ProPlus 均支持，
+# 默认 true）。关掉只用于对照实验。
 # StreamPipeline: true
 # DirectMLWarmupFrames: 后台预热这些桶形状（默认空 = 不预热）。
 # 冷缓存下每个桶的编译代价：cfm_step_masked ~2~7 s、vocoder ~19 s，所以只建议

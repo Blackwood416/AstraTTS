@@ -206,9 +206,10 @@ namespace AstraTTS.Core.Config
         // ============================================================
 
         /// <summary>
-        /// 使用 V2 推理引擎 (基于 GPT-SoVITS minimal inference)
+        /// 使用 V2 推理引擎 (基于 GPT-SoVITS minimal inference)。
+        /// 默认开启：V2 引擎为纯托管 safetensors + 无 ORT 路径；仅旧 V1 模型需要显式设为 false。
         /// </summary>
-        public bool UseEngineV2 { get; set; } = false;
+        public bool UseEngineV2 { get; set; } = true;
 
         // ============================================================
         // 硬件加速
@@ -247,71 +248,62 @@ namespace AstraTTS.Core.Config
         public int? VocoderBucketFrames { get; set; }
 
         /// <summary>
-        /// V5 声码器执行后端。onnx (默认) 使用模型目录的 vocoder_48k.onnx；
-        /// safetensors 使用 vocoder.safetensors 与手写 CPU 算子（AVX2/FMA 融合卷积）。
-        /// OpenBLAS 可选：dotnet build -p:AstraTTSNativeBlas=true；未启用时使用纯托管 SIMD。
+        /// V5 声码器执行后端。V2 引擎已移除 ONNX Runtime 路径，仅支持 safetensors
+        /// （模型目录需含 vocoder.safetensors）。该配置项保留用于兼容旧配置文件，设为 onnx 会报错。
         /// </summary>
-        public string V5VocoderBackend { get; set; } = "onnx";
+        public string V5VocoderBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// V5 参考音频前端后端。onnx (默认) 使用 v5_frontend.onnx；safetensors 使用
-        /// v5_frontend.safetensors 与纯托管 STFT/mel 实现（无 ORT 依赖）。
+        /// V5 参考音频前端后端。V2 引擎仅支持 safetensors（需 v5_frontend.safetensors）。
         /// </summary>
-        public string V5FrontendBackend { get; set; } = "onnx";
+        public string V5FrontendBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// 语义 VQ 编码器后端。onnx (默认) 使用 vq_encoder.onnx；safetensors 使用
-        /// vq_encoder.safetensors 与纯托管 Conv1d + 码本查表实现。
+        /// 语义 VQ 编码器后端。V2 引擎仅支持 safetensors（需 vq_encoder.safetensors）。
         /// </summary>
-        public string VqEncoderBackend { get; set; } = "onnx";
+        public string VqEncoderBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// V5 CFM 静态条件编码器后端。onnx (默认) 使用 cfm_cond.onnx；safetensors 使用
-        /// cfm_cond.safetensors 与纯托管 ConvNeXtV2 文本条件实现。
+        /// V5 CFM 静态条件编码器后端。V2 引擎仅支持 safetensors（需 cfm_cond.safetensors）。
         /// </summary>
-        public string V5CfmCondBackend { get; set; } = "onnx";
+        public string V5CfmCondBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// HuBERT SSL 特征提取后端。onnx (默认) 使用 ssl.onnx；safetensors 使用
-        /// ssl.safetensors 与纯托管卷积 + Transformer 实现。
+        /// HuBERT SSL 特征提取后端。V2 引擎仅支持 safetensors（需 ssl.safetensors）。
         /// </summary>
-        public string SslBackend { get; set; } = "onnx";
+        public string SslBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// RoBERTa/BERT 文本编码后端。onnx (默认) 使用 roberta.onnx (前端) 与 bert.onnx (引擎)；
-        /// safetensors 使用 bert.safetensors 与纯托管 22 层 RoBERTa 实现。
+        /// RoBERTa/BERT 文本编码后端。V2 引擎仅支持 safetensors（需 bert.safetensors，
+        /// 优先放在 shared/v1_extra/bert/ 或模型目录下）。
         /// </summary>
-        public string BertBackend { get; set; } = "onnx";
+        public string BertBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// GPT 文本编码器后端。onnx (默认) 使用 gpt_encoder.onnx；safetensors 使用
-        /// gpt_encoder.safetensors 与纯托管 24 层 GPT 编码器实现。
+        /// GPT 文本编码器后端。V2 引擎仅支持 safetensors（需 gpt_encoder.safetensors）。
         /// </summary>
-        public string GptEncoderBackend { get; set; } = "onnx";
+        public string GptEncoderBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// GPT 自回归单步后端。onnx (默认) 使用 gpt_step.onnx；safetensors 使用
-        /// gpt_step.safetensors 与纯托管 GPT 单步实现（自动识别 V5 int8 或 v2ProPlus F32 权重）。
+        /// GPT 自回归单步后端。V2 引擎仅支持 safetensors（需 gpt_step.safetensors；
+        /// 加载器按 schema 自动识别 V5 int8 或 v2ProPlus F32 权重）。
         /// </summary>
-        public string GptStepBackend { get; set; } = "onnx";
+        public string GptStepBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// v2ProPlus SoVITS 声码器后端。onnx (默认) 使用 sovits.onnx；safetensors 使用
-        /// sovits.safetensors 与纯托管 decode 链路（ref_enc + enc_p + MRTE + flow + 32kHz Generator）。
+        /// v2ProPlus SoVITS 声码器后端。V2 引擎仅支持 safetensors（需 sovits.safetensors）。
         /// </summary>
-        public string SovitsBackend { get; set; } = "onnx";
+        public string SovitsBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// V5 CFM DiT 单步后端。onnx (默认) 使用 cfm_step.onnx；safetensors 使用
-        /// cfm_step.safetensors 与纯托管 22 层 DiT 实现。
+        /// V5 CFM DiT 单步后端。V2 引擎仅支持 safetensors（需 cfm_step.safetensors）。
         /// </summary>
-        public string V5CfmStepBackend { get; set; } = "onnx";
+        public string V5CfmStepBackend { get; set; } = "safetensors";
 
         /// <summary>
-        /// V5 条件编码器后端。onnx (默认) 使用 v5_encp.onnx；safetensors 使用
-        /// v5_encp.safetensors 与纯托管 decode_encp 实现。
+        /// V5 条件编码器后端。V2 引擎仅支持 safetensors（需 v5_encp.safetensors）。
         /// </summary>
-        public string V5EncpBackend { get; set; } = "onnx";
+        public string V5EncpBackend { get; set; } = "safetensors";
 
         /// <summary>
         /// V5 流式合成是否把声学窗口（encp/CFM/声码器）丢到后台线程，与语义 token 生成重叠。

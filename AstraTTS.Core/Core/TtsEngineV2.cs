@@ -72,28 +72,28 @@ namespace AstraTTS.Core.Core
                 }
 
                 // 并行加载资源
-                IBertEncoder? nativeBert = null;
-                if (string.Equals(config.BertBackend, "safetensors", StringComparison.OrdinalIgnoreCase))
+                // V2 引擎已移除 ONNX Runtime 路径：BERT 始终使用 native safetensors。
+                string bertBackend = (config.BertBackend ?? "safetensors").Trim();
+                if (bertBackend.Length > 0 && !bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException(
+                        $"BertBackend='{config.BertBackend}'：V2 引擎已移除 ONNX Runtime 后端，仅支持 safetensors");
+                string sharedBertPath = Path.Combine(Path.GetDirectoryName(config.BertModelPath)!, "bert.safetensors");
+                string modelBertPath = Path.Combine(config.ModelsV2Dir, "bert.safetensors");
+                string weightsPath = File.Exists(sharedBertPath) ? sharedBertPath : modelBertPath;
+                if (!File.Exists(weightsPath))
                 {
-                    string sharedBertPath = Path.Combine(Path.GetDirectoryName(config.BertModelPath)!, "bert.safetensors");
-                    string modelBertPath = Path.Combine(config.ModelsV2Dir, "bert.safetensors");
-                    string weightsPath = File.Exists(sharedBertPath) ? sharedBertPath : modelBertPath;
-                    if (!File.Exists(weightsPath))
-                    {
-                        throw new FileNotFoundException($"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）");
-                    }
-                    nativeBert = SafetensorsBertEncoder.Load(weightsPath);
-                    Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}）");
+                    throw new FileNotFoundException(
+                        $"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）；" +
+                        "V2 引擎已移除 ONNX Runtime 路径，请先运行 tools/converter/bert_safetensors.py 转换 bert.onnx");
                 }
+                IBertEncoder nativeBert = SafetensorsBertEncoder.Load(weightsPath);
+                Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}）");
                 Parallel.Invoke(
                     () => _engine.LoadModels(config.ModelsV2Dir, config, nativeBert),
                     () =>
                     {
-                        if (File.Exists(config.TokenizerJsonPath) && (nativeBert != null || File.Exists(config.BertModelPath)))
-                        {
-                            var options = nativeBert == null ? _engine.CreateSessionOptions(config) : null;
-                            _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, options, nativeBert);
-                        }
+                        if (File.Exists(config.TokenizerJsonPath))
+                            _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert);
                     },
                     () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
                     () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
@@ -222,16 +222,14 @@ namespace AstraTTS.Core.Core
             // Pro 版本处理说话人嵌入 (仅 v2Pro/v2ProPlus；V5 不使用 sv_emb)
             if (!_engine.IsV5 && _engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
             {
+                // V2 引擎已移除 ONNX Runtime 路径（sv.onnx 推理），说话人嵌入必须由模型目录下的 sv_emb.npy 提供。
                 string npyPath = Path.Combine(_config.ModelsV2Dir, "sv_emb.npy");
-                if (File.Exists(npyPath))
-                {
-                    _svEmb = LoadNpyFloat32(npyPath);
-                }
-
-                if (_svEmb == null)
-                {
-                    _svEmb = _engine.ExtractSpeakerEmbedding(audio16k);
-                }
+                if (!File.Exists(npyPath))
+                    throw new FileNotFoundException(
+                        $"V2ProPlus 需要说话人嵌入文件 sv_emb.npy（sv.onnx 推理路径已移除）: {npyPath}");
+                _svEmb = LoadNpyFloat32(npyPath);
+                if (_svEmb == null || _svEmb.Length != 20480)
+                    throw new InvalidDataException($"sv_emb.npy 格式无效（期望 20480 个 float32）: {npyPath}");
             }
 
             // 为参考音频构建合适的 G2P（如果语种不在全局允许列表，临时扩展）

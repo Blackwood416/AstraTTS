@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Inference;
 using Xunit;
 
 namespace AstraTTS.Tests
@@ -181,17 +182,36 @@ namespace AstraTTS.Tests
             string? v5ModelDir = Environment.GetEnvironmentVariable("ASTRATTS_V5_MODELS");
             if (string.IsNullOrWhiteSpace(v5ModelDir) || !Directory.Exists(v5ModelDir))
                 v5ModelDir = Path.Combine(ProjectDir, "resources", "models_v2", "v5turbo");
-            Skip.If(!Directory.Exists(v5ModelDir) || !File.Exists(Path.Combine(v5ModelDir, "config.json")),
-                "未找到真实 V5 模型目录，跳过加载测试");
+            Skip.If(!Directory.Exists(v5ModelDir) || !File.Exists(Path.Combine(v5ModelDir, "config.json")) ||
+                !File.Exists(Path.Combine(v5ModelDir, "vocoder.safetensors")) ||
+                !File.Exists(Path.Combine(v5ModelDir, "v5_encp.safetensors")) ||
+                !File.Exists(Path.Combine(v5ModelDir, "cfm_step.safetensors")) ||
+                !File.Exists(Path.Combine(v5ModelDir, "cfm_cond.safetensors")) ||
+                !File.Exists(Path.Combine(v5ModelDir, "v5_frontend.safetensors")),
+                "未找到真实 V5 safetensors 模型目录，跳过加载测试");
 
             var ttsConfig = new TTSConfig();
+            string sharedBertPath = Path.Combine(ProjectDir, "resources", "shared", "v1_extra", "bert", "bert.safetensors");
+            string modelBertPath = Path.Combine(v5ModelDir!, "bert.safetensors");
+            Skip.If(!File.Exists(sharedBertPath) && !File.Exists(modelBertPath),
+                "缺少 BERT safetensors 权重，跳过加载测试");
+            var bert = SafetensorsBertEncoder.Load(File.Exists(modelBertPath) ? modelBertPath : sharedBertPath);
             using var engine = new AstraTTS.Core.Core.InferenceEngineV2();
-            engine.LoadModels(v5ModelDir!, ttsConfig);
+            engine.LoadModels(v5ModelDir!, ttsConfig, bert);
 
             Assert.True(engine.IsV5, "Engine should recognize V5 model version");
             Assert.Equal(48000, engine.SamplingRate);
             Assert.Contains("v5", engine.ModelVersion, StringComparison.OrdinalIgnoreCase);
             Assert.True(engine.IsLoaded, "V5 子图 (encp / cfm_step / vocoder_48k / frontend) 应全部加载");
+        }
+
+        [Fact]
+        public void TestInferenceEngineV2_RejectsOnnxBackend()
+        {
+            using var engine = new AstraTTS.Core.Core.InferenceEngineV2();
+            var config = new TTSConfig { SslBackend = "onnx" };
+            var ex = Assert.Throws<InvalidDataException>(() => engine.LoadModels(ProjectDir, config));
+            Assert.Contains("ONNX Runtime", ex.Message);
         }
 
         [Fact]

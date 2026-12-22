@@ -503,7 +503,7 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
     一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
     产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。
-12. **Safetensors 原生后端仍是可选路径**：`AstraTTS.Inference` 不依赖 ORT，目前覆盖以下模块：
+12. **Safetensors 原生后端（V2 引擎默认且唯一路径）**：`AstraTTS.Inference` 不依赖 ORT，目前覆盖以下模块：
     - `vocoder.safetensors`：`tools/converter/v5_vocoder_safetensors.py`（从可信 `vocoder.pth` 转换），
       `V5VocoderBackend: safetensors`；
     - `v5_frontend.safetensors`：`tools/converter/v5_frontend_safetensors.py`（从 `v5_frontend.onnx`
@@ -549,8 +549,10 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     （纯托管，对比 CPU ORT 约 `1.19 s`，旧 im2col 实现 `4.30 s`）；gpt_step 约 `12.6 ms/步`
     （快于 ORT 约 20 ms/步）；cfm_cond/ssl/bert/gpt_encoder/cfm_step/v5_encp 当前仍比 ORT 慢，待后续优化。
     V5 的 10 个子图（frontend/vq_encoder/ssl/cfm_cond/cfm_step/bert/gpt_encoder/gpt_step/v5_encp/vocoder）
-    均已支持 safetensors 后端，全部切换后不再加载任何 ONNX session；默认后端仍是 onnx。
-    v2ProPlus 的 6 个子图（ssl/vq_encoder/bert/gpt_encoder/gpt_step F32/sovits）也已全部支持 safetensors：
+    均已支持 safetensors 后端；V2 引擎已移除 ONNX Runtime 路径，默认且仅支持 safetensors
+    （模型目录必须含对应 `.safetensors`，旧配置中显式写 `onnx` 会直接报错；旧 V1 引擎仍保留 ORT）。
+    v2ProPlus 的 6 个子图（ssl/vq_encoder/bert/gpt_encoder/gpt_step F32/sovits）同样默认 safetensors；
+    V2ProPlus 需要模型目录下的 `sv_emb.npy`（`sv.onnx` 推理路径已移除）。
     模型目录放入对应 `.safetensors`，并配置 `SslBackend/BertBackend/VqEncoderBackend/GptEncoderBackend/
     GptStepBackend/SovitsBackend: safetensors` 后，非流式 `PredictAsync` 与流式 `PredictStreamAsync`
     全程不创建任何 ONNX session。实测（`test_models/exp_native/config.v2native.yaml`，短句

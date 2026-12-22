@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
-using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace AstraTTS.Core.Core
 {
@@ -140,28 +138,16 @@ namespace AstraTTS.Core.Core
 
             int requestedMaxCore = options.MaxCoreFrames ?? v5.StreamCoreFramesMax ?? _coreFrames;
             int maxCoreCap = v5.TotalChunkFrames - _refCount - _futureFrames;
-            bool hasFixedAcceleratorBuckets = engine.V5BucketedCfm || engine.V5BucketedVocoder;
-            _coreFramesMax = hasFixedAcceleratorBuckets
-                ? _coreFrames
-                : Math.Max(_coreFrames, Math.Min(requestedMaxCore, maxCoreCap));
+            _coreFramesMax = Math.Max(_coreFrames, Math.Min(requestedMaxCore, maxCoreCap));
 
             _steps = options.SampleSteps ?? 4;
             _cfg = options.CfgRate ?? 0f;
 
-            // DirectML 上“小形状”并不更快：同一会话里 640 帧 116ms、512 帧 450ms，
-            // 所以尾部窗口即使帧更少也要补齐到整句的同一个形状，否则白白多编译一套着色器。
-            _cfmFixedFrames = (engine.V5BucketedCfm ? _refCount + _coreFrames + _futureFrames : 0);
-            _vocFixedFrames = (engine.V5BucketedVocoder ? _leftFrames + _coreFrames + _futureFrames : 0);
-            _cfmFixedFramesMax = (engine.V5BucketedCfm ? _refCount + _coreFramesMax + _futureFrames : 0);
-            _vocFixedFramesMax = (engine.V5BucketedVocoder ? _leftFrames + _coreFramesMax + _futureFrames : 0);
-
-            // DirectML 首窗才撞上编译（本机 cfm ~0.5s、声码器可到数十秒）：
-            // 现在放到后台先编，让编译与首批语义 token 的生成重叠。
-            if (_cfmFixedFrames > 0 || _vocFixedFrames > 0)
-            {
-                int cfmFrames = _cfmFixedFrames, vocFrames = _vocFixedFrames;
-                _ = Task.Run(() => engine.WarmupStreamingShapes(cfmFrames, vocFrames));
-            }
+            // Native CPU backend has no accelerator fixed-shape buckets.
+            _cfmFixedFrames = 0;
+            _vocFixedFrames = 0;
+            _cfmFixedFramesMax = 0;
+            _vocFixedFramesMax = 0;
         }
 
         /// <summary>已提交（已产生音频）的声学帧数。</summary>
@@ -402,22 +388,13 @@ namespace AstraTTS.Core.Core
         internal float[]? V5ReferMel => _v5ReferMel;
         internal int V5ReferMelFrames => _v5ReferMelLen;
 
-        /// <summary>cfm 是否启用了定长桶（流式时整句固定一个形状）。</summary>
-        internal bool V5BucketedCfm => _cfmBucketFrames > 0 && _cfmStepMaskedSession != null;
-
-        /// <summary>声码器是否启用了定长桶。</summary>
-        internal bool V5BucketedVocoder => _vocoderBucketFrames > 0;
-        internal InferenceSession VocoderSession =>
-            _vocoderSession ?? throw new InvalidOperationException("V5 声码器未加载");
-
         /// <summary>创建 V5 流式合成器（对应上游 stream_v5_windows）。</summary>
         public V5StreamingSynthesizer CreateV5Streaming(long[] targetPhones, V5StreamOptions? options = null)
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 v5，无法使用 V5 流式合成");
-            if ((_v5EncpSession == null && _v5EncpBackend == null) || (_cfmStepSession == null && _v5CfmStepBackend == null) ||
-                (_vocoderSession == null && _v5VocoderBackend == null))
-                throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / vocoder）");
+            if (_v5EncpBackend == null || _v5CfmStepBackend == null || _v5VocoderBackend == null || _cfmCondBackend == null)
+                throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / cfm_cond / vocoder safetensors）");
 
             var opts = options ?? new V5StreamOptions();
             int steps = opts.SampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps

@@ -1063,6 +1063,24 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    - 回归验证：V5 NativeParity + compare_refs 全部门禁通过（vocoder 4.274e-5、cfm_step 5.722e-6、
      encp 6.208e-5/6.008e-5、gpt_step topk 50/50、vocoder 609.9 ms）；V5 流式短句 RTF 0.880 /
      长句 RTF 0.781，CER 均 0.000；`dotnet test` 83/83。
+28. **V2 引擎去除 ONNX Runtime 路径，safetensors 成为默认且唯一后端**：
+   - `InferenceEngineV2` / `InferenceEngineV2.V5Streaming` 删除全部 `InferenceSession`、
+     `NamedOnnxValue`、DirectML/CoreML、ONNX 桶、ONNX GPT KV cache 与 `OnnxV5VocoderAdapter`，
+     不再引用 `Microsoft.ML.OnnxRuntime`；仅保留 native 后端与引擎自持的 `[24,1,512,512]` slot KV cache。
+   - 删除 V5 的非条件外提/桶/mask 分支：V5 固定走 `cfm_cond.safetensors` + `cfm_step.safetensors`
+     条件外提、`v5_encp` / `v5_frontend` / `vocoder.safetensors`；v2ProPlus 固定走
+     `sovits.safetensors` + `sv_emb.npy`（`sv.onnx` 路径移除）。
+   - `TTSConfig` 全部 11 个 Backend 默认改为 `safetensors`，`UseEngineV2` 默认改为 `true`；
+     若配置显式指定 `onnx` 或其他未知值，`LoadModels` 抛出 `InvalidDataException` 并提示已移除 ORT。
+     `TtsEngineV2` 始终加载 native BERT（优先 `shared/v1_extra/bert/bert.safetensors`，否则模型目录）。
+     旧 V1 引擎（`UseEngineV2=false`）仍保留 ORT 作为兼容路径；`config.template.yaml` 已更新注释与默认值。
+   - 测试：新增 `TestInferenceEngineV2_RejectsOnnxBackend`；V5 pipeline/streaming fixture 测试改为
+     native 后端并与 ORT 参考比较相关性/RMS（F32 累加顺序差异导致 max-abs 在 CFM/声码器相位敏感下放大：
+     turbo cos 0.99991 / rms 3.7e-4，dev cfg1.3 cos 0.99773 / rms 3.2e-3）；
+     `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**84/84 通过**；无 V5 safetensors 目录时 80 通过 / 4 跳过。
+   - 默认配置（无任何 Backend 覆盖）CLI 验证：v2ProPlus 短句流式首块 1123 ms / 总 2854 ms /
+     4.56 s 音频 / RTF 0.626，ASR CER 0.000；V5 短句流式首块 4046 ms / 总 4048 ms /
+     4.64 s 音频 / RTF 0.872，ASR CER 0.000；加载日志全部为 safetensors，无 ONNX session。
 
 ---
 
@@ -1071,7 +1089,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | 方向 | 预期收益 | 代价 |
 | :--- | ---: | :--- |
 | **CPU/native 自适应流式窗口**（首窗 200，后窗 `stream_core_frames_max=568`） | 单次 A/B：总耗时约 −22%、cfm −32%，首块几乎不变 | 需空闲负载下重复；存在长窗播放缓冲断流风险，DML 固定桶路径维持单形状 |
-| **V5 safetensors 整链（全部 10 个子图 native，无 ONNX）** | 第一轮优化后短句总耗时 11.52 s / RTF 2.67 / 首块 6.13 s，ASR CER 0.000；cfm_step 632 帧约 0.75 s（已接近 CPU ORT ~0.55 s），v5_encp 392 ms；全部数值对齐通过 | cfm_step（~0.75 s/次）、gpt_step（~1.9 s/句）、vocoder（~1.65 s/句）、encp（~1.1 s/句）、BERT/SSL/gpt_encoder 仍有优化空间；默认仍是 ONNX 后端 |
+| **V5 safetensors 整链（全部 10 个子图 native，无 ONNX）** | 第一轮优化后短句总耗时 11.52 s / RTF 2.67 / 首块 6.13 s，ASR CER 0.000；cfm_step 632 帧约 0.75 s（已接近 CPU ORT ~0.55 s），v5_encp 392 ms；全部数值对齐通过 | 已切换为 V2 默认且唯一路径（§28）；旧 V1 仍保留 ONNX 兼容路径 |
 | CFM 参考前缀 KV 缓存 | **非严格等价，当前不做** | DiT 双向注意力和跨区位置卷积使 prefix 隐藏态依赖目标帧 |
 | 增量 encp（只重算新增 token） | **结构上不成立** | v5_encp 含全序列注意力/交叉注意力，不能用局部卷积感受野推导增量等价 |
 | AdaLN 门控融合（6 路 Slice + Mul/Add → 一次） | cfm 单步 ~−6% | 导出图重写 |
