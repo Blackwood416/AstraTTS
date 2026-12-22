@@ -70,6 +70,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     private readonly Block[] _blocks;
     private readonly CfmWorkspace _workspace = new();
     private readonly AttentionWorkspace _attnWorkspace = new();
+    private readonly object _sync = new();
 
     private sealed class CfmWorkspace
     {
@@ -216,6 +217,16 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public float[] Step(float[] x, int frames, float t, float[] staticCond)
     {
+        // 池化 ReuseMemory 会共享本后端实例；workspace 是实例级可变状态，必须串行化。
+        lock (_sync)
+        {
+            return StepLocked(x, frames, t, staticCond);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private float[] StepLocked(float[] x, int frames, float t, float[] staticCond)
+    {
         if (x == null) throw new ArgumentNullException(nameof(x));
         if (staticCond == null) throw new ArgumentNullException(nameof(staticCond));
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
@@ -309,8 +320,11 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     public void Warmup(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        _workspace.Ensure(frames);
-        _attnWorkspace.Ensure(frames);
+        lock (_sync)
+        {
+            _workspace.Ensure(frames);
+            _attnWorkspace.Ensure(frames);
+        }
     }
 
     private float[] ComputeTimeEmbedding(float t)

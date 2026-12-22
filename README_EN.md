@@ -450,6 +450,7 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 | [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes |
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU backend (M0-M8) |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, Web/API, converters, config, tests |
+| [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio-compatible endpoints (/v1/audio/speech, /v1/models) |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 
 ## 📄 License

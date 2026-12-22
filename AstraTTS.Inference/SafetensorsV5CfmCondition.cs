@@ -64,6 +64,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
     private float[] _wsPw2 = Array.Empty<float>();
     private float[] _wsMelT = Array.Empty<float>();
     private readonly double[] _wsNorms = new double[Hidden];
+    private readonly object _sync = new();
     private double[] _wsPartNorms = Array.Empty<double>();
     private int _wsPartThreads;
 
@@ -163,6 +164,16 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public unsafe (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+    {
+        // 池化 ReuseMemory 会共享本后端实例；workspace 是实例级可变状态，必须串行化。
+        lock (_sync)
+        {
+            return ComputeLocked(promptX, frames, condition);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private unsafe (float[] Static, float[] NegativeStatic) ComputeLocked(float[] promptX, int frames, float[] condition)
     {
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)

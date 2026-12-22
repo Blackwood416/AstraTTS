@@ -6,6 +6,19 @@
 
 ---
 
+## 0. 本轮新增（2026-12-22 后续）
+
+- **V2 按请求切换参考音频**：`TtsEngineV2.EnsureReference` 按 `options.AvatarId`/`ReferenceId`
+  解析参考并缓存不可变 `ReferenceState`；共享池实例通过共享 `_referenceLock` 串行化参考准备；
+  V5 使用不可变 `V5PromptState` 通过 `RunSoVITS`/`InferStream`/`V5StreamingSynthesizer` 按请求传入，
+  不再写共享 `InferenceEngineV2` 字段。未知音色/参考返回 `TtsValidationException`（HTTP 400）。
+- **共享 CPU 后端并发安全**：`SafetensorsV5CfmStep.Step/Warmup` 与
+  `SafetensorsV5CfmCondition.Compute` 加实例锁，保护 `ReuseMemory=true + PoolCapacity>1` 共享的
+  实例级 workspace（`SafetensorsGptStep` 原有步锁、Vulkan 由 `SyncRoot` 串行化）。
+- **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
+  `docs/OPENAI_AUDIO_API.md`。
+- 全量测试 **125/125 通过**（含新增 `V2ReferenceSwitchingTests` 等）。
+
 ## 1. SDK 与引擎池生命周期
 
 - **`AstraTtsSdk`**
@@ -101,24 +114,23 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 
 ## 5. 已知缺口 / 后续优先级
 
-1. **V2 多音色 / 参考切换**：`TtsEngineV2` 目前仍只加载 `DefaultAvatarId` 对应的单个模型
-   目录并使用默认参考；`options.AvatarId` / `ReferenceId` 在 V2 路径尚未切换参考特征，
-   且 V5 参考状态存于共享 `InferenceEngineV2` 字段。需要把参考状态改为不可变
-   `ReferenceContext` 并按请求传入（含 V5 prompt），或按 Avatar 分桶模型池。
-2. **共享后端线程安全**：`ReuseMemory=true` + `PoolCapacity>1` 时多个引擎共享同一后端；
-   `SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 的实例工作区无锁，`SafetensorsGptStep`
-   自带步锁、Vulkan 由 `SyncRoot` 串行化。短期建议并发池使用 `ReuseMemory=false` 或为这些
-   后端加锁；长期为每租约独立 workspace。
-3. **共享资源引用计数**：`InferenceEngineV2.ShareModelsFrom` 仅复制引用；虽然池级延迟释放
+1. **V2 多模型目录**：已支持同一已加载模型下按请求切换参考音频/文本（`AvatarId`/`ReferenceId`）；
+   但模型权重目录仍由 `DefaultAvatarId` 决定，按请求切换不同 `models_v2/<id>` 需要重载权重
+   （尚未实现；建议按 Avatar 分桶模型池或显式切换模型 API）。
+2. **共享资源引用计数**：`InferenceEngineV2.ShareModelsFrom` 仅复制引用；虽然池级延迟释放
    已避免池销毁时的 UAF，但模板先于共享引擎单独 Dispose 仍不安全。建议加入引用计数并让
    `TtsEngineV2.Dispose` 只释放自己拥有的 G2P/BERT。
-4. **V5 参考/模型目录资源**：`resources/models_v2/v5turbo` 等旧目录仍只有 ONNX；推荐发布
+3. **共享 CPU 后端**：已为 `SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 加实例锁；
+   后续可改为每租约独立 workspace 以恢复 `ReuseMemory=true` 下的真正并行。
+4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已可用；无 API Key 鉴权，mp3/opus/aac/flac
+   依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
+5. **V5 参考/模型目录资源**：`resources/models_v2/v5turbo` 等旧目录仍只有 ONNX；推荐发布
    目录为 `default`（v2ProPlus）与 `v5opt`（V5，含全部 safetensors）。后续可增加
    `verify_model_dir.py`/manifest 校验。
-5. **安全与运维**：管理端点（`/config`、`/avatars` 写操作、`/fs/*`、`/converter/*`）尚无
+6. **安全与运维**：管理端点（`/config`、`/avatars` 写操作、`/fs/*`、`/converter/*`）尚无
    鉴权与路径白名单；`converter/run` 可指定任意 Python；建议增加 `EnableAdminEndpoints`
    开关、`avatarId` 白名单和路径前缀校验。
-6. **CLI**：帮助信息/README 已对齐位置参数；退出码（失败非 0）、`--avatar/--ref/--speed`
+7. **CLI**：帮助信息/README 已对齐位置参数；退出码（失败非 0）、`--avatar/--ref/--speed`
    等参数与 `--bench` JSON 输出仍待补充。
-7. **文档**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 仍保留较多 ONNX 时代
+8. **文档**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 仍保留较多 ONNX 时代
    描述；历史交接文档需标记归档。
