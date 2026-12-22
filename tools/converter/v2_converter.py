@@ -302,6 +302,8 @@ def main():
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
     parser.add_argument("--no_native", action="store_true",
                         help="只生成 ONNX，不自动调用 native_safetensors.py 生成 V2 引擎所需的 .safetensors")
+    parser.add_argument("--skip-verify", action="store_true",
+                        help="跳过 native_safetensors 生成后的模型目录校验")
 
     args = parser.parse_args()
 
@@ -360,6 +362,7 @@ def main():
                 templates=Path(templates),
                 fmt="v5",
                 vocoder=Path(args.vocoder),
+                verify=not args.skip_verify,
             )
         return
 
@@ -373,6 +376,7 @@ def main():
             model_dir=Path(args.out),
             templates=Path(templates),
             fmt="v2",
+            verify=not args.skip_verify,
         )
 
 

@@ -34,6 +34,11 @@ from pathlib import Path
 CONVERTER_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CONVERTER_DIR.parents[1]
 
+# Embedded Windows Python ignores the script directory (python311._pth); make
+# sibling converter modules importable when invoked directly.
+if str(CONVERTER_DIR) not in sys.path:
+    sys.path.insert(0, str(CONVERTER_DIR))
+
 SCRIPTS = {
     "bert": "bert_safetensors.py",
     "ssl": "ssl_safetensors.py",
@@ -176,6 +181,7 @@ def convert_model(
     fmt: str = "auto",
     vocoder: Path | None = None,
     only: list[str] | None = None,
+    verify: bool = True,
 ) -> list[Path]:
     model_dir = model_dir.resolve()
     templates = templates.resolve() if templates is not None else None
@@ -202,6 +208,17 @@ def convert_model(
     if not only:
         ensure_sv_emb(model_dir, templates)
 
+    if only:
+        if verify:
+            print("[native] partial conversion (--only): skipping full model directory verification", flush=True)
+    elif verify:
+        from verify_model_dir import format_report, verify_model_dir as verify_directory
+
+        report = verify_directory(model_dir, fmt=resolved)
+        print(format_report(report), flush=True)
+        if not report["valid"]:
+            raise RuntimeError("model directory verification failed: " + "; ".join(report["errors"][:5]))
+
     print(
         f"[native] done ({resolved}): {len(outputs)} safetensors -> {model_dir}",
         flush=True,
@@ -219,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="raw v5 vocoder.pth checkpoint (required for v5)")
     parser.add_argument("--only", default=None,
                         help="comma-separated subset: " + ",".join(SCRIPTS))
+    parser.add_argument("--skip-verify", action="store_true",
+                        help="skip post-conversion model directory verification")
     args = parser.parse_args(argv)
 
     templates = args.templates
@@ -235,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             fmt=args.format,
             vocoder=args.vocoder,
             only=only,
+            verify=not args.skip_verify,
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI surface
