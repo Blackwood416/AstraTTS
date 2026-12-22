@@ -12,9 +12,9 @@
   解析参考并缓存不可变 `ReferenceState`；共享池实例通过共享 `_referenceLock` 串行化参考准备；
   V5 使用不可变 `V5PromptState` 通过 `RunSoVITS`/`InferStream`/`V5StreamingSynthesizer` 按请求传入，
   不再写共享 `InferenceEngineV2` 字段。未知音色/参考返回 `TtsValidationException`（HTTP 400）。
-- **共享 CPU 后端并发安全**：`SafetensorsV5CfmStep.Step/Warmup` 与
-  `SafetensorsV5CfmCondition.Compute` 加实例锁，保护 `ReuseMemory=true + PoolCapacity>1` 共享的
-  实例级 workspace（`SafetensorsGptStep` 原有步锁、Vulkan 由 `SyncRoot` 串行化）。
+- **共享 CPU 后端并发安全**：`SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 已改为
+  per-call workspace 池（无实例锁）；`SafetensorsGptStep` 保持步锁；Vulkan 由 `SyncRoot`
+  串行化。`TtsEngineV2` 的共享 G2P/BERT 前端使用 `_frontendProcessLock`。
 - **共享资源引用计数**：`InferenceEngineV2.SharedModelResources` 与 `TtsEngineV2.SharedFrontendResources`
   通过原子引用计数管理全部后端/VulkanRuntime/BERT 提取器/日语 G2P；模板先于共享实例 Dispose
   仍安全，最后一个持有者释放时资源只释放一次；`LoadModels` / `LoadAsync` 失败会回滚已创建资源
@@ -30,11 +30,24 @@
 - **CLI 工程化**：`Main` 返回退出码（成功/help 0，解析/范围/加载/合成失败 1）；新增
   `--avatar/--ref/--speed/--noise/--temperature/--top-k/--chunk-size/--sample-steps/--cfg`
   与 `--json`/`--bench-json [path]`；banner 版本从程序集读取。
+- **CFM 共享后端并发**：`SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 移除实例级 `_sync`
+  与可变 workspace 字段，改为 `ConcurrentBag` 租用/归还 per-call workspace；共享 G2P/BERT
+  前端由 `TtsEngineV2._frontendProcessLock`（池内共享）串行化，不跨越 GPT/SoVITS/CFM 重推理。
+  并发 `Step`/`Compute` 与串行基线逐位一致（`differing=0`）。
+- **WebUI Admin API Key**：顶栏新增 API Key 模态框，保存到 localStorage `astratts_admin_key`；
+  `core.js` 全局 fetch 包装仅对同源 `/api/tts` 请求注入 `X-Admin-Key`，401/403 弹提示；
+  转换器 SSE 改用 `App.fetchSse`（fetch 实现）以便携带 header。
+- **Web 测试项目**：新增 `AstraTTS.Web.Tests`（xunit，89 测试）：AdminEndpointGuard、
+  WebInputValidation、ConverterPythonPolicy、StreamSessionManager。
+- **模型目录校验**：新增 `tools/converter/verify_model_dir.py`（仅 stdlib，读取 safetensors header，
+  校验必需文件/schema/tensor 数/dtype/offset/关键形状/config.json/sv_emb.npy，支持 `--json`、
+  `--check-sources`、`--shared-bert`）；`native_safetensors.py` / `v2_converter.py` 默认在完整
+  转换后校验并支持 `--skip-verify`。`v5opt` / `default` 均 `VALID`，负例退出码 1。
 - **文档更新**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 已按 V2 原生 safetensors +
   Vulkan 当前架构重写；README/README_EN 同步。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- 全量测试 **136/136 通过**（含新增 `V2ReferenceSwitchingTests`、`SharedResourceOwnershipTests` 等）。
+- 测试：核心套件 **141/141** + Web 套件 **89/89** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -103,6 +116,11 @@
   - `TtsController` 统一校验 `speed ∈ [0.5,2]`、`noiseScale ∈ [0,2]`、`temperature ∈ (0,2]`、
     `topK ∈ [1,50]`、`chunkSize ∈ [1,256]`、`sampleSteps ∈ {4,8,16,32}`、`cfgRate ∈ [0,2]`、
     `g2pPriorityMode ∈ {0,1,2}`；`predict-stream` 补充 `g2pPriorityMode` 查询参数。
+- **WebUI 管理密钥**
+  - 顶栏「API Key」按钮保存/清除 `AdminApiKey` 到浏览器 localStorage `astratts_admin_key`，
+    以 `X-Admin-Key` 自动附加到同源 `/api/tts/*` 请求；收到 401/403 时提示重新设置/检查密钥；
+    未设置密钥时行为不变。
+  - 转换器 SSE 改用 fetch 流读取（`App.fetchSse`），不再使用无法附加 header 的 `EventSource`。
 - **可观测性**
   - `/api/tts/info` 的 `Device` 不再硬编码 CPU，返回配置的 `Accelerator`/`VulkanModules`/
     `VulkanPrecision`；`/api/tts/status` 返回初始化状态、引擎类型、池容量/活跃租约/空闲数、
@@ -117,7 +135,11 @@
 
 - **统一入口**：`tools/converter/v2_converter.py` 在 ONNX 导出完成后默认调用
   `tools/converter/native_safetensors.py`，自动生成 V2 引擎所需的全部 `.safetensors`；
-  `--no_native` 可只保留 ONNX。
+  `--no_native` 可只保留 ONNX；`--skip-verify` 可跳过转换后目录校验。
+- **目录校验**：`tools/converter/verify_model_dir.py <model_dir>` 校验 v2/v5 必需文件、
+  safetensors header/schema/tensor 数量/dtype/offset/关键形状、config.json、sv_emb.npy；
+  支持 `--format auto|v2|v5`、`--json`、`--check-sources`、`--shared-bert`。完整 native 转换默认
+  调用并打印校验报告；`--only` 部分转换跳过全量校验。
 - **`native_safetensors.py`**
   - 自动识别 `v2` / `v5` 模型目录（`sovits.onnx` vs `cfm_step.onnx`/`v5_encp.onnx`）。
   - 编排 11 个子转换器：`ssl`、`bert`、`gpt_encoder`、`gpt_step`、`vq_encoder`、
@@ -148,8 +170,13 @@
   模板先 Dispose 后共享实例仍可用、最后持有者释放一次、池共享释放顺序。
 - `AstraTTS.Tests/V2ReferenceSwitchingTests.cs`：按请求 AvatarId/ReferenceId 解析、缓存、并发隔离、
   V5 prompt 快照隔离。
-- 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`）
-  **136/136 通过**；Release 构建 0 错误。
+- `AstraTTS.Tests/ConcurrentBackendSafetyTests.cs`：CFM Step/Condition 并发与串行基线逐位一致、
+  共享 G2P 并发 ProcessFrontend 一致（真实权重测试在设置 `ASTRATTS_V5_MODELS` / `ASTRATTS_SHARED_DIR` 时运行）。
+- `AstraTTS.Web.Tests`（xunit，89 测试）：AdminEndpointGuard、WebInputValidation、
+  ConverterPythonPolicy、StreamSessionManager。
+- `tools/converter/test_verify_model_dir.py`：13 个 verifier 自测（stdlib unittest）。
+- 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
+  核心 **141/141** + Web **89/89** 通过；Release 构建 0 错误。
 - 回归命令：
 
 ```powershell
@@ -167,15 +194,17 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 1. **V2 多模型目录**：已支持同一已加载模型下按请求切换参考音频/文本（`AvatarId`/`ReferenceId`）；
    但模型权重目录仍由 `DefaultAvatarId` 决定，按请求切换不同 `models_v2/<id>` 需要重载权重
    （尚未实现；建议按 Avatar 分桶模型池或显式切换模型 API）。
-2. **共享 CPU 后端**：已为 `SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 加实例锁；
-   后续可改为每租约独立 workspace 以恢复 `ReuseMemory=true` 下的真正并行。
-3. **管理端点使用体验**：配置 `AdminApiKey` 后浏览器 WebUI 不会自动附加请求头，需要反向代理
-   注入或后续给前端增加 key 输入；路径包含检查为 `Path.GetFullPath` 后的词法校验（未解析符号链接）；
-   `/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`（只读，可按需纳入）。
+2. **CFM workspace 池与前端瓶颈**：per-call workspace 池当前不设上限（并发峰值决定常驻内存）；
+   共享 G2P/BERT 前端由 `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；
+   后续可加 workspace 池上限/淘汰，或按需独立前端实例。
+3. **管理端点使用体验**：WebUI 已支持 `AdminApiKey`（localStorage + X-Admin-Key）；
+   路径包含检查为 `Path.GetFullPath` 后的词法校验（未解析符号链接）；
+   `/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`（只读，可按需纳入）；
+   浏览器 localStorage 中的 key 可被同源 XSS 读取。
 4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已可用；无 API Key 鉴权，mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
-5. **V5 模型目录资源**：`resources/models_v2/v5turbo` 等旧目录仍只有 ONNX；推荐发布目录为
-   `default`（v2ProPlus）与 `v5opt`（V5，含全部 safetensors）。后续可增加
-   `verify_model_dir.py`/manifest 校验。
+5. **模型目录资源**：`verify_model_dir.py` 已可校验 v2/v5 目录并集成转换流程；
+   `resources/models_v2/v5turbo` 等旧目录仍只有 ONNX，推荐发布目录为 `default` 与 `v5opt`；
+   后续可清理旧目录/在 Web 转换状态中展示校验结果。
 6. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。

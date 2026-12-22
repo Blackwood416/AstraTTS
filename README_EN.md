@@ -306,6 +306,9 @@ Key points:
   `GraphOptimizationLevel >= 1` at runtime (which is the default).
 - After conversion, register the voice in `Avatars` (see `config.template.yaml`) and put the
   reference audio under `resources/avatars/{avatarId}/references/`.
+- Native conversion runs `verify_model_dir.py` automatically after a full conversion
+  (`--skip-verify` to skip); validate an existing directory standalone with
+  `python tools/converter/verify_model_dir.py resources/models_v2/v5opt` (`--json` supported).
 
 More: [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) (v5),
 [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) (v2).
@@ -359,6 +362,7 @@ AdminApiKey: ""               # when set, require Authorization: Bearer <key> or
 # AllowedBrowseRoots:          # allowed roots for fs/browse (unset = unrestricted)
 #   - "resources"
 # ConverterPython: ""         # custom converter Python path (must be whitelisted)
+# The WebUI top-bar API Key button stores AdminApiKey in localStorage and sends X-Admin-Key.
 
 # Voice Definitions
 Avatars:
@@ -475,7 +479,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 real-model integration report with reproducible commands |
 | [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes (historical) |
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU backend (M0-M8) |
-| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, resource refcounting, Web/security, CLI, converters, tests |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, resource refcounting, Web/security, CLI, model verifier, converters, tests |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio-compatible endpoints (/v1/audio/speech, /v1/models) |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 

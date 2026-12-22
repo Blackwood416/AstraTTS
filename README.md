@@ -277,7 +277,9 @@ python tools\converter\v2_converter.py `
 ```
 
 > `--ref_audio` 参数已保留但当前未自动计算 `sv_emb.npy`；请将对应音色的 `sv_emb.npy` 放入模型目录，或从模板目录复制（`native_safetensors.py` 在缺失时会显式提示/复制模板 `sv_emb.npy`）。
-> 如只需 ONNX（调试），可加 `--no_native`。
+> 如只需 ONNX（调试），可加 `--no_native`；跳过转换后校验可加 `--skip-verify`。
+> 单独校验已有模型目录：
+> `python tools/converter/verify_model_dir.py resources/models_v2/v5opt`（支持 `--json`）。
 
 ### v5turbo / v5dev
 
@@ -355,6 +357,7 @@ AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-A
 # AllowedBrowseRoots:          # fs/browse 允许的根目录白名单（不配 = 不限制）
 #   - "resources"
 # ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）
+# WebUI 顶栏「API Key」可保存 AdminApiKey（localStorage）并自动附加 X-Admin-Key。
 
 # 音色定义
 Avatars:
@@ -466,7 +469,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 真实模型接入报告（含可复现命令） |
 | [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 原生 ONNX 演进预研（历史记录） |
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU 后端（M0–M8：模块、性能、验证） |
-| [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、资源引用计数、Web/安全、CLI、转换器与测试 |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、资源引用计数、Web/安全、CLI、模型校验、转换器与测试 |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio 兼容端点（/v1/audio/speech、/v1/models） |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
