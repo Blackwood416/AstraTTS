@@ -3,13 +3,20 @@ using AstraTTS.Core.Config;
 using AstraTTS.Core.Utils;
 using System.Diagnostics;
 using System.Buffers;
+using System.Globalization;
+using System.Reflection;
 using System.Runtime.Versioning;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using NAudio.Wave;
 
 namespace AstraTTS.CLI
 {
     class Program
     {
+        private const int ExitSuccess = 0;
+        private const int ExitError = 1;
+
         private static string? _currentAvatarId;
         private static string? _currentReferenceId;
         private static string? _outputPath;
@@ -18,199 +25,531 @@ namespace AstraTTS.CLI
         private static int? _priorityMode;
         private static bool _bench;
         private static int _benchRuns = 3;
+        private static bool _jsonOutput;
+        private static string? _benchJsonPath;
         private static WasapiLowLatencyHelper? _latencyHelper;
 
-        [SupportedOSPlatform("windows")]
-        static async Task Main(string[] args)
+        // CLI 合成参数覆盖值（未指定时沿用 TtsOptions 默认值）
+        private static string? _avatarOverride;
+        private static string? _refOverride;
+        private static float? _speedOverride;
+        private static float? _noiseOverride;
+        private static float? _temperatureOverride;
+        private static int? _topKOverride;
+        private static int? _chunkSizeOverride;
+        private static int? _sampleStepsOverride;
+        private static float? _cfgOverride;
+
+        private static readonly JsonSerializerOptions BenchJsonOptions = new()
         {
-            // Set console encoding to UTF-8 to support Chinese and Japanese input/output
-            Console.InputEncoding = System.Text.Encoding.UTF8;
-            Console.OutputEncoding = System.Text.Encoding.UTF8;
-            PrintBanner();
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
 
-            // Parse arguments
-            string? configPath = null;
-            bool? forceDebug = null;
-            List<string> remainingArgs = new List<string>();
-            bool stopParsingFlags = false;
-
-            List<string>? langsOverride = null;
-            for (int i = 0; i < args.Length; i++)
+        [SupportedOSPlatform("windows")]
+        static async Task<int> Main(string[] args)
+        {
+            TextWriter? realOut = null;
+            try
             {
-                string arg = args[i];
-
-                if (stopParsingFlags)
-                {
-                    remainingArgs.Add(arg);
-                    continue;
-                }
-
-                if (arg == "--")
-                {
-                    stopParsingFlags = true;
-                    continue;
-                }
-
-                if (arg.StartsWith("-"))
-                {
-                    string flag = arg;
-                    string? value = null;
-
-                    if (arg.Contains('='))
-                    {
-                        var parts = arg.Split('=', 2);
-                        flag = parts[0];
-                        value = parts[1];
-                    }
-
-                    switch (flag.ToLower())
-                    {
-                        case "-c":
-                        case "--config":
-                            if (value == null)
-                            {
-                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
-                                else { Console.WriteLine("Error: Missing value for config flag."); ShowUsage(); return; }
-                            }
-                            configPath = value;
-                            break;
-
-                        case "-o":
-                        case "-O":
-                        case "--output":
-                            if (value == null)
-                            {
-                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
-                                else { Console.WriteLine("Error: Missing value for output flag."); ShowUsage(); return; }
-                            }
-                            _outputPath = value.Trim('\"');
-                            break;
-
-                        case "-s":
-                        case "--stream":
-                            _streamingPlayback = true;
-                            break;
-
-                        case "--stream-file":
-                            if (value == null)
-                            {
-                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
-                                else { Console.WriteLine("Error: Missing value for --stream-file."); ShowUsage(); return; }
-                            }
-                            _streamFilePath = value.Trim('\"');
-                            break;
-
-                        case "-p":
-                        case "--priority":
-                            if (value == null)
-                            {
-                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
-                                else { Console.WriteLine("Error: Missing value for priority flag."); ShowUsage(); return; }
-                            }
-                            if (int.TryParse(value, out int p)) _priorityMode = p;
-                            break;
-
-                        case "-h":
-                        case "--help":
-                        case "/?":
-                            ShowUsage();
-                            return;
-
-                        case "-l":
-                        case "-L":
-                        case "--langs":
-                            if (value == null)
-                            {
-                                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) value = args[++i];
-                                else { Console.WriteLine("Error: Missing value for langs flag."); ShowUsage(); return; }
-                            }
-                            langsOverride = value.Split(',').Select(s => s.Trim()).ToList();
-                            break;
-
-                        case "--debug":
-                            forceDebug = true;
-                            break;
-
-                        case "--bench":
-                            _bench = true;
-                            if (value == null && i + 1 < args.Length && int.TryParse(args[i + 1], out int bn))
-                            {
-                                _benchRuns = Math.Max(1, bn);
-                                i++;
-                            }
-                            else if (value != null && int.TryParse(value, out int bv))
-                            {
-                                _benchRuns = Math.Max(1, bv);
-                            }
-                            break;
-
-                        default:
-                            Console.WriteLine($"Error: Unknown flag '{flag}'");
-                            ShowUsage();
-                            return;
-                    }
-                }
-                else
-                {
-                    remainingArgs.Add(arg);
-                }
-            }
-
-            var config = configPath != null ? TTSConfig.LoadOrCreate(configPath) : TTSConfig.Load();
-            if (forceDebug.HasValue) config.DebugMode = forceDebug.Value;
-            if (langsOverride != null) config.G2P.Languages = langsOverride;
-            Console.WriteLine($"Loading config from: {TTSConfig.LoadedPath}");
-
-            // 如果命令行未强制开启 (-s)，则遵循配置文件
-            if (!_streamingPlayback)
-                _streamingPlayback = config.StreamingMode;
-
-            // 尝试启用低延迟模式 (仅 Windows)
-            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
-            {
+                // Set console encoding to UTF-8 to support Chinese and Japanese input/output
                 try
                 {
-                    _latencyHelper = new WasapiLowLatencyHelper();
-                    _latencyHelper.EnableLowLatency();
+                    Console.InputEncoding = System.Text.Encoding.UTF8;
+                    Console.OutputEncoding = System.Text.Encoding.UTF8;
+                }
+                catch (Exception)
+                {
+                    // 重定向/无控制台环境下编码设置可能失败，不影响合成
+                }
+
+                // JSON bench 模式下 stdout 只输出 JSON，跳过 banner 与日志
+                bool jsonCandidate = args.Any(a =>
+                    a.Equals("--json", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("--bench-json", StringComparison.OrdinalIgnoreCase) ||
+                    a.StartsWith("--bench-json=", StringComparison.OrdinalIgnoreCase));
+                bool bannerPrinted = false;
+                if (!jsonCandidate)
+                {
+                    PrintBanner();
+                    bannerPrinted = true;
+                }
+
+                // Parse arguments
+                string? configPath = null;
+                bool? forceDebug = null;
+                bool helpRequested = false;
+                List<string> remainingArgs = new List<string>();
+                bool stopParsingFlags = false;
+                List<string>? langsOverride = null;
+
+                for (int i = 0; i < args.Length; i++)
+                {
+                    string arg = args[i];
+
+                    if (stopParsingFlags)
+                    {
+                        remainingArgs.Add(arg);
+                        continue;
+                    }
+
+                    if (arg == "--")
+                    {
+                        stopParsingFlags = true;
+                        continue;
+                    }
+
+                    if (arg.StartsWith("-"))
+                    {
+                        string flag = arg;
+                        string? value = null;
+
+                        if (arg.Contains('='))
+                        {
+                            var parts = arg.Split('=', 2);
+                            flag = parts[0];
+                            value = parts[1];
+                        }
+
+                        switch (flag.ToLowerInvariant())
+                        {
+                            case "-c":
+                            case "--config":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var configValue, out var configError))
+                                    return Fail(configError!, showUsage: true);
+                                configPath = configValue;
+                                break;
+
+                            case "-o":
+                            case "-O":
+                            case "--output":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var outputValue, out var outputError))
+                                    return Fail(outputError!, showUsage: true);
+                                _outputPath = outputValue!.Trim('\"');
+                                break;
+
+                            case "-s":
+                            case "--stream":
+                                _streamingPlayback = true;
+                                break;
+
+                            case "--stream-file":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var streamFileValue, out var streamFileError))
+                                    return Fail(streamFileError!, showUsage: true);
+                                _streamFilePath = streamFileValue!.Trim('\"');
+                                break;
+
+                            case "-p":
+                            case "--priority":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var priorityValue, out var priorityError))
+                                    return Fail(priorityError!, showUsage: true);
+                                if (!TryParseIntRange(flag, priorityValue!, 0, 2, out int p, out var priorityRangeError))
+                                    return Fail(priorityRangeError!, showUsage: true);
+                                _priorityMode = p;
+                                break;
+
+                            case "-h":
+                            case "--help":
+                            case "/?":
+                                helpRequested = true;
+                                break;
+
+                            case "-l":
+                            case "-L":
+                            case "--langs":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var langsValue, out var langsError))
+                                    return Fail(langsError!, showUsage: true);
+                                var langs = langsValue!.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+                                if (langs.Count == 0)
+                                    return Fail($"Invalid value for {flag}: expected comma separated languages (e.g. zh,en).", showUsage: true);
+                                langsOverride = langs;
+                                break;
+
+                            case "--debug":
+                                forceDebug = true;
+                                break;
+
+                            case "--bench":
+                                _bench = true;
+                                if (value != null)
+                                {
+                                    if (!TryParseIntRange(flag, value, 1, int.MaxValue, out int bv, out var benchError))
+                                        return Fail(benchError!, showUsage: true);
+                                    _benchRuns = bv;
+                                }
+                                else if (i + 1 < args.Length &&
+                                         int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int bn))
+                                {
+                                    if (bn < 1)
+                                        return Fail($"Value for --bench out of range: {args[i + 1]} (expected >= 1).", showUsage: true);
+                                    _benchRuns = bn;
+                                    i++;
+                                }
+                                break;
+
+                            case "--json":
+                                _jsonOutput = true;
+                                break;
+
+                            case "--bench-json":
+                                _jsonOutput = true;
+                                if (value != null)
+                                {
+                                    if (string.IsNullOrWhiteSpace(value))
+                                        return Fail("Missing value for --bench-json.", showUsage: true);
+                                    _benchJsonPath = value.Trim('\"');
+                                }
+                                else if (i + 1 < args.Length && IsLikelyJsonPath(args[i + 1]))
+                                {
+                                    _benchJsonPath = args[++i].Trim('\"');
+                                }
+                                break;
+
+                            case "--avatar":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var avatarValue, out var avatarError))
+                                    return Fail(avatarError!, showUsage: true);
+                                if (string.IsNullOrWhiteSpace(avatarValue))
+                                    return Fail("Missing value for --avatar.", showUsage: true);
+                                _avatarOverride = avatarValue!.Trim('\"');
+                                break;
+
+                            case "--ref":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var refValue, out var refError))
+                                    return Fail(refError!, showUsage: true);
+                                if (string.IsNullOrWhiteSpace(refValue))
+                                    return Fail("Missing value for --ref.", showUsage: true);
+                                _refOverride = refValue!.Trim('\"');
+                                break;
+
+                            case "--speed":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var speedValue, out var speedError))
+                                    return Fail(speedError!, showUsage: true);
+                                if (!TryParseFloatRange(flag, speedValue!, 0.5f, 2.0f, false, out float speed, out var speedRangeError))
+                                    return Fail(speedRangeError!, showUsage: true);
+                                _speedOverride = speed;
+                                break;
+
+                            case "--noise":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var noiseValue, out var noiseError))
+                                    return Fail(noiseError!, showUsage: true);
+                                if (!TryParseFloatRange(flag, noiseValue!, 0.0f, 2.0f, false, out float noise, out var noiseRangeError))
+                                    return Fail(noiseRangeError!, showUsage: true);
+                                _noiseOverride = noise;
+                                break;
+
+                            case "--temperature":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var tempValue, out var tempError))
+                                    return Fail(tempError!, showUsage: true);
+                                if (!TryParseFloatRange(flag, tempValue!, 0.0f, 2.0f, true, out float temperature, out var tempRangeError))
+                                    return Fail(tempRangeError!, showUsage: true);
+                                _temperatureOverride = temperature;
+                                break;
+
+                            case "--top-k":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var topKValue, out var topKError))
+                                    return Fail(topKError!, showUsage: true);
+                                if (!TryParseIntRange(flag, topKValue!, 1, 50, out int topK, out var topKRangeError))
+                                    return Fail(topKRangeError!, showUsage: true);
+                                _topKOverride = topK;
+                                break;
+
+                            case "--chunk-size":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var chunkValue, out var chunkError))
+                                    return Fail(chunkError!, showUsage: true);
+                                if (!TryParseIntRange(flag, chunkValue!, 1, 256, out int chunkSize, out var chunkRangeError))
+                                    return Fail(chunkRangeError!, showUsage: true);
+                                _chunkSizeOverride = chunkSize;
+                                break;
+
+                            case "--sample-steps":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var stepsValue, out var stepsError))
+                                    return Fail(stepsError!, showUsage: true);
+                                if (!TryParseIntRange(flag, stepsValue!, 4, 32, out int sampleSteps, out var stepsRangeError))
+                                    return Fail(stepsRangeError!, showUsage: true);
+                                if (sampleSteps != 4 && sampleSteps != 8 && sampleSteps != 16 && sampleSteps != 32)
+                                    return Fail($"Value for {flag} must be one of 4, 8, 16, 32 (got {stepsValue}).", showUsage: true);
+                                _sampleStepsOverride = sampleSteps;
+                                break;
+
+                            case "--cfg":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var cfgValue, out var cfgError))
+                                    return Fail(cfgError!, showUsage: true);
+                                if (!TryParseFloatRange(flag, cfgValue!, 0.0f, 2.0f, false, out float cfg, out var cfgRangeError))
+                                    return Fail(cfgRangeError!, showUsage: true);
+                                _cfgOverride = cfg;
+                                break;
+
+                            default:
+                                return Fail($"Unknown flag '{flag}'.", showUsage: true);
+                        }
+                    }
+                    else
+                    {
+                        remainingArgs.Add(arg);
+                    }
+                }
+
+                if (helpRequested)
+                {
+                    if (!bannerPrinted) PrintBanner();
+                    ShowUsage();
+                    return ExitSuccess;
+                }
+
+                bool quietJson = _bench && _jsonOutput;
+                if (quietJson)
+                {
+                    realOut = Console.Out;
+                    Console.SetOut(TextWriter.Null);
+                }
+                else if (!bannerPrinted)
+                {
+                    PrintBanner();
+                }
+
+                TTSConfig config;
+                string configLoadLog;
+                var previousOut = Console.Out;
+                using (var capture = new StringWriter())
+                {
+                    Console.SetOut(capture);
+                    try
+                    {
+                        config = configPath != null ? TTSConfig.LoadOrCreate(configPath) : TTSConfig.Load();
+                    }
+                    catch (Exception ex)
+                    {
+                        return Fail($"Failed to load config: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Console.SetOut(previousOut);
+                    }
+                    configLoadLog = capture.ToString();
+                }
+
+                // TTSConfig.Load 内部会吞掉解析异常并回退默认配置，这里通过其输出识别加载失败。
+                if (configLoadLog.Contains("Error loading config from", StringComparison.Ordinal))
+                    return Fail(configLoadLog.Trim());
+                if (configLoadLog.Length > 0)
+                    Console.Write(configLoadLog);
+
+                if (forceDebug.HasValue) config.DebugMode = forceDebug.Value;
+                if (langsOverride != null) config.G2P.Languages = langsOverride;
+                Console.WriteLine($"Loading config from: {TTSConfig.LoadedPath}");
+
+                // 如果命令行未强制开启 (-s)，则遵循配置文件
+                if (!_streamingPlayback)
+                    _streamingPlayback = config.StreamingMode;
+
+                // 尝试启用低延迟模式 (仅 Windows)
+                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+                {
+                    try
+                    {
+                        _latencyHelper = new WasapiLowLatencyHelper();
+                        _latencyHelper.EnableLowLatency();
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[Wasapi] 启用低延迟辅助失败: {ex.Message}");
+                    }
+                }
+
+                using var sdk = new AstraTtsSdk(config);
+
+                Console.WriteLine("Initializing SDK...");
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    await sdk.InitializeAsync();
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[Wasapi] 启用低延迟辅助失败: {ex.Message}");
+                    return Fail($"SDK initialization failed: {ex.Message}");
+                }
+                sw.Stop();
+                Console.WriteLine($"SDK Initialized in {sw.ElapsedMilliseconds}ms.");
+                Console.WriteLine($"Sampling Rate: {sdk.SamplingRate}Hz");
+                Console.WriteLine($"Available Avatars: {sdk.Avatars.Count}");
+
+                // Resolve avatar / reference (CLI overrides, else config defaults)
+                _currentAvatarId = string.IsNullOrWhiteSpace(_avatarOverride) ? config.DefaultAvatarId : _avatarOverride;
+                if (!string.IsNullOrWhiteSpace(_avatarOverride) && sdk.GetAvatar(_currentAvatarId) == null)
+                {
+                    var available = sdk.Avatars.Count > 0
+                        ? string.Join(", ", sdk.Avatars.Select(a => a.Id))
+                        : "(none)";
+                    return Fail($"Unknown avatar '{_avatarOverride}'. Available avatars: {available}");
+                }
+
+                var resolvedAvatar = sdk.GetAvatar(_currentAvatarId) ?? config.GetDefaultAvatar();
+                if (!string.IsNullOrWhiteSpace(_refOverride))
+                {
+                    if (resolvedAvatar == null)
+                        return Fail($"Unknown reference '{_refOverride}': no avatar configured.");
+                    if (resolvedAvatar.References.All(r => r.Id != _refOverride))
+                    {
+                        var available = resolvedAvatar.References.Count > 0
+                            ? string.Join(", ", resolvedAvatar.References.Select(r => r.Id))
+                            : "(none)";
+                        return Fail($"Unknown reference '{_refOverride}' for avatar '{resolvedAvatar.Id}'. Available references: {available}");
+                    }
+                    _currentReferenceId = _refOverride;
+                }
+                else
+                {
+                    _currentReferenceId = resolvedAvatar?.GetDefaultReference()?.Id;
+                }
+
+                if (_bench)
+                {
+                    var benchText = remainingArgs.Count > 0
+                        ? string.Join(" ", remainingArgs)
+                        : "今天天气很不错，我们一起去公园散步吧。";
+                    try
+                    {
+                        var json = await RunBenchmark(sdk, benchText, _benchRuns);
+                        if (json != null)
+                        {
+                            var outWriter = realOut ?? Console.Out;
+                            outWriter.WriteLine(json);
+                            if (!string.IsNullOrWhiteSpace(_benchJsonPath))
+                            {
+                                EnsureDirectoryExists(_benchJsonPath);
+                                File.WriteAllText(_benchJsonPath, json);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        return Fail($"Benchmark failed: {ex.Message}");
+                    }
+                    return ExitSuccess;
+                }
+                else if (remainingArgs.Count > 0)
+                {
+                    // Simple one-shot mode
+                    string text = string.Join(" ", remainingArgs);
+                    try
+                    {
+                        await RunOneShot(sdk, text);
+                    }
+                    catch (Exception ex)
+                    {
+                        return Fail($"Synthesis failed: {ex.Message}");
+                    }
+                    return ExitSuccess;
+                }
+                else
+                {
+                    ShowUsage();
+                    Console.WriteLine("\nEntering interactive mode...\n");
+                    await RunInteractive(sdk);
+                    return ExitSuccess;
                 }
             }
-
-            using var sdk = new AstraTtsSdk(config);
-
-            Console.WriteLine("Initializing SDK...");
-            var sw = Stopwatch.StartNew();
-            await sdk.InitializeAsync();
-            sw.Stop();
-            Console.WriteLine($"SDK Initialized in {sw.ElapsedMilliseconds}ms.");
-            Console.WriteLine($"Sampling Rate: {sdk.SamplingRate}Hz");
-            Console.WriteLine($"Available Avatars: {sdk.Avatars.Count}");
-
-            // Set default avatar
-            _currentAvatarId = config.DefaultAvatarId;
-
-            if (_bench)
+            catch (Exception ex)
             {
-                var benchText = remainingArgs.Count > 0
-                    ? string.Join(" ", remainingArgs)
-                    : "今天天气很不错，我们一起去公园散步吧。";
-                await RunBenchmark(sdk, benchText, _benchRuns);
+                return Fail(ex is TtsValidationException
+                    ? $"Validation error: {ex.Message}"
+                    : $"Unexpected error: {ex.Message}");
             }
-            else if (remainingArgs.Count > 0)
+            finally
             {
-                // Simple one-shot mode
-                string text = string.Join(" ", remainingArgs);
-                await RunOneShot(sdk, text);
+                if (realOut != null)
+                    Console.SetOut(realOut);
             }
-            else
+        }
+
+        static bool TryReadOptionValue(string flag, string? inlineValue, string[] args, ref int i,
+            out string? value, out string? error)
+        {
+            if (inlineValue != null)
             {
-                ShowUsage();
-                Console.WriteLine("\nEntering interactive mode...\n");
-                await RunInteractive(sdk);
+                value = inlineValue;
+                error = null;
+                return true;
             }
+            if (i + 1 < args.Length && !args[i + 1].StartsWith("-"))
+            {
+                value = args[++i];
+                error = null;
+                return true;
+            }
+            value = null;
+            error = $"Missing value for {flag}.";
+            return false;
+        }
+
+        static bool TryParseFloatRange(string flag, string raw, float min, float max, bool minExclusive,
+            out float value, out string? error)
+        {
+            if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                float.IsNaN(value) || float.IsInfinity(value))
+            {
+                error = $"Invalid value for {flag}: '{raw}' (expected a number).";
+                return false;
+            }
+            bool belowMin = minExclusive ? value <= min : value < min;
+            if (belowMin || value > max)
+            {
+                error = $"Value for {flag} out of range: {raw} (expected {(minExclusive ? "(" : "[")}{min}, {max}]).";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        static bool TryParseIntRange(string flag, string raw, int min, int max, out int value, out string? error)
+        {
+            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            {
+                error = $"Invalid value for {flag}: '{raw}' (expected an integer).";
+                return false;
+            }
+            if (value < min || value > max)
+            {
+                error = $"Value for {flag} out of range: {raw} (expected {min}-{max}).";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        static bool IsLikelyJsonPath(string arg)
+        {
+            if (string.IsNullOrWhiteSpace(arg) || arg.StartsWith("-")) return false;
+            if (arg.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return true;
+            if (arg.Any(char.IsWhiteSpace)) return false;
+            return arg.Contains('/') || arg.Contains('\\');
+        }
+
+        static int Fail(string message, bool showUsage = false)
+        {
+            Console.Error.WriteLine($"Error: {message}");
+            if (showUsage)
+                ShowUsage(Console.Error);
+            return ExitError;
+        }
+
+        static void PrintError(string message)
+        {
+            Console.Error.WriteLine($"[Error] {message}");
+        }
+
+        static TtsOptions BuildOptions()
+        {
+            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
+            if (_speedOverride.HasValue) options.Speed = _speedOverride.Value;
+            if (_noiseOverride.HasValue) options.NoiseScale = _noiseOverride.Value;
+            if (_temperatureOverride.HasValue) options.Temperature = _temperatureOverride.Value;
+            if (_topKOverride.HasValue) options.TopK = _topKOverride.Value;
+            if (_chunkSizeOverride.HasValue) options.StreamingChunkSize = _chunkSizeOverride.Value;
+            if (_sampleStepsOverride.HasValue) options.SampleSteps = _sampleStepsOverride.Value;
+            if (_cfgOverride.HasValue) options.CfgRate = _cfgOverride.Value;
+            return options;
         }
 
         static string GetDefaultOutputPath(string avatarId)
@@ -259,15 +598,21 @@ namespace AstraTTS.CLI
         /// <summary>
         /// 性能基准：冷启动 1 次 + N 次热跑，输出分阶段耗时与实时率。
         /// 用法：astra-cli --bench [N] -c config.yaml -- "文本"
+        /// 指定 --json/--bench-json 时返回 JSON 字符串（不打印人类可读输出）。
         /// </summary>
-        static async Task RunBenchmark(AstraTtsSdk sdk, string text, int runs)
+        static async Task<string?> RunBenchmark(AstraTtsSdk sdk, string text, int runs)
         {
-            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
-            Console.WriteLine($"\n[Bench] text: {text}");
-            Console.WriteLine($"[Bench] runs: 1 warmup + {runs}");
-            Console.WriteLine($"[Bench] threads: intra={Environment.ProcessorCount} config, provider={sdk.SamplingRate}Hz output\n");
+            bool json = _jsonOutput;
+            var options = BuildOptions();
+            if (!json)
+            {
+                Console.WriteLine($"\n[Bench] text: {text}");
+                Console.WriteLine($"[Bench] runs: 1 warmup + {runs}");
+                Console.WriteLine($"[Bench] threads: intra={Environment.ProcessorCount} config, provider={sdk.SamplingRate}Hz output\n");
+            }
 
             var totals = new List<InferenceStats>();
+            var records = new List<BenchRun>();
             for (int i = 0; i <= runs; i++)
             {
                 var sw = Stopwatch.StartNew();
@@ -278,62 +623,134 @@ namespace AstraTTS.CLI
                 bool warmup = i == 0;
                 if (!warmup && st != null) totals.Add(st);
 
-                Console.WriteLine($"[{(warmup ? "warmup" : "run " + i),-7}] wall={sw.ElapsedMilliseconds,6}ms " +
-                                  $"tokens={result.TokenCount,4} audio={result.Audio.Length / (double)sdk.SamplingRate:F2}s" +
-                                  (st != null ? $" RTF={st.Rtf:F3}" : ""));
-                if (!warmup && st != null)
-                    Console.WriteLine(st.ToDetailedString());
+                double audioSecs = result.Audio.Length / (double)sdk.SamplingRate;
+                double wallMs = sw.Elapsed.TotalMilliseconds;
+                double runRtf = st != null && st.Rtf > 0
+                    ? st.Rtf
+                    : (audioSecs > 0 ? wallMs / 1000.0 / audioSecs : 0);
+
+                if (!json)
+                {
+                    Console.WriteLine($"[{(warmup ? "warmup" : "run " + i),-7}] wall={sw.ElapsedMilliseconds,6}ms " +
+                                      $"tokens={result.TokenCount,4} audio={result.Audio.Length / (double)sdk.SamplingRate:F2}s" +
+                                      (st != null ? $" RTF={st.Rtf:F3}" : ""));
+                    if (!warmup && st != null)
+                        Console.WriteLine(st.ToDetailedString());
+                }
+
+                records.Add(new BenchRun
+                {
+                    Index = i,
+                    Warmup = warmup,
+                    WallMs = wallMs,
+                    AudioSeconds = audioSecs,
+                    Rtf = runRtf,
+                    Tokens = result.TokenCount,
+                    Breakdown = st != null ? ToBreakdown(st) : null
+                });
             }
 
+            BenchAverages? averages = null;
+            BenchBreakdown? avgBreakdown = null;
             if (totals.Count > 0)
             {
                 double avgRtf = totals.Average(s => s.Rtf);
                 double avgMs = totals.Average(s => s.TotalMs);
                 double avgAudio = totals.Average(s => s.AudioSeconds);
-                Console.WriteLine($"\n[Bench] average over {totals.Count} runs: " +
-                                  $"total={avgMs:F0}ms audio={avgAudio:F2}s RTF={avgRtf:F3}");
-                Console.WriteLine($"[Bench] breakdown (avg ms): frontend={totals.Average(s => s.FrontendMs):F0} " +
-                                  $"gpt_enc={totals.Average(s => s.GptEncoderMs):F0} " +
-                                  $"gpt_step={totals.Average(s => s.GptStepMs):F0} " +
-                                  $"kv={totals.Average(s => s.KvUpdateMs):F0} " +
-                                  $"encp={totals.Average(s => s.EncpMs):F0} " +
-                                  $"cfm={totals.Average(s => s.CfmStepMs):F0} " +
-                                  $"voc={totals.Average(s => s.VocoderMs):F0}");
+                double avgWall = records.Where(r => !r.Warmup).Select(r => r.WallMs).DefaultIfEmpty(0).Average();
+                if (!json)
+                {
+                    Console.WriteLine($"\n[Bench] average over {totals.Count} runs: " +
+                                      $"total={avgMs:F0}ms audio={avgAudio:F2}s RTF={avgRtf:F3}");
+                    Console.WriteLine($"[Bench] breakdown (avg ms): frontend={totals.Average(s => s.FrontendMs):F0} " +
+                                      $"gpt_enc={totals.Average(s => s.GptEncoderMs):F0} " +
+                                      $"gpt_step={totals.Average(s => s.GptStepMs):F0} " +
+                                      $"kv={totals.Average(s => s.KvUpdateMs):F0} " +
+                                      $"encp={totals.Average(s => s.EncpMs):F0} " +
+                                      $"cfm={totals.Average(s => s.CfmStepMs):F0} " +
+                                      $"voc={totals.Average(s => s.VocoderMs):F0}");
+                }
+
+                avgBreakdown = new BenchBreakdown
+                {
+                    Frontend = totals.Average(s => s.FrontendMs),
+                    GptEnc = totals.Average(s => s.GptEncoderMs),
+                    GptStep = totals.Average(s => s.GptStepMs),
+                    Kv = totals.Average(s => s.KvUpdateMs),
+                    Encp = totals.Average(s => s.EncpMs),
+                    Cfm = totals.Average(s => s.CfmStepMs),
+                    Voc = totals.Average(s => s.VocoderMs)
+                };
+                averages = new BenchAverages
+                {
+                    Runs = totals.Count,
+                    WallMs = avgWall,
+                    TotalMs = avgMs,
+                    AudioSeconds = avgAudio,
+                    Rtf = avgRtf,
+                    Breakdown = avgBreakdown
+                };
             }
+
+            if (!json) return null;
+
+            var report = new BenchReport
+            {
+                Text = text,
+                Runs = runs,
+                Warmup = 1,
+                Avatar = _currentAvatarId,
+                Reference = _currentReferenceId,
+                Config = TTSConfig.LoadedPath,
+                SampleRate = sdk.SamplingRate,
+                Samples = records,
+                Averages = averages,
+                Breakdown = avgBreakdown
+            };
+            return JsonSerializer.Serialize(report, BenchJsonOptions);
         }
+
+        static BenchBreakdown ToBreakdown(InferenceStats stats) => new()
+        {
+            Frontend = stats.FrontendMs,
+            GptEnc = stats.GptEncoderMs,
+            GptStep = stats.GptStepMs,
+            Kv = stats.KvUpdateMs,
+            Encp = stats.EncpMs,
+            Cfm = stats.CfmStepMs,
+            Voc = stats.VocoderMs
+        };
 
         static async Task RunOneShot(AstraTtsSdk sdk, string text)
         {
-            try
+            Console.WriteLine($"Synthesizing: {text}");
+            await SynthesizeAsync(sdk, text, interactive: false);
+        }
+
+        static async Task SynthesizeAsync(AstraTtsSdk sdk, string text, bool interactive)
+        {
+            if (_streamFilePath != null)
             {
-                Console.WriteLine($"Synthesizing: {text}");
-
-                if (_streamFilePath != null)
-                {
-                    await RunStreamingToFile(sdk, text, _streamFilePath);
-                }
-                else if (_streamingPlayback)
-                {
-                    await RunStreamingPlayback(sdk, text);
-                }
-                else
-                {
-                    var sw = Stopwatch.StartNew();
-                    var options = new TtsOptions { G2PPriorityMode = _priorityMode };
-                    var result = await sdk.PredictAsync(text, options, _currentAvatarId, _currentReferenceId);
-                    sw.Stop();
-
-                    string fileName = GetEffectiveOutputPath(_outputPath, _currentAvatarId ?? "default");
-                    EnsureDirectoryExists(fileName);
-                    AudioHelper.SaveWav(fileName, result.Audio, sdk.SamplingRate);
-                    Console.WriteLine($"Saved to {fileName} (Time: {sw.ElapsedMilliseconds}ms)");
-                }
+                await RunStreamingToFile(sdk, text, _streamFilePath);
             }
-            catch (Exception ex)
+            else if (_streamingPlayback)
             {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"\n[Error] Synthesis failed: {ex.Message}");
-                Console.ResetColor();
+                await RunStreamingPlayback(sdk, text);
+            }
+            else
+            {
+                var sw = Stopwatch.StartNew();
+                var options = BuildOptions();
+                var result = await sdk.PredictAsync(text, options, _currentAvatarId, _currentReferenceId);
+                sw.Stop();
+
+                string fileName = GetEffectiveOutputPath(_outputPath, _currentAvatarId ?? "default");
+                EnsureDirectoryExists(fileName);
+                AudioHelper.SaveWav(fileName, result.Audio, sdk.SamplingRate);
+                if (interactive)
+                    Console.WriteLine($"Done in {sw.ElapsedMilliseconds}ms. Saved to {fileName}");
+                else
+                    Console.WriteLine($"Saved to {fileName} (Time: {sw.ElapsedMilliseconds}ms)");
             }
         }
 
@@ -342,46 +759,34 @@ namespace AstraTTS.CLI
             while (true)
             {
                 Console.Write("Input > ");
-                string? input = Console.ReadLine()?.Trim();
+                string? line = Console.ReadLine();
+                if (line == null) break; // EOF
+                string input = line.Trim();
                 if (string.IsNullOrWhiteSpace(input)) continue;
 
                 if (input.StartsWith("/"))
                 {
-                    if (input.ToLower() == "/exit")
+                    if (input.Equals("/exit", StringComparison.OrdinalIgnoreCase))
                         break;
-                    await HandleCommand(sdk, input);
+                    try
+                    {
+                        await HandleCommand(sdk, input);
+                    }
+                    catch (Exception ex)
+                    {
+                        PrintError(ex.Message);
+                    }
                     continue;
                 }
 
                 // Synthesize
                 try
                 {
-                    if (_streamFilePath != null)
-                    {
-                        await RunStreamingToFile(sdk, input, _streamFilePath);
-                    }
-                    else if (_streamingPlayback)
-                    {
-                        await RunStreamingPlayback(sdk, input);
-                    }
-                    else
-                    {
-                        var sw = Stopwatch.StartNew();
-                        var options = new TtsOptions { G2PPriorityMode = _priorityMode };
-                        var result = await sdk.PredictAsync(input, options, _currentAvatarId, _currentReferenceId);
-                        sw.Stop();
-
-                        string fileName = GetEffectiveOutputPath(_outputPath, _currentAvatarId ?? "default");
-                        EnsureDirectoryExists(fileName);
-                        AudioHelper.SaveWav(fileName, result.Audio, sdk.SamplingRate);
-                        Console.WriteLine($"Done in {sw.ElapsedMilliseconds}ms. Saved to {fileName}");
-                    }
+                    await SynthesizeAsync(sdk, input, interactive: true);
                 }
                 catch (Exception ex)
                 {
-                    Console.ForegroundColor = ConsoleColor.Red;
-                    Console.WriteLine($"\n[Error] {ex.Message}");
-                    Console.ResetColor();
+                    PrintError(ex.Message);
                 }
             }
         }
@@ -393,7 +798,7 @@ namespace AstraTTS.CLI
         static async Task RunStreamingToFile(AstraTtsSdk sdk, string text, string path)
         {
             Console.WriteLine("🎵 Streaming to file...");
-            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
+            var options = BuildOptions();
             var sw = Stopwatch.StartNew();
             var all = new List<float>();
             double firstChunkMs = -1;
@@ -461,7 +866,7 @@ namespace AstraTTS.CLI
             }
 
             using var pipeline = new AudioPipeline(sdk.SamplingRate, 20, 20);
-            var options = new TtsOptions { G2PPriorityMode = _priorityMode };
+            var options = BuildOptions();
 
             int chunkCount = 0;
             bool playbackStarted = false;
@@ -766,10 +1171,14 @@ namespace AstraTTS.CLI
                     var sw = Stopwatch.StartNew();
                     await sdk.ReloadConfigAsync();
                     sw.Stop();
-                    // Sync CLI state with new config
-                    _currentAvatarId = sdk.Config.DefaultAvatarId;
+                    // Sync CLI state with new config (keep explicit CLI overrides)
+                    _currentAvatarId = string.IsNullOrWhiteSpace(_avatarOverride) ? sdk.Config.DefaultAvatarId : _avatarOverride;
                     var avatar = sdk.GetAvatar(_currentAvatarId);
-                    _currentReferenceId = avatar?.DefaultReferenceId;
+                    if (avatar == null && string.IsNullOrWhiteSpace(_avatarOverride))
+                        avatar = sdk.Config.GetDefaultAvatar();
+                    _currentReferenceId = !string.IsNullOrWhiteSpace(_refOverride)
+                        ? _refOverride
+                        : avatar?.GetDefaultReference()?.Id;
 
                     Console.WriteLine($"Configuration reloaded in {sw.ElapsedMilliseconds}ms.");
                     Console.WriteLine($"Current Avatar: {_currentAvatarId} (Synced)");
@@ -793,7 +1202,7 @@ namespace AstraTTS.CLI
                         if (avatar == null) Console.WriteLine($"Avatar '{arg}' not found.");
                         else {
                             _currentAvatarId = arg;
-                            _currentReferenceId = avatar.DefaultReferenceId;
+                            _currentReferenceId = avatar.GetDefaultReference()?.Id;
                             Console.WriteLine($"Switched to avatar: {avatar.Name} (ID: {avatar.Id})");
                         }
                     }
@@ -913,44 +1322,75 @@ namespace AstraTTS.CLI
                 }
             }
         }
+        static string GetVersion()
+        {
+            var assembly = Assembly.GetExecutingAssembly();
+            var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(informational))
+            {
+                int plus = informational.IndexOf('+');
+                if (plus >= 0) informational = informational[..plus];
+                return informational;
+            }
+            var version = assembly.GetName().Version;
+            return version != null ? $"{version.Major}.{version.Minor}.{version.Build}" : "unknown";
+        }
+
         static void PrintBanner()
         {
             Console.ForegroundColor = ConsoleColor.Cyan;
             Console.WriteLine("========================================");
-            Console.WriteLine("       AstraTTS CLI Tool v1.0.0           ");
+            Console.WriteLine($"       AstraTTS CLI Tool v{GetVersion()}");
             Console.WriteLine("========================================");
             Console.ResetColor();
         }
 
-        static void ShowUsage()
+        static void ShowUsage(TextWriter? writer = null)
         {
-            Console.WriteLine("\nUsage: AstraTTS.CLI [options] [text]");
+            writer ??= Console.Out;
+            writer.WriteLine("\nUsage: AstraTTS.CLI [options] [text]");
 
-            Console.WriteLine("\n[Options]");
-            Console.WriteLine("  -c, --config <path>  Path to config.yaml (Default: config.yaml)");
-            Console.WriteLine("  -O, --output <path>  Output file or directory path");
-            Console.WriteLine("  -s, --stream         Enable real-time streaming playback");
-        Console.WriteLine("      --stream-file P  流式合成写到 wav（不播放），打印首块延迟/RTF");
-            Console.WriteLine("  -p, --priority <0|1|2> G2P priority mode (0=DictFirst, 1=DictOnly, 2=ModelFirst)");
-            Console.WriteLine("  -L, --langs <l1[,l2]>  Allowed languages (comma separated, e.g. zh,en)");
-            Console.WriteLine("  --debug              Enable detailed debug logging");
-            Console.WriteLine("  --bench [runs]       Benchmark: warmup + N runs, print per-stage timings and RTF");
-            Console.WriteLine("  -h, --help           Show this help information");
-            Console.WriteLine("  --                   Treat all following arguments as text");
+            writer.WriteLine("\n[Options]");
+            writer.WriteLine("  -c, --config <path>  Path to config.yaml (Default: config.yaml)");
+            writer.WriteLine("  -O, --output <path>  Output file or directory path");
+            writer.WriteLine("  -s, --stream         Enable real-time streaming playback");
+            writer.WriteLine("      --stream-file P  流式合成写到 wav（不播放），打印首块延迟/RTF");
+            writer.WriteLine("  -p, --priority <0|1|2> G2P priority mode (0=DictFirst, 1=DictOnly, 2=ModelFirst)");
+            writer.WriteLine("  -L, --langs <l1[,l2]>  Allowed languages (comma separated, e.g. zh,en)");
+            writer.WriteLine("  --avatar <id>        Avatar ID (Default: config DefaultAvatarId)");
+            writer.WriteLine("  --ref <id>           Reference audio ID (Default: avatar default reference)");
+            writer.WriteLine("  --speed <float>      Speech speed (0.5-2.0)");
+            writer.WriteLine("  --noise <float>      Noise scale (0-2.0)");
+            writer.WriteLine("  --temperature <float> Sampling temperature ((0,2])");
+            writer.WriteLine("  --top-k <int>        Top-K sampling (1-50)");
+            writer.WriteLine("  --chunk-size <int>   Streaming chunk size (1-256)");
+            writer.WriteLine("  --sample-steps <int> CFM ODE steps (4|8|16|32)");
+            writer.WriteLine("  --cfg <float>        CFM CFG rate (0-2.0)");
+            writer.WriteLine("  --debug              Enable detailed debug logging");
+            writer.WriteLine("  --bench [runs]       Benchmark: warmup + N runs, print per-stage timings and RTF");
+            writer.WriteLine("  --json               With --bench, print machine-readable JSON to stdout only");
+            writer.WriteLine("  --bench-json [path]  With --bench, print JSON to stdout and optionally write it to path");
+            writer.WriteLine("                       (use --bench-json=path for an unambiguous path)");
+            writer.WriteLine("  -h, --help           Show this help information");
+            writer.WriteLine("  --                   Treat all following arguments as text");
+            writer.WriteLine("  (--flag=value is supported for all options taking a value)");
 
-            Console.WriteLine("\n[Interactive Commands]");
-            Console.WriteLine("  /avatar <id>     Switch to a different voice");
-            Console.WriteLine("  /avatars         List all available voices");
-            Console.WriteLine("  /ref <id>        Switch reference audio within current voice");
-            Console.WriteLine("  /refs            List all reference audios for current voice");
-            Console.WriteLine("  /stream          Toggle streaming playback ON/OFF");
-            Console.WriteLine("  /output <path>   Change output file or directory");
-            Console.WriteLine("  /priority <0|1|2> Change G2P priority mode");
-            Console.WriteLine("  /langs <l1[,l2]>   Change allowed languages (comma separated, e.g. zh,en)");
-            Console.WriteLine("  /reload          Reload configuration and models");
-            Console.WriteLine("  /help            Show this command list");
-            Console.WriteLine("  /exit            Quit AstraTTS CLI");
-            Console.WriteLine();
+            writer.WriteLine("\n[Interactive Commands]");
+            writer.WriteLine("  /avatar <id>     Switch to a different voice");
+            writer.WriteLine("  /avatars         List all available voices");
+            writer.WriteLine("  /ref <id>        Switch reference audio within current voice");
+            writer.WriteLine("  /refs            List all reference audios for current voice");
+            writer.WriteLine("  /stream          Toggle streaming playback ON/OFF");
+            writer.WriteLine("  /output <path>   Change output file or directory");
+            writer.WriteLine("  /priority <0|1|2> Change G2P priority mode");
+            writer.WriteLine("  /langs <l1[,l2]>   Change allowed languages (comma separated, e.g. zh,en)");
+            writer.WriteLine("  /reload          Reload configuration and models");
+            writer.WriteLine("  /help            Show this command list");
+            writer.WriteLine("  /exit            Quit AstraTTS CLI");
+            writer.WriteLine("\n[Exit Codes]");
+            writer.WriteLine("  0  Success (including --help and normal interactive exit)");
+            writer.WriteLine("  1  Argument/config/SDK/synthesis/benchmark error");
+            writer.WriteLine();
         }
     }
 }
