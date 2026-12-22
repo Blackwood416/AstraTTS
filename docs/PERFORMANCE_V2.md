@@ -890,6 +890,20 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      encSsl/encText/mrte/enc2 1.8–2.1×；vocoder 440 帧 1204 → 1126 ms（略快）。
    - 数值：fea_ref 6.21e-5、fea_todo 6.01e-5、ge 1.068e-4（|ge|max=171.1 时 1 ULP=1.53e-5，
      相对 6.2e-7，cos 1.0）、vocoder 4.11e-5；`dotnet test` 83/83 通过。
+18. **P5 Vocoder 重写（agy 直接实现）**：
+   - 定位到基线每次 Synthesize 产生 >1.6 GB LOH 临时分配（5 次运行 50 次 Gen2 GC / 89 ms），
+     且 ConvTranspose1d 占 181.7 ms（单线程转置/Array.Clear/im2col 重复拷贝）。
+   - `ConvTranspose1d`：对 kernel==2*stride（覆盖 V5 全部 5 个 ups）加载期预打包
+     `[inC, 2*stride*outC]` + `ForwardTwoTapPacked`：ArrayPool 复用 xTM/yTM、AVX2 8×8
+     分块转置、单次 `SgemmPackedB` 同时算所有 phase 的两个 tap、ScatterStride2/General 融合
+     两 tap 相加 + bias；通用路径保留 fallback。
+   - `Conv1d.ForwardInto`：支持 `accumulate` 残差融合与零分配写入；ResBlock1 分支累加免拷贝、
+     末分支原地 `AddAndScaleAvx(1/3)`；并行向量化 LeakyReLU 与末级 `Tanh256`。
+   - 实测（5 次中位数）：vocoder 440 帧 **1033.3 → 588.5 ms**（1.76×，约 2.02× 快于 ORT
+     1190 ms）；236 帧 574.4 → 339.5 ms；248 帧 667.3 → 392.9 ms；GC 50 次 / 89.3 ms → **0 次 / 0 ms**；
+     ups 合计 181.7 → 25.2 ms（7.2×），res 847.3 → 563.7 ms（1.50×），post+tanh 5.4 → 2.0 ms。
+   - 数值：vocoder.audio440 max_abs 4.238e-5（≤5e-5）、mean 2.790e-6、cos 1.0；P4 encp/其它子图
+     无数值变化；`dotnet test` 83/83 通过。
 
 ---
 

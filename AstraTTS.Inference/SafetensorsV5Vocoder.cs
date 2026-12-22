@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
 namespace AstraTTS.Inference;
 
 internal sealed class ResBlock1
@@ -19,18 +23,20 @@ internal sealed class ResBlock1
         }
     }
 
-    public float[] Forward(float[] input, int frames)
+    /// <summary>
+    /// Runs the 3-layer residual block using caller-provided workspace buffers (<paramref name="bufX"/>,
+    /// <paramref name="bufH"/>) and fuses <c>bufX += conv2(bufH)</c> inside Conv1d to eliminate Clone()
+    /// and intermediate LOH allocations.
+    /// </summary>
+    public void ForwardInto(float[] input, int frames, int length, float[] bufX, float[] bufH, ParallelOptions po)
     {
-        var x = (float[])input.Clone();
+        if (!ReferenceEquals(input, bufX))
+            SafetensorsV5Vocoder.ParallelCopy(input, bufX, length, po);
         for (int i = 0; i < 3; i++)
         {
-            // Apply leaky-ReLU while copying into the convolution's padded input buffer so no
-            // full-size intermediate activation array is allocated.
-            var h = _conv1[i].Forward(x, frames, 0.1f);
-            h = _conv2[i].Forward(h, frames, 0.1f);
-            for (int n = 0; n < x.Length; n++) x[n] += h[n];
+            _conv1[i].ForwardInto(bufX, frames, 0.1f, bufH, accumulate: false);
+            _conv2[i].ForwardInto(bufH, frames, 0.1f, bufX, accumulate: true);
         }
-        return x;
     }
 }
 
@@ -83,43 +89,188 @@ public sealed class SafetensorsV5Vocoder : IV5Vocoder
             throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_VOCODER_TIMING") == "1";
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var x = _pre.Forward(deNormalizedMel, frames);
-        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (timing) Console.WriteLine($"[native-vocoder] pre={System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F1}ms");
-        int workFrames = frames;
-        for (int stage = 0; stage < _ups.Length; stage++)
-        {
-            LeakyInPlace(x, 0.1f);
-            long s0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            x = _ups[stage].Forward(x, workFrames);
-            long s1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            workFrames = checked((workFrames - 1) * Rates[stage]
-                                 - 2 * ((UpKernels[stage] - Rates[stage]) / 2) + UpKernels[stage]);
-            float[]? sum = null;
-            for (int branch = 0; branch < 3; branch++)
-            {
-                var y = _resblocks[stage * 3 + branch].Forward(x, workFrames);
-                if (sum == null) sum = y;
-                else for (int i = 0; i < sum.Length; i++) sum[i] += y[i];
-            }
-            x = sum!;
-            for (int i = 0; i < x.Length; i++) x[i] /= 3f;
-            long s2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (timing) Console.WriteLine($"[native-vocoder] stage={stage} frames={workFrames} ups={System.Diagnostics.Stopwatch.GetElapsedTime(s0, s1).TotalMilliseconds:F1}ms res={System.Diagnostics.Stopwatch.GetElapsedTime(s1, s2).TotalMilliseconds:F1}ms");
-        }
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
-        LeakyInPlace(x, 0.01f);
-        long p0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        x = _post.Forward(x, workFrames);
-        for (int i = 0; i < x.Length; i++) x[i] = MathF.Tanh(x[i]);
-        if (timing) Console.WriteLine($"[native-vocoder] post+tanh={System.Diagnostics.Stopwatch.GetElapsedTime(p0).TotalMilliseconds:F1}ms total={System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1}ms");
-        if (workFrames != frames * 480 || x.Length != frames * 480)
-            throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, output={x.Length}");
-        return x;
+        // Maximum activation size across all stages is 16 * (frames * 480) = 64 * 120 * frames == 128 * 60 * frames == 32 * 240 * frames == 16 * 480 * frames.
+        // Pre-rent 4 reusable pooled buffers for the whole synthesis pass (zero LOH churn / Gen2 GCs).
+        int maxLen = checked(frames * 480 * 16);
+        var bufIn = ArrayPool<float>.Shared.Rent(maxLen);
+        var bufSum = ArrayPool<float>.Shared.Rent(maxLen);
+        var bufX = ArrayPool<float>.Shared.Rent(maxLen);
+        var bufH = ArrayPool<float>.Shared.Rent(maxLen);
+        try
+        {
+            int curLen = checked(512 * frames);
+            _pre.ForwardInto(deNormalizedMel, frames, 0f, bufIn, accumulate: false);
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (timing) Console.WriteLine($"[native-vocoder] pre={System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F1}ms");
+
+            int workFrames = frames;
+            for (int stage = 0; stage < _ups.Length; stage++)
+            {
+                LeakyInPlaceAvx(bufIn, curLen, 0.1f, po);
+                long s0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                int nextFrames = checked((workFrames - 1) * Rates[stage]
+                                         - 2 * ((UpKernels[stage] - Rates[stage]) / 2) + UpKernels[stage]);
+                int nextLen = checked(_ups[stage].OutChannels * nextFrames);
+                _ups[stage].ForwardInto(bufIn, workFrames, bufSum);
+                long s1 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+                // Reuse bufSum as ups output input-to-resblocks; accumulate branches 0..2 into bufIn.
+                // Branch 2 runs in-place on upOut since upOut is no longer needed afterward (zero copy).
+                var upOut = bufSum;
+                var accSum = bufIn;
+                _resblocks[stage * 3].ForwardInto(upOut, nextFrames, nextLen, accSum, bufH, po);
+                _resblocks[stage * 3 + 1].ForwardInto(upOut, nextFrames, nextLen, bufX, bufH, po);
+                AddInPlaceAvx(accSum, bufX, nextLen, po);
+                _resblocks[stage * 3 + 2].ForwardInto(upOut, nextFrames, nextLen, upOut, bufH, po);
+                AddAndScaleAvx(accSum, upOut, nextLen, 1f / 3f, po);
+
+                // Swap so accSum (now bufIn) remains the active tensor for the next stage.
+                workFrames = nextFrames;
+                curLen = nextLen;
+                long s2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (timing) Console.WriteLine($"[native-vocoder] stage={stage} frames={workFrames} ups={System.Diagnostics.Stopwatch.GetElapsedTime(s0, s1).TotalMilliseconds:F1}ms res={System.Diagnostics.Stopwatch.GetElapsedTime(s1, s2).TotalMilliseconds:F1}ms");
+            }
+
+            LeakyInPlaceAvx(bufIn, curLen, 0.01f, po);
+            long p0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            int outLen = checked(frames * 480);
+            if (workFrames != outLen)
+                throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={workFrames}");
+            var output = new float[outLen];
+            _post.ForwardInto(bufIn, workFrames, 0f, output, accumulate: false);
+            TanhInPlaceAvx(output, po);
+            if (timing) Console.WriteLine($"[native-vocoder] post+tanh={System.Diagnostics.Stopwatch.GetElapsedTime(p0).TotalMilliseconds:F1}ms total={System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1}ms");
+            return output;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(bufIn);
+            ArrayPool<float>.Shared.Return(bufSum);
+            ArrayPool<float>.Shared.Return(bufX);
+            ArrayPool<float>.Shared.Return(bufH);
+        }
     }
 
-    private static void LeakyInPlace(float[] x, float slope)
+    internal static unsafe void ParallelCopy(float[] src, float[] dst, int len, ParallelOptions po)
     {
-        for (int i = 0; i < x.Length; i++) if (x[i] < 0f) x[i] *= slope;
+        if (len < 65536)
+        {
+            Array.Copy(src, 0, dst, 0, len);
+            return;
+        }
+        const int chunk = 65536;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int count = Math.Min(chunk, len - start);
+            fixed (float* sp = src, dp = dst)
+                Buffer.MemoryCopy(sp + start, dp + start, (long)count * sizeof(float), (long)count * sizeof(float));
+        });
+    }
+
+    private static unsafe void LeakyInPlaceAvx(float[] x, int len, float slope, ParallelOptions po)
+    {
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) if (x[i] < 0f) x[i] *= slope;
+            return;
+        }
+        const int chunk = 16384;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            var zero = Vector256<float>.Zero;
+            var slopeV = Vector256.Create(slope);
+            fixed (float* xp = x)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                {
+                    var v = Avx.LoadVector256(xp + i);
+                    Avx.Store(xp + i, Avx.BlendVariable(Avx.Multiply(v, slopeV), v, Avx.CompareGreaterThanOrEqual(v, zero)));
+                }
+                for (; i < end; i++) if (xp[i] < 0f) xp[i] *= slope;
+            }
+        });
+    }
+
+    private static unsafe void AddInPlaceAvx(float[] dst, float[] src, int len, ParallelOptions po)
+    {
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) dst[i] += src[i];
+            return;
+        }
+        const int chunk = 16384;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            fixed (float* dp = dst, sp = src)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                    Avx.Store(dp + i, Avx.Add(Avx.LoadVector256(dp + i), Avx.LoadVector256(sp + i)));
+                for (; i < end; i++) dp[i] += sp[i];
+            }
+        });
+    }
+
+    private static unsafe void AddAndScaleAvx(float[] dst, float[] src, int len, float scale, ParallelOptions po)
+    {
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) dst[i] = (dst[i] + src[i]) * scale;
+            return;
+        }
+        const int chunk = 16384;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            var scaleV = Vector256.Create(scale);
+            fixed (float* dp = dst, sp = src)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                {
+                    var s = Avx.Add(Avx.LoadVector256(dp + i), Avx.LoadVector256(sp + i));
+                    Avx.Store(dp + i, Avx.Multiply(s, scaleV));
+                }
+                for (; i < end; i++) dp[i] = (dp[i] + sp[i]) * scale;
+            }
+        });
+    }
+
+    private static unsafe void TanhInPlaceAvx(float[] x, ParallelOptions po)
+    {
+        int len = x.Length;
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) x[i] = MathF.Tanh(x[i]);
+            return;
+        }
+        const int chunk = 8192;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            fixed (float* xp = x)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                    Avx.Store(xp + i, MathOps.Tanh256(Avx.LoadVector256(xp + i)));
+                for (; i < end; i++) xp[i] = MathF.Tanh(xp[i]);
+            }
+        });
     }
 }
