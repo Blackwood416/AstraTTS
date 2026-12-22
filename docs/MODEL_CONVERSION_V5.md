@@ -552,12 +552,19 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     均已支持 safetensors 后端，全部切换后不再加载任何 ONNX session；默认后端仍是 onnx。
     v2ProPlus 的 6 个子图（ssl/vq_encoder/bert/gpt_encoder/gpt_step F32/sovits）也已全部支持 safetensors：
     模型目录放入对应 `.safetensors`，并配置 `SslBackend/BertBackend/VqEncoderBackend/GptEncoderBackend/
-    GptStepBackend/SovitsBackend: safetensors` 后，非流式 `PredictAsync` 全程不创建任何 ONNX session。
-    实测（`test_models/exp_native/config.v2native.yaml`，短句“今天天气很不错，我们一起去公园散步吧。”）：
-    非流式 `--bench 1` 总 2427 ms / 音频 4.40 s / **RTF 0.552**；长句 5434 ms / 10.36 s / **RTF 0.525**；
-    `--bench` 之外的 `PredictAsync` 单次 2950 ms（短句）/ 5795 ms（长句），ASR CER 均为 0.000；
-    同机同句全 ONNX 基线单次 6266 ms。拆解（短句）：frontend 81 ms、gpt_step 871 ms（110 步，7.92 ms/步）、
-    sovits 1255 ms；长句 gpt_step 2566 ms（259 步，9.91 ms/步）、sovits 2490 ms。
+    GptStepBackend/SovitsBackend: safetensors` 后，非流式 `PredictAsync` 与流式 `PredictStreamAsync`
+    全程不创建任何 ONNX session。实测（`test_models/exp_native/config.v2native.yaml`，短句
+    “今天天气很不错，我们一起去公园散步吧。”）：非流式 `--bench 1` 总 2123.7 ms / 音频 4.60 s /
+    **RTF 0.462**（gpt_step 900.4 ms/115 步, sovits 914.6 ms），长句 4573.1 ms / 10.88 s /
+    **RTF 0.420**，ASR CER 均为 0.000；同机同句全 ONNX 基线单次 6266 ms。
+    流式（`--stream-file`，默认参数）：短句首块 1.03–1.07 s、总 2.71–2.96 s / 4.12–4.76 s /
+    **RTF 0.62–0.66**；长句首块 1.20–1.34 s、总 4.79–5.05 s / 9.76–10.72 s / **RTF 0.47–0.49**；
+    ASR 绝大多数轮次 CER 0.000（偶发单字随机采样误差 0.025–0.0588，ASR 门禁 passed=true）。
+    流式实现：`ISovits.CreateStream` / `IVitsStream.Push` 缓存音色/文本条件，每块全前缀重算
+    enc_p+flow、仅对 VITS decoder 做左上下文 12 codes + 2 codes 等功率交叉淡化的滑窗；引擎以
+    单深度后台任务将 Chunk 2..N 与 gpt_step 重叠（Chunk 1 同步满线程，EOS 冲刷满线程），
+    共享 `Layers.cs` 的 ConvTranspose1d 多 tap 快路径与 `inChannels<=192` tileFrames=216 优化
+    使 decoder 与 ups 2–4 显著提速（详见 `docs/PERFORMANCE_V2.md` §27）。
     v2ProPlus native 转换产物在 `resources/models_v2/default/`（vq/ssl/gpt_encoder/gpt_step/sovits.safetensors；
     BERT 复用 `resources/shared/v1_extra/bert/bert.safetensors`）。
     `v5_frontend` 的 mel 在线性幅度上平均相对误差约 `1.4e-4`（float32 FFT 舍入），不影响 ASR 验收。

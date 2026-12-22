@@ -142,14 +142,14 @@ internal sealed class Conv1d
     /// Applying the activation while copying into the tile buffer avoids a separate full-size
     /// activation pass and allocation in ResBlock1.
     /// </summary>
-    public float[] Forward(float[] x, int frames, float leakySlope = 0f)
+    public float[] Forward(float[] x, int frames, float leakySlope = 0f, int maxThreads = 0)
     {
-        if (_packedK1 != null) return ForwardK1(x, frames, leakySlope);
-        if (_packedTaps != null) return ForwardTapPacked(x, frames, leakySlope);
-        if (_outChannels <= 4) return ForwardSmallOutput(x, frames, leakySlope, null, false);
+        if (_packedK1 != null) return ForwardK1(x, frames, leakySlope, maxThreads);
+        if (_packedTaps != null) return ForwardTapPacked(x, frames, leakySlope, maxThreads);
+        if (_outChannels <= 4) return ForwardSmallOutput(x, frames, leakySlope, null, false, maxThreads);
         if (Avx2.IsSupported && Fma.IsSupported && _outChannels % MR == 0)
-            return ForwardFusedAvx(x, frames, leakySlope, null, false);
-        return ForwardTapGemm(x, frames, leakySlope);
+            return ForwardFusedAvx(x, frames, leakySlope, null, false, maxThreads);
+        return ForwardTapGemm(x, frames, leakySlope, maxThreads);
     }
 
     /// <summary>
@@ -157,7 +157,7 @@ internal sealed class Conv1d
     /// (<paramref name="output"/>), optionally accumulating (<c>output += bias + conv(x)</c>)
     /// to avoid intermediate buffers and separate residual add passes in ResBlock1.
     /// </summary>
-    public unsafe void ForwardInto(float[] x, int frames, float leakySlope, float[] output, bool accumulate = false)
+    public unsafe void ForwardInto(float[] x, int frames, float leakySlope, float[] output, bool accumulate = false, int maxThreads = 0)
     {
         int outLen = checked(_outChannels * frames);
         if (output.Length < outLen) throw new ArgumentException("Conv1d output buffer too small");
@@ -165,16 +165,16 @@ internal sealed class Conv1d
         {
             if (_outChannels <= 4)
             {
-                ForwardSmallOutput(x, frames, leakySlope, output, accumulate);
+                ForwardSmallOutput(x, frames, leakySlope, output, accumulate, maxThreads);
                 return;
             }
             if (Avx2.IsSupported && Fma.IsSupported && _outChannels % MR == 0)
             {
-                ForwardFusedAvx(x, frames, leakySlope, output, accumulate);
+                ForwardFusedAvx(x, frames, leakySlope, output, accumulate, maxThreads);
                 return;
             }
         }
-        var tmp = Forward(x, frames, leakySlope);
+        var tmp = Forward(x, frames, leakySlope, maxThreads);
         if (accumulate)
         {
             fixed (float* dp = output, sp = tmp)
@@ -194,9 +194,11 @@ internal sealed class Conv1d
         }
     }
 
-    private unsafe float[] ForwardK1(float[] x, int frames, float leakySlope)
+    private unsafe float[] ForwardK1(float[] x, int frames, float leakySlope, int maxThreads)
     {
-        int st = Math.Min(Math.Max(1, NativeBlas.Threads), 16);
+        int hw = Math.Max(1, NativeBlas.Threads);
+        int threads = maxThreads > 0 ? Math.Min(hw, maxThreads) : hw;
+        int st = Math.Min(threads, 16);
         var output = new float[checked(_outChannels * frames)];
         if (frames == 1)
         {
@@ -240,7 +242,7 @@ internal sealed class Conv1d
         var yTM = ArrayPool<float>.Shared.Rent(outLen);
         try
         {
-            var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
+            var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
             TransposeCToT(x, _inChannels, frames, xTM, leakySlope, po);
             NativeBlas.SgemmPackedB(frames, _outChannels, _inChannels, xTM, _inChannels, _packedK1!,
                                     yTM, _outChannels, maxThreads: st);
@@ -254,10 +256,12 @@ internal sealed class Conv1d
         }
     }
 
-    private unsafe float[] ForwardTapPacked(float[] x, int frames, float leakySlope)
+    private unsafe float[] ForwardTapPacked(float[] x, int frames, float leakySlope, int maxThreads)
     {
-        int st = Math.Min(Math.Max(1, NativeBlas.Threads), 16);
-        var po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
+        int hw = Math.Max(1, NativeBlas.Threads);
+        int threads = maxThreads > 0 ? Math.Min(hw, maxThreads) : hw;
+        int st = Math.Min(threads, 16);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         var output = new float[checked(_outChannels * frames)];
         int inLen = checked(frames * _inChannels);
         int outLen = checked(frames * _outChannels);
@@ -465,7 +469,7 @@ internal sealed class Conv1d
         Avx.Store(dp + (long)(c0 + 7) * frames + t0, Avx.Permute2x128(tt3, tt7, 0x31));
     }
 
-    private float[] ForwardTapGemm(float[] x, int frames, float leakySlope)
+    private float[] ForwardTapGemm(float[] x, int frames, float leakySlope, int maxThreads)
     {
         int paddedFrames = checked(frames + 2 * _padding);
         var padded = new float[checked(_inChannels * paddedFrames)];
@@ -492,7 +496,7 @@ internal sealed class Conv1d
         {
             NativeBlas.Sgemm(_outChannels, frames, _inChannels, _weightTaps[k], _inChannels,
                              padded, paddedFrames, output, frames,
-                             accumulate: k > 0, bOffset: k * _dilation);
+                             accumulate: k > 0, bOffset: k * _dilation, maxThreads: maxThreads);
         }
         for (int o = 0; o < _outChannels; o++)
         {
@@ -508,16 +512,17 @@ internal sealed class Conv1d
     private const int MR = 4;
     private const int NR = 24;
 
-    private unsafe float[] ForwardFusedAvx(float[] x, int frames, float leakySlope, float[]? providedOutput, bool accumulate)
+    private unsafe float[] ForwardFusedAvx(float[] x, int frames, float leakySlope, float[]? providedOutput, bool accumulate, int maxThreads)
     {
         var output = providedOutput ?? new float[checked(_outChannels * frames)];
-        int tileFrames = _inChannels <= 16 ? 768 : _inChannels <= 32 ? 576 : _inChannels <= 64 ? 384 : _inChannels <= 128 ? 240 : 144;
+        int tileFrames = _inChannels <= 16 ? 768 : _inChannels <= 32 ? 576 : _inChannels <= 64 ? 384 : _inChannels <= 128 ? 240 : _inChannels <= 192 ? 216 : 144;
         if (frames < tileFrames) tileFrames = Math.Max(NR, (frames + NR - 1) / NR * NR);
         int halo = (_kernel - 1) * _dilation;
         int tileStride = (tileFrames + halo + NR - 1) / NR * NR;
         int tileSize = checked(_inChannels * tileStride);
         int tileCount = (frames + tileFrames - 1) / tileFrames;
-        int hwThreads = Math.Max(1, NativeBlas.Threads);
+        int baseThreads = Math.Max(1, NativeBlas.Threads);
+        int hwThreads = maxThreads > 0 ? Math.Min(baseThreads, maxThreads) : baseThreads;
 
         if (tileCount >= hwThreads)
         {
@@ -931,7 +936,7 @@ internal sealed class Conv1d
     }
 
     /// <summary>SIMD-over-time path for 1..4 output channels (e.g. the final conv_post).</summary>
-    private float[] ForwardSmallOutput(float[] x, int frames, float leakySlope, float[]? providedOutput, bool accumulate)
+    private float[] ForwardSmallOutput(float[] x, int frames, float leakySlope, float[]? providedOutput, bool accumulate, int maxThreads)
     {
         var output = providedOutput ?? new float[checked(_outChannels * frames)];
         const int chunk = 4096;
@@ -981,7 +986,8 @@ internal sealed class Conv1d
                 }
             }
         }
-        if (frames >= 8192) Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, chunks) }, RunChunk);
+        int smallCap = maxThreads > 0 ? Math.Min(8, maxThreads) : 8;
+        if (frames >= 8192) Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(smallCap, chunks) }, RunChunk);
         else for (int i = 0; i < chunks; i++) RunChunk(i);
         return output;
     }
@@ -1015,11 +1021,12 @@ internal sealed class ConvTranspose1d
     private readonly float[] _bias;
     private readonly PhasePlan[] _phases;
 
-    // Fast path for kernel == 2 * stride (all 5 V5 vocoder ups layers): every input frame
-    // multiplies both taps of every phase in ONE pre-packed SgemmPackedB call ([inC, 2*stride*outC]),
-    // avoiding im2col duplication, Array.Clear, single-threaded Array.Copy, and LOH churn.
+    // Fast path for kernel == tapsPerPhase * stride (all V5 and v2ProPlus ups layers:
+    // tapsPerPhase = 1, 2, 4): every input frame multiplies all taps of every phase in ONE
+    // pre-packed SgemmPackedB call ([inC, T*stride*outC]), eliminating ForwardFallback.
     private readonly float[]? _packedAll;
     private readonly int[]? _phaseInputOffset;
+    private readonly int _tapsPerPhase;
     private readonly int _minInOff;
     private readonly int _maxInOff;
 
@@ -1034,9 +1041,11 @@ internal sealed class ConvTranspose1d
         _padding = padding;
         _bias = tensors[prefix + ".bias"].Data;
 
-        if (MathOps.HasAvx2Fma && _kernel == 2 * _stride && _outChannels >= 8 && _outChannels % 8 == 0 && _inChannels >= 8)
+        if (MathOps.HasAvx2Fma && _kernel >= _stride && _kernel % _stride == 0 &&
+            _outChannels >= 8 && _outChannels % 8 == 0 && _inChannels >= 8)
         {
-            int totalN = checked(2 * _stride * _outChannels);
+            int tapsPerPhase = _kernel / _stride;
+            int totalN = checked(tapsPerPhase * _stride * _outChannels);
             var wt = new float[checked(_inChannels * totalN)];
             var inOff = new int[_stride];
             int minOff = int.MaxValue;
@@ -1046,9 +1055,9 @@ internal sealed class ConvTranspose1d
                 int k0 = Mod(phase + _padding, _stride);
                 int off = (phase + _padding - k0) / _stride;
                 inOff[phase] = off;
-                if (off - 1 < minOff) minOff = off - 1;
+                if (off - (tapsPerPhase - 1) < minOff) minOff = off - (tapsPerPhase - 1);
                 if (off > maxOff) maxOff = off;
-                for (int j = 0; j < 2; j++)
+                for (int j = 0; j < tapsPerPhase; j++)
                 {
                     int k = k0 + j * _stride;
                     int dstBase = (j * _stride + phase) * _outChannels;
@@ -1063,6 +1072,7 @@ internal sealed class ConvTranspose1d
             }
             _packedAll = NativeBlas.PackWeightB(wt, _inChannels, totalN);
             _phaseInputOffset = inOff;
+            _tapsPerPhase = tapsPerPhase;
             _minInOff = minOff;
             _maxInOff = maxOff;
             _phases = Array.Empty<PhasePlan>();
@@ -1097,22 +1107,23 @@ internal sealed class ConvTranspose1d
         return output;
     }
 
-    public void ForwardInto(float[] x, int frames, float[] output)
+    public void ForwardInto(float[] x, int frames, float[] output, int maxThreads = 0)
     {
         int outFrames = checked((frames - 1) * _stride - 2 * _padding + _kernel);
         int outLen = checked(_outChannels * outFrames);
         if (output.Length < outLen) throw new ArgumentException("ConvTranspose1d output buffer too small");
         if (_packedAll != null)
         {
-            ForwardTwoTapPacked(x, frames, outFrames, output);
+            ForwardTwoTapPacked(x, frames, outFrames, output, maxThreads);
             return;
         }
-        ForwardFallback(x, frames, outFrames, output);
+        ForwardFallback(x, frames, outFrames, output, maxThreads);
     }
 
-    private unsafe void ForwardTwoTapPacked(float[] x, int frames, int outFrames, float[] output)
+    private unsafe void ForwardTwoTapPacked(float[] x, int frames, int outFrames, float[] output, int maxThreads)
     {
-        int totalN = 2 * _stride * _outChannels;
+        int tapsPerPhase = _tapsPerPhase;
+        int totalN = tapsPerPhase * _stride * _outChannels;
         int outNCount = (outFrames + _stride - 1) / _stride;
         // Keep chunk workspace (xTM + yTM) comfortably inside L3 cache (~6-10 MB).
         int blockN = totalN >= 4096 ? 512 : totalN >= 1024 ? 1024 : totalN >= 256 ? 4096 : totalN >= 128 ? 8192 : 16384;
@@ -1121,7 +1132,8 @@ internal sealed class ConvTranspose1d
         int maxInSpan = blockN + (_maxInOff - _minInOff);
         var xTM = ArrayPool<float>.Shared.Rent(checked(maxInSpan * _inChannels));
         var yTM = ArrayPool<float>.Shared.Rent(checked(maxInSpan * totalN));
-        int threads = Math.Max(1, NativeBlas.Threads);
+        int baseThreads = Math.Max(1, NativeBlas.Threads);
+        int threads = maxThreads > 0 ? Math.Min(baseThreads, maxThreads) : baseThreads;
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         int gemmThreads = Math.Min(threads, 16);
         var inOff = _phaseInputOffset!;
@@ -1164,8 +1176,12 @@ internal sealed class ConvTranspose1d
                     {
                         if (_stride == 2)
                         {
-                            ScatterStride2(yp, totalN, bp, op, outFrames, o0, loN, hiN, safeN0, safeN1,
-                                           inStart, frames, inOff[0], inOff[1]);
+                            if (tapsPerPhase == 2)
+                                ScatterStride2(yp, totalN, bp, op, outFrames, o0, loN, hiN, safeN0, safeN1,
+                                               inStart, frames, inOff[0], inOff[1]);
+                            else
+                                ScatterStride2Multi(yp, totalN, bp, op, outFrames, o0, loN, hiN, safeN0, safeN1,
+                                                    inStart, frames, inOff[0], inOff[1], tapsPerPhase);
                         }
                         else
                         {
@@ -1284,11 +1300,95 @@ internal sealed class ConvTranspose1d
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private unsafe void ScatterStride2Multi(float* yp, int totalN, float* bp, float* op, int outFrames, int o0,
+        int loN, int hiN, int safeN0, int safeN1, int inStart, int frames, int off0, int off1, int taps)
+    {
+        var biasV = Avx.LoadVector256(bp + o0);
+        int outC = _outChannels;
+        int tapStride = 2 * outC;
+        int i0 = Math.Max(loN, safeN0);
+        int i1 = Math.Min(hiN, safeN1);
+
+        void WriteBoundary(int n)
+        {
+            for (int phase = 0; phase < 2; phase++)
+            {
+                int outFrame = n * 2 + phase;
+                if (outFrame >= outFrames) continue;
+                int gn0 = n + (phase == 0 ? off0 : off1);
+                for (int r = 0; r < 8; r++)
+                {
+                    float v = bp[o0 + r];
+                    for (int j = 0; j < taps; j++)
+                    {
+                        int gn = gn0 - j;
+                        if ((uint)gn < (uint)frames)
+                            v += yp[(long)(gn - inStart) * totalN + j * tapStride + phase * outC + o0 + r];
+                    }
+                    op[(long)(o0 + r) * outFrames + outFrame] = v;
+                }
+            }
+        }
+
+        for (int n = loN; n < Math.Min(hiN, i0); n++) WriteBoundary(n);
+
+        int nVec = i0;
+        for (; nVec + 4 <= i1; nVec += 4)
+        {
+            int t0_0 = nVec + off0 - inStart;
+            int t1_0 = nVec + off1 - inStart;
+            Vector256<float> r0 = biasV, r1 = biasV, r2 = biasV, r3 = biasV;
+            Vector256<float> r4 = biasV, r5 = biasV, r6 = biasV, r7 = biasV;
+            for (int j = 0; j < taps; j++)
+            {
+                int col0 = j * tapStride + o0;
+                int col1 = col0 + outC;
+                r0 = Avx.Add(r0, Avx.LoadVector256(yp + (long)(t0_0 - j) * totalN + col0));
+                r1 = Avx.Add(r1, Avx.LoadVector256(yp + (long)(t1_0 - j) * totalN + col1));
+                r2 = Avx.Add(r2, Avx.LoadVector256(yp + (long)(t0_0 + 1 - j) * totalN + col0));
+                r3 = Avx.Add(r3, Avx.LoadVector256(yp + (long)(t1_0 + 1 - j) * totalN + col1));
+                r4 = Avx.Add(r4, Avx.LoadVector256(yp + (long)(t0_0 + 2 - j) * totalN + col0));
+                r5 = Avx.Add(r5, Avx.LoadVector256(yp + (long)(t1_0 + 2 - j) * totalN + col1));
+                r6 = Avx.Add(r6, Avx.LoadVector256(yp + (long)(t0_0 + 3 - j) * totalN + col0));
+                r7 = Avx.Add(r7, Avx.LoadVector256(yp + (long)(t1_0 + 3 - j) * totalN + col1));
+            }
+            var t0v = Avx.UnpackLow(r0, r1);
+            var t1v = Avx.UnpackHigh(r0, r1);
+            var t2v = Avx.UnpackLow(r2, r3);
+            var t3v = Avx.UnpackHigh(r2, r3);
+            var t4v = Avx.UnpackLow(r4, r5);
+            var t5v = Avx.UnpackHigh(r4, r5);
+            var t6v = Avx.UnpackLow(r6, r7);
+            var t7v = Avx.UnpackHigh(r6, r7);
+            var tt0 = Avx.Shuffle(t0v, t2v, 0x44);
+            var tt1 = Avx.Shuffle(t0v, t2v, 0xEE);
+            var tt2 = Avx.Shuffle(t1v, t3v, 0x44);
+            var tt3 = Avx.Shuffle(t1v, t3v, 0xEE);
+            var tt4 = Avx.Shuffle(t4v, t6v, 0x44);
+            var tt5 = Avx.Shuffle(t4v, t6v, 0xEE);
+            var tt6 = Avx.Shuffle(t5v, t7v, 0x44);
+            var tt7 = Avx.Shuffle(t5v, t7v, 0xEE);
+            int dstT = nVec * 2;
+            Avx.Store(op + (long)(o0 + 0) * outFrames + dstT, Avx.Permute2x128(tt0, tt4, 0x20));
+            Avx.Store(op + (long)(o0 + 1) * outFrames + dstT, Avx.Permute2x128(tt1, tt5, 0x20));
+            Avx.Store(op + (long)(o0 + 2) * outFrames + dstT, Avx.Permute2x128(tt2, tt6, 0x20));
+            Avx.Store(op + (long)(o0 + 3) * outFrames + dstT, Avx.Permute2x128(tt3, tt7, 0x20));
+            Avx.Store(op + (long)(o0 + 4) * outFrames + dstT, Avx.Permute2x128(tt0, tt4, 0x31));
+            Avx.Store(op + (long)(o0 + 5) * outFrames + dstT, Avx.Permute2x128(tt1, tt5, 0x31));
+            Avx.Store(op + (long)(o0 + 6) * outFrames + dstT, Avx.Permute2x128(tt2, tt6, 0x31));
+            Avx.Store(op + (long)(o0 + 7) * outFrames + dstT, Avx.Permute2x128(tt3, tt7, 0x31));
+        }
+        for (int n = nVec; n < i1; n++) WriteBoundary(n);
+        for (int n = Math.Max(loN, i1); n < hiN; n++) WriteBoundary(n);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private unsafe void ScatterGeneral(float* yp, int totalN, float* bp, float* op, int outFrames, int o0,
         int loN, int hiN, int safeN0, int safeN1, int inStart, int frames, int[] inOff)
     {
         int stride = _stride;
         int outC = _outChannels;
+        int taps = _tapsPerPhase;
         int i0 = Math.Max(loN, safeN0);
         int i1 = Math.Min(hiN, safeN1);
 
@@ -1299,16 +1399,15 @@ internal sealed class ConvTranspose1d
                 int outFrame = n * stride + phase;
                 if (outFrame >= outFrames) continue;
                 int gn0 = n + inOff[phase];
-                int gn1 = gn0 - 1;
-                bool h0 = (uint)gn0 < (uint)frames;
-                bool h1 = (uint)gn1 < (uint)frames;
-                float* p0 = yp + (long)(gn0 - inStart) * totalN + phase * outC + o0;
-                float* p1 = yp + (long)(gn1 - inStart) * totalN + (stride + phase) * outC + o0;
                 for (int r = 0; r < 8; r++)
                 {
                     float v = bp[o0 + r];
-                    if (h0) v += p0[r];
-                    if (h1) v += p1[r];
+                    for (int j = 0; j < taps; j++)
+                    {
+                        int gn = gn0 - j;
+                        if ((uint)gn < (uint)frames)
+                            v += yp[(long)(gn - inStart) * totalN + (j * stride + phase) * outC + o0 + r];
+                    }
                     op[(long)(o0 + r) * outFrames + outFrame] = v;
                 }
             }
@@ -1328,9 +1427,10 @@ internal sealed class ConvTranspose1d
                 for (int phase = 0; phase < stride; phase++)
                 {
                     int t0 = n + inOff[phase] - inStart;
-                    dst[phase] = yp[(long)t0 * totalN + phase * outC + o]
-                               + yp[(long)(t0 - 1) * totalN + (stride + phase) * outC + o]
-                               + bias;
+                    float v = bias;
+                    for (int j = 0; j < taps; j++)
+                        v += yp[(long)(t0 - j) * totalN + (j * stride + phase) * outC + o];
+                    dst[phase] = v;
                 }
             }
         }
@@ -1419,7 +1519,7 @@ internal sealed class ConvTranspose1d
         Avx.Store(dp + (long)(dstT0 + 7) * channels + c0, Avx.Permute2x128(tt3, tt7, 0x31));
     }
 
-    private void ForwardFallback(float[] x, int frames, int outFrames, float[] output)
+    private void ForwardFallback(float[] x, int frames, int outFrames, float[] output, int maxThreads)
     {
         var timeMajor = ArrayPool<float>.Shared.Rent(checked(frames * _inChannels));
         try

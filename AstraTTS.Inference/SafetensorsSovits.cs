@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -35,6 +36,16 @@ public interface IVitsStream : IDisposable
     /// Set <paramref name="isFinal"/> on the last call to flush the held overlap tail.
     /// </summary>
     float[] Push(long[] newCodes, bool isFinal);
+}
+
+/// <summary>
+/// Optional extension implemented by streaming SoVITS sessions that support capping
+/// internal parallelism when running overlapped behind GPT token generation.
+/// </summary>
+public interface IThreadedVitsStream : IVitsStream
+{
+    /// <summary>Maximum worker threads per Push call (0 = default NativeBlas.Threads).</summary>
+    int MaxThreads { get; set; }
 }
 
 /// <summary>
@@ -279,31 +290,40 @@ public sealed class SafetensorsSovits : ISovits
         return _encoderText.Forward(text, phoneFrames, po);
     }
 
-    private unsafe float[] EncodeZ(long[] codes, float[] textEnc, int phoneFrames,
+    private unsafe float[] EncodeZ(ReadOnlySpan<long> codes, float[] textEnc, int phoneFrames,
         float[] ge, float[] ge512, float noiseScale, bool perFrameNoise, int frameOffset,
-        ParallelOptions po, bool timing, out double tEncP, out double tFlow, out int frames)
+        ParallelOptions po, int maxThreads, bool timing, out double tEncP, out double tFlow, out int frames)
     {
         var sw = timing ? Stopwatch.StartNew() : null;
         int codeFrames = codes.Length;
-        var q = new float[768 * codeFrames];
-        for (int t = 0; t < codeFrames; t++)
+        int qLen = checked(768 * codeFrames);
+        var q = ArrayPool<float>.Shared.Rent(qLen);
+        float[] y;
+        try
         {
-            long id = codes[t];
-            if (id < 0 || id >= 1024) throw new ArgumentException($"semantic code out of range: {id}");
-            int src = (int)id * 768;
-            for (int c = 0; c < 768; c++) q[c * codeFrames + t] = _codebook[src + c];
+            for (int t = 0; t < codeFrames; t++)
+            {
+                long id = codes[t];
+                if (id < 0 || id >= 1024) throw new ArgumentException($"semantic code out of range: {id}");
+                int src = (int)id * 768;
+                for (int c = 0; c < 768; c++) q[c * codeFrames + t] = _codebook[src + c];
+            }
+            y = Upsample2(q, 768, codeFrames);
         }
-        var y = Upsample2(q, 768, codeFrames);
+        finally
+        {
+            ArrayPool<float>.Shared.Return(q);
+        }
         frames = codeFrames * 2;
 
         // enc_p: ssl_proj -> encoder_ssl -> MRTE(textEnc) -> encoder2 -> proj
-        y = _sslProj.Forward(y, frames);
-        y = _encoderSsl.Forward(y, frames, po);
-        y = Mrte(y, frames, textEnc, phoneFrames, ge512, po);
-        y = _encoder2.Forward(y, frames, po);
-        var stats = _proj.Forward(y, frames); // [384, T] = m (0..191), logs (192..383)
+        y = _sslProj.Forward(y, frames, maxThreads: maxThreads);
+        y = _encoderSsl.Forward(y, frames, po, maxThreads);
+        y = Mrte(y, frames, textEnc, phoneFrames, ge512, po, maxThreads);
+        y = _encoder2.Forward(y, frames, po, maxThreads);
+        var stats = _proj.Forward(y, frames, maxThreads: maxThreads); // [384, T] = m (0..191), logs (192..383)
         int statsLen = Hidden * frames;
-        var z = new float[statsLen];
+        var z = ArrayPool<float>.Shared.Rent(statsLen);
         if (noiseScale != 0f)
         {
             var noise = perFrameNoise
@@ -323,10 +343,22 @@ public sealed class SafetensorsSovits : ISovits
         sw?.Restart();
 
         // flow reverse: for i = 3..0: Flip; ResidualCouplingLayer reverse
-        for (int i = 3; i >= 0; i--)
+        var x0Buf = ArrayPool<float>.Shared.Rent((Hidden / 2) * frames);
+        var flowOutBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
+        var flowActsBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
+        try
         {
-            FlipChannels(z, Hidden, frames);
-            z = FlowReverse(_flows[i], z, frames, ge, po);
+            for (int i = 3; i >= 0; i--)
+            {
+                FlipChannels(z, Hidden, frames);
+                FlowReverse(_flows[i], z, frames, ge, po, maxThreads, x0Buf, flowOutBuf, flowActsBuf);
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(x0Buf);
+            ArrayPool<float>.Shared.Return(flowOutBuf);
+            ArrayPool<float>.Shared.Return(flowActsBuf);
         }
         tFlow = sw?.Elapsed.TotalMilliseconds ?? 0;
         return z;
@@ -337,11 +369,18 @@ public sealed class SafetensorsSovits : ISovits
         ParallelOptions po, bool timing, out double tEncP, out double tFlow, out double tDec)
     {
         var z = EncodeZ(codes, textEnc, phoneFrames, ge, ge512, noiseScale, perFrameNoise, frameOffset,
-            po, timing, out tEncP, out tFlow, out int frames);
-        var sw = timing ? Stopwatch.StartNew() : null;
-        var audio = Decode(z, frames, ge, po);
-        tDec = sw?.Elapsed.TotalMilliseconds ?? 0;
-        return audio;
+            po, maxThreads: 0, timing, out tEncP, out tFlow, out int frames);
+        try
+        {
+            var sw = timing ? Stopwatch.StartNew() : null;
+            var audio = Decode(z, frames, ge, po, maxThreads: 0, ws: null, timing);
+            tDec = sw?.Elapsed.TotalMilliseconds ?? 0;
+            return audio;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
+        }
     }
 
     private static float[] GaussianNoiseFrames(int frameStart, int frameCount, int channels)
@@ -367,12 +406,45 @@ public sealed class SafetensorsSovits : ISovits
         return result;
     }
 
+    private sealed class DecodeWorkspace : IDisposable
+    {
+        public float[] BufIn = Array.Empty<float>();
+        public float[] BufSum = Array.Empty<float>();
+        public float[] BufX = Array.Empty<float>();
+        public float[] BufH = Array.Empty<float>();
+        public int Capacity { get; private set; }
+
+        public void Ensure(int needed)
+        {
+            if (needed <= Capacity) return;
+            ReturnBuffers();
+            BufIn = ArrayPool<float>.Shared.Rent(needed);
+            BufSum = ArrayPool<float>.Shared.Rent(needed);
+            BufX = ArrayPool<float>.Shared.Rent(needed);
+            BufH = ArrayPool<float>.Shared.Rent(needed);
+            Capacity = needed;
+        }
+
+        private void ReturnBuffers()
+        {
+            if (Capacity == 0) return;
+            ArrayPool<float>.Shared.Return(BufIn);
+            ArrayPool<float>.Shared.Return(BufSum);
+            ArrayPool<float>.Shared.Return(BufX);
+            ArrayPool<float>.Shared.Return(BufH);
+            BufIn = BufSum = BufX = BufH = Array.Empty<float>();
+            Capacity = 0;
+        }
+
+        public void Dispose() => ReturnBuffers();
+    }
+
     /// <summary>
     /// Sliding-window streaming decoder: keeps speaker/text conditioning fixed, decodes
     /// [left context + new codes] with the full enc_p/flow/dec chain and crossfades the
     /// held overlap tail in the waveform domain.
     /// </summary>
-    private sealed class SovitsStream : IVitsStream
+    private sealed class SovitsStream : IThreadedVitsStream
     {
         private const int SamplesPerCode = 1280; // 2 frames/code * 640 upsample
         private readonly SafetensorsSovits _owner;
@@ -381,29 +453,54 @@ public sealed class SafetensorsSovits : ISovits
         private readonly float[] _ge;
         private readonly float[] _ge512;
         private readonly float _noiseScale;
-        private readonly ParallelOptions _po;
         private readonly List<long> _allCodes = new();
         private readonly int _contextCodes;
         private readonly int _overlapCodes;
         private readonly int _lookaheadCodes;
         private readonly bool _timing;
+        private readonly DecodeWorkspace _decodeWs = new();
+        private readonly float[] _winIn;
+        private readonly float[] _winOut;
+        private float[] _zSlice = Array.Empty<float>();
         private float[] _held = Array.Empty<float>();
         private int _processedCodes;
+        private int _maxThreads;
         private bool _disposed;
+
+        public int MaxThreads
+        {
+            get => _maxThreads;
+            set => _maxThreads = Math.Max(0, value);
+        }
 
         public SovitsStream(SafetensorsSovits owner, long[] textSeq, float[] referSpec, int referSpecLen,
             float[]? svEmb, float noiseScale)
         {
             _owner = owner;
             _noiseScale = noiseScale;
-            _po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
-            (_ge, _ge512) = owner.ComputeGe(referSpec, referSpecLen, svEmb, _po);
+            _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
+            var initPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
+            long ti0 = _timing ? Stopwatch.GetTimestamp() : 0;
+            (_ge, _ge512) = owner.ComputeGe(referSpec, referSpecLen, svEmb, initPo);
+            double tGe = _timing ? Stopwatch.GetElapsedTime(ti0).TotalMilliseconds : 0;
+            long ti1 = _timing ? Stopwatch.GetTimestamp() : 0;
             _phoneFrames = textSeq.Length;
-            _textEnc = owner.EncodeText(textSeq, _po);
+            _textEnc = owner.EncodeText(textSeq, initPo);
+            if (_timing)
+                Console.WriteLine($"[sovits-stream-init] ge={tGe:F1}ms text={Stopwatch.GetElapsedTime(ti1).TotalMilliseconds:F1}ms");
             _contextCodes = ParseEnvInt("ASTRATTS_V2_STREAM_CONTEXT", 12, 0, 64);
             _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 2, 0, 16), _contextCodes);
             _lookaheadCodes = ParseEnvInt("ASTRATTS_V2_STREAM_LOOKAHEAD", 0, 0, 64);
-            _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
+
+            int maxOverlapSamples = _overlapCodes * SamplesPerCode;
+            _winIn = new float[maxOverlapSamples];
+            _winOut = new float[maxOverlapSamples];
+            for (int j = 0; j < maxOverlapSamples; j++)
+            {
+                float t = (j + 0.5f) / maxOverlapSamples;
+                _winIn[j] = MathF.Sin(0.5f * MathF.PI * t);
+                _winOut[j] = MathF.Cos(0.5f * MathF.PI * t);
+            }
         }
 
         private static int ParseEnvInt(string name, int def, int min, int max)
@@ -440,20 +537,42 @@ public sealed class SafetensorsSovits : ISovits
             int winEnd = Math.Min(total, E + _lookaheadCodes);
             int winLen = winEnd - winStart;
 
+            int hw = Math.Max(1, NativeBlas.Threads);
+            int maxT = _maxThreads > 0 ? Math.Min(hw, _maxThreads) : hw;
+            var po = new ParallelOptions { MaxDegreeOfParallelism = maxT };
+
             long t0 = _timing ? Stopwatch.GetTimestamp() : 0;
             // Full-prefix enc_p + flow keeps Conformer/MRTE self-attention identical to the
             // non-streaming path; only the dominant convolutional decoder is windowed.
-            var allCodes = _allCodes.ToArray();
-            var zFull = _owner.EncodeZ(allCodes, _textEnc, _phoneFrames, _ge, _ge512,
-                _noiseScale, perFrameNoise: true, frameOffset: 0, _po, timing: false,
-                out _, out _, out int totalFrames);
+            var zFull = _owner.EncodeZ(CollectionsMarshal.AsSpan(_allCodes), _textEnc, _phoneFrames, _ge, _ge512,
+                _noiseScale, perFrameNoise: true, frameOffset: 0, po, maxT, _timing,
+                out double tEncP, out double tFlow, out int totalFrames);
             int winStartFrame = winStart * 2;
             int winFrames = winLen * 2;
-            var zSlice = new float[Hidden * winFrames];
-            for (int c = 0; c < Hidden; c++)
-                Array.Copy(zFull, c * totalFrames + winStartFrame, zSlice, c * winFrames, winFrames);
-            var audioWin = _owner.Decode(zSlice, winFrames, _ge, _po);
-            double ms = _timing ? Stopwatch.GetElapsedTime(t0).TotalMilliseconds : 0;
+            int zNeed = Hidden * winFrames;
+            if (_zSlice.Length < zNeed)
+            {
+                if (_zSlice.Length > 0) ArrayPool<float>.Shared.Return(_zSlice);
+                _zSlice = ArrayPool<float>.Shared.Rent(zNeed);
+            }
+            float[] audioWin;
+            try
+            {
+                for (int c = 0; c < Hidden; c++)
+                    Array.Copy(zFull, c * totalFrames + winStartFrame, _zSlice, c * winFrames, winFrames);
+                long td0 = _timing ? Stopwatch.GetTimestamp() : 0;
+                audioWin = _owner.Decode(_zSlice, winFrames, _ge, po, maxT, _decodeWs, _timing);
+                if (_timing)
+                {
+                    double tDec = Stopwatch.GetElapsedTime(td0).TotalMilliseconds;
+                    double ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    Console.WriteLine($"[sovits-stream] new={newLen} region={S}..{E} win={winStart}..{winEnd} thr={maxT} final={isFinal} encp={tEncP:F1} flow={tFlow:F1} dec={tDec:F1} ms={ms:F1} emit={( _held.Length + (E - S) * SamplesPerCode - (isFinal ? 0 : Math.Min(_overlapCodes, E - S) * SamplesPerCode))}");
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(zFull);
+            }
 
             int regionCodes = E - S;
             int regionSamples = regionCodes * SamplesPerCode;
@@ -466,14 +585,17 @@ public sealed class SafetensorsSovits : ISovits
             if (heldLen > 0)
             {
                 int heldOffset = offsetS - heldLen;
-                if (heldOffset >= 0)
+                if (heldOffset >= 0 && heldLen == _winIn.Length)
+                {
+                    for (int j = 0; j < heldLen; j++)
+                        output[outPos + j] = _held[j] * _winOut[j] + audioWin[heldOffset + j] * _winIn[j];
+                }
+                else if (heldOffset >= 0)
                 {
                     for (int j = 0; j < heldLen; j++)
                     {
                         float t = (j + 0.5f) / heldLen;
-                        float wIn = MathF.Sin(0.5f * MathF.PI * t);
-                        float wOut = MathF.Cos(0.5f * MathF.PI * t);
-                        output[outPos + j] = _held[j] * wOut + audioWin[heldOffset + j] * wIn;
+                        output[outPos + j] = _held[j] * MathF.Cos(0.5f * MathF.PI * t) + audioWin[heldOffset + j] * MathF.Sin(0.5f * MathF.PI * t);
                     }
                 }
                 else
@@ -484,10 +606,9 @@ public sealed class SafetensorsSovits : ISovits
             }
             int copyNew = regionSamples - holdSamples;
             Array.Copy(audioWin, offsetS, output, outPos, copyNew);
-            outPos += copyNew;
             if (holdSamples > 0)
             {
-                _held = new float[holdSamples];
+                if (_held.Length != holdSamples) _held = new float[holdSamples];
                 Array.Copy(audioWin, offsetS + copyNew, _held, 0, holdSamples);
             }
             else
@@ -495,14 +616,19 @@ public sealed class SafetensorsSovits : ISovits
                 _held = Array.Empty<float>();
             }
             _processedCodes = E;
-            if (_timing)
-                Console.WriteLine($"[sovits-stream] new={newLen} region={S}..{E} win={winStart}..{winEnd} final={isFinal} ms={ms:F1} emit={output.Length}");
             return output;
         }
 
         public void Dispose()
         {
+            if (_disposed) return;
             _disposed = true;
+            _decodeWs.Dispose();
+            if (_zSlice.Length > 0)
+            {
+                ArrayPool<float>.Shared.Return(_zSlice);
+                _zSlice = Array.Empty<float>();
+            }
             _held = Array.Empty<float>();
             _allCodes.Clear();
         }
@@ -657,13 +783,13 @@ public sealed class SafetensorsSovits : ISovits
         return ge;
     }
 
-    private unsafe float[] Mrte(float[] sslEnc, int tFrames, float[] textEnc, int pFrames, float[] ge, ParallelOptions po)
+    private unsafe float[] Mrte(float[] sslEnc, int tFrames, float[] textEnc, int pFrames, float[] ge, ParallelOptions po, int maxThreads = 0)
     {
-        var cPre = _cPre.Forward(sslEnc, tFrames);
-        var textPre = _textPre.Forward(textEnc, pFrames);
-        var q = _crossQ.Forward(cPre, tFrames);
-        var k = _crossK.Forward(textPre, pFrames);
-        var v = _crossV.Forward(textPre, pFrames);
+        var cPre = _cPre.Forward(sslEnc, tFrames, maxThreads: maxThreads);
+        var textPre = _textPre.Forward(textEnc, pFrames, maxThreads: maxThreads);
+        var q = _crossQ.Forward(cPre, tFrames, maxThreads: maxThreads);
+        var k = _crossK.Forward(textPre, pFrames, maxThreads: maxThreads);
+        var v = _crossV.Forward(textPre, pFrames, maxThreads: maxThreads);
 
         var qt = ArrayPool<float>.Shared.Rent(tFrames * MrteHidden);
         var kt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
@@ -776,7 +902,7 @@ public sealed class SafetensorsSovits : ISovits
             ArrayPool<float>.Shared.Return(vt);
             ArrayPool<float>.Shared.Return(attnT);
         }
-        var o = _crossO.Forward(attn, tFrames);
+        var o = _crossO.Forward(attn, tFrames, maxThreads: maxThreads);
         fixed (float* op = o, cp = cPre)
         {
             bool avx = MathOps.HasAvx2Fma && tFrames >= 8;
@@ -797,7 +923,7 @@ public sealed class SafetensorsSovits : ISovits
                 for (; t < tFrames; t++) op[off + t] += cp[off + t] + g;
             }
         }
-        return _cPost.Forward(o, tFrames);
+        return _cPost.Forward(o, tFrames, maxThreads: maxThreads);
     }
 
     // ---------------------------------------------------------------- flow (reverse)
@@ -822,121 +948,140 @@ public sealed class SafetensorsSovits : ISovits
         }
     }
 
-    private static void FlipChannels(float[] x, int channels, int frames)
+    private static unsafe void FlipChannels(float[] x, int channels, int frames)
     {
-        for (int t = 0; t < frames; t++)
+        int half = channels / 2;
+        fixed (float* xp = x)
         {
-            for (int c = 0; c < channels / 2; c++)
+            for (int c = 0; c < half; c++)
             {
-                int a = c * frames + t;
-                int b = (channels - 1 - c) * frames + t;
-                (x[a], x[b]) = (x[b], x[a]);
+                float* pa = xp + (long)c * frames;
+                float* pb = xp + (long)(channels - 1 - c) * frames;
+                int t = 0;
+                if (MathOps.HasAvx2Fma)
+                {
+                    for (; t + 8 <= frames; t += 8)
+                    {
+                        var va = Avx.LoadVector256(pa + t);
+                        var vb = Avx.LoadVector256(pb + t);
+                        Avx.Store(pa + t, vb);
+                        Avx.Store(pb + t, va);
+                    }
+                }
+                for (; t < frames; t++)
+                {
+                    float tmp = pa[t];
+                    pa[t] = pb[t];
+                    pb[t] = tmp;
+                }
             }
         }
     }
 
-    private unsafe float[] FlowReverse(FlowBlock block, float[] x, int frames, float[] ge, ParallelOptions po)
+    private static unsafe void FlowReverse(FlowBlock block, float[] x, int frames, float[] ge, ParallelOptions po,
+        int maxThreads, float[] x0, float[] output, float[] acts)
     {
         int half = Hidden / 2;
-        var x0 = new float[half * frames];
-        for (int c = 0; c < half; c++)
-            Array.Copy(x, c * frames, x0, c * frames, frames);
-        var h = block.Pre.Forward(x0, frames); // [192, T]
-        h = FlowWn(block, h, frames, ge, po);
-        var m = block.Post.Forward(h, frames); // [96, T]
-        for (int c = 0; c < half; c++)
+        int halfElems = half * frames;
+        Array.Copy(x, 0, x0, 0, halfElems);
+        var h = block.Pre.Forward(x0, frames, maxThreads: maxThreads); // [192, T]
+        FlowWn(block, h, frames, ge, po, maxThreads, output, acts);
+        var m = block.Post.Forward(output, frames, maxThreads: maxThreads); // [96, T]
+        fixed (float* xp = x, mp = m)
         {
-            int off = (half + c) * frames;
-            int mo = c * frames;
-            for (int t = 0; t < frames; t++)
-                x[off + t] -= m[mo + t];
+            float* dst = xp + halfElems;
+            int i = 0;
+            if (MathOps.HasAvx2Fma)
+            {
+                for (; i + 8 <= halfElems; i += 8)
+                    Avx.Store(dst + i, Avx.Subtract(Avx.LoadVector256(dst + i), Avx.LoadVector256(mp + i)));
+            }
+            for (; i < halfElems; i++) dst[i] -= mp[i];
         }
-        return x;
     }
 
-    private unsafe float[] FlowWn(FlowBlock block, float[] x, int frames, float[] ge, ParallelOptions po)
+    private static unsafe void FlowWn(FlowBlock block, float[] x, int frames, float[] ge, ParallelOptions po,
+        int maxThreads, float[] output, float[] acts)
     {
-        var g = block.Cond.Forward(ge, 1); // [1536]
-        var output = new float[FlowHidden * frames];
-        var acts = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
-        try
+        var g = block.Cond.Forward(ge, 1, maxThreads: maxThreads); // [1536]
+        int halfLen = FlowHidden * frames;
+        Array.Clear(output, 0, halfLen);
+        for (int i = 0; i < FlowLayers; i++)
         {
-            for (int i = 0; i < FlowLayers; i++)
+            var xIn = block.InLayers[i].Forward(x, frames, maxThreads: maxThreads); // [384, T]
+            int gOff = i * 2 * FlowHidden;
+            if (MathOps.HasAvx2Fma && frames >= 8)
             {
-                var xIn = block.InLayers[i].Forward(x, frames); // [384, T]
-                int gOff = i * 2 * FlowHidden;
-                if (MathOps.HasAvx2Fma && frames >= 8)
+                Parallel.For(0, FlowHidden, po, c =>
                 {
-                    Parallel.For(0, FlowHidden, po, c =>
+                    float gt = g[gOff + c];
+                    float gs = g[gOff + FlowHidden + c];
+                    int io = c * frames;
+                    int is2 = (FlowHidden + c) * frames;
+                    fixed (float* xp = xIn, ap = acts)
                     {
-                        float gt = g[gOff + c];
-                        float gs = g[gOff + FlowHidden + c];
-                        int io = c * frames;
-                        int is2 = (FlowHidden + c) * frames;
-                        fixed (float* xp = xIn, ap = acts)
-                        {
-                            float* srcA = xp + io;
-                            float* srcB = xp + is2;
-                            float* dst = ap + io;
-                            var gtV = Vector256.Create(gt);
-                            var gsV = Vector256.Create(gs);
-                            int t = 0;
-                            for (; t + 8 <= frames; t += 8)
-                            {
-                                var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
-                                var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
-                                Avx.Store(dst + t, Avx.Multiply(a, b));
-                            }
-                            for (; t < frames; t++)
-                                dst[t] = MathF.Tanh(srcA[t] + gt) * MathOps.Sigmoid(srcB[t] + gs);
-                        }
-                    });
-                }
-                else
-                {
-                    for (int c = 0; c < FlowHidden; c++)
-                    {
-                        float gt = g[gOff + c];
-                        float gs = g[gOff + FlowHidden + c];
-                        int io = c * frames;
-                        int is2 = (FlowHidden + c) * frames;
-                        for (int t = 0; t < frames; t++)
-                            acts[io + t] = MathF.Tanh(xIn[io + t] + gt) * MathOps.Sigmoid(xIn[is2 + t] + gs);
-                    }
-                }
-                var rs = block.ResSkip[i].Forward(acts, frames);
-                if (i < FlowLayers - 1)
-                {
-                    fixed (float* xp = x, op = output, rp = rs)
-                    {
-                        int halfLen = FlowHidden * frames;
+                        float* srcA = xp + io;
+                        float* srcB = xp + is2;
+                        float* dst = ap + io;
+                        var gtV = Vector256.Create(gt);
+                        var gsV = Vector256.Create(gs);
+                        var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+                        var minNormal = Vector256.Create(1.17549435e-38f);
                         int t = 0;
-                        if (MathOps.HasAvx2Fma)
+                        for (; t + 8 <= frames; t += 8)
                         {
-                            for (; t + 8 <= halfLen; t += 8)
-                            {
-                                Avx.Store(xp + t, Avx.Add(Avx.LoadVector256(xp + t), Avx.LoadVector256(rp + t)));
-                                Avx.Store(op + t, Avx.Add(Avx.LoadVector256(op + t), Avx.LoadVector256(rp + halfLen + t)));
-                            }
+                            var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
+                            var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
+                            var p = Avx.Multiply(a, b);
+                            var normMask = Avx.CompareGreaterThanOrEqual(Avx.And(p, absMask), minNormal);
+                            Avx.Store(dst + t, Avx.And(p, normMask));
                         }
-                        for (; t < halfLen; t++)
+                        for (; t < frames; t++)
                         {
-                            xp[t] += rp[t];
-                            op[t] += rp[halfLen + t];
+                            float p = MathF.Tanh(srcA[t] + gt) * MathOps.Sigmoid(srcB[t] + gs);
+                            dst[t] = MathF.Abs(p) >= 1.17549435e-38f ? p : 0f;
                         }
                     }
-                }
-                else
+                });
+            }
+            else
+            {
+                for (int c = 0; c < FlowHidden; c++)
                 {
-                    AddInPlace(output, rs);
+                    float gt = g[gOff + c];
+                    float gs = g[gOff + FlowHidden + c];
+                    int io = c * frames;
+                    int is2 = (FlowHidden + c) * frames;
+                    for (int t = 0; t < frames; t++)
+                        acts[io + t] = MathF.Tanh(xIn[io + t] + gt) * MathOps.Sigmoid(xIn[is2 + t] + gs);
                 }
             }
+            var rs = block.ResSkip[i].Forward(acts, frames, maxThreads: maxThreads);
+            if (i < FlowLayers - 1)
+            {
+                fixed (float* xp = x, op = output, rp = rs)
+                {
+                    int t = 0;
+                    if (MathOps.HasAvx2Fma)
+                    {
+                        for (; t + 8 <= halfLen; t += 8)
+                        {
+                            Avx.Store(xp + t, Avx.Add(Avx.LoadVector256(xp + t), Avx.LoadVector256(rp + t)));
+                            Avx.Store(op + t, Avx.Add(Avx.LoadVector256(op + t), Avx.LoadVector256(rp + halfLen + t)));
+                        }
+                    }
+                    for (; t < halfLen; t++)
+                    {
+                        xp[t] += rp[t];
+                        op[t] += rp[halfLen + t];
+                    }
+                }
+            }
+            else
+            {
+                AddInPlaceLen(output, rs, halfLen);
+            }
         }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(acts);
-        }
-        return output;
     }
 
     // ---------------------------------------------------------------- decoder (Generator)
@@ -955,90 +1100,172 @@ public sealed class SafetensorsSovits : ISovits
             }
         }
 
-        public float[] Forward(float[] x, int frames)
+        public void ForwardInto(float[] input, int frames, int length, float[] bufX, float[] bufH, ParallelOptions po, int maxThreads)
         {
-            var y = new float[x.Length];
-            Array.Copy(x, y, x.Length);
+            if (!ReferenceEquals(input, bufX))
+                ParallelCopy(input, bufX, length, po);
             for (int i = 0; i < 3; i++)
             {
-                var h = _conv1[i].Forward(y, frames, 0.1f);
-                var h2 = _conv2[i].Forward(h, frames, 0.1f);
-                AddInPlace(y, h2);
+                _conv1[i].ForwardInto(bufX, frames, 0.1f, bufH, accumulate: false, maxThreads: maxThreads);
+                _conv2[i].ForwardInto(bufH, frames, 0.1f, bufX, accumulate: true, maxThreads: maxThreads);
             }
-            return y;
         }
     }
 
-    private unsafe float[] Decode(float[] z, int frames, float[] ge, ParallelOptions po)
+    private unsafe float[] Decode(float[] z, int frames, float[] ge, ParallelOptions po, int maxThreads, DecodeWorkspace? ws, bool timing)
     {
-        var x = _decPre.Forward(z, frames); // [768, T]
-        var cond = _decCond.Forward(ge, 1); // [768, 1]
-        for (int c = 0; c < DecChannels; c++)
-        {
-            float cb = cond[c];
-            int off = c * frames;
-            int t = 0;
-            var cv = Vector256.Create(cb);
-            fixed (float* xp = x)
-            {
-                if (MathOps.HasAvx2Fma)
-                {
-                    for (; t + 8 <= frames; t += 8)
-                        Avx.Store(xp + off + t, Avx.Add(Avx.LoadVector256(xp + off + t), cv));
-                }
-                for (; t < frames; t++) xp[off + t] += cb;
-            }
-        }
-
-        int curFrames = frames;
+        int maxLen = checked(DecChannels * frames);
+        int tmpFrames = frames;
         for (int stage = 0; stage < 5; stage++)
         {
-            LeakyInPlaceAvx(x, 0.1f, po);
-            var up = _ups[stage].Forward(x, curFrames);
-            int nextFrames = (curFrames - 1) * Rates[stage] - 2 * _upPaddings[stage] + _upKernels[stage];
-            int outC = up.Length / nextFrames;
-            var sum = new float[up.Length];
-            for (int branch = 0; branch < 3; branch++)
-            {
-                var rb = _resblocks[stage * 3 + branch].Forward(up, nextFrames);
-                if (branch == 0) Array.Copy(rb, sum, sum.Length);
-                else
-                {
-                    fixed (float* sp = sum, rp = rb)
-                    {
-                        int i = 0;
-                        if (MathOps.HasAvx2Fma)
-                        {
-                            for (; i + 8 <= sum.Length; i += 8)
-                                Avx.Store(sp + i, Avx.Add(Avx.LoadVector256(sp + i), Avx.LoadVector256(rp + i)));
-                        }
-                        for (; i < sum.Length; i++) sp[i] += rp[i];
-                    }
-                }
-            }
-            fixed (float* sp = sum)
-            {
-                var inv3 = Vector256.Create(1f / 3f);
-                int i = 0;
-                if (MathOps.HasAvx2Fma)
-                {
-                    for (; i + 8 <= sum.Length; i += 8)
-                        Avx.Store(sp + i, Avx.Multiply(Avx.LoadVector256(sp + i), inv3));
-                }
-                for (; i < sum.Length; i++) sp[i] *= 1f / 3f;
-            }
-            x = sum;
-            curFrames = nextFrames;
+            tmpFrames = checked((tmpFrames - 1) * Rates[stage] - 2 * _upPaddings[stage] + _upKernels[stage]);
+            int stageLen = checked(_ups[stage].OutChannels * tmpFrames);
+            if (stageLen > maxLen) maxLen = stageLen;
         }
-        LeakyInPlaceAvx(x, 0.01f, po);
-        var audio = _decPost.Forward(x, curFrames); // [1, frames*640]
-        TanhInPlaceAvx(audio, po);
-        return audio;
+
+        DecodeWorkspace? owned = null;
+        if (ws == null)
+        {
+            owned = new DecodeWorkspace();
+            ws = owned;
+        }
+        ws.Ensure(maxLen);
+        var bufIn = ws.BufIn;
+        var bufSum = ws.BufSum;
+        var bufX = ws.BufX;
+        var bufH = ws.BufH;
+
+        try
+        {
+            long t0 = timing ? Stopwatch.GetTimestamp() : 0;
+            int curLen = checked(DecChannels * frames);
+            _decPre.ForwardInto(z, frames, 0f, bufIn, accumulate: false, maxThreads: maxThreads);
+            var cond = _decCond.Forward(ge, 1, maxThreads: maxThreads); // [768, 1]
+            Parallel.For(0, DecChannels, po, c =>
+            {
+                float cb = cond[c];
+                int off = c * frames;
+                int t = 0;
+                var cv = Vector256.Create(cb);
+                fixed (float* xp = bufIn)
+                {
+                    if (MathOps.HasAvx2Fma)
+                    {
+                        for (; t + 8 <= frames; t += 8)
+                            Avx.Store(xp + off + t, Avx.Add(Avx.LoadVector256(xp + off + t), cv));
+                    }
+                    for (; t < frames; t++) xp[off + t] += cb;
+                }
+            });
+            if (timing)
+                Console.WriteLine($"[sovits-dec] frames={frames} pre={Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1}ms");
+
+            int workFrames = frames;
+            for (int stage = 0; stage < 5; stage++)
+            {
+                LeakyInPlaceAvx(bufIn, curLen, 0.1f, po);
+                long s0 = timing ? Stopwatch.GetTimestamp() : 0;
+                int nextFrames = checked((workFrames - 1) * Rates[stage] - 2 * _upPaddings[stage] + _upKernels[stage]);
+                int nextLen = checked(_ups[stage].OutChannels * nextFrames);
+                _ups[stage].ForwardInto(bufIn, workFrames, bufSum, maxThreads: maxThreads);
+                long s1 = timing ? Stopwatch.GetTimestamp() : 0;
+
+                // Branch 2 runs in-place on upOut (bufSum) since upOut is unused afterward (zero copy).
+                var upOut = bufSum;
+                var accSum = bufIn;
+                _resblocks[stage * 3].ForwardInto(upOut, nextFrames, nextLen, accSum, bufH, po, maxThreads);
+                _resblocks[stage * 3 + 1].ForwardInto(upOut, nextFrames, nextLen, bufX, bufH, po, maxThreads);
+                AddInPlaceAvx(accSum, bufX, nextLen, po);
+                _resblocks[stage * 3 + 2].ForwardInto(upOut, nextFrames, nextLen, upOut, bufH, po, maxThreads);
+                AddAndScaleAvx(accSum, upOut, nextLen, 1f / 3f, po);
+
+                workFrames = nextFrames;
+                curLen = nextLen;
+                if (timing)
+                    Console.WriteLine($"[sovits-dec] stage={stage} c={_ups[stage].OutChannels} frames={workFrames} ups={Stopwatch.GetElapsedTime(s0, s1).TotalMilliseconds:F1}ms res={Stopwatch.GetElapsedTime(s1).TotalMilliseconds:F1}ms");
+            }
+            LeakyInPlaceAvx(bufIn, curLen, 0.01f, po);
+            long p0 = timing ? Stopwatch.GetTimestamp() : 0;
+            var audio = new float[workFrames];
+            _decPost.ForwardInto(bufIn, workFrames, 0f, audio, accumulate: false, maxThreads: maxThreads);
+            TanhInPlaceAvx(audio, po);
+            if (timing)
+                Console.WriteLine($"[sovits-dec] post+tanh={Stopwatch.GetElapsedTime(p0).TotalMilliseconds:F1}ms total={Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F1}ms");
+            return audio;
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
     }
 
-    private static unsafe void LeakyInPlaceAvx(float[] x, float slope, ParallelOptions po)
+    private static unsafe void ParallelCopy(float[] src, float[] dst, int len, ParallelOptions po)
     {
-        int len = x.Length;
+        if (len < 65536)
+        {
+            Array.Copy(src, 0, dst, 0, len);
+            return;
+        }
+        const int chunk = 65536;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int count = Math.Min(chunk, len - start);
+            fixed (float* sp = src, dp = dst)
+                Buffer.MemoryCopy(sp + start, dp + start, (long)count * sizeof(float), (long)count * sizeof(float));
+        });
+    }
+
+    private static unsafe void AddInPlaceAvx(float[] dst, float[] src, int len, ParallelOptions po)
+    {
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) dst[i] += src[i];
+            return;
+        }
+        const int chunk = 16384;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            fixed (float* dp = dst, sp = src)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                    Avx.Store(dp + i, Avx.Add(Avx.LoadVector256(dp + i), Avx.LoadVector256(sp + i)));
+                for (; i < end; i++) dp[i] += sp[i];
+            }
+        });
+    }
+
+    private static unsafe void AddAndScaleAvx(float[] dst, float[] src, int len, float scale, ParallelOptions po)
+    {
+        if (!MathOps.HasAvx2Fma || len < 1024)
+        {
+            for (int i = 0; i < len; i++) dst[i] = (dst[i] + src[i]) * scale;
+            return;
+        }
+        const int chunk = 16384;
+        int chunks = (len + chunk - 1) / chunk;
+        Parallel.For(0, chunks, po, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            var scaleV = Vector256.Create(scale);
+            fixed (float* dp = dst, sp = src)
+            {
+                int i = start;
+                for (; i + 8 <= end; i += 8)
+                    Avx.Store(dp + i, Avx.Multiply(Avx.Add(Avx.LoadVector256(dp + i), Avx.LoadVector256(sp + i)), scaleV));
+                for (; i < end; i++) dp[i] = (dp[i] + src[i]) * scale;
+            }
+        });
+    }
+
+    private static unsafe void LeakyInPlaceAvx(float[] x, int len, float slope, ParallelOptions po)
+    {
         if (!MathOps.HasAvx2Fma || len < 1024)
         {
             for (int i = 0; i < len; i++) if (x[i] < 0f) x[i] *= slope;
@@ -1129,7 +1356,7 @@ public sealed class SafetensorsSovits : ISovits
     private static float[] LinearAddPacked(float[] x, int rows, int k, float[] packedW, float[] bias, int n)
     {
         var y = new float[checked(rows * n)];
-        NativeBlas.SgemmPackedB(rows, n, k, x, k, packedW, y, n, maxThreads: Math.Min(NativeBlas.Threads, 12));
+        NativeBlas.SgemmPackedB(rows, n, k, x, k, packedW, y, n, maxThreads: Math.Min(NativeBlas.Threads, 16));
         for (int r = 0; r < rows; r++)
         {
             int ro = r * n;
@@ -1220,9 +1447,10 @@ public sealed class SafetensorsSovits : ISovits
         }
     }
 
-    private static unsafe void AddInPlace(float[] dst, float[] src)
+    private static unsafe void AddInPlace(float[] dst, float[] src) => AddInPlaceLen(dst, src, dst.Length);
+
+    private static unsafe void AddInPlaceLen(float[] dst, float[] src, int len)
     {
-        int len = dst.Length;
         fixed (float* dp = dst, sp = src)
         {
             int i = 0;
@@ -1360,17 +1588,17 @@ public sealed class SafetensorsSovits : ISovits
             return st.Data;
         }
 
-        public float[] Forward(float[] x, int frames, ParallelOptions po)
+        public float[] Forward(float[] x, int frames, ParallelOptions po, int maxThreads = 0)
         {
             foreach (var layer in _layers)
             {
-                var y = Attention(layer, x, frames, po);
+                var y = Attention(layer, x, frames, po, maxThreads);
                 AddInPlace(x, y);
                 LayerNorm(x, frames, Hidden, layer.Norm1Gamma, layer.Norm1Beta, po);
 
-                var f = layer.Ffn1.Forward(x, frames);
+                var f = layer.Ffn1.Forward(x, frames, maxThreads: maxThreads);
                 ReluInPlace(f);
-                f = layer.Ffn2.Forward(f, frames);
+                f = layer.Ffn2.Forward(f, frames, maxThreads: maxThreads);
                 AddInPlace(x, f);
                 LayerNorm(x, frames, Hidden, layer.Norm2Gamma, layer.Norm2Beta, po);
             }
@@ -1394,11 +1622,11 @@ public sealed class SafetensorsSovits : ISovits
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private static unsafe float[] Attention(ConformerLayer layer, float[] x, int frames, ParallelOptions po)
+        private static unsafe float[] Attention(ConformerLayer layer, float[] x, int frames, ParallelOptions po, int maxThreads)
         {
-            var q = layer.Q.Forward(x, frames);
-            var k = layer.K.Forward(x, frames);
-            var v = layer.V.Forward(x, frames);
+            var q = layer.Q.Forward(x, frames, maxThreads: maxThreads);
+            var k = layer.K.Forward(x, frames, maxThreads: maxThreads);
+            var v = layer.V.Forward(x, frames, maxThreads: maxThreads);
             var qt = ArrayPool<float>.Shared.Rent(frames * Hidden);
             var kt = ArrayPool<float>.Shared.Rent(frames * Hidden);
             var vt = ArrayPool<float>.Shared.Rent(frames * Hidden);
@@ -1570,7 +1798,7 @@ public sealed class SafetensorsSovits : ISovits
                 ArrayPool<float>.Shared.Return(vt);
                 ArrayPool<float>.Shared.Return(attnT);
             }
-            return layer.O.Forward(attn, frames);
+            return layer.O.Forward(attn, frames, maxThreads: maxThreads);
         }
 
         private static unsafe void LayerNorm(float[] x, int frames, int channels, float[] gamma, float[] beta, ParallelOptions po)

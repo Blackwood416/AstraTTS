@@ -1023,6 +1023,46 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    - 数值门禁全部通过：cfm_cond 7.15e-6、cfm_step velocity 5.72e-6、encp 6.21e-5/6.01e-5、
      vocoder 4.24e-5、bert 5.34e-5、ssl 7.69e-6、gpt k/v 9.89e-6/9.54e-6、gpt_step topk 50/50、
      vq 110/110；`dotnet test` 83/83。
+27. **v2ProPlus 原生流式与共享内核优化（与 agy 协作）**：
+   - 流式实现：`ISovits.CreateStream` / `IVitsStream.Push` 按 utterance 缓存
+     ref_enc+sv_emb+PReLU+ge512 与 text 编码；每块对已收到的全部 codes 重算 enc_p+flow
+     （保持 Conformer/MRTE 全局注意力与非流式一致，per-absolute-frame 噪声保证重叠窗一致），
+     仅对占大头的 VITS decoder 做滑窗（默认左上下文 12 codes、重叠 2 codes 等功率交叉淡化，
+     `ASTRATTS_V2_STREAM_CONTEXT/OVERLAP/LOOKAHEAD` 可调）；`InferStream` 接入原生分支，
+     支持后台单深度重叠（Chunk 1 同步满线程、Chunk 2..N 以 `ProcessorCount-8`（18 核=10）线程
+     与 gpt_step 并行，EOS 冲刷切回满线程；`ASTRATTS_V2_SOVITS_THREADS` 可覆盖），
+     ONNX / speed!=1 仍走原全前缀回退。
+   - agy 共享内核与 SoVITS 优化：
+     • `Layers.cs`：Conv1d/ConvTranspose1d 增加可选 `maxThreads`；ConvTranspose1d 预打包快速路径
+       从 `kernel==2*stride` 泛化到任意 `kernel%stride==0`（tapsPerPhase=1/2/4，新增
+       `ScatterStride2Multi`/通用 `ScatterGeneral`），v2ProPlus ups 2+3+4 提速 **8.0–9.5×**；
+       `ForwardFusedAvx` 对 `inChannels<=192` 用 tileFrames=216（stage1 res full 396→340.6 ms，
+       win36 119.9→87.2–89.1 ms）。
+     • `SafetensorsSovits.cs`：`DecodeWorkspace` 持久 ArrayPool 工作区（流式跨块复用）、
+       VitsResBlock1.ForwardInto 残差融合 + branch2 原地复用、并行 AVX2 cond/Add/Scale/Leaky/Tanh、
+       EncodeZ/FlowReverse/FlowWn 去分配与次正规数 flush、行主序 AVX2 FlipChannels、
+       预计算交叉淡化窗、`IThreadedVitsStream.MaxThreads` 动态限流。
+     • `InferenceEngineV2.cs`：`pendingSovits` 后台重叠与 `DrainSovitsAsync`；首块大小保持
+       chunkSize=24（实验发现 lookahead=0 时 12/16 的首块切缝落在开篇词会触发 “今天春季” 误识别，
+       回退 24 后 9/9 次短句 CER 0.000；`ASTRATTS_V2_FIRST_CHUNK` 可覆盖）。
+   - V2Parity 隔离（codes=120）：基线 `4fdb1a2` full 1453.4 ms / stream 2108.4 ms（dec 1374.2 ms）
+     → 最终 **full 946.7 ms（−34.9%）/ stream 1359.8 ms（−35.5%）**；非流式 SoVITS 对 ONNX
+     max_abs `4.932e-6`、cos 1.0；V2Parity PASS。
+   - 洁净负载端到端（`config.v2native.yaml`，默认参数，无 env 覆盖）：
+     • 流式短句 3 次：首块 1071 / 1058 / 1025 ms，总 2958 / 2712 / 2746 ms，音频
+       4.76 / 4.12 / 4.28 s，**RTF 0.621 / 0.658 / 0.642**；SoVITS 1852 / 1656 / 1700 ms（4 calls），
+       overlap_wait 502 / 563 / 601 ms；ASR CER 0.000 / 0.000 / 0.0588（尾字随机采样，passed=true）。
+       agy 洁净轮次短句 RTF 0.605–0.645、首块 1117–1120 ms，3/3 CER 0.000。
+     • 流式长句 3 次：首块 1200 / 1342 / 1215 ms，总 4792 / 5046 / 5012 ms，音频
+       9.76 / 10.28 / 10.72 s，**RTF 0.491 / 0.491 / 0.468**；SoVITS 3572 / 3679 / 3794 ms（5 calls），
+       overlap_wait 911 / 612 / 538 ms；ASR CER 全部 0.000。agy 洁净轮次长句 RTF 0.465–0.484、
+       首块 1205–1230 ms（3 次中 1 次首字 “在→家” CER 0.025，passed=true）。
+     • 非流式（共享内核优化后）：短句 `--bench 1` 总 2123.7 ms / 4.60 s / **RTF 0.462**
+       （gpt_step 900.4 ms/115 步 7.83 ms/步, sovits 914.6 ms），CER 0.000；长句 4573.1 ms / 10.88 s /
+       **RTF 0.420**（gpt_step 2291.6 ms/272 步 8.43 ms/步, sovits 1833.6 ms），CER 0.000。
+   - 回归验证：V5 NativeParity + compare_refs 全部门禁通过（vocoder 4.274e-5、cfm_step 5.722e-6、
+     encp 6.208e-5/6.008e-5、gpt_step topk 50/50、vocoder 609.9 ms）；V5 流式短句 RTF 0.880 /
+     长句 RTF 0.781，CER 均 0.000；`dotnet test` 83/83。
 
 ---
 

@@ -1308,6 +1308,7 @@ namespace AstraTTS.Core.Core
                 generatedTokens.Clear();
                 GptStepCache? gptKvCache = null;
                 IVitsStream? sovitsStream = null;
+                Task<(float[] Audio, double Ms)>? pendingSovits = null;
                 try
                 {
                     if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
@@ -1318,6 +1319,19 @@ namespace AstraTTS.Core.Core
                     }
                     int sovitsEmittedTokens = 0;
                     bool sovitsFinalized = false;
+                    int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
+                        ? svt
+                        : (Environment.ProcessorCount > 10 ? Environment.ProcessorCount - 8 : Math.Max(1, Environment.ProcessorCount / 2));
+                    // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
+                    // can place the unprotected seam inside the opening phrase and hurt ASR CER.
+                    // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
+                    int sovitsFirstChunk = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"), out int sfc) && sfc > 0
+                        ? Math.Min(sfc, chunkSize)
+                        : chunkSize;
+                    bool sovitsFirstEmitted = false;
+                    int sovitsLocalCalls = 0;
+                    if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
+                        threadedSovits.MaxThreads = sovitsOverlapThreads;
 
                     long currentToken = SampleTopK(topkValues, topkIndices, temperature);
                     generatedTokens.Add(currentToken);
@@ -1339,8 +1353,8 @@ namespace AstraTTS.Core.Core
 
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
-                        // V5 的提交时机由声学窗口决定（Push 内部会提前返回），所以每步都尝试
-                        bool shouldEmit = _isV5 || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        // V5 与 native SoVITS 重叠管线均需每步检查在途任务是否落地，以便尽快吐出首块并衔接下一窗
+                        bool shouldEmit = _isV5 || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
@@ -1381,20 +1395,84 @@ namespace AstraTTS.Core.Core
                             }
                             else if (sovitsStream != null)
                             {
-                                var deltaTokens = tokensForVocoder.Length > sovitsEmittedTokens
-                                    ? tokensForVocoder[sovitsEmittedTokens..]
-                                    : Array.Empty<long>();
-                                if (deltaTokens.Length > 0 || isEOS)
+                                if (streamPipeline)
                                 {
-                                    long st = Stopwatch.GetTimestamp();
-                                    var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
-                                    Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
-                                    Stats.SovitsCalls++;
-                                    sovitsEmittedTokens = tokensForVocoder.Length;
-                                    if (isEOS) sovitsFinalized = true;
-                                    if (chunkAudio.Length > 0) yield return chunkAudio;
+                                    if (pendingSovits != null && pendingSovits.IsCompleted)
+                                    {
+                                        var (doneAudio, doneMs) = await DrainSovitsAsync(pendingSovits);
+                                        pendingSovits = null;
+                                        Stats.SovitsMs += doneMs;
+                                        Stats.SovitsCalls++;
+                                        if (doneAudio.Length > 0) yield return doneAudio;
+                                    }
+                                    if (pendingSovits == null)
+                                    {
+                                        int validCount = tokensForVocoder.Length;
+                                        int targetChunk = !sovitsFirstEmitted
+                                            ? sovitsFirstChunk
+                                            : (sovitsLocalCalls == 1 ? sovitsFirstChunk : chunkSize);
+                                        if (validCount - sovitsEmittedTokens >= targetChunk || (isEOS && (validCount > sovitsEmittedTokens || !sovitsFinalized)))
+                                        {
+                                            var deltaTokens = validCount > sovitsEmittedTokens
+                                                ? tokensForVocoder[sovitsEmittedTokens..]
+                                                : Array.Empty<long>();
+                                            bool finalNow = isEOS;
+                                            if (!sovitsFirstEmitted)
+                                            {
+                                                // Decode chunk 1 synchronously with full threads while gpt_step is idle
+                                                // so the 8-thread spin pool does not stall first-chunk latency by >2x.
+                                                if (sovitsStream is IThreadedVitsStream tsFirst)
+                                                    tsFirst.MaxThreads = 0;
+                                                long st = Stopwatch.GetTimestamp();
+                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow);
+                                                Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
+                                                Stats.SovitsCalls++;
+                                                sovitsLocalCalls++;
+                                                if (!finalNow && sovitsStream is IThreadedVitsStream tsResume)
+                                                    tsResume.MaxThreads = sovitsOverlapThreads;
+                                                sovitsFirstEmitted = true;
+                                                sovitsEmittedTokens = validCount;
+                                                if (finalNow) sovitsFinalized = true;
+                                                lastEmitPosition = generatedTokens.Count;
+                                                if (firstAudio.Length > 0) yield return firstAudio;
+                                            }
+                                            else
+                                            {
+                                                if (finalNow && sovitsStream is IThreadedVitsStream tsFinal)
+                                                    tsFinal.MaxThreads = 0;
+                                                var streamRef = sovitsStream;
+                                                pendingSovits = Task.Run(() =>
+                                                {
+                                                    long st = Stopwatch.GetTimestamp();
+                                                    var audio = streamRef.Push(deltaTokens, finalNow);
+                                                    return (audio, Stopwatch.GetElapsedTime(st).TotalMilliseconds);
+                                                });
+                                                Stats.StreamOverlapWindows++;
+                                                sovitsLocalCalls++;
+                                                sovitsEmittedTokens = validCount;
+                                                if (finalNow) sovitsFinalized = true;
+                                                lastEmitPosition = generatedTokens.Count;
+                                            }
+                                        }
+                                    }
                                 }
-                                lastEmitPosition = generatedTokens.Count;
+                                else
+                                {
+                                    var deltaTokens = tokensForVocoder.Length > sovitsEmittedTokens
+                                        ? tokensForVocoder[sovitsEmittedTokens..]
+                                        : Array.Empty<long>();
+                                    if (deltaTokens.Length > 0 || isEOS)
+                                    {
+                                        long st = Stopwatch.GetTimestamp();
+                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
+                                        Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
+                                        Stats.SovitsCalls++;
+                                        sovitsEmittedTokens = tokensForVocoder.Length;
+                                        if (isEOS) sovitsFinalized = true;
+                                        if (chunkAudio.Length > 0) yield return chunkAudio;
+                                    }
+                                    lastEmitPosition = generatedTokens.Count;
+                                }
                             }
                             else if (tokensForVocoder.Length > 0)
                             {
@@ -1434,8 +1512,18 @@ namespace AstraTTS.Core.Core
 
                     if (sovitsStream != null)
                     {
+                        if (pendingSovits != null)
+                        {
+                            var (doneAudio, doneMs) = await DrainSovitsAsync(pendingSovits);
+                            pendingSovits = null;
+                            Stats.SovitsMs += doneMs;
+                            Stats.SovitsCalls++;
+                            if (doneAudio.Length > 0) yield return doneAudio;
+                        }
                         if (!sovitsFinalized)
                         {
+                            if (sovitsStream is IThreadedVitsStream tsFlush)
+                                tsFlush.MaxThreads = 0;
                             var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
                             var delta = tailTokens.Length > sovitsEmittedTokens
                                 ? tailTokens[sovitsEmittedTokens..]
@@ -1448,7 +1536,8 @@ namespace AstraTTS.Core.Core
                             sovitsFinalized = true;
                         }
                         DebugLog($"[V2] native SoVITS 流式完成: {generatedTokens.Count} tokens, " +
-                                 $"{Stats.SovitsCalls} calls, {Stats.SovitsMs:F0}ms");
+                                 $"{Stats.SovitsCalls} calls, {Stats.SovitsMs:F0}ms, " +
+                                 $"overlap_wait={Stats.StreamOverlapWaitMs:F0}ms/{Stats.StreamOverlapWindows}");
                         if (generatedTokens.Count < minExpectedTokens && DebugMode)
                             DebugLog($"[InferStream] native SoVITS token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
                         success = true;
@@ -1497,6 +1586,11 @@ namespace AstraTTS.Core.Core
                 }
                 finally
                 {
+                    if (pendingSovits != null)
+                    {
+                        try { pendingSovits.GetAwaiter().GetResult(); } catch { }
+                        pendingSovits = null;
+                    }
                     sovitsStream?.Dispose();
                     gptKvCache?.Dispose();
                 }
@@ -1509,6 +1603,18 @@ namespace AstraTTS.Core.Core
 
             sw.Stop();
             DebugLog($"推理完成，总耗时: {sw.ElapsedMilliseconds}ms，生成 {generatedTokens.Count} tokens");
+        }
+
+        private async Task<(float[] Audio, double Ms)> DrainSovitsAsync(Task<(float[] Audio, double Ms)> pending)
+        {
+            if (!pending.IsCompleted)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                var result = await pending.ConfigureAwait(false);
+                Stats.StreamOverlapWaitMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                return result;
+            }
+            return await pending.ConfigureAwait(false);
         }
 
         /// <summary>等在途的声学窗口落地，并记下“停下来等它”的时间。</summary>
