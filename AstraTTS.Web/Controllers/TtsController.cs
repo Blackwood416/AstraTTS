@@ -878,6 +878,7 @@ namespace AstraTTS.Web.Controllers
             var v1Script = Path.Combine(converterDir, "v1_converter.py");
             var v2Script = Path.Combine(converterDir, "v2_converter.py");
             var nativeScript = Path.Combine(converterDir, "native_safetensors.py");
+            var verifyScript = Path.Combine(converterDir, "verify_model_dir.py");
             var shellsDir = Path.Combine(converterDir, "templates");
             var templatesV2 = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
 
@@ -888,6 +889,8 @@ namespace AstraTTS.Web.Controllers
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
                 && System.IO.File.Exists(nativeScript) && Directory.Exists(templatesV2);
+            bool verifierAvailable = System.IO.File.Exists(verifyScript)
+                && ModelCatalogService.TryResolveVerifierPython(converterDir, _sdk.Config.ConverterPython, out _, out _);
 
             return Ok(new
             {
@@ -896,6 +899,8 @@ namespace AstraTTS.Web.Controllers
                 scriptPath = v1Script,
                 shellsDir,
                 converterDir,
+                verifyScript,
+                verifierAvailable,
                 v1 = new { script = v1Script, templates = shellsDir, available = v1Available },
                 v2 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available },
                 v5 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available }
