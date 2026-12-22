@@ -232,6 +232,10 @@ namespace AstraTTS.Core.Core
             {
                 int core = CoreFramesForNextWindow;
                 int end = Math.Min(_cursor + core, total);
+                // 已结束且剩余帧不超过本窗已计算的前视范围时，直接吸收尾部，
+                // 避免为了几帧尾音再开一个带完整参考上下文的窗口。
+                if (finished && total - _cursor <= core + _futureFrames)
+                    end = total;
 
                 float[] prompt;
                 float[] features;

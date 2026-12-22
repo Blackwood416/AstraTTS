@@ -1897,14 +1897,27 @@ namespace AstraTTS.Core.Core
             if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
                 TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
             if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
-                TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 32], 32, new float[512 * 32]));
+            {
+                TryWarm("cfm_cond_prepare", () => cfmCond.Warmup(1000));
+                TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
+            }
             if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
-                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(632));
-                TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 32], 32, 0.5f, new float[32 * 1024]));
+                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000));
+                TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
             }
             if (_v5EncpBackend is SafetensorsV5Encp encp)
-                TryWarm("encp", () => encp.Compute(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new float[1025 * 8], 8));
+            {
+                var warmTokens = new long[105];
+                Array.Fill(warmTokens, 1L);
+                TryWarm("encp", () => encp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500));
+            }
+            if (_sslBackend is SafetensorsSslEncoder ssl)
+                TryWarm("ssl", () => ssl.Extract(new float[16000]));
+            if (_vqEncoderBackend is SafetensorsVqEncoder vq)
+                TryWarm("vq_encoder", () => vq.Encode(new float[768 * 220]));
+            if (_v5FrontendBackend is SafetensorsV5Frontend frontend)
+                TryWarm("v5_frontend", () => frontend.Run(new float[32000]));
             if (warmVocoder && _v5VocoderBackend is SafetensorsV5Vocoder vocoder)
                 TryWarm("vocoder", () => vocoder.Synthesize(new float[100 * 16], 16));
             if (!sharedBert && _bertBackend is SafetensorsBertEncoder bert)

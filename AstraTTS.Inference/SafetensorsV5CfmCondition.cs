@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace AstraTTS.Inference;
 
@@ -52,6 +54,35 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
     private readonly float[] _projWeightText; // [Channels, Hidden] = rows 100..611 of _projWeight
     private readonly float[] _projBias;       // [Hidden]
     private readonly float[] _posEmbed;       // [PosMax, Channels]
+    private int _wsFrames;
+    private float[] _wsX = Array.Empty<float>();
+    private float[] _wsDwOut = Array.Empty<float>();
+    private float[] _wsNormed = Array.Empty<float>();
+    private float[] _wsPw1 = Array.Empty<float>();
+    private float[] _wsGrnOut = Array.Empty<float>();
+    private float[] _wsPw2 = Array.Empty<float>();
+    private float[] _wsConcat = Array.Empty<float>();
+    private readonly double[] _wsNorms = new double[Hidden];
+
+    private void EnsureWorkspace(int frames)
+    {
+        if (frames <= _wsFrames) return;
+        _wsFrames = frames;
+        _wsX = new float[checked(frames * Channels)];
+        _wsDwOut = new float[checked(frames * Channels)];
+        _wsNormed = new float[checked(frames * Channels)];
+        _wsPw1 = new float[checked(frames * Hidden)];
+        _wsGrnOut = new float[checked(frames * Hidden)];
+        _wsPw2 = new float[checked(frames * Channels)];
+        _wsConcat = new float[checked(frames * ProjIn)];
+    }
+
+    /// <summary>Preallocates the persistent workspace for a typical frame count.</summary>
+    public void Warmup(int frames)
+    {
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        EnsureWorkspace(frames);
+    }
 
     public string ComputeBackend => NativeBlas.BackendName;
 
@@ -117,7 +148,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         }
     }
 
-    public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+    public unsafe (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
     {
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)
@@ -126,7 +157,8 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
             throw new ArgumentException($"condition expects [{frames},{Channels}] = {frames * Channels} values, got {condition.Length}");
 
         // text = condition + pos_embed[clamp(t, 0, 4095)]
-        var x = new float[frames * Channels];
+        EnsureWorkspace(frames);
+        var x = _wsX;
         for (int t = 0; t < frames; t++)
         {
             int pos = Math.Min(t, PosMax - 1) * Channels;
@@ -135,42 +167,50 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
             for (int c = 0; c < Channels; c++) x[dst + c] = condition[src + c] + _posEmbed[pos + c];
         }
 
-        var dwOut = new float[frames * Channels];
-        var normed = new float[frames * Channels];
-        var pw1 = new float[frames * Hidden];
-        var grnOut = new float[frames * Hidden];
-        var pw2 = new float[frames * Channels];
+        var dwOut = _wsDwOut;
+        var normed = _wsNormed;
+        var pw1 = _wsPw1;
+        var grnOut = _wsGrnOut;
+        var pw2 = _wsPw2;
+        var norms = _wsNorms;
 
         int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         for (int b = 0; b < Blocks; b++)
         {
             var block = _blocks[b];
             // Depthwise conv (kernel 7, pad 3) over frame-major [T, C].
-            Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+            Parallel.For(0, frames, po, t =>
             {
                 int dst = t * Channels;
-                for (int c = 0; c < Channels; c++) dwOut[dst + c] = block.DwBias[c];
-                for (int k = 0; k < Kernel; k++)
+                int width = Vector<float>.Count;
+                int c = 0;
+                for (; c <= Channels - width; c += width)
                 {
-                    int srcT = t - Padding + k;
-                    if ((uint)srcT >= (uint)frames) continue;
-                    int src = srcT * Channels;
-                    int wBase = k * Channels;
-                    int c = 0;
-                    int width = Vector<float>.Count;
-                    for (; c <= Channels - width; c += width)
+                    var acc = new Vector<float>(block.DwBias, c);
+                    for (int k = 0; k < Kernel; k++)
                     {
-                        var xv = new Vector<float>(x, src + c);
-                        var wv = new Vector<float>(block.DwWeight, wBase + c);
-                        var yv = new Vector<float>(dwOut, dst + c);
-                        Vector.Add(yv, Vector.Multiply(xv, wv)).CopyTo(dwOut, dst + c);
+                        int srcT = t - Padding + k;
+                        if ((uint)srcT >= (uint)frames) continue;
+                        acc += new Vector<float>(x, srcT * Channels + c) * new Vector<float>(block.DwWeight, k * Channels + c);
                     }
-                    for (; c < Channels; c++) dwOut[dst + c] += x[src + c] * block.DwWeight[wBase + c];
+                    acc.CopyTo(dwOut, dst + c);
+                }
+                for (; c < Channels; c++)
+                {
+                    float acc = block.DwBias[c];
+                    for (int k = 0; k < Kernel; k++)
+                    {
+                        int srcT = t - Padding + k;
+                        if ((uint)srcT >= (uint)frames) continue;
+                        acc += x[srcT * Channels + c] * block.DwWeight[k * Channels + c];
+                    }
+                    dwOut[dst + c] = acc;
                 }
             });
 
             // LayerNorm over channels per frame.
-            Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+            Parallel.For(0, frames, po, t =>
             {
                 int row = t * Channels;
                 double sum = 0;
@@ -191,17 +231,34 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
             // pwconv1: [T, 512] @ [512, 1024] + bias
             NativeBlas.Sgemm(frames, Hidden, Channels, normed, Channels, block.Pw1Weight, Hidden, pw1, Hidden);
             // GELU(exact) then GRN.
-            Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+            if (MathOps.HasAvx2Fma && Hidden >= 8)
             {
-                int row = t * Hidden;
-                for (int h = 0; h < Hidden; h++)
+                Parallel.For(0, frames, po, t =>
                 {
-                    float v = pw1[row + h] + block.Pw1Bias[h];
-                    pw1[row + h] = MathOps.Gelu(v);
-                }
-            });
-            var norms = new double[Hidden];
-            Parallel.For(0, Hidden, new ParallelOptions { MaxDegreeOfParallelism = threads }, h =>
+                    fixed (float* pp = pw1)
+                    fixed (float* bp = block.Pw1Bias)
+                    {
+                        float* row = pp + (long)t * Hidden;
+                        int h = 0;
+                        for (; h + 8 <= Hidden; h += 8)
+                            Avx.Store(row + h, MathOps.Gelu256(Avx.Add(Avx.LoadVector256(row + h), Avx.LoadVector256(bp + h))));
+                        for (; h < Hidden; h++) row[h] = MathOps.Gelu(row[h] + bp[h]);
+                    }
+                });
+            }
+            else
+            {
+                Parallel.For(0, frames, po, t =>
+                {
+                    int row = t * Hidden;
+                    for (int h = 0; h < Hidden; h++)
+                    {
+                        float v = pw1[row + h] + block.Pw1Bias[h];
+                        pw1[row + h] = MathOps.Gelu(v);
+                    }
+                });
+            }
+            Parallel.For(0, Hidden, po, h =>
             {
                 double sum = 0;
                 for (int t = 0; t < frames; t++)
@@ -215,7 +272,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
             for (int h = 0; h < Hidden; h++) meanNorm += norms[h];
             meanNorm /= Hidden;
             float denom = (float)(meanNorm + GrnEps);
-            Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+            Parallel.For(0, frames, po, t =>
             {
                 int row = t * Hidden;
                 for (int h = 0; h < Hidden; h++)
@@ -228,7 +285,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
 
             // pwconv2: [T, 1024] @ [1024, 512] + bias, residual add.
             NativeBlas.Sgemm(frames, Channels, Hidden, grnOut, Hidden, block.Pw2Weight, Channels, pw2, Channels);
-            Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+            Parallel.For(0, frames, po, t =>
             {
                 int row = t * Channels;
                 for (int c = 0; c < Channels; c++) x[row + c] += pw2[row + c] + block.Pw2Bias[c];
@@ -236,7 +293,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         }
 
         // Concat prompt mel (transposed from [100, T]) with text_out [T, 512].
-        var concat = new float[frames * ProjIn];
+        var concat = _wsConcat;
         for (int t = 0; t < frames; t++)
         {
             int dst = t * ProjIn;
@@ -248,7 +305,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         NativeBlas.Sgemm(frames, Hidden, ProjIn, concat, ProjIn, _projWeight, Hidden, staticOut, Hidden);
         var negative = new float[frames * Hidden];
         NativeBlas.Sgemm(frames, Hidden, Channels, x, Channels, _projWeightText, Hidden, negative, Hidden);
-        Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+        Parallel.For(0, frames, po, t =>
         {
             int row = t * Hidden;
             for (int h = 0; h < Hidden; h++)

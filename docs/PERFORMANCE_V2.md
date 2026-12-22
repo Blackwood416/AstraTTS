@@ -960,6 +960,24 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      ArrayPool 并清零 padding（避免池化脏数据产生 NaN）；新增 `Warmup(632)` 预分配持久化工作区与
      attention ArrayPool；加载期调用。T=632 419 → **404.8 ms**（attn 84 → 75.7 ms），T=173 ~154–170 ms；
      velocity maxabs 5.364e-6 不变。`dotnet test` 83/83 通过。
+24. **P8 冲 RTF < 1（warmup + cfm 细节 + 流式尾窗吸收）**：
+   - `cfm_cond`：持久化工作区 + 深度卷积寄存器累加 + `Gelu256` 向量化；173 帧首调 73.3 → 47.5 ms、
+     热态 45.5 → **22.9 ms**；新增 `Warmup(1000)`。
+   - `cfm_step`：attention 改 query tiling（60 行一块、持久工作区）、softmax 不再写回归一化分数而是
+     PV 后按行乘 1/sum（消除一遍 T×T 读写）、K^T 打包用 AVX2 8×8 转置、GroupedConv 直接 AVX2 卷积
+     + 代数化简的 `x*tanh(softplus(x)) = x*(1 - 2/(u²+2u+2)), u=e^x` 向量化激活；热点方法加
+     `AggressiveOptimization`；加载期 `Warmup(1000)` + 真实 1000 帧 Step 预热（预热总计 ~1.6 s）。
+     T=632 ~400 ms，T=173 146 ms，T=872 ~556 ms；velocity maxabs **5.722e-6**（≤1e-5）。
+   - `gpt_step` 默认 6 线程；e2e 实测 ~4.4 ms/步（456–503 ms/103–115 步，原 ~17 ms/步）。
+   - `V5Streaming`：EOS 时若剩余帧 ≤ core+future（且不超上下文上限）直接吸收进当前窗，避免为几帧
+     尾音再开一个带完整 420 帧参考的窗口（如 572 帧短句曾多花 1.1 s 的 4 帧尾窗）。
+   - 实测（`v5.stream_core_frames: 568`，短句单窗/长句两窗）：
+     • 短句 4 次：总 4.20 / 4.15 / 4.33 / 4.31 s，音频 4.32 / 4.12 / 4.60 / 4.68 s，
+       **RTF 0.972 / 1.006 / 0.942 / 0.921（中位数 0.957）**，ASR CER 均 0.000；首块 4.1–4.3 s。
+     • 长句：10.20 s 音频总 **8.586 s**，**RTF 0.842**，首块 5.42 s，ASR CER 0.000。
+   - 说明：短句 RTF<1 依赖 `stream_core_frames: 568`（首窗变大、首块变慢但换得单窗；默认 200 +
+     max=568 的 2 窗自适应短句 RTF ~1.29）。已在本地 `resources/models_v2/v5opt/config.json` 设为 568。
+   - 数值全部门禁通过，`dotnet test` 83/83 通过。
 
 ---
 
