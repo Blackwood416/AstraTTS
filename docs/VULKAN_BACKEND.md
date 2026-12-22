@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M1（生产化执行引擎 + B1–B3 通用算子 + CoopMat GEMM 优化）已完成**  
+> 状态：**M2（V5 cfm_step + cfm_cond 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -139,9 +139,63 @@
 - `dotnet build AstraTTS.sln -c Release`：0 错误；`dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）：**96/96 通过**。
 - 算子正确性：LayerNorm cols 37/300、Modulate、BiasAct 全部激活、Axpy、MatVec、Transpose、Convert 奇偶长度、GEMM F32/FP16/BF16 小形状全部通过；F32 GEMM 边界用例 22/22 PASS（agy edge_check）。
 
-## 7. 下一步（M2）
+## 7. M2：V5 CFM（cfm_step + cfm_cond）Vulkan 迁移
 
-按用户确认的首批模块顺序：V5 `cfm_step` → `cfm_cond` → `vocoder` → `v5_encp` → `gpt_encoder`，随后 v2ProPlus `sovits`。M2 重点：
-- 接入 `V2Accelerator: cpu | auto | vulkan` / `VulkanModules` / `VulkanPrecision` / `VulkanFallbackToCpu` 等配置（M0–M4 默认 cpu，显式启用）。
-- 实现 CFM 专用算子（AdaLN、RoPE、FlashSDPA、GroupedConv1d k=31、GRN）与权重预打包/上传；整模块单 command buffer 图；`cfm_step` 先 F32 对齐门禁再评估 BF16/FP16 CoopMat。
-- 继续评估 `VK_EXT_subgroup_size_control`（requiredSubgroupSize=8/16）与权重 ColumnMajor 预重排，冲击更高 XMX 利用率；`gpt_encoder` 纳入首批 GPU 模块。
+### 7.1 实现范围
+
+- 新增 `AstraTTS.Vulkan/Core/VulkanRuntime.cs`：共享 VulkanContext + PipelineCache + OperatorLibrary，供多个模型后端复用同一队列。
+- 新增 `AstraTTS.Vulkan/Kernels/VulkanCfmOps.cs`：CFM 专用算子录制辅助（全部通过 `VulkanGraphRecorder` 录进单个 command buffer，一次 submit）。
+- 新增 11 个 F32 shader（总计 26 个嵌入 SPIR-V）：
+  - `matvec_bias_f32`（MatVec + bias，用于 time MLP 的 AdaLN/norm_out 调制）；
+  - `cfm_pos_add_f32`（condition + pos_embed）；
+  - `cfm_dwconv7_f32`（cfm_cond depthwise conv k=7 pad 3）；
+  - `cfm_col_l2norm_f32` + `cfm_grn_apply_f32`（ConvNeXtV2 GRN：列 L2 norm → 通道均值归一化 → gamma/beta + residual）；
+  - `cfm_residual_bias_f32`（x + pw2 + bias）；
+  - `cfm_proj_final_f32`（negative = text + bias；static = melProj + negative）；
+  - `cfm_grouped_conv31_f32`（DiT grouped conv k=31 pad 15，16 组×64 通道，融合 bias + x·tanh(softplus(x)) + residual）；
+  - `cfm_bias_rope_f32`（Q/K/V bias + Q/K 前 64 通道 interleaved partial RoPE，rope_freq 由权重常驻显存）；
+  - `cfm_attention_f32`（16 头×64 维在线 softmax 注意力；Q 预乘 0.125，128 线程/workgroup，64×128 共享内存存 Q 避免 bank conflict，K/V 在 warp 内广播）；
+  - `cfm_gate_residual_f32`（hidden + gate·(proj+bias)）。
+- 新增 `VulkanV5CfmCondition`（`IV5CfmCondition`）：43 个权重张量上传后常驻 WeightArena（~30 MB）；一次 `Compute` 录制 4 个 ConvNeXtV2 block + 投影共约 45 个 dispatch 的整图，下载 static/negative 返回。
+- 新增 `VulkanV5CfmStep`（`IV5CfmStep`）：323 个权重张量（~1.3 GB）上传后常驻显存；`Step` 把 input_embed → 2×grouped conv → 22 层 DiT → norm_out → proj_out 全部录进**一个 command buffer 一次提交**；static/negative 条件按数组引用 + 帧数做 2 槽上传缓存（CFG 多步交替复用，避免每步重传 4 MB）。time embedding MLP 在 CPU 计算（1.3M FMA/step，很小）后上传 4 KB；x/velocity 转置在 CPU 完成（100×T）。
+- 配置接入（`TTSConfig` + `config.template.yaml`）：`V2Accelerator`（`cpu` 默认 / `auto` / `vulkan`）、`VulkanDeviceIndex`、`VulkanValidation`、`VulkanModules`（`cfm` / `cfm_cond` / `vocoder` / `encp` / `gpt_encoder` / `sovits`；留空用默认集合）、`VulkanFallbackToCpu`（默认 true）、`VulkanPrecision`（M2 仅支持 `f32`，其他值按 fallback 策略回退 CPU 或报错）。
+- `InferenceEngineV2.LoadModels` 在显式 `vulkan`/`auto` 且启用 cfm/cfm_cond 时创建共享 `VulkanRuntime`，并行加载两个 Vulkan 后端；加载/初始化失败且 `VulkanFallbackToCpu=true` 时自动回退 CPU native。`WarmUpNativeV5`、`ShareModelsFrom`、`Dispose` 均已接线；M2 未迁移的模块保持 CPU 并自动忽略。
+
+### 7.2 数值对齐（T=173，CPU vs Vulkan F32）
+
+| 模块 | max abs | rel L2 | cos |
+|---|---:|---:|---:|
+| `cfm_cond` static | `2.623e-6` | `3.653e-7` | `1.00000000` |
+| `cfm_cond` negative | `2.623e-6` | `4.031e-7` | `1.00000000` |
+| `cfm_step` velocity | `4.053e-6` | `7.254e-7` | `1.00000000` |
+
+`ASTRATTS_VK_VALIDATION=1` 下 `VulkanCfmTests`（T=173）通过，**Validation Error = 0**。
+
+### 7.3 性能（A770，F32；`test_outputs/vkcfmbench`）
+
+| 模块 | T | CPU native | Vulkan F32 | 提速 |
+|---|---:|---:|---:|---:|
+| `cfm_cond` | 173 | 11.30 ms | **4.50 ms** | **2.51×** |
+| `cfm_cond` | 832 | 27.97 ms | **7.89 ms** | **3.54×** |
+| `cfm_step` | 173 | 174.3 ms | **50.9 ms** | **3.42×** |
+| `cfm_step` | 632 | 367.8 ms | **79.8 ms** | **4.61×** |
+| `cfm_step` | 832 | 480.6 ms | **88.9 ms** | **5.41×** |
+
+端到端（`config.v5vulkan.yaml`，`V2Accelerator: vulkan`，`VulkanModules: [cfm, cfm_cond]`，其余模块 CPU native）：
+
+- **V5 流式短句**（4.32 s 音频）：总 2299 ms，**RTF 0.532**，首块 2297 ms；gpt_step 481 ms / 108 步、encp 312 ms / 2、cfm 412 ms / 4、cond 9 ms / 1、vocoder 566 ms / 1；ASR CER **0.000**。
+- **V5 流式长句**（10.32 s 音频）：总 4208 ms，**RTF 0.408**，首块 2993 ms；cfm 901 ms / 8（cfmShape 1000/884）、cond 19 ms / 2；ASR CER 0.0286（1 字误差，`passed=true`）。
+- **V5 非流式短句**：V5 合成 1206 ms / 4.32 s（RTF 0.279），ODE 628 ms；ASR CER **0.000**。
+
+### 7.4 M2 已知优化空间（M3 起）
+
+- `cfm_attention_f32` 目前是每查询线程的在线 softmax（每 block 每 head 读 K/V 广播），可用 tiled FlashAttention（共享内存 K/V 分块 + 多查询复用）进一步压缩；
+- `cfm_grouped_conv31_f32` 每输出线程循环 31×64 FMA，可改为分组共享内存 + 寄存器 tile；
+- GEMM 目前走 F32（A770 ~6.6 TFLOPS），后续可按精度门禁评估 BF16/FP16 CoopMat（M1 实测 ~24.6–24.9 TFLOPS）；
+- 下一步按确认顺序迁移 `vocoder` → `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`；M2 中 `vocoder` / `encp` / `gpt_encoder` 仍为 CPU。
+
+## 8. 下一步（M3）
+
+- 将 `vocoder`（V5 48 kHz Generator）迁移到 Vulkan，复用 M2 的 Arena/GraphRecorder/GEMM/Conv 基础设施；
+- 与 agy 协作优化 M2 已落地的 attention / grouped conv / F32 GEMM，并评估 BF16/FP16 数值门禁；
+- 完成 M3 后按顺序迁移 `v5_encp`、`gpt_encoder`、v2ProPlus `sovits`。

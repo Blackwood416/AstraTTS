@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer Norms { float norms[]; };
+layout(set = 0, binding = 2) readonly buffer Gamma { float gammaData[]; };
+layout(set = 0, binding = 3) readonly buffer Beta { float betaData[]; };
+layout(set = 0, binding = 4) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint T; uint C; } pc;
+shared float ssum[256];
+void main() {
+    uint c = gl_WorkGroupID.x;
+    if (c >= pc.C) return;
+    uint tid = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint j = tid; j < pc.C; j += 256u) s += norms[j];
+    ssum[tid] = s;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) ssum[tid] += ssum[tid + stride];
+        barrier();
+    }
+    float meanNorm = ssum[0] / float(pc.C);
+    float scale = norms[c] / (meanNorm + 1e-6);
+    float g = gammaData[c];
+    float b = betaData[c];
+    for (uint t = tid; t < pc.T; t += 256u) {
+        uint idx = t * pc.C + c;
+        float v = xData[idx];
+        outData[idx] = fma(v * scale, g, b) + v;
+    }
+}

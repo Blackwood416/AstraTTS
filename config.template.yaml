@@ -89,6 +89,17 @@ UseDirectML: false
 # SovitsBackend: safetensors
 # V5CfmStepBackend: safetensors
 # V5EncpBackend: safetensors
+# V2 引擎 Vulkan 加速（M2）：cpu（默认）| auto | vulkan。
+# M2 仅 V5 cfm_step / cfm_cond 已迁移到 Vulkan，其余模块自动回退 CPU。
+# Vulkan 使用独立纯托管项目 AstraTTS.Vulkan（Vortice.Vulkan + 嵌入 SPIR-V），
+# 不依赖 Vulkan SDK；权重常驻显存（A770 上 cfm_step ~1.3 GB），静态条件在
+# CFG 多步间缓存，整个 DiT step 录进单个 command buffer 一次提交。
+# V2Accelerator: cpu
+# VulkanDeviceIndex: -1          # -1 = 自动选择独显；0 = 第一块
+# VulkanValidation: false        # 开发时可开 Validation Layer
+# VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
+# VulkanFallbackToCpu: true      # Vulkan 初始化/执行失败时回退 CPU native
+# VulkanPrecision: f32           # M2 对齐阶段仅支持 f32；bf16/fp16 后续开放
 # StreamPipeline: 流式时把声学窗口放到后台线程，与语义 token 生成重叠（V5 与 v2ProPlus 均支持，
 # 默认 true）。关掉只用于对照实验。
 # StreamPipeline: true

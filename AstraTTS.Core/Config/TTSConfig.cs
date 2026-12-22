@@ -338,6 +338,32 @@ namespace AstraTTS.Core.Config
         public List<string>? DirectMLSessions { get; set; }
 
         /// <summary>
+        /// V2 引擎 GPU 加速器：<c>cpu</c>（默认）| <c>auto</c> | <c>vulkan</c>。
+        /// M2 阶段仅 V5 的 cfm_step / cfm_cond 已迁移到 Vulkan，其余模块保持 CPU。
+        /// 设为 <c>cpu</c> 时完全走原有 CPU native 路径。
+        /// </summary>
+        public string V2Accelerator { get; set; } = "cpu";
+
+        /// <summary>Vulkan 物理设备索引；-1 = 自动选择（优先独显 + 显存 + cooperative matrix）。</summary>
+        public int VulkanDeviceIndex { get; set; } = -1;
+
+        /// <summary>是否启用 Vulkan Validation Layer（开发/测试用，默认 false）。</summary>
+        public bool VulkanValidation { get; set; } = false;
+
+        /// <summary>
+        /// 启用 Vulkan 加速的子图列表，可选值：cfm（cfm_step）/ cfm_cond / vocoder / encp /
+        /// gpt_encoder / sovits。留空时使用默认集合（V5: cfm, cfm_cond, vocoder, encp, gpt_encoder；
+        /// v2ProPlus: sovits）；M2 仅 cfm / cfm_cond 生效，其余模块自动回退 CPU。
+        /// </summary>
+        public List<string>? VulkanModules { get; set; }
+
+        /// <summary>Vulkan 初始化/执行失败时是否回退到 CPU native 后端（默认 true）。</summary>
+        public bool VulkanFallbackToCpu { get; set; } = true;
+
+        /// <summary>Vulkan 计算精度：f32（默认，M2 对齐阶段）/ bf16 / fp16（后续阶段）。</summary>
+        public string VulkanPrecision { get; set; } = "f32";
+
+        /// <summary>
         /// 是否启用 CoreML 加速（仅 macOS 有效）。
         /// 默认关闭：实测对 GPT-SoVITS 这类带循环控制流的模型，CoreML 子图切分反而比纯 CPU 慢，
         /// 且首次加载需 ANE 编译耗时数十秒。仅在你确认自己的模型受益时开启。

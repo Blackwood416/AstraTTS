@@ -1,0 +1,15 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Cond { float cond[]; };
+layout(set = 0, binding = 1) readonly buffer Pos { float pos[]; };
+layout(set = 0, binding = 2) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint T; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.T * 512u;
+    if (i >= total) return;
+    uint t = i / 512u;
+    uint c = i % 512u;
+    uint posRow = min(t, 4095u) * 512u;
+    outData[i] = cond[i] + pos[posRow + c];
+}

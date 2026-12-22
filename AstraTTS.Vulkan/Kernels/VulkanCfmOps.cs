@@ -1,0 +1,130 @@
+using System.Buffers.Binary;
+
+namespace AstraTTS.Vulkan;
+
+/// <summary>
+/// M2 CFM model-specific compute operators (recorded through VulkanGraphRecorder so a whole
+/// model step can be submitted as one command buffer). All shaders are F32.
+/// </summary>
+public static class VulkanCfmOps
+{
+    public static byte[] Push(params uint[] words)
+    {
+        var bytes = new byte[words.Length * 4];
+        for (int i = 0; i < words.Length; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), words[i]);
+        return bytes;
+    }
+
+    public static uint F32Bits(float v) => BitConverter.SingleToUInt32Bits(v);
+
+    public static void GemmF32(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
+        uint m, uint n, uint k)
+    {
+        r.Dispatch("gemm_f32", 12, 3, new[] { a, b, c }, Push(m, n, k), (n + 63) / 64, (m + 63) / 64);
+    }
+
+    public static void LayerNorm(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice gamma, VulkanBufferSlice beta,
+        VulkanBufferSlice output, uint rows, uint cols, float eps)
+    {
+        r.Dispatch("layernorm_f32", 16, 4, new[] { x, gamma, beta, output },
+            Push(rows, cols, F32Bits(eps), 0), rows);
+    }
+
+    public static void Modulate(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice shift,
+        VulkanBufferSlice scale, VulkanBufferSlice output, uint rows, uint cols)
+    {
+        uint total = checked(rows * cols);
+        r.Dispatch("modulate_f32", 8, 4, new[] { x, shift, scale, output },
+            Push(rows, cols), (total + 255) / 256);
+    }
+
+    public static void BiasAct(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice bias, VulkanBufferSlice output,
+        uint rows, uint cols, VulkanActivation activation = VulkanActivation.None)
+    {
+        uint total = checked(rows * cols);
+        r.Dispatch("bias_act_f32", 16, 3, new[] { x, bias, output },
+            Push(rows, cols, (uint)activation, 0), (total + 255) / 256);
+    }
+
+    public static void Axpy(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice output,
+        uint count, float alpha = 1f)
+    {
+        r.Dispatch("axpy_f32", 8, 3, new[] { a, b, output }, Push(count, F32Bits(alpha)), (count + 255) / 256);
+    }
+
+    public static void MatVecBias(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k)
+    {
+        r.Dispatch("matvec_bias_f32", 8, 4, new[] { w, x, bias, y }, Push(n, k), (n + 255) / 256);
+    }
+
+    public static void CfmPosAdd(VulkanGraphRecorder r, VulkanBufferSlice condition, VulkanBufferSlice posEmbed,
+        VulkanBufferSlice output, uint frames)
+    {
+        uint total = checked(frames * 512u);
+        r.Dispatch("cfm_pos_add_f32", 4, 3, new[] { condition, posEmbed, output }, Push(frames), (total + 255) / 256);
+    }
+
+    public static void CfmDwConv7(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice weight,
+        VulkanBufferSlice bias, VulkanBufferSlice output, uint frames)
+    {
+        uint total = checked(frames * 512u);
+        r.Dispatch("cfm_dwconv7_f32", 4, 4, new[] { x, weight, bias, output }, Push(frames), (total + 255) / 256);
+    }
+
+    public static void CfmColL2Norm(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice norms,
+        uint frames, uint cols)
+    {
+        r.Dispatch("cfm_col_l2norm_f32", 8, 2, new[] { x, norms }, Push(frames, cols), cols);
+    }
+
+    public static void CfmGrnApply(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice norms,
+        VulkanBufferSlice gamma, VulkanBufferSlice beta, VulkanBufferSlice output, uint frames, uint cols)
+    {
+        r.Dispatch("cfm_grn_apply_f32", 8, 5, new[] { x, norms, gamma, beta, output },
+            Push(frames, cols), cols);
+    }
+
+    public static void CfmResidualBias(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice y,
+        VulkanBufferSlice bias, VulkanBufferSlice output, uint count, uint cols)
+    {
+        r.Dispatch("cfm_residual_bias_f32", 8, 4, new[] { x, y, bias, output },
+            Push(count, cols), (count + 255) / 256);
+    }
+
+    public static void CfmProjFinal(VulkanGraphRecorder r, VulkanBufferSlice negRaw, VulkanBufferSlice staticMel,
+        VulkanBufferSlice bias, VulkanBufferSlice negOut, VulkanBufferSlice staticOut, uint count, uint cols)
+    {
+        r.Dispatch("cfm_proj_final_f32", 8, 5, new[] { negRaw, staticMel, bias, negOut, staticOut },
+            Push(count, cols), (count + 255) / 256);
+    }
+
+    public static void CfmGroupedConv31(VulkanGraphRecorder r, VulkanBufferSlice input, VulkanBufferSlice weight,
+        VulkanBufferSlice bias, VulkanBufferSlice residual, VulkanBufferSlice output, uint frames, bool hasResidual)
+    {
+        uint total = checked(frames * 1024u);
+        r.Dispatch("cfm_grouped_conv31_f32", 8, 5, new[] { input, weight, bias, residual, output },
+            Push(frames, hasResidual ? 1u : 0u), (total + 255) / 256);
+    }
+
+    public static void CfmBiasRope(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice qb, VulkanBufferSlice kb, VulkanBufferSlice vb, VulkanBufferSlice ropeFreq, uint frames)
+    {
+        r.Dispatch("cfm_bias_rope_f32", 4, 7, new[] { q, k, v, qb, kb, vb, ropeFreq }, Push(frames), frames);
+    }
+
+    public static void CfmAttention(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice output, uint frames)
+    {
+        r.Dispatch("cfm_attention_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 127) / 128, 16);
+    }
+
+    public static void CfmGateResidual(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice bias,
+        VulkanBufferSlice gate, VulkanBufferSlice hiddenIn, VulkanBufferSlice hiddenOut, uint rows, uint cols)
+    {
+        uint total = checked(rows * cols);
+        r.Dispatch("cfm_gate_residual_f32", 8, 5, new[] { src, bias, gate, hiddenIn, hiddenOut },
+            Push(rows, cols), (total + 255) / 256);
+    }
+}

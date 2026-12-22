@@ -1,0 +1,32 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 3) readonly buffer Resid { float residData[]; };
+layout(set = 0, binding = 4) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint T; uint hasResidual; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * 1024u) return;
+    uint t = i / 1024u;
+    uint oc = i % 1024u;
+    uint g = oc / 64u;
+    uint o = oc % 64u;
+    float acc = biasData[oc];
+    for (int tap = 0; tap < 31; tap++) {
+        int ts = int(t) - 15 + tap;
+        if (ts < 0 || ts >= int(pc.T)) continue;
+        uint inBase = uint(ts) * 1024u + g * 64u;
+        uint wBase = (((g * 31u + uint(tap)) * 64u + o) * 64u);
+        for (uint c = 0u; c < 64u; c++) {
+            acc = fma(xData[inBase + c], wData[wBase + c], acc);
+        }
+    }
+    float v = acc;
+    float xc = clamp(v, -20.0, 20.0);
+    float e = exp(xc);
+    float factor = 1.0 - 2.0 / (e * e + 2.0 * e + 2.0);
+    float act = v * factor;
+    outData[i] = (pc.hasResidual != 0u) ? (residData[i] + act) : act;
+}

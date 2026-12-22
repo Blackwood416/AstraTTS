@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AstraTTS.Tests" />
+    <InternalsVisibleTo Include="AstraTTS.Vulkan" />
   </ItemGroup>
   <ItemGroup Condition="'$(AstraTTSNativeBlas)' == 'true'">
     <PackageReference Include="Spreads.BLAS" Version="2020.0.407" />

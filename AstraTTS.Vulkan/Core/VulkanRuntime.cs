@@ -1,0 +1,47 @@
+namespace AstraTTS.Vulkan;
+
+/// <summary>
+/// Shared per-device Vulkan runtime: context, persistent pipeline cache and operator library.
+/// Multiple model backends (cfm_cond, cfm_step, ...) can share one runtime and its queue.
+/// </summary>
+public sealed class VulkanRuntime : IDisposable
+{
+    public VulkanContext Context { get; }
+    public VulkanPipelineCache PipelineCache { get; }
+    public VulkanOperatorLibrary Ops { get; }
+    private bool _disposed;
+
+    public VulkanRuntime(VulkanContext context, VulkanPipelineCache cache, VulkanOperatorLibrary ops)
+    {
+        Context = context;
+        PipelineCache = cache;
+        Ops = ops;
+    }
+
+    public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false)
+    {
+        var ctx = VulkanContext.Create(deviceIndex, validation);
+        VulkanPipelineCache? cache = null;
+        try
+        {
+            cache = new VulkanPipelineCache(ctx);
+            var ops = new VulkanOperatorLibrary(ctx, cache);
+            return new VulkanRuntime(ctx, cache, ops);
+        }
+        catch
+        {
+            cache?.Dispose();
+            ctx.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { Ops.Dispose(); } catch { }
+        try { PipelineCache.Dispose(); } catch { }
+        try { Context.Dispose(); } catch { }
+    }
+}

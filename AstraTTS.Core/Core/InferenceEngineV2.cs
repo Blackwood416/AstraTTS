@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
+using AstraTTS.Vulkan;
 
 namespace AstraTTS.Core.Core
 {
@@ -42,6 +43,7 @@ namespace AstraTTS.Core.Core
         private IV5Frontend? _v5FrontendBackend;     // V5 STFT/mel frontend
         private IVqEncoder? _vqEncoderBackend;       // VQ encoder
         private IV5CfmCondition? _cfmCondBackend;     // V5 cfm_cond
+        private VulkanRuntime? _vulkanRuntime;       // shared Vulkan runtime (M2+ accelerator)
         private IV5Encp? _v5EncpBackend;             // V5 decode_encp
 
         // ============================================================
@@ -136,6 +138,56 @@ namespace AstraTTS.Core.Core
 
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
+            // Resolve Vulkan accelerator settings. M0-M4 default is cpu; only explicit vulkan/auto
+            // enables GPU modules. In M2 only V5 cfm_step / cfm_cond have Vulkan implementations.
+            string accelerator = (config.V2Accelerator ?? "cpu").Trim().ToLowerInvariant();
+            bool useVulkan = accelerator == "vulkan" || accelerator == "auto";
+            if (!useVulkan && accelerator.Length > 0 && accelerator != "cpu")
+                throw new InvalidDataException($"V2Accelerator='{config.V2Accelerator}' 无效，可选值：cpu / auto / vulkan");
+            var vulkanModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (config.VulkanModules != null && config.VulkanModules.Count > 0)
+            {
+                foreach (var m in config.VulkanModules)
+                    if (!string.IsNullOrWhiteSpace(m)) vulkanModules.Add(m.Trim());
+            }
+            else
+            {
+                vulkanModules.Add("cfm"); vulkanModules.Add("cfm_cond");
+                if (_isV5) { vulkanModules.Add("vocoder"); vulkanModules.Add("encp"); vulkanModules.Add("gpt_encoder"); }
+                else vulkanModules.Add("sovits");
+            }
+            bool vkCfm = _isV5 && useVulkan && (vulkanModules.Contains("cfm") || vulkanModules.Contains("cfm_step"));
+            bool vkCfmCond = _isV5 && useVulkan && vulkanModules.Contains("cfm_cond");
+            if (_isV5 && useVulkan)
+            {
+                string precision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
+                if (precision != "f32")
+                {
+                    if (config.VulkanFallbackToCpu)
+                    {
+                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M2 尚不支持，回退 CPU native");
+                        vkCfm = false; vkCfmCond = false;
+                    }
+                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M2 尚不支持，仅支持 f32");
+                }
+            }
+            if (vkCfm || vkCfmCond)
+            {
+                try
+                {
+                    bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
+                    _vulkanRuntime = VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
+                    Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                }
+                catch (Exception ex) when (config.VulkanFallbackToCpu)
+                {
+                    Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
+                    _vulkanRuntime = null;
+                    vkCfm = false; vkCfmCond = false;
+                }
+                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; }
+            }
+
             static string RequireFile(string path, string what)
             {
                 if (!File.Exists(path))
@@ -202,8 +254,25 @@ namespace AstraTTS.Core.Core
                 string cfmStepPath = RequireFile(Path.Combine(modelDir, "cfm_step.safetensors"), "CFM DiT");
                 tasks.Add(() =>
                 {
-                    _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
-                    Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                    if (vkCfm && _vulkanRuntime != null)
+                    {
+                        try
+                        {
+                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime);
+                            Console.WriteLine($"[V5] Vulkan CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                        }
+                        catch (Exception ex) when (config.VulkanFallbackToCpu)
+                        {
+                            Console.WriteLine($"[V5] ⚠️ Vulkan CFM DiT 加载失败，回退 CPU：{ex.Message}");
+                            _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                            Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                        }
+                    }
+                    else
+                    {
+                        _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                        Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
+                    }
                 });
 
                 string vocoderPath = RequireFile(Path.Combine(modelDir, "vocoder.safetensors"), "V5 Vocoder");
@@ -231,8 +300,25 @@ namespace AstraTTS.Core.Core
                 string condPath = RequireFile(Path.Combine(modelDir, "cfm_cond.safetensors"), "CFM Condition");
                 tasks.Add(() =>
                 {
-                    _cfmCondBackend = SafetensorsV5CfmCondition.Load(condPath);
-                    Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
+                    if (vkCfmCond && _vulkanRuntime != null)
+                    {
+                        try
+                        {
+                            _cfmCondBackend = VulkanV5CfmCondition.Load(condPath, _vulkanRuntime);
+                            Console.WriteLine($"[V5] Vulkan cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
+                        }
+                        catch (Exception ex) when (config.VulkanFallbackToCpu)
+                        {
+                            Console.WriteLine($"[V5] ⚠️ Vulkan cfm_cond 加载失败，回退 CPU：{ex.Message}");
+                            _cfmCondBackend = SafetensorsV5CfmCondition.Load(condPath);
+                            Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
+                        }
+                    }
+                    else
+                    {
+                        _cfmCondBackend = SafetensorsV5CfmCondition.Load(condPath);
+                        Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
+                    }
                 });
             }
 
@@ -277,6 +363,7 @@ namespace AstraTTS.Core.Core
             _vqEncoderBackend = other._vqEncoderBackend;
             _cfmCondBackend = other._cfmCondBackend;
             _v5EncpBackend = other._v5EncpBackend;
+            _vulkanRuntime = other._vulkanRuntime;
             _modelConfig = other._modelConfig;
             _maxKvLen = other._maxKvLen;
             _kvCacheShape = other._kvCacheShape;
@@ -1348,10 +1435,20 @@ namespace AstraTTS.Core.Core
                 TryWarm("cfm_cond_prepare", () => cfmCond.Warmup(1000));
                 TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
             }
+            else if (_cfmCondBackend is VulkanV5CfmCondition vkCond)
+            {
+                TryWarm("cfm_cond_prepare", () => vkCond.Warmup(1000));
+                TryWarm("cfm_cond", () => vkCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
+            }
             if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
                 TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000));
                 TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
+            }
+            else if (_v5CfmStepBackend is VulkanV5CfmStep vkStep)
+            {
+                TryWarm("cfm_step_prepare", () => vkStep.Warmup(1000));
+                TryWarm("cfm_step", () => vkStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
             }
             if (_v5EncpBackend is SafetensorsV5Encp encp)
             {
@@ -1721,6 +1818,7 @@ namespace AstraTTS.Core.Core
             (_v5FrontendBackend as IDisposable)?.Dispose();
             (_cfmCondBackend as IDisposable)?.Dispose();
             (_v5EncpBackend as IDisposable)?.Dispose();
+            (_vulkanRuntime)?.Dispose();
         }
     }
 }

@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float yData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 3) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint count; uint cols; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.count) outData[i] = xData[i] + yData[i] + biasData[i % pc.cols];
+}

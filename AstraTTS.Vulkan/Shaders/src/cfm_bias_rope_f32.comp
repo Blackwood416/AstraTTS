@@ -1,0 +1,37 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Q { float q[]; };
+layout(set = 0, binding = 1) buffer K { float k[]; };
+layout(set = 0, binding = 2) buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer QB { float qb[]; };
+layout(set = 0, binding = 4) readonly buffer KB { float kb[]; };
+layout(set = 0, binding = 5) readonly buffer VB { float vb[]; };
+layout(set = 0, binding = 6) readonly buffer Rope { float rope[]; };
+layout(push_constant) uniform PC { uint T; } pc;
+void main() {
+    uint i = gl_WorkGroupID.x;
+    if (i >= pc.T) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = i * 1024u;
+    for (uint j = 0u; j < 4u; j++) {
+        uint c = tid + j * 256u;
+        q[base + c] += qb[c];
+        k[base + c] += kb[c];
+        v[base + c] += vb[c];
+    }
+    barrier();
+    if (tid < 32u) {
+        uint c = tid * 2u;
+        float angle = float(i) * rope[tid];
+        float cs = cos(angle);
+        float sn = sin(angle);
+        float qa = q[base + c];
+        float qb2 = q[base + c + 1u];
+        q[base + c] = qa * cs - qb2 * sn;
+        q[base + c + 1u] = qb2 * cs + qa * sn;
+        float ka = k[base + c];
+        float kb2 = k[base + c + 1u];
+        k[base + c] = ka * cs - kb2 * sn;
+        k[base + c + 1u] = kb2 * cs + ka * sn;
+    }
+}

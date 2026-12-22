@@ -1152,3 +1152,24 @@ M1 已完成（与 agy 协作优化 GEMM，完整报告 `test_outputs/agy_vulkan
   - 隔离探针：纯寄存器 `coopMatMulAdd` 达 **95–99 TFLOPS**（XMX 上限），但真实 SLM 加载 + barrier 后最终 ~24 TFLOPS；128×128 大 tile 因 128-GRF 溢出与 SLM 占用阶梯反而降至 5–12 TFLOPS，M1 不采用。
 - **验证**：Vulkan 测试共 **12 个**（新增 7 个算子/arena/cache/graph 测试），`ASTRATTS_VK_VALIDATION=1` 下 12/12 通过且 **Validation Error = 0**；完整 vkbench validation 0 Error；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**96/96 通过**；solution build 0 错误。
 - **下一步 M2**：按确认顺序迁移 V5 `cfm_step` → `cfm_cond` → `vocoder` → `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`；接入 `V2Accelerator` 配置（M0–M4 默认 cpu）。
+
+## 31. Vulkan M2：V5 cfm_step + cfm_cond 迁移与引擎接线
+
+M2 完成：V5 的 `cfm_cond` 和 `cfm_step` 已由 Vulkan F32 后端实现，并接入 `V2Accelerator` 配置与引擎。
+
+- **配置**：`V2Accelerator`（`cpu` 默认 / `auto` / `vulkan`）、`VulkanDeviceIndex`、`VulkanValidation`、`VulkanModules`（`cfm`/`cfm_cond`/`vocoder`/`encp`/`gpt_encoder`/`sovits`）、`VulkanFallbackToCpu`（默认 true）、`VulkanPrecision`（M2 仅 `f32`）；`VulkanRuntime` 共享 context/pipeline cache/ops；`InferenceEngineV2.LoadModels/WarmUpNativeV5/ShareModelsFrom/Dispose` 已接线；未迁移模块自动保持 CPU。
+- **新增 11 个 F32 shader**：`matvec_bias_f32`、`cfm_pos_add_f32`、`cfm_dwconv7_f32`、`cfm_col_l2norm_f32`、`cfm_grn_apply_f32`、`cfm_residual_bias_f32`、`cfm_proj_final_f32`、`cfm_grouped_conv31_f32`、`cfm_bias_rope_f32`、`cfm_attention_f32`、`cfm_gate_residual_f32`；SPIR-V 共 26 个嵌入 DLL。
+- **整图单提交**：`VulkanV5CfmCondition.Compute` 一次录制 4 个 ConvNeXtV2 block + 投影；`VulkanV5CfmStep.Step` 一次录制 input_embed → 2×grouped conv → 22 层 DiT → norm_out → proj_out；static/negative 条件按引用做 2 槽上传缓存，CFG 多步复用。
+- **数值（T=173，CPU vs Vulkan F32）**：
+  - `cfm_cond` static max `2.623e-6` / rel `3.653e-7` / cos `1.00000000`；negative max `2.623e-6` / rel `4.031e-7`；
+  - `cfm_step` velocity max `4.053e-6` / rel `7.254e-7` / cos `1.00000000`；
+  - `ASTRATTS_VK_VALIDATION=1` 下 `VulkanCfmTests` 通过，Validation Error = 0。
+- **性能（A770，F32，中位数）**：
+  - `cfm_cond` T=173：11.30 → **4.50 ms**（2.51×）；T=832：27.97 → **7.89 ms**（3.54×）；
+  - `cfm_step` T=173：174.3 → **50.9 ms**（3.42×）；T=632：367.8 → **79.8 ms**（4.61×）；T=832：480.6 → **88.9 ms**（5.41×）。
+- **端到端 V5（`V2Accelerator=vulkan`，仅 cfm/cfm_cond 上 GPU）**：
+  - 流式短句 4.32 s：总 **2299 ms / RTF 0.532**，首块 2297 ms（gpt_step 481、encp 312、cfm 412/4、cond 9、voc 566），ASR CER **0.000**；
+  - 流式长句 10.32 s：总 **4208 ms / RTF 0.408**，首块 2993 ms（cfm 901/8、cond 19/2），ASR CER 0.0286（passed）；
+  - 非流式短句：V5 合成 1206 ms / 4.32 s（RTF 0.279），ODE 628 ms，ASR CER **0.000**。
+- **测试**：新增 `VulkanCfmTests` 2 个 SkippableFact（T=173，CPU 对齐）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**98/98 通过**；Release 构建 0 错误。
+- **下一步 M3**：迁移 V5 `vocoder`（复用 Arena/GraphRecorder/GEMM/Conv），并与 agy 优化 attention/grouped conv/F32 GEMM、评估 BF16/FP16 精度门禁；之后按顺序 `v5_encp`、`gpt_encoder`、v2ProPlus `sovits`。
