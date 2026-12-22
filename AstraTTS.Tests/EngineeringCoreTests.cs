@@ -17,6 +17,7 @@ namespace AstraTTS.Tests
             private readonly bool _failLoad;
             public int LoadCount;
             public int DisposeCount;
+            public Action? OnDispose;
             public int SamplingRate => 32000;
 
             public FakeEngine(int loadDelayMs = 0, bool failLoad = false)
@@ -43,7 +44,11 @@ namespace AstraTTS.Tests
                 yield return new[] { 0.1f };
             }
 
-            public void Dispose() => Interlocked.Increment(ref DisposeCount);
+            public void Dispose()
+            {
+                Interlocked.Increment(ref DisposeCount);
+                OnDispose?.Invoke();
+            }
         }
 
         [Fact]
@@ -79,6 +84,36 @@ namespace AstraTTS.Tests
             {
                 pool.Dispose();
             }
+        }
+
+        [Fact]
+        public async Task Pool_ReuseMemory_Dispose_DisposesSharedCopiesBeforeTemplateOnce()
+        {
+            var engines = new List<FakeEngine>();
+            var disposeOrder = new List<int>();
+            var pool = new TtsEnginePool(new TTSConfig { PoolCapacity = 2, ReuseMemory = true }, _ =>
+            {
+                var e = new FakeEngine();
+                lock (engines)
+                {
+                    int index = engines.Count;
+                    engines.Add(e);
+                    e.OnDispose = () => { lock (disposeOrder) disposeOrder.Add(index); };
+                }
+                return e;
+            });
+
+            await pool.InitializeAsync();
+            Assert.Equal(2, engines.Count);
+            Assert.Equal(1, engines[0].LoadCount);
+            Assert.Equal(0, engines[1].LoadCount);
+
+            pool.Dispose();
+            Assert.Equal(new[] { 1, 0 }, disposeOrder);
+            Assert.All(engines, e => Assert.Equal(1, e.DisposeCount));
+
+            pool.Dispose();
+            Assert.All(engines, e => Assert.Equal(1, e.DisposeCount));
         }
 
         [Fact]

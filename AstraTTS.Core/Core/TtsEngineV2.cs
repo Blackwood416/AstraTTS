@@ -37,6 +37,13 @@ namespace AstraTTS.Core.Core
         private TTSConfig? _config;
         private V2ModelConfig? _modelConfig;
 
+        // 前端可释放资源（BERT 提取器、日语 G2P）由引用计数持有者统一管理；
+        // 共享实例 Acquire 同一持有者，Dispose 只释放自己的引用。
+        private SharedFrontendResources? _frontendResources;
+        private bool _ownsFrontendResources;
+        private readonly object _resourceLock = new();
+        private int _disposed;
+
         public int SamplingRate => _engine.SamplingRate;
 
         public async Task LoadAsync(TTSConfig config)
@@ -51,69 +58,114 @@ namespace AstraTTS.Core.Core
                     $"请确保 resources/models_v2 目录存在，或将 UseEngineV2 设置为 false 以使用 V1 引擎。");
             }
 
-            await Task.Run(() =>
+            IBertEncoder? nativeBert = null;
+            bool engineOwnsBert = false;
+            try
             {
-                // 加载动态符号
-                var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
-                if (File.Exists(modelConfigPath))
+                await Task.Run(() =>
                 {
-                    _modelConfig = V2ModelConfig.Load(modelConfigPath);
-                    if (_modelConfig.SymbolToId != null)
+                    // 加载动态符号
+                    var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
+                    if (File.Exists(modelConfigPath))
                     {
-                        Symbols.LoadDynamicSymbols(_modelConfig.SymbolToId);
-                    }
-                }
-
-                // 并行加载资源
-                // V2 引擎已移除 ONNX Runtime 路径：BERT 始终使用 native safetensors。
-                string bertBackend = (config.BertBackend ?? "safetensors").Trim();
-                if (bertBackend.Length > 0 && !bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException(
-                        $"BertBackend='{config.BertBackend}'：V2 引擎已移除 ONNX Runtime 后端，仅支持 safetensors");
-                string sharedBertPath = Path.Combine(Path.GetDirectoryName(config.BertModelPath)!, "bert.safetensors");
-                string modelBertPath = Path.Combine(config.ModelsV2Dir, "bert.safetensors");
-                string weightsPath = File.Exists(sharedBertPath) ? sharedBertPath : modelBertPath;
-                if (!File.Exists(weightsPath))
-                {
-                    throw new FileNotFoundException(
-                        $"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）；" +
-                        "V2 引擎已移除 ONNX Runtime 路径，请先运行 tools/converter/bert_safetensors.py 转换 bert.onnx");
-                }
-                IBertEncoder nativeBert = SafetensorsBertEncoder.Load(weightsPath);
-                Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}）");
-                Parallel.Invoke(
-                    () => _engine.LoadModels(config.ModelsV2Dir, config, nativeBert),
-                    () =>
-                    {
-                        if (File.Exists(config.TokenizerJsonPath))
-                            _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert);
-                    },
-                    () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
-                    () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
-                        config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
-                    () =>
-                    {
-                        // 日语 G2P (可选 - 词典目录存在时加载)
-                        if (Directory.Exists(config.JapaneseDictDir))
+                        _modelConfig = V2ModelConfig.Load(modelConfigPath);
+                        if (_modelConfig.SymbolToId != null)
                         {
-                            _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                            Symbols.LoadDynamicSymbols(_modelConfig.SymbolToId);
                         }
                     }
-                );
-            });
 
-            if (_chineseG2p == null || _englishG2p == null)
-                throw new Exception("G2P 核心初始化失败");
+                    // 并行加载资源
+                    // V2 引擎已移除 ONNX Runtime 路径：BERT 始终使用 native safetensors。
+                    string bertBackend = (config.BertBackend ?? "safetensors").Trim();
+                    if (bertBackend.Length > 0 && !bertBackend.Equals("safetensors", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException(
+                            $"BertBackend='{config.BertBackend}'：V2 引擎已移除 ONNX Runtime 后端，仅支持 safetensors");
+                    string sharedBertPath = Path.Combine(Path.GetDirectoryName(config.BertModelPath)!, "bert.safetensors");
+                    string modelBertPath = Path.Combine(config.ModelsV2Dir, "bert.safetensors");
+                    string weightsPath = File.Exists(sharedBertPath) ? sharedBertPath : modelBertPath;
+                    if (!File.Exists(weightsPath))
+                    {
+                        throw new FileNotFoundException(
+                            $"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）；" +
+                            "V2 引擎已移除 ONNX Runtime 路径，请先运行 tools/converter/bert_safetensors.py 转换 bert.onnx");
+                    }
+                    nativeBert = SafetensorsBertEncoder.Load(weightsPath);
+                    Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}）");
+                    Parallel.Invoke(
+                        () =>
+                        {
+                            _engine.LoadModels(config.ModelsV2Dir, config, nativeBert);
+                            engineOwnsBert = true;
+                        },
+                        () =>
+                        {
+                            if (File.Exists(config.TokenizerJsonPath))
+                                _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert);
+                        },
+                        () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
+                        () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
+                            config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
+                        () =>
+                        {
+                            // 日语 G2P (可选 - 词典目录存在时加载)
+                            if (Directory.Exists(config.JapaneseDictDir))
+                            {
+                                _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                            }
+                        }
+                    );
+                });
 
-            _englishG2p.DebugMode = config.DebugMode;
-            if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
-            if (_bert != null) _bert.DebugMode = config.DebugMode;
+                if (_chineseG2p == null || _englishG2p == null)
+                    throw new Exception("G2P 核心初始化失败");
 
-            _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
-            _mixedG2p.DebugMode = config.DebugMode;
+                _englishG2p.DebugMode = config.DebugMode;
+                if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
+                if (_bert != null) _bert.DebugMode = config.DebugMode;
 
-            // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
-            await Task.Run(PrepareDefaultReference);
+                _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
+                _mixedG2p.DebugMode = config.DebugMode;
+
+                _frontendResources = new SharedFrontendResources(_bert, _japaneseG2p);
+                _ownsFrontendResources = true;
+
+                // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
+                await Task.Run(PrepareDefaultReference);
+            }
+            catch
+            {
+                DisposeFailedLoad(nativeBert, engineOwnsBert);
+                throw;
+            }
+        }
+
+        private void DisposeFailedLoad(IBertEncoder? nativeBert, bool engineOwnsBert)
+        {
+            var frontend = Interlocked.Exchange(ref _frontendResources, null);
+            if (frontend != null)
+            {
+                frontend.Release();
+            }
+            else
+            {
+                _bert?.Dispose();
+                _japaneseG2p?.Dispose();
+            }
+
+            _ownsFrontendResources = false;
+            _bert = null;
+            _japaneseG2p = null;
+            _chineseG2p = null;
+            _englishG2p = null;
+            _mixedG2p = null;
+
+            _engine.Dispose();
+            if (!engineOwnsBert)
+            {
+                try { (nativeBert as IDisposable)?.Dispose(); }
+                catch { /* best effort */ }
+            }
         }
 
         /// <summary>
@@ -121,19 +173,62 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public void ShareResourcesFrom(TtsEngineV2 other)
         {
-            _engine.ShareModelsFrom(other._engine);
-            _bert = other._bert;
-            _chineseG2p = other._chineseG2p;
-            _englishG2p = other._englishG2p;
-            _japaneseG2p = other._japaneseG2p;
-            _mixedG2p = other._mixedG2p;
-            _modelConfig = other._modelConfig;
-            _config = other._config;
+            if (other == null) throw new ArgumentNullException(nameof(other));
+            if (ReferenceEquals(this, other)) return;
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(TtsEngineV2));
+
+            SharedFrontendResources? frontend;
+            RobertaFeatureExtractor? bert;
+            ChineseG2P? chineseG2p;
+            EnglishG2P? englishG2p;
+            JapaneseG2P? japaneseG2p;
+            MixedLanguageG2P? mixedG2p;
+            V2ModelConfig? modelConfig;
+            TTSConfig? config;
+            object referenceLock;
+            lock (other._resourceLock)
+            {
+                if (other._disposed != 0)
+                    throw new ObjectDisposedException(nameof(TtsEngineV2));
+                frontend = other._frontendResources;
+                frontend?.Acquire();
+                bert = other._bert;
+                chineseG2p = other._chineseG2p;
+                englishG2p = other._englishG2p;
+                japaneseG2p = other._japaneseG2p;
+                mixedG2p = other._mixedG2p;
+                modelConfig = other._modelConfig;
+                config = other._config;
+                referenceLock = other._referenceLock;
+            }
+
+            try
+            {
+                _engine.ShareModelsFrom(other._engine);
+            }
+            catch
+            {
+                frontend?.Release();
+                throw;
+            }
+
+            _bert = bert;
+            _chineseG2p = chineseG2p;
+            _englishG2p = englishG2p;
+            _japaneseG2p = japaneseG2p;
+            _mixedG2p = mixedG2p;
+            _modelConfig = modelConfig;
+            _config = config;
+
+            var previousFrontend = Interlocked.Exchange(ref _frontendResources, frontend);
+            previousFrontend?.Release();
+            _ownsFrontendResources = false;
 
             // 池内实例共享 SSL/VQ/Frontend 后端，准备新参考必须用同一把锁串行化。
             // 参考缓存仍按实例保存，这里把模板已准备的快照（默认参考）复制过来，
             // 避免复用模式下实例的缓存为空而重复推理。
-            _referenceLock = other._referenceLock;
+            _referenceLock = referenceLock;
             lock (_referenceLock)
             {
                 _referenceCache.CopyFrom(other._referenceCache);
@@ -535,8 +630,83 @@ namespace AstraTTS.Core.Core
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            SharedFrontendResources? frontend;
+            RobertaFeatureExtractor? bert;
+            JapaneseG2P? japaneseG2p;
+            lock (_resourceLock)
+            {
+                frontend = _frontendResources;
+                bert = _bert;
+                japaneseG2p = _japaneseG2p;
+                _frontendResources = null;
+                _bert = null;
+                _japaneseG2p = null;
+                _chineseG2p = null;
+                _englishG2p = null;
+                _mixedG2p = null;
+            }
+
+            if (frontend != null)
+            {
+                frontend.Release();
+            }
+            else if (_ownsFrontendResources)
+            {
+                bert?.Dispose();
+                japaneseG2p?.Dispose();
+            }
+            _ownsFrontendResources = false;
+
             _engine.Dispose();
-            _bert?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 引用计数的前端资源持有者（BERT 提取器、日语 G2P 等可释放对象）。
+    /// 模板引擎创建时初始引用计数为 1，共享实例通过 <see cref="Acquire"/> 增加引用，
+    /// 最后一个引用释放时一次性释放全部前端资源。
+    /// </summary>
+    internal sealed class SharedFrontendResources : IDisposable
+    {
+        private readonly IDisposable?[] _resources;
+        private int _refCount = 1;
+
+        public SharedFrontendResources(params IDisposable?[] resources)
+        {
+            _resources = resources ?? Array.Empty<IDisposable?>();
+        }
+
+        internal int RefCount => Volatile.Read(ref _refCount);
+
+        public void Acquire()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _refCount);
+                if (current <= 0)
+                    throw new ObjectDisposedException(nameof(SharedFrontendResources));
+                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                    return;
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+                DisposeResources();
+        }
+
+        public void Dispose() => Release();
+
+        private void DisposeResources()
+        {
+            foreach (var resource in _resources)
+            {
+                try { resource?.Dispose(); }
+                catch { /* best effort */ }
+            }
         }
     }
 

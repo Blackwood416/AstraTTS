@@ -166,6 +166,8 @@ namespace AstraTTS.Core.Frontend.BERT
 
         public void Dispose()
         {
+            // _nativeBert 归 InferenceEngineV2 的共享资源持有者所有，这里只释放本类自有的 ONNX session，
+            // 避免与引擎 Dispose 重复释放 native BERT。
             _session?.Dispose();
         }
     }

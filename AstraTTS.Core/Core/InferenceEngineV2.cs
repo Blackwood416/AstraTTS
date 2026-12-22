@@ -45,7 +45,8 @@ namespace AstraTTS.Core.Core
         public bool DebugMode { get; set; } = false;
 
         /// <summary>
-        /// 是否为共享模式。如果是共享模式，Dispose 不会释放 Session。
+        /// 是否为共享模式。共享实例在 Dispose 时只释放自身持有的引用，
+        /// 最后一个持有者释放后才会真正释放后端资源。
         /// </summary>
         public bool IsShared { get; set; } = false;
 
@@ -55,6 +56,9 @@ namespace AstraTTS.Core.Core
         }
 
         private AstraTTS.Core.Config.TTSConfig? _config;
+        private SharedModelResources? _sharedResources;
+        private readonly object _resourceLock = new();
+        private int _disposed;
 
         // ============================================================
         // Native safetensors backends (V2 engine has no ONNX Runtime path)
@@ -218,10 +222,14 @@ namespace AstraTTS.Core.Core
                 if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false; }
             }
 
-            static string RequireFile(string path, string what)
+            string RequireFile(string path, string what)
             {
                 if (!File.Exists(path))
+                {
+                    // 加载失败回滚：释放本次已创建的资源，但不触碰外部传入的 sharedBertBackend。
+                    DisposeLoadedBackends(sharedBertBackend);
                     throw new FileNotFoundException($"{what}缺少 safetensors 权重: {path}（V2 引擎已移除 ONNX Runtime 路径）", path);
+                }
                 return path;
             }
 
@@ -440,29 +448,88 @@ namespace AstraTTS.Core.Core
                 });
             }
 
-            Parallel.Invoke(tasks.ToArray());
-
-            if (_sovitsBackend != null)
-                Console.WriteLine("[V2] SoVITS 模型已加载");
-            if (_isV5)
+            try
             {
-                if (IsLoaded)
-                    Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
-                else
-                    Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
-            }
+                Parallel.Invoke(tasks.ToArray());
 
-            bool nativeWarmup = !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase);
-            if (nativeWarmup)
-            {
+                if (_sovitsBackend != null)
+                    Console.WriteLine("[V2] SoVITS 模型已加载");
                 if (_isV5)
-                    WarmUpNativeV5(sharedBertBackend != null);
-                else
-                    WarmUpNativeV2(sharedBertBackend != null);
+                {
+                    if (IsLoaded)
+                        Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
+                    else
+                        Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
+                }
+
+                bool nativeWarmup = !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase);
+                if (nativeWarmup)
+                {
+                    if (_isV5)
+                        WarmUpNativeV5(sharedBertBackend != null);
+                    else
+                        WarmUpNativeV2(sharedBertBackend != null);
+                }
+
+                sw.Stop();
+                Console.WriteLine($"[V2] 模型加载完成，耗时: {sw.ElapsedMilliseconds}ms");
+
+                _sharedResources = new SharedModelResources(
+                    _sslBackend as IDisposable,
+                    _bertBackend as IDisposable,
+                    _vqEncoderBackend as IDisposable,
+                    _gptEncoderBackend as IDisposable,
+                    _gptStepBackend as IDisposable,
+                    _sovitsBackend as IDisposable,
+                    _v5CfmStepBackend as IDisposable,
+                    _v5VocoderBackend as IDisposable,
+                    _v5FrontendBackend as IDisposable,
+                    _cfmCondBackend as IDisposable,
+                    _v5EncpBackend as IDisposable,
+                    _vulkanRuntime);
+            }
+            catch
+            {
+                DisposeLoadedBackends(sharedBertBackend);
+                throw;
+            }
+        }
+
+        private void DisposeLoadedBackends(IBertEncoder? borrowedBertBackend)
+        {
+            void DisposeOne(object? backend)
+            {
+                if (backend == null || ReferenceEquals(backend, borrowedBertBackend)) return;
+                try { (backend as IDisposable)?.Dispose(); }
+                catch { /* best effort */ }
             }
 
-            sw.Stop();
-            Console.WriteLine($"[V2] 模型加载完成，耗时: {sw.ElapsedMilliseconds}ms");
+            DisposeOne(_sslBackend);
+            DisposeOne(_bertBackend);
+            DisposeOne(_vqEncoderBackend);
+            DisposeOne(_gptEncoderBackend);
+            DisposeOne(_gptStepBackend);
+            DisposeOne(_sovitsBackend);
+            DisposeOne(_v5CfmStepBackend);
+            DisposeOne(_v5VocoderBackend);
+            DisposeOne(_v5FrontendBackend);
+            DisposeOne(_cfmCondBackend);
+            DisposeOne(_v5EncpBackend);
+            try { _vulkanRuntime?.Dispose(); }
+            catch { /* best effort */ }
+
+            _sslBackend = null;
+            _bertBackend = null;
+            _vqEncoderBackend = null;
+            _gptEncoderBackend = null;
+            _gptStepBackend = null;
+            _sovitsBackend = null;
+            _v5CfmStepBackend = null;
+            _v5VocoderBackend = null;
+            _v5FrontendBackend = null;
+            _cfmCondBackend = null;
+            _v5EncpBackend = null;
+            _vulkanRuntime = null;
         }
 
         /// <summary>
@@ -470,6 +537,18 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public void ShareModelsFrom(InferenceEngineV2 other)
         {
+            if (other == null) throw new ArgumentNullException(nameof(other));
+            if (ReferenceEquals(this, other)) return;
+
+            SharedModelResources? resources;
+            lock (other._resourceLock)
+            {
+                if (other._disposed != 0)
+                    throw new ObjectDisposedException(nameof(InferenceEngineV2));
+                resources = other._sharedResources;
+                resources?.Acquire();
+            }
+
             _sslBackend = other._sslBackend;
             _bertBackend = other._bertBackend;
             _gptEncoderBackend = other._gptEncoderBackend;
@@ -491,6 +570,9 @@ namespace AstraTTS.Core.Core
             _v5Config = other._v5Config;
             _v5PromptState = other._v5PromptState;
             _config = other._config;
+
+            var previous = Interlocked.Exchange(ref _sharedResources, resources);
+            previous?.Release();
             IsShared = true;
         }
 
@@ -1960,22 +2042,71 @@ namespace AstraTTS.Core.Core
             (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step);
         }
 
+        /// <summary>
+        /// 引用计数的模型后端持有者：由成功加载模型的引擎创建（初始引用计数 1），
+        /// 共享实例通过 <see cref="Acquire"/> 增加引用；最后一个引用释放时一次性释放全部后端。
+        /// </summary>
+        internal sealed class SharedModelResources : IDisposable
+        {
+            private readonly IDisposable?[] _resources;
+            private int _refCount = 1;
+
+            public SharedModelResources(params IDisposable?[] resources)
+            {
+                _resources = resources ?? Array.Empty<IDisposable?>();
+            }
+
+            internal int RefCount => Volatile.Read(ref _refCount);
+
+            public void Acquire()
+            {
+                while (true)
+                {
+                    int current = Volatile.Read(ref _refCount);
+                    if (current <= 0)
+                        throw new ObjectDisposedException(nameof(SharedModelResources));
+                    if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                        return;
+                }
+            }
+
+            public void Release()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                    DisposeResources();
+            }
+
+            public void Dispose() => Release();
+
+            private void DisposeResources()
+            {
+                foreach (var resource in _resources)
+                {
+                    try { resource?.Dispose(); }
+                    catch { /* best effort */ }
+                }
+            }
+        }
+
         public void Dispose()
         {
-            if (IsShared) return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-            (_sslBackend as IDisposable)?.Dispose();
-            (_bertBackend as IDisposable)?.Dispose();
-            (_vqEncoderBackend as IDisposable)?.Dispose();
-            (_gptEncoderBackend as IDisposable)?.Dispose();
-            (_gptStepBackend as IDisposable)?.Dispose();
-            (_sovitsBackend as IDisposable)?.Dispose();
-            (_v5CfmStepBackend as IDisposable)?.Dispose();
-            (_v5VocoderBackend as IDisposable)?.Dispose();
-            (_v5FrontendBackend as IDisposable)?.Dispose();
-            (_cfmCondBackend as IDisposable)?.Dispose();
-            (_v5EncpBackend as IDisposable)?.Dispose();
-            (_vulkanRuntime)?.Dispose();
+            SharedModelResources? resources;
+            lock (_resourceLock)
+            {
+                resources = _sharedResources;
+                _sharedResources = null;
+            }
+
+            if (resources != null)
+            {
+                resources.Release();
+                return;
+            }
+
+            if (IsShared) return;
+            DisposeLoadedBackends(null);
         }
     }
 }
