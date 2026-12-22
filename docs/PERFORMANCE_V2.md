@@ -866,6 +866,17 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      ff 207 ms，已基本是 Sgemm 吞吐瓶颈）；173 帧 277–292 ms；velocity maxabs 5.364e-6 不变。
      第二轮后续 P3–P6（BERT/SSL/GptEncoder 接入预打包、v5_encp 卷积/注意力、vocoder、gpt_step）
      计划见 `test_outputs/agy_opt_plan2.md`。
+16. **P3 编码器预打包 + 向量化（agy 直接实现）**：
+   - `SafetensorsBertEncoder`：22 层 Linear 全部加载期 `PackWeightB`，Q/K/V 合并为单次 `3*H`
+     `SgemmPackedB`，复用 workspace，LayerNorm 保持 double 累加并向量化，GELU 用 `Gelu256`。
+   - `SafetensorsSslEncoder`：conv.0 改为 16 通道分块单遍 AVX2 卷积 + InstanceNorm(double) + Gelu256；
+     conv.1..6 改 [T,512] 时间主序 + 预打包 W^T 走 `SgemmPackedB`；PositionalConv 预打包为
+     `[16][3][128*48*16]`，16 组并行直接 6×16 AVX2+FMA 卷积（消灭 2,048 次小 Sgemm）。
+   - `SafetensorsGptEncoder`：Linear 预打包，Q/K/V 合并，_predictWeight 预转置 4 路 AVX2+FMA。
+   - 实测（干净 5 轮中位数）：BERT seq32 196 → **88.7 ms**（ORT ~60–97 ms）；
+     SSL 6 s 538 → **263.1 ms**（反超 ORT ~300 ms）；gpt_encoder 100 → **45.6 ms**。
+   - 数值：bert maxabs 5.34e-5（padding 掩码回归无 NaN）、ssl 7.69e-6、gpt k/v cache 9.89e-6/9.54e-6，
+     topk 50/50；`dotnet test` 83/83 通过。
 
 ---
 
