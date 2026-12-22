@@ -29,6 +29,9 @@ public sealed unsafe class VulkanContext : IDisposable
     public VkFence Fence { get; private set; }
     public VulkanDeviceInfo DeviceInfo { get; private set; } = null!;
     public bool ValidationEnabled { get; private set; }
+    public bool SupportsPushDescriptors { get; private set; }
+    /// <summary>External synchronization for the shared command buffer/fence/submission sequence.</summary>
+    public object SyncRoot { get; } = new();
 
     private bool _disposed;
 
@@ -172,6 +175,8 @@ public sealed unsafe class VulkanContext : IDisposable
             enabledExts.Add("VK_KHR_cooperative_matrix");
         if (DeviceInfo.Extensions.Contains("VK_KHR_shader_bfloat16"))
             enabledExts.Add("VK_KHR_shader_bfloat16");
+        if (DeviceInfo.Extensions.Contains("VK_KHR_push_descriptor"))
+            enabledExts.Add("VK_KHR_push_descriptor");
         // These are core in 1.2/1.3, but enabling when exposed is harmless and documents intent.
         // Do not enable promoted extensions that the loader may reject on strict implementations.
 
@@ -189,40 +194,41 @@ public sealed unsafe class VulkanContext : IDisposable
                 pQueuePriorities = &priority,
             };
 
+            bool hasCoopExt = enabledExts.Contains("VK_KHR_cooperative_matrix");
+            bool hasBf16Ext = enabledExts.Contains("VK_KHR_shader_bfloat16");
             VkPhysicalDeviceVulkan11Features f11 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan11Features,
-                storageBuffer16BitAccess = true,
-                uniformAndStorageBuffer16BitAccess = true,
+                storageBuffer16BitAccess = DeviceInfo.HasStorageBuffer16Bit,
+                uniformAndStorageBuffer16BitAccess = DeviceInfo.HasStorageBuffer16Bit,
             };
             VkPhysicalDeviceVulkan12Features f12 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan12Features,
-                storageBuffer8BitAccess = true,
-                uniformAndStorageBuffer8BitAccess = true,
-                shaderFloat16 = true,
-                vulkanMemoryModel = true,
-                shaderInt8 = true,
-                scalarBlockLayout = true,
+                storageBuffer8BitAccess = DeviceInfo.HasStorageBuffer8Bit,
+                uniformAndStorageBuffer8BitAccess = DeviceInfo.HasStorageBuffer8Bit,
+                shaderFloat16 = DeviceInfo.HasShaderFloat16,
+                shaderInt8 = DeviceInfo.HasShaderInt8,
+                vulkanMemoryModel = DeviceInfo.HasVulkanMemoryModel,
             };
             VkPhysicalDeviceVulkan13Features f13 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan13Features,
-                synchronization2 = true,
-                subgroupSizeControl = true,
+                synchronization2 = DeviceInfo.HasSynchronization2,
+                subgroupSizeControl = DeviceInfo.HasSubgroupSizeControl,
             };
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = new()
             {
                 sType = VkStructureType.PhysicalDeviceCooperativeMatrixFeaturesKHR,
-                cooperativeMatrix = true,
+                cooperativeMatrix = hasCoopExt && DeviceInfo.HasCooperativeMatrix,
                 cooperativeMatrixRobustBufferAccess = false,
             };
             VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf = new()
             {
                 sType = VkStructureType.PhysicalDeviceShaderBfloat16FeaturesKHR,
-                shaderBFloat16Type = true,
-                shaderBFloat16DotProduct = true,
-                shaderBFloat16CooperativeMatrix = true,
+                shaderBFloat16Type = hasBf16Ext && DeviceInfo.HasBfloat16Type,
+                shaderBFloat16DotProduct = hasBf16Ext && DeviceInfo.HasBfloat16DotProduct,
+                shaderBFloat16CooperativeMatrix = hasBf16Ext && DeviceInfo.HasBfloat16CoopMat,
             };
             f11.pNext = &f12;
             f12.pNext = &f13;
@@ -255,6 +261,7 @@ public sealed unsafe class VulkanContext : IDisposable
         }
 
         DeviceApi = VorticeVk.GetApi(Instance, Device);
+        SupportsPushDescriptors = enabledExts.Contains("VK_KHR_push_descriptor");
         VkQueue queue = default;
         DeviceApi.vkGetDeviceQueue(queueFamily, 0, &queue);
         if (queue.IsNull) throw new VulkanException("vkGetDeviceQueue returned null queue");
@@ -367,7 +374,7 @@ public sealed unsafe class VulkanContext : IDisposable
             VkDeviceMemory memory = default;
             Check(DeviceApi.vkAllocateMemory(&mai, null, &memory), "vkAllocateMemory");
             Check(DeviceApi.vkBindBufferMemory(buffer, memory, 0), "vkBindBufferMemory");
-            return new VulkanBuffer(this, buffer, memory, req.size, properties);
+            return new VulkanBuffer(this, buffer, memory, size, req.size, properties);
         }
         catch
         {
@@ -389,6 +396,33 @@ public sealed unsafe class VulkanContext : IDisposable
     public void EndCommandBuffer()
     {
         Check(DeviceApi.vkEndCommandBuffer(CommandBuffer), "vkEndCommandBuffer");
+    }
+
+    public void Execute(Action<VkCommandBuffer> record)
+    {
+        ResetCommandBuffer();
+        BeginCommandBuffer();
+        record(CommandBuffer);
+        EndCommandBuffer();
+        SubmitAndWait();
+    }
+
+    /// <summary>Global memory barrier between compute dispatches.</summary>
+    public unsafe void MemoryBarrier(VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
+    {
+        var barrier = new VkMemoryBarrier
+        {
+            sType = VkStructureType.MemoryBarrier,
+            srcAccessMask = srcAccess,
+            dstAccessMask = dstAccess,
+        };
+        DeviceApi.vkCmdPipelineBarrier(CommandBuffer, srcStage, dstStage, 0, 1, &barrier, 0, null, 0, null);
+    }
+
+    public void ComputeBarrier()
+    {
+        MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+            VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite);
     }
 
     public void SubmitAndWait(ulong timeoutNs = 30_000_000_000UL)

@@ -18,14 +18,17 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
     public VkPipeline Pipeline { get; private set; }
     public uint PushConstantSize { get; }
     public int BindingCount { get; }
+    public bool UsesPushDescriptors { get; }
+    private VulkanBufferSlice[]? _lastSlices;
 
     private bool _disposed;
 
-    public VulkanComputePipeline(VulkanContext context, string shaderName, uint pushConstantSize, int bindingCount = 3)
+    public VulkanComputePipeline(VulkanContext context, string shaderName, uint pushConstantSize, int bindingCount = 3, VulkanPipelineCache? pipelineCache = null)
     {
         Context = context;
         PushConstantSize = pushConstantSize;
         BindingCount = bindingCount;
+        UsesPushDescriptors = context.SupportsPushDescriptors;
         byte[] spv = VulkanShaderLibrary.Load(shaderName);
         if (spv.Length == 0 || (spv.Length & 3) != 0)
             throw new VulkanException($"Shader {shaderName} has invalid SPIR-V size {spv.Length}");
@@ -61,6 +64,7 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
             var dslci = new VkDescriptorSetLayoutCreateInfo
             {
                 sType = VkStructureType.DescriptorSetLayoutCreateInfo,
+                flags = UsesPushDescriptors ? VkDescriptorSetLayoutCreateFlags.PushDescriptor : VkDescriptorSetLayoutCreateFlags.None,
                 bindingCount = (uint)bindingCount,
                 pBindings = bp,
             };
@@ -94,6 +98,8 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
             descriptorCount = (uint)bindingCount,
         };
         VkDescriptorPool pool = default;
+        VkDescriptorSet set = default;
+        if (!UsesPushDescriptors)
         {
             var dpci = new VkDescriptorPoolCreateInfo
             {
@@ -103,11 +109,8 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
                 pPoolSizes = &poolSize,
             };
             context.Check(api.vkCreateDescriptorPool(&dpci, null, &pool), "vkCreateDescriptorPool");
-        }
-        DescriptorPool = pool;
+            DescriptorPool = pool;
 
-        VkDescriptorSet set = default;
-        {
             var dsai = new VkDescriptorSetAllocateInfo
             {
                 sType = VkStructureType.DescriptorSetAllocateInfo,
@@ -116,8 +119,8 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
                 pSetLayouts = &dsl,
             };
             context.Check(api.vkAllocateDescriptorSets(&dsai, &set), "vkAllocateDescriptorSets");
+            DescriptorSet = set;
         }
-        DescriptorSet = set;
 
         byte* entry = (byte*)Marshal.StringToCoTaskMemUTF8("main");
         VkPipeline pipeline = default;
@@ -136,7 +139,7 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
                 stage = stage,
                 layout = pl,
             };
-            context.Check(api.vkCreateComputePipelines(default, 1, &ci, null, &pipeline), $"vkCreateComputePipelines({shaderName})");
+            context.Check(api.vkCreateComputePipelines(pipelineCache?.Handle ?? default, 1, &ci, null, &pipeline), $"vkCreateComputePipelines({shaderName})");
         }
         finally
         {
@@ -147,8 +150,19 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
 
     public void SetBuffers(params VulkanBuffer[] buffers)
     {
-        if (buffers.Length != BindingCount)
-            throw new ArgumentException($"Expected {BindingCount} buffers, got {buffers.Length}");
+        var slices = new VulkanBufferSlice[buffers.Length];
+        for (int i = 0; i < buffers.Length; i++) slices[i] = VulkanBufferSlice.Whole(buffers[i]);
+        SetBufferSlices(slices);
+    }
+
+    public void SetBufferSlices(params VulkanBufferSlice[] slices)
+    {
+        if (slices.Length != BindingCount)
+            throw new ArgumentException($"Expected {BindingCount} buffers, got {slices.Length}");
+        for (int i = 0; i < slices.Length; i++)
+            if (slices[i].Buffer == null) throw new ArgumentException($"Buffer slice {i} has no buffer");
+        _lastSlices = (VulkanBufferSlice[])slices.Clone();
+        if (UsesPushDescriptors) return;
         var api = Context.DeviceApi;
         var infos = new VkDescriptorBufferInfo[BindingCount];
         var writes = new VkWriteDescriptorSet[BindingCount];
@@ -156,9 +170,9 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
         {
             infos[i] = new VkDescriptorBufferInfo
             {
-                buffer = buffers[i].Buffer,
-                offset = 0,
-                range = VkConstants.WholeSize,
+                buffer = slices[i].Buffer.Buffer,
+                offset = slices[i].Offset,
+                range = slices[i].Size == 0 ? VkConstants.WholeSize : slices[i].Size,
             };
         }
         fixed (VkDescriptorBufferInfo* ip = infos)
@@ -180,8 +194,68 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
         }
     }
 
+    public void RecordWithSlices(VkCommandBuffer cmd, VulkanBufferSlice[] slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy, uint gz)
+    {
+        if (slices.Length != BindingCount)
+            throw new ArgumentException($"Expected {BindingCount} buffers, got {slices.Length}");
+        if (pushConstants.Length != PushConstantSize)
+            throw new ArgumentException($"Expected {PushConstantSize} push constant bytes, got {pushConstants.Length}");
+        var api = Context.DeviceApi;
+        api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, Pipeline);
+        if (UsesPushDescriptors)
+        {
+            var infos = new VkDescriptorBufferInfo[BindingCount];
+            var writes = new VkWriteDescriptorSet[BindingCount];
+            for (int i = 0; i < BindingCount; i++)
+            {
+                if (slices[i].Buffer == null) throw new ArgumentException($"Buffer slice {i} has no buffer");
+                infos[i] = new VkDescriptorBufferInfo
+                {
+                    buffer = slices[i].Buffer.Buffer,
+                    offset = slices[i].Offset,
+                    range = slices[i].Size == 0 ? VkConstants.WholeSize : slices[i].Size,
+                };
+            }
+            fixed (VkDescriptorBufferInfo* ip = infos)
+            fixed (VkWriteDescriptorSet* wp = writes)
+            {
+                for (int i = 0; i < BindingCount; i++)
+                {
+                    writes[i] = new VkWriteDescriptorSet
+                    {
+                        sType = VkStructureType.WriteDescriptorSet,
+                        dstBinding = (uint)i,
+                        descriptorCount = 1,
+                        descriptorType = VkDescriptorType.StorageBuffer,
+                        pBufferInfo = &ip[i],
+                    };
+                }
+                api.vkCmdPushDescriptorSetKHR(cmd, VkPipelineBindPoint.Compute, PipelineLayout, 0, (uint)BindingCount, wp);
+            }
+        }
+        else
+        {
+            SetBufferSlices(slices);
+            var set = DescriptorSet;
+            api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, PipelineLayout, 0, 1, &set, 0, null);
+        }
+        if (PushConstantSize > 0)
+        {
+            fixed (byte* pp = pushConstants)
+                api.vkCmdPushConstants(cmd, PipelineLayout, VkShaderStageFlags.Compute, 0, PushConstantSize, pp);
+        }
+        api.vkCmdDispatch(cmd, gx, gy, gz);
+    }
+
     public void Record(VkCommandBuffer cmd, uint gx, uint gy, uint gz, ReadOnlySpan<byte> pushConstants)
     {
+        if (UsesPushDescriptors)
+        {
+            if (_lastSlices == null)
+                throw new InvalidOperationException("SetBuffers/SetBufferSlices must be called before Record");
+            RecordWithSlices(cmd, _lastSlices, pushConstants, gx, gy, gz);
+            return;
+        }
         if (pushConstants.Length != PushConstantSize)
             throw new ArgumentException($"Expected {PushConstantSize} push constant bytes, got {pushConstants.Length}");
         var api = Context.DeviceApi;

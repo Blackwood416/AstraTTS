@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 1) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 2) buffer Y { float yData[]; };
+layout(push_constant) uniform PC { uint n; uint k; } pc;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n) return;
+    float sum = 0.0;
+    uint base = row * pc.k;
+    for (uint j = 0; j < pc.k; j++) sum += wData[base + j] * xData[j];
+    yData[row] = sum;
+}

@@ -106,7 +106,9 @@ public static unsafe class VulkanDeviceQuery
         info.HasShaderInt8 = f12.shaderInt8 || ffi.shaderInt8;
         info.HasCooperativeMatrix = fcm.cooperativeMatrix;
         info.HasBfloat16Type = fbf.shaderBFloat16Type;
+        info.HasBfloat16DotProduct = fbf.shaderBFloat16DotProduct;
         info.HasBfloat16CoopMat = fbf.shaderBFloat16CooperativeMatrix;
+        info.HasVulkanMemoryModel = f12.vulkanMemoryModel;
         info.HasSynchronization2 = f13.synchronization2;
         info.HasSubgroupSizeControl = f13.subgroupSizeControl || fsc.subgroupSizeControl;
 

@@ -9,16 +9,18 @@ public sealed unsafe class VulkanBuffer : IDisposable
     public VkBuffer Buffer { get; private set; }
     public VkDeviceMemory Memory { get; private set; }
     public ulong Size { get; }
+    public ulong AllocationSize { get; }
     public VkMemoryPropertyFlags MemoryProperties { get; }
     public bool IsHostVisible => (MemoryProperties & VkMemoryPropertyFlags.HostVisible) != 0;
     private bool _disposed;
 
-    internal VulkanBuffer(VulkanContext context, VkBuffer buffer, VkDeviceMemory memory, ulong size, VkMemoryPropertyFlags properties)
+    internal VulkanBuffer(VulkanContext context, VkBuffer buffer, VkDeviceMemory memory, ulong size, ulong allocationSize, VkMemoryPropertyFlags properties)
     {
         Context = context;
         Buffer = buffer;
         Memory = memory;
         Size = size;
+        AllocationSize = allocationSize;
         MemoryProperties = properties;
     }
 
@@ -36,68 +38,74 @@ public sealed unsafe class VulkanBuffer : IDisposable
     public void Upload(ReadOnlySpan<byte> data, ulong dstOffset = 0)
     {
         if ((ulong)data.Length + dstOffset > Size) throw new ArgumentOutOfRangeException(nameof(data));
-        using var staging = Context.CreateBuffer((ulong)data.Length, VkBufferUsageFlags.TransferSrc,
-            VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
-        void* p = staging.Map();
-        data.CopyTo(new Span<byte>(p, data.Length));
-        staging.Unmap();
+        lock (Context.SyncRoot)
+        {
+            using var staging = Context.CreateBuffer((ulong)data.Length, VkBufferUsageFlags.TransferSrc,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
+            void* p = staging.Map();
+            data.CopyTo(new Span<byte>(p, data.Length));
+            staging.Unmap();
 
-        var ctx = Context;
-        ctx.ResetCommandBuffer();
-        ctx.BeginCommandBuffer();
-        var barrier = new VkMemoryBarrier
-        {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.HostWrite,
-            dstAccessMask = VkAccessFlags.TransferRead,
-        };
-        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Host, VkPipelineStageFlags.Transfer,
-            0, 1, &barrier, 0, null, 0, null);
-        var copy = new VkBufferCopy { srcOffset = 0, dstOffset = dstOffset, size = (ulong)data.Length };
-        ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, staging.Buffer, Buffer, 1, &copy);
-        var endBarrier = new VkMemoryBarrier
-        {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.TransferWrite,
-            dstAccessMask = VkAccessFlags.ShaderRead,
-        };
-        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.ComputeShader,
-            0, 1, &endBarrier, 0, null, 0, null);
-        ctx.EndCommandBuffer();
-        ctx.SubmitAndWait();
+            var ctx = Context;
+            ctx.ResetCommandBuffer();
+            ctx.BeginCommandBuffer();
+            var barrier = new VkMemoryBarrier
+            {
+                sType = VkStructureType.MemoryBarrier,
+                srcAccessMask = VkAccessFlags.HostWrite,
+                dstAccessMask = VkAccessFlags.TransferRead,
+            };
+            ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Host, VkPipelineStageFlags.Transfer,
+                0, 1, &barrier, 0, null, 0, null);
+            var copy = new VkBufferCopy { srcOffset = 0, dstOffset = dstOffset, size = (ulong)data.Length };
+            ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, staging.Buffer, Buffer, 1, &copy);
+            var endBarrier = new VkMemoryBarrier
+            {
+                sType = VkStructureType.MemoryBarrier,
+                srcAccessMask = VkAccessFlags.TransferWrite,
+                dstAccessMask = VkAccessFlags.ShaderRead,
+            };
+            ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.ComputeShader,
+                0, 1, &endBarrier, 0, null, 0, null);
+            ctx.EndCommandBuffer();
+            ctx.SubmitAndWait();
+        }
     }
 
     public void Download(Span<byte> destination, ulong srcOffset = 0)
     {
         if ((ulong)destination.Length + srcOffset > Size) throw new ArgumentOutOfRangeException(nameof(destination));
-        using var staging = Context.CreateBuffer((ulong)destination.Length, VkBufferUsageFlags.TransferDst,
-            VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
-        var ctx = Context;
-        ctx.ResetCommandBuffer();
-        ctx.BeginCommandBuffer();
-        var barrier = new VkMemoryBarrier
+        lock (Context.SyncRoot)
         {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.ShaderWrite,
-            dstAccessMask = VkAccessFlags.TransferRead,
-        };
-        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.ComputeShader, VkPipelineStageFlags.Transfer,
-            0, 1, &barrier, 0, null, 0, null);
-        var copy = new VkBufferCopy { srcOffset = srcOffset, dstOffset = 0, size = (ulong)destination.Length };
-        ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, Buffer, staging.Buffer, 1, &copy);
-        var endBarrier = new VkMemoryBarrier
-        {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.TransferWrite,
-            dstAccessMask = VkAccessFlags.HostRead,
-        };
-        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.Host,
-            0, 1, &endBarrier, 0, null, 0, null);
-        ctx.EndCommandBuffer();
-        ctx.SubmitAndWait();
-        void* p = staging.Map();
-        new ReadOnlySpan<byte>(p, destination.Length).CopyTo(destination);
-        staging.Unmap();
+            using var staging = Context.CreateBuffer((ulong)destination.Length, VkBufferUsageFlags.TransferDst,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+            var ctx = Context;
+            ctx.ResetCommandBuffer();
+            ctx.BeginCommandBuffer();
+            var barrier = new VkMemoryBarrier
+            {
+                sType = VkStructureType.MemoryBarrier,
+                srcAccessMask = VkAccessFlags.ShaderWrite,
+                dstAccessMask = VkAccessFlags.TransferRead,
+            };
+            ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.ComputeShader, VkPipelineStageFlags.Transfer,
+                0, 1, &barrier, 0, null, 0, null);
+            var copy = new VkBufferCopy { srcOffset = srcOffset, dstOffset = 0, size = (ulong)destination.Length };
+            ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, Buffer, staging.Buffer, 1, &copy);
+            var endBarrier = new VkMemoryBarrier
+            {
+                sType = VkStructureType.MemoryBarrier,
+                srcAccessMask = VkAccessFlags.TransferWrite,
+                dstAccessMask = VkAccessFlags.HostRead,
+            };
+            ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.Host,
+                0, 1, &endBarrier, 0, null, 0, null);
+            ctx.EndCommandBuffer();
+            ctx.SubmitAndWait();
+            void* p = staging.Map();
+            new ReadOnlySpan<byte>(p, destination.Length).CopyTo(destination);
+            staging.Unmap();
+        }
     }
 
     public void Dispose()

@@ -11,6 +11,7 @@ namespace AstraTTS.Tests
     /// M0 Vulkan smoke tests. Every test is skippable: machines without a usable Vulkan
     /// compute device (CI, containers) skip instead of failing.
     /// </summary>
+    [Collection("Vulkan")]
     public class VulkanM0Tests
     {
         [SkippableFact]
@@ -83,7 +84,7 @@ namespace AstraTTS.Tests
         {
             try
             {
-                return VulkanContext.Create(0, false);
+                return VulkanContext.Create(0, Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION") == "1");
             }
             catch (Exception ex) when (ex is VulkanException || ex is DllNotFoundException || ex is TypeInitializationException)
             {

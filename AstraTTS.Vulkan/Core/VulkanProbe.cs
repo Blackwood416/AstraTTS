@@ -50,7 +50,9 @@ public sealed class VulkanDeviceInfo
     public List<VulkanCoopMatInfo> CooperativeMatrix = new();
     public bool HasCooperativeMatrix;
     public bool HasBfloat16Type;
+    public bool HasBfloat16DotProduct;
     public bool HasBfloat16CoopMat;
+    public bool HasVulkanMemoryModel;
     public bool HasShaderFloat16;
     public bool HasShaderInt8;
     public bool HasStorageBuffer16Bit;

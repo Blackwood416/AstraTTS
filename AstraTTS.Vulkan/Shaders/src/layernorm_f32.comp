@@ -1,0 +1,40 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer Gamma { float gammaData[]; };
+layout(set = 0, binding = 2) readonly buffer Beta { float betaData[]; };
+layout(set = 0, binding = 3) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; float eps; uint pad; } pc;
+shared float ssum[256];
+shared float svar[256];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
+    float sum = 0.0;
+    for (uint c = tid; c < pc.cols; c += 256u) sum += xData[base + c];
+    ssum[tid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) ssum[tid] += ssum[tid + stride];
+        barrier();
+    }
+    float mean = ssum[0] / float(pc.cols);
+    float varSum = 0.0;
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float d = xData[base + c] - mean;
+        varSum += d * d;
+    }
+    svar[tid] = varSum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) svar[tid] += svar[tid + stride];
+        barrier();
+    }
+    float inv = inversesqrt(max(svar[0] / float(pc.cols), 0.0) + pc.eps);
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float v = (xData[base + c] - mean) * inv * gammaData[c] + betaData[c];
+        outData[base + c] = v;
+    }
+}

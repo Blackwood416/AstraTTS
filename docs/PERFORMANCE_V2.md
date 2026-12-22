@@ -1137,3 +1137,18 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 - 说明：M0 的 CM GEMM 是直接全局 `coopMatLoad` 的基线，未做 shared-memory staging/double buffer/tile 优化，19.3 TFLOPS 仍有提升空间；Transfer 队列异步重叠推迟到 M5，当前只用单 Compute 队列。用户已确认 `gpt_encoder` 加入首批 GPU 模块，M5 允许测试 V5 小首窗（core=160..200）。
 
 下一步 M1：生产化 Arena/PipelineCache/同步与 B1–B3 通用算子 + 优化 CoopMat GEMM；随后 M2 迁移 V5 `cfm_step` + `cfm_cond`。
+
+## 30. Vulkan M1：生产化引擎 + B1–B3 通用算子 + GEMM 优化
+
+M1 已完成（与 agy 协作优化 GEMM，完整报告 `test_outputs/agy_vulkan_m1_perf.md`）：
+- **执行引擎**：`VulkanArena`（Weight/Workspace）、`VulkanBufferSlice`、`VulkanPipelineCache`（持久化）、`VK_KHR_push_descriptor` 多 dispatch 图、`VulkanGraphRecorder`、`SyncRoot` 提交锁、barrier 辅助；修复 `VulkanBuffer.Size` 逻辑大小以消除 VUID-00342。
+- **B1–B3 算子**：fill/copy/transpose2d/convert BF16/FP16/layernorm/modulate/bias_act（GELU-tanh/erf、SiLU、LeakyReLU、tanh、sigmoid）/axpy/matvec/denorm_mel + GEMM 封装；11 个新 shader。
+- **GEMM 优化**：FP16/BF16 CoopMat 改 1×8 subgroup 布局、BK=16 双缓冲 SLM（9,216 B，1 barrier/step）、uvec4 直写 SLM、紧凑 unroll-2；F32 改 sA 转置 + 奇步长 padding + 全 tile 快路径。
+- **A770 实测（M0 → M1）**：
+  - FP16 CM 832×3072×3072：0.957 → **0.632 ms**，16.40 → **24.85 TFLOPS**（1.52×）；1000×3072×3072：0.980 → **0.802 ms**，19.26 → **23.52 TFLOPS**；
+  - BF16 CM 832×3072×3072：0.959 → **0.638 ms**，16.38 → **24.61 TFLOPS**；1000×3072×3072：0.973 → **0.785 ms**，19.40 → **24.05 TFLOPS**；
+  - F32 832×3072×3072：3.855 → **2.373 ms**，4.07 → **6.62 TFLOPS**；1000×3072×3072：4.668 → **2.974 ms**，4.04 → **6.35 TFLOPS**；
+  - 9 形状几何平均：F32 **~1.83×**、FP16 CM **~1.85×**、BF16 CM **~1.83×**；
+  - 隔离探针：纯寄存器 `coopMatMulAdd` 达 **95–99 TFLOPS**（XMX 上限），但真实 SLM 加载 + barrier 后最终 ~24 TFLOPS；128×128 大 tile 因 128-GRF 溢出与 SLM 占用阶梯反而降至 5–12 TFLOPS，M1 不采用。
+- **验证**：Vulkan 测试共 **12 个**（新增 7 个算子/arena/cache/graph 测试），`ASTRATTS_VK_VALIDATION=1` 下 12/12 通过且 **Validation Error = 0**；完整 vkbench validation 0 Error；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**96/96 通过**；solution build 0 错误。
+- **下一步 M2**：按确认顺序迁移 V5 `cfm_step` → `cfm_cond` → `vocoder` → `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`；接入 `V2Accelerator` 配置（M0–M4 默认 cpu）。

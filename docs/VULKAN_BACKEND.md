@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M0（基础设施 + 能力探针 + GEMM 微基准）已完成**  
+> 状态：**M1（生产化执行引擎 + B1–B3 通用算子 + CoopMat GEMM 优化）已完成**  
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -93,9 +93,55 @@
 - `dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-restore --no-build`（`ASTRATTS_V5_MODELS=v5opt`）：**89/89 通过**（新增 5 个 Vulkan M0 测试；无 Vulkan 环境自动 skip）。
 - 无 Vulkan SDK 构建机可直接构建：`.spv` 已提交并嵌入 `AstraTTS.Vulkan.dll`；只有修改 shader 时需要 `glslc`。
 
-## 6. 下一步（M1）
+## 6. M1 完成内容与结果
 
-1. 生产化执行引擎：`WeightArena` / `WorkspaceArena`、PipelineCache 持久化、Vulkan 1.3 `synchronization2` barrier、描述符/管线缓存、设备丢失/OOM 错误处理。
-2. 优化 Cooperative Matrix GEMM：shared-memory staging + double buffer、更大 subgroup tile、L2 友好 workgroup swizzle；同时保留 F32 分块 GEMM。
-3. 实现 B1–B3 通用算子：Transpose、LayerNorm/AdaLN、GELU-tanh/erf、SiLU、MatVec、融合 bias/act/residual，并补全 SkippableFact 单测集。
-4. M2 起按 V5 `cfm_step` → `cfm_cond` → `vocoder` → `v5_encp` → `gpt_encoder` → v2ProPlus `sovits` 的顺序迁移。
+### 6.1 生产化执行引擎（C#）
+
+- `Core/VulkanArena.cs`：设备本地 bump arena（WeightArena 持久保留、WorkspaceArena reset；256B 对齐；增长时按需拷贝旧数据）。
+- `Core/VulkanBufferSlice.cs`：buffer 子区间（描述符 offset/range），配合 arena 使用；修正 `VulkanBuffer.Size` 为逻辑请求大小，避免 descriptor range 超过 VkBuffer 实际大小（Validation VUID-00342）。
+- `Core/VulkanPipelineCache.cs`：持久化 VkPipelineCache（默认 `%LOCALAPPDATA%/AstraTTS/vk_cache/`，可用 `ASTRATTS_VK_CACHE_DIR` 覆盖；损坏/失败不影响执行）。
+- `Core/VulkanComputePipeline.cs`：支持 `VK_KHR_push_descriptor`（A770 可用，多 dispatch 单 command buffer 无需频繁更新描述符集）；无 push descriptor 时回退 descriptor set；支持 pipeline cache 与 buffer slice。
+- `Kernels/VulkanOperatorLibrary.cs`：B1–B3 通用算子管线缓存与封装：
+  - B1：`Fill`、`Copy`、`Transpose2D`、`ConvertF32ToBf16`、`ConvertF32ToFp16`、`DenormMel`；
+  - B2：`GemmF32`（任意 M/N/K 边界）、`GemmFp16Cm` / `GemmBf16Cm`（padded M/N%64=0、K%16=0）、`MatVec`；
+  - B3：`LayerNorm`、`Modulate`（x*(1+scale)+shift）、`BiasAct`（None / GELU-tanh / GELU-erf / SiLU / LeakyReLU / Tanh / Sigmoid）、`Axpy`（残差/缩放加）。
+- `Kernels/VulkanGraphRecorder.cs`：多 dispatch 录制进单个 command buffer，中间自动 `ComputeBarrier`，一次 submit+wait；无 push descriptor 设备仅允许单 dispatch。
+- `VulkanContext`：增加 `SyncRoot` 提交锁、`Execute`、`MemoryBarrier`/`ComputeBarrier`；设备特性按实际探测结果启用（不再无条件打开 coopmat/BF16/vulkanMemoryModel），扩展按存在性启用（含 `VK_KHR_push_descriptor`）。
+- 新增 11 个算子 shader（`fill_f32`、`copy_f32`、`transpose2d_f32`、`convert_f32_to_bf16`、`convert_f32_to_fp16`、`layernorm_f32`、`modulate_f32`、`bias_act_f32`、`axpy_f32`、`matvec_f32`、`denorm_mel_f32`），均已嵌入 DLL；`tools/compile_vulkan_shaders.*` 统一加 `glslc -O`。
+
+### 6.2 M1 GEMM 优化（agy 实现，A770）
+
+优化后的 `gemm_fp16_cm.comp` / `gemm_bf16_cm.comp`：
+- subgroup 布局改为 **1×8**（`local_size_x=256`，8 个 SG 沿 N 排布；每 SG 1 个 B tile + 8 个 A tile + 8 个 F32 acc）；
+- `BK=16` **双缓冲 SLM**（9,216 B；A 无 padding，B +32 B padding 避 bank conflict），每 K=16 仅 1 次 barrier；
+- `uvec4` 直写 SLM（tid 0..127 载 A，128..255 载 B，避免 IGC 128-GRF 溢出）；紧凑 unroll-2 循环；
+- F32 GEMM 改为 `sA[16][65]` 转置 + `sB[16][65]` 奇步长 padding、全 tile 无分支快路径 + `fma`，保留任意边界检查。
+
+实测（`vkbench`，10 次中位，3 次 warmup，GPU timestamp；M0→M1）：
+
+| 精度 | 代表形状 | M0 GPU ms / TFLOPS | M1 GPU ms / TFLOPS | 提速 | 数值 |
+|---|---|---:|---:|---:|---|
+| FP16 CM | 832×3072×3072 | 0.957 / 16.40 | **0.632 / 24.85** | **1.52×** | vsQ 8.5e-7, cos 1.0 |
+| FP16 CM | 1000×3072×3072 | 0.980 / 19.26 | **0.802 / 23.52** | **1.22×** | vsQ 8.6e-7, cos 1.0 |
+| BF16 CM | 832×3072×3072 | 0.959 / 16.38 | **0.638 / 24.61** | **1.50×** | vsQ 3.7e-7, cos 0.999998 |
+| BF16 CM | 1000×3072×3072 | 0.973 / 19.40 | **0.785 / 24.05** | **1.24×** | vsQ 3.6e-7, cos 0.999998 |
+| F32 | 832×3072×3072 | 3.855 / 4.07 | **2.373 / 6.62** | **1.62×** | vsF32 1.0e-6, cos 1.0 |
+| F32 | 1000×3072×3072 | 4.668 / 4.04 | **2.974 / 6.35** | **1.57×** | vsF32 1.0e-6, cos 1.0 |
+
+9 个形状几何平均提速：F32 **~1.83×**、FP16 CM **~1.85×**、BF16 CM **~1.83×**。
+
+**天花板剖析**：隔离探针测得纯寄存器 `coopMatMulAdd` 在 1000×3072×3072 可达 **95–99 TFLOPS**（XMX 硬件上限），但加入真实 SLM/全局加载与 barrier 后：SLM `coopMatLoad` + dpas 无 barrier ~55.7 TFLOPS；仅保留每 BK=32 两次 barrier 降至 ~30.6 TFLOPS；真实 global→SLM + 双 barrier + dpas ~25.8 TFLOPS，最终 1×8 双缓冲方案 ~24 TFLOPS。大 tile（128×128/64×128/128×64/128×256）因 IGC `128-GRF` 溢出悬崖和 SLM 48 KB 占用阶梯全部大幅落后（5–12 TFLOPS），因此 M1 不新增 128×128 变体。
+
+### 6.3 测试与验证（M1）
+
+- 新增 `AstraTTS.Tests/VulkanOperatorTests.cs`：7 个 SkippableFact（arena、pipeline cache 持久化、Fill/Copy/Axpy/Transpose/MatVec、Convert BF16/FP16、Denorm+GEMM wrapper、GraphRecorder 多 dispatch、LayerNorm/Modulate/BiasAct 全部激活）；Vulkan 测试共 **12 个**，与 `VulkanM0Tests` 同属 `[Collection("Vulkan")]` 串行执行（避免多实例并行触发 validation/driver 挂起）。
+- `ASTRATTS_VK_VALIDATION=1` 跑 12 个 Vulkan 测试：**Validation Error = 0**；`ASTRATTS_VK_VALIDATION=1` 跑完整 vkbench：**Validation Error = 0**（修复 buffer range VUID-00342 后）。
+- `dotnet build AstraTTS.sln -c Release`：0 错误；`dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）：**96/96 通过**。
+- 算子正确性：LayerNorm cols 37/300、Modulate、BiasAct 全部激活、Axpy、MatVec、Transpose、Convert 奇偶长度、GEMM F32/FP16/BF16 小形状全部通过；F32 GEMM 边界用例 22/22 PASS（agy edge_check）。
+
+## 7. 下一步（M2）
+
+按用户确认的首批模块顺序：V5 `cfm_step` → `cfm_cond` → `vocoder` → `v5_encp` → `gpt_encoder`，随后 v2ProPlus `sovits`。M2 重点：
+- 接入 `V2Accelerator: cpu | auto | vulkan` / `VulkanModules` / `VulkanPrecision` / `VulkanFallbackToCpu` 等配置（M0–M4 默认 cpu，显式启用）。
+- 实现 CFM 专用算子（AdaLN、RoPE、FlashSDPA、GroupedConv1d k=31、GRN）与权重预打包/上传；整模块单 command buffer 图；`cfm_step` 先 F32 对齐门禁再评估 BF16/FP16 CoopMat。
+- 继续评估 `VK_EXT_subgroup_size_control`（requiredSubgroupSize=8/16）与权重 ColumnMajor 预重排，冲击更高 XMX 利用率；`gpt_encoder` 纳入首批 GPU 模块。

@@ -1,0 +1,22 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float srcData[]; };
+layout(set = 0, binding = 1) buffer Dst { uint dstData[]; };
+layout(push_constant) uniform PC { uint count; } pc;
+uint toBf16(float x) {
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return bits >> 16;
+    uint lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return bits >> 16;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint pairs = (pc.count + 1u) / 2u;
+    if (i >= pairs) return;
+    uint i0 = i * 2u;
+    uint i1 = i0 + 1u;
+    uint b0 = toBf16(srcData[i0]);
+    uint b1 = (i1 < pc.count) ? toBf16(srcData[i1]) : 0u;
+    dstData[i] = b0 | (b1 << 16);
+}

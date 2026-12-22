@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x = 32, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer Src { float srcData[]; };
+layout(set = 0, binding = 1) buffer Dst { float dstData[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; } pc;
+shared float tile[32][33];
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint blockRow = gl_WorkGroupID.y * 32u;
+    uint blockCol = gl_WorkGroupID.x * 32u;
+    for (uint j = 0; j < 32u; j += 8u) {
+        uint r = blockRow + ly + j;
+        uint c = blockCol + lx;
+        tile[ly + j][lx] = (r < pc.rows && c < pc.cols) ? srcData[r * pc.cols + c] : 0.0;
+    }
+    barrier();
+    for (uint j = 0; j < 32u; j += 8u) {
+        uint outRow = blockCol + lx;
+        uint outCol = blockRow + ly + j;
+        if (outRow < pc.cols && outCol < pc.rows) dstData[outRow * pc.rows + outCol] = tile[ly + j][lx];
+    }
+}

@@ -1,0 +1,29 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 2) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; uint actType; float param; } pc;
+float erfApprox(float x) {
+    float s = x < 0.0 ? -1.0 : 1.0;
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float y = 1.0 - poly * exp(-ax * ax);
+    return s * y;
+}
+float applyAct(float v, uint actType, float param) {
+    if (actType == 1u) return 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+    if (actType == 2u) return 0.5 * v * (1.0 + erfApprox(v * 0.7071067811865476));
+    if (actType == 3u) return v / (1.0 + exp(-v));
+    if (actType == 4u) return v >= 0.0 ? v : v * param;
+    if (actType == 5u) return tanh(v);
+    if (actType == 6u) return 1.0 / (1.0 + exp(-v));
+    return v;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.cols) return;
+    uint c = i % pc.cols;
+    outData[i] = applyAct(xData[i] + biasData[c], pc.actType, pc.param);
+}
