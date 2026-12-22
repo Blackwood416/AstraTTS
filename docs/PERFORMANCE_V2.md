@@ -917,6 +917,20 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      norm/qkv/attnOut/proj/inter/ffOut/mod/velT），跨 Step 复用，不再每次调用 new ~32 MB LOH 数组；
      仅最终 `velocity` 返回新数组。
    - T=632 第二次 459–473 → **454.2 ms**；T=173 194 → **184.0 ms**；velocity maxabs 5.364e-6 不变。
+21. **第二轮汇总与 ORT 对比（短句「今天天气很不错，我们一起去公园散步吧。」）**：
+   - 全 native 后端 + `v5.stream_core_frames_max: 568`（首窗仍 200，短句 3 窗 → 2 窗）：
+     **总 7.28 s，RTF 1.61，首块 4.70 s，ASR CER 0.000**（2 chunks，4.52 s 音频）；
+     分解 cfm 3874 ms/8、voc 736 ms/2、encp 799 ms/3、cond 312 ms/2、gpt_enc 221 ms、
+     gpt_step 2014 ms/113、overlap_wait 1905 ms。
+   - `stream_core_frames: 160` + max 568：首块 4.64 s、总 7.28 s、CER 0.000（总耗时持平，
+     首块再降 ~65 ms；chunk1 较短，需结合实时播放缓冲权衡）。
+   - `stream_core_frames: 120` + max 568：首块 4.08 s、总 6.77 s，但 ASR CER 0.118，
+     未通过严格 CER 0 门禁，不推荐。
+   - 同机 CPU ORT 基线（config.v5cpu，之前测量）：总 8.76 s / RTF 1.956 / 首块 4.485 s / CER 0。
+     当前总耗时 **-17%**、RTF **-18%**；首块已接近（差 ~0.15–0.2 s）。
+   - 单模块对比 ORT：vocoder 440 帧 588 ms vs ORT ~1190 ms（2.02×）；cfm_step 632 帧 454 ms vs
+     ORT ~550 ms；SSL 263 ms vs ORT ~300 ms；BERT 88.7 ms vs ORT ~60–97 ms；gpt_step 13.8 ms/步 vs
+     ORT ~28 ms/步；v5_encp 212 ms/次。
 
 ---
 
