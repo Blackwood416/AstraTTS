@@ -359,6 +359,7 @@ Inference:
 # Admin endpoint security (optional)
 EnableAdminEndpoints: true    # false disables /config, avatar writes, fs/*, converter/*
 AdminApiKey: ""               # when set, require Authorization: Bearer <key> or X-Admin-Key: <key>
+OpenAIApiKey: ""              # when set, /v1/* requires Authorization: Bearer <key> or X-Api-Key: <key>
 # AllowedBrowseRoots:          # allowed roots for fs/browse (unset = unrestricted)
 #   - "resources"
 # ConverterPython: ""         # custom converter Python path (must be whitelisted)
@@ -368,6 +369,7 @@ AdminApiKey: ""               # when set, require Authorization: Bearer <key> or
 Avatars:
 - Id: default
   Name: "My Voice"
+  # ModelId: "v5opt"          # optional: explicit models_v2/<ModelId>; else models_v2/<Id> if present, else DefaultAvatarId
   References:
   - Id: normal
     AudioPath: "ref.wav"
@@ -466,6 +468,14 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
   both `--flag value` and `--flag=value` are accepted.
 - Exit code 0 for success/help/interactive `/exit`; 1 for parse/range errors, config/init failures
   and synthesis failures.
+
+## 🌐 Server Endpoints (selection)
+
+- Health/readiness: `GET /healthz`, `GET /readyz`
+- Model catalog: `GET /api/tts/models`, `GET /api/tts/models/{id}`, `GET /api/tts/models/current`,
+  `POST /api/tts/models/{id}/verify` (admin)
+- OpenAI-compatible: `POST /v1/audio/speech`, `GET /v1/models` (supports `OpenAIApiKey`, see `docs/OPENAI_AUDIO_API.md`)
+- Per-avatar model routing: `Avatar.ModelId` or `models_v2/<avatarId>`; the default model loads at startup, others lazily on first request.
 
 ## 📚 Documentation Index
 

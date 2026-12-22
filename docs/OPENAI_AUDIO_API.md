@@ -63,7 +63,7 @@ OpenAI Python SDK（base_url 指向 AstraTTS.Web）：
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:5000/v1", api_key="not-needed")
+client = OpenAI(base_url="http://127.0.0.1:5000/v1", api_key="<OpenAIApiKey，未配置时任意值>")
 with client.audio.speech.with_streaming_response.create(
     model="tts-1",
     voice="alloy",
@@ -73,9 +73,18 @@ with client.audio.speech.with_streaming_response.create(
     response.stream_to_file("speech.wav")
 ```
 
+## 鉴权
+
+在 `config.yaml` 配置 `OpenAIApiKey`（默认空）：
+
+- 为空/未配置：`/v1/*` 不鉴权，保持向后兼容（首次访问打印一次警告）。
+- 非空：`/v1/audio/speech` 与 `/v1/models` 需要 `Authorization: Bearer <OpenAIApiKey>` 或
+  `X-Api-Key: <OpenAIApiKey>`；缺失/错误返回 **401**、`WWW-Authenticate: Bearer` 和 OpenAI 错误格式
+  `{ "error": { "message": ..., "type": "invalid_request_error", "param": null, "code": "invalid_api_key" } }`。
+- 管理端点仍由 `EnableAdminEndpoints` / `AdminApiKey` 独立保护，互不影响。
+
 ## 说明与限制
 
-- OpenAI 端点当前不做 API Key 鉴权；公网部署请置于反向代理/网关鉴权之后。
-  （`/api/tts/*` 管理端点另有 `EnableAdminEndpoints` / `AdminApiKey` 保护，不影响本端点。）
 - 不提供 `/v1/audio/transcriptions` / `/v1/audio/translations`（本项目不包含语音识别模型）。
 - 单次请求使用 `AstraTtsSdk.PredictAsync`，非流式；`response_format=wav/pcm` 无需 ffmpeg。
+- 服务健康/就绪探针：`GET /healthz`、`GET /readyz`（无需鉴权）。

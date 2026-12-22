@@ -354,6 +354,7 @@ Inference:
 # 管理端点安全（可选）
 EnableAdminEndpoints: true    # false 时禁用 /config、avatars 写、fs/*、converter/*
 AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-Admin-Key: <key>
+OpenAIApiKey: ""              # 非空时 /v1/* 需 Authorization: Bearer <key> 或 X-Api-Key: <key>
 # AllowedBrowseRoots:          # fs/browse 允许的根目录白名单（不配 = 不限制）
 #   - "resources"
 # ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）
@@ -363,6 +364,7 @@ AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-A
 Avatars:
 - Id: default
   Name: "我的音色"
+  # ModelId: "v5opt"          # 可选：显式指定 models_v2/<ModelId>；否则存在 models_v2/<Id> 时用 Id，否则回退 DefaultAvatarId
   References:
   - Id: normal
     AudioPath: "ref.wav"
@@ -456,6 +458,14 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
   `--top-k`（1–50）、`--chunk-size`（1–256）、`--sample-steps`（4/8/16/32）、`--cfg`（0–2），
   均支持 `--flag value` 与 `--flag=value`。
 - 成功/help/交互 `/exit` 退出码 0；参数错误、配置/初始化失败、合成失败返回 1。
+
+## 🌐 服务端接口（节选）
+
+- 健康/就绪：`GET /healthz`、`GET /readyz`
+- 模型目录：`GET /api/tts/models`、`GET /api/tts/models/{id}`、`GET /api/tts/models/current`、
+  `POST /api/tts/models/{id}/verify`（管理员）
+- OpenAI 兼容：`POST /v1/audio/speech`、`GET /v1/models`（支持 `OpenAIApiKey`，见 `docs/OPENAI_AUDIO_API.md`）
+- 同一服务可按音色路由不同模型目录（`Avatar.ModelId` 或 `models_v2/<avatarId>`），默认模型启动加载，其余首次请求惰性加载。
 
 ## 📚 文档索引
 

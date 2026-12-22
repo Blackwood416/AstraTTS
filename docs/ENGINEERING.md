@@ -45,9 +45,18 @@
   转换后校验并支持 `--skip-verify`。`v5opt` / `default` 均 `VALID`，负例退出码 1。
 - **文档更新**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 已按 V2 原生 safetensors +
   Vulkan 当前架构重写；README/README_EN 同步。
+- **多模型目录路由**：新增 `Avatar.ModelId` 与 `TtsModelPoolRouter`：按请求 `AvatarId`
+  路由到独立 `TtsEnginePool`（`models_v2/<ModelId>`，未指定时若 `models_v2/<avatar.Id>` 存在则用它，
+  否则回退 `DefaultAvatarId`）；默认模型启动初始化，其余模型首次请求惰性加载；支持单音色
+  `UseEngineV2` 选择 V1/V2；SDK `TtsOptions.AvatarId/ReferenceId` 透传修复。
+- **OpenAI 端点鉴权 / 健康探针**：新增 `OpenAIApiKey`（Bearer 或 `X-Api-Key`，401 OpenAI 错误格式）；
+  `GET /healthz`（存活）与 `GET /readyz`（SDK 已初始化且有可用/活跃引擎）。
+- **模型目录清单/校验 API**：`GET /api/tts/models`、`GET /api/tts/models/{id}`、
+  `GET /api/tts/models/current`、`POST /api/tts/models/{modelId}/verify`（管理员，强制刷新）；
+  列表不泄露绝对路径；`/api/tts/converter/status` 增加 `verifyScript`/`verifierAvailable`。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- 测试：核心套件 **141/141** + Web 套件 **89/89** 全部通过。
+- 测试：核心套件 **154/154** + Web 套件 **157/157** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -65,6 +74,13 @@
     最后一个租约归还后再释放；配合 `InferenceEngineV2.SharedModelResources` /
     `TtsEngineV2.SharedFrontendResources` 引用计数，模板或任意共享实例先 Dispose 都安全。
   - 支持测试注入引擎工厂（`TtsEnginePool(config, engineFactory)`）。
+- **多模型路由（`TtsModelPoolRouter`）**
+  - 按 `AvatarId` 解析引擎类型（`Avatar.UseEngineV2 ?? config.UseEngineV2`）和模型 ID
+    （`Avatar.ModelId` > 存在 `models_v2/<avatar.Id>` / `models_v1/<avatar.Id>` 时用 avatar.Id >
+    `DefaultAvatarId`），每个 key（`v2:<id>` / `v1:<id>`）独立 `TtsEnginePool`。
+  - 池配置为深拷贝（只改 `DefaultAvatarId`/`UseEngineV2`），不修改原始配置；默认池启动初始化，
+    其余池首次请求惰性初始化；初始化失败移除并释放失败池，后续可重试。
+  - `AstraTtsSdk.AvatarId/ReferenceId` 优先级修正为参数 > `TtsOptions` > 配置默认值。
 - **资源所有权**
   - `InferenceEngineV2.LoadModels` 成功后创建 `SharedModelResources`（初始 refcount=1），
     `ShareModelsFrom` Acquire 同一持有者；`Dispose` 幂等释放自身引用，最后一个引用释放时
@@ -121,6 +137,18 @@
     以 `X-Admin-Key` 自动附加到同源 `/api/tts/*` 请求；收到 401/403 时提示重新设置/检查密钥；
     未设置密钥时行为不变。
   - 转换器 SSE 改用 fetch 流读取（`App.fetchSse`），不再使用无法附加 header 的 `EventSource`。
+- **健康探针与 OpenAI 鉴权**
+  - `GET /healthz` 始终 200（进程存活）；`GET /readyz` 在 SDK 已初始化且
+    `AvailableEngines + ActiveLeases > 0` 时 200，否则 503（不触发模型加载）。
+  - `TTSConfig.OpenAIApiKey`（默认空）：非空时 `/v1/audio/speech` 与 `/v1/models` 需要
+    `Authorization: Bearer <key>` 或 `X-Api-Key: <key>`（SHA-256 定长比较）；缺失/错误返回 401
+    `WWW-Authenticate: Bearer` + OpenAI `invalid_api_key` 错误格式；为空时兼容放行并首次告警。
+- **模型目录清单 API**
+  - `GET /api/tts/models`（公开摘要，errors/warnings 截断 5 条）、`GET /api/tts/models/{id}`
+    （含 files 摘要）、`GET /api/tts/models/current`（当前默认模型校验摘要）；
+    `POST /api/tts/models/verify?modelId=...` 与 `POST /api/tts/models/{id}/verify` 为管理员强制刷新。
+  - 复用 `verify_model_dir.py --json`（缓存 TTL + 可注入 runner），V2/V5 使用 Python 校验，
+    V1 仅本地检查 ONNX 必需文件；verifier 不可用时返回 `validationAvailable=false` 与原因。
 - **可观测性**
   - `/api/tts/info` 的 `Device` 不再硬编码 CPU，返回配置的 `Accelerator`/`VulkanModules`/
     `VulkanPrecision`；`/api/tts/status` 返回初始化状态、引擎类型、池容量/活跃租约/空闲数、
@@ -175,8 +203,13 @@
 - `AstraTTS.Web.Tests`（xunit，89 测试）：AdminEndpointGuard、WebInputValidation、
   ConverterPythonPolicy、StreamSessionManager。
 - `tools/converter/test_verify_model_dir.py`：13 个 verifier 自测（stdlib unittest）。
+- 新增 `MultiModelRoutingTests`、`OpenAIApiKeyGuardTests`、`HealthControllerTests`、
+  `ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **141/141** + Web **89/89** 通过；Release 构建 0 错误。
+  核心 **154/154** + Web **157/157** 通过；Release 构建 0 错误。
+- 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
+  返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；`/api/tts/models` 两者 `valid=true`；
+  `OpenAIApiKey` 下 `/v1/models` 无 key 401、Bearer 200；`/healthz`、`/readyz` 均 200。
 - 回归命令：
 
 ```powershell
@@ -191,20 +224,22 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 
 ## 5. 已知缺口 / 后续优先级
 
-1. **V2 多模型目录**：已支持同一已加载模型下按请求切换参考音频/文本（`AvatarId`/`ReferenceId`）；
-   但模型权重目录仍由 `DefaultAvatarId` 决定，按请求切换不同 `models_v2/<id>` 需要重载权重
-   （尚未实现；建议按 Avatar 分桶模型池或显式切换模型 API）。
-2. **CFM workspace 池与前端瓶颈**：per-call workspace 池当前不设上限（并发峰值决定常驻内存）；
+1. **混合采样率流式元数据**：多模型路由已支持 V2(32k)/V5(48k) 同进程；非流式响应
+   使用各自 `result.SampleRate`，但 Web `predict-stream`/`stream/{id}` 的 `X-Audio-Sample-Rate`
+   与 CLI WAV 输出仍取 `AstraTtsSdk.SamplingRate`（默认模型）。需要按 Avatar 查询采样率或在
+   流式首包元数据中携带实际采样率；否则混合模型下流式头/CLI 可能标错采样率。
+2. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
+   首次请求新模型需支付加载耗时；可考虑模型池空闲淘汰/预热列表。
+3. **CFM workspace 池与前端瓶颈**：per-call workspace 池当前不设上限（并发峰值决定常驻内存）；
    共享 G2P/BERT 前端由 `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；
    后续可加 workspace 池上限/淘汰，或按需独立前端实例。
-3. **管理端点使用体验**：WebUI 已支持 `AdminApiKey`（localStorage + X-Admin-Key）；
-   路径包含检查为 `Path.GetFullPath` 后的词法校验（未解析符号链接）；
-   `/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`（只读，可按需纳入）；
+4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查为 `Path.GetFullPath`
+   后的词法校验（未解析符号链接）；`/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`；
+   `ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后旧缓存依赖 TTL；
    浏览器 localStorage 中的 key 可被同源 XSS 读取。
-4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已可用；无 API Key 鉴权，mp3/opus/aac/flac
+5. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
-5. **模型目录资源**：`verify_model_dir.py` 已可校验 v2/v5 目录并集成转换流程；
-   `resources/models_v2/v5turbo` 等旧目录仍只有 ONNX，推荐发布目录为 `default` 与 `v5opt`；
-   后续可清理旧目录/在 Web 转换状态中展示校验结果。
-6. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
+6. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
+   等旧目录仍只有 ONNX，清单中会显示 invalid；推荐发布目录为 `default` 与 `v5opt`，后续可清理旧目录。
+7. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。
