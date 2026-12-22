@@ -141,8 +141,10 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
   `models_v2/<avatar.Id>` 存在则使用它，否则回退 `DefaultAvatarId`；`TtsModelPoolRouter`
   为每个模型维护独立 `TtsEnginePool`，默认模型启动加载，其余模型首次请求时惰性加载。
   `Avatar.UseEngineV2` 可为单个音色选择 V1/V2 引擎。
-- 注意：混合采样率（V2 32 kHz / V5 48 kHz）同时加载时，非流式结果携带各自 `SampleRate`；
-  流式 Web 响应头/CLI 输出仍使用 SDK 默认模型采样率，混合模型流式采样率元数据需后续增强。
+- 混合采样率（V2 32 kHz / V5 48 kHz）场景：`AstraTtsSdk.GetSamplingRateAsync(avatarId)` /
+  `TtsModelPoolRouter.GetSamplingRateAsync` 惰性初始化目标模型池并返回实际采样率；Web
+  `predict-stream`、`stream/create`、`stream/{id}` 的 `X-Audio-Sample-Rate`/`sampleRate` 与
+  CLI 流式 WAV/播放/bench 均使用目标模型采样率。
 
 ---
 
@@ -163,10 +165,11 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
 ## 6. 服务层
 
 - **AstraTTS.Web**：`/api/tts/predict`、`predict-stream`、`stream/*`、`avatars`、`config`、
-  `info/status`、`fs/*`、`converter/*`；模型目录清单/校验 `GET /api/tts/models`、
-  `GET /api/tts/models/{id}`、`GET /api/tts/models/current`、`POST /api/tts/models/{id}/verify`
-  （管理员）；健康/就绪探针 `GET /healthz`、`GET /readyz`；OpenAI Audio 兼容端点
-  `POST /v1/audio/speech`、`GET /v1/models`（支持 `OpenAIApiKey`，见 `docs/OPENAI_AUDIO_API.md`）。
+  `info/status`、`fs/*`（`fs/avatars` 与 `fs/avatars/{id}/references` 均为管理员端点）、
+  `converter/*`；模型目录清单/校验 `GET /api/tts/models`、`GET /api/tts/models/{id}`、
+  `GET /api/tts/models/current`、`POST /api/tts/models/{id}/verify`（管理员）；健康/就绪探针
+  `GET /healthz`、`GET /readyz`；OpenAI Audio 兼容端点 `POST /v1/audio/speech`、`GET /v1/models`
+  （支持 `OpenAIApiKey`，见 `docs/OPENAI_AUDIO_API.md`）。
 - **AstraTTS.CLI**：一次性合成、流式播放/写文件、`--bench` 与交互模式；支持
   avatar/ref/采样/语速等参数与退出码。
 - **转换器**：`tools/converter/native_safetensors.py` 统一编排 11 个 `*_safetensors.py`

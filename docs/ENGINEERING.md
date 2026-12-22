@@ -37,8 +37,9 @@
 - **WebUI Admin API Key**：顶栏新增 API Key 模态框，保存到 localStorage `astratts_admin_key`；
   `core.js` 全局 fetch 包装仅对同源 `/api/tts` 请求注入 `X-Admin-Key`，401/403 弹提示；
   转换器 SSE 改用 `App.fetchSse`（fetch 实现）以便携带 header。
-- **Web 测试项目**：新增 `AstraTTS.Web.Tests`（xunit，89 测试）：AdminEndpointGuard、
-  WebInputValidation、ConverterPythonPolicy、StreamSessionManager。
+- **Web 测试项目**：新增 `AstraTTS.Web.Tests`（xunit，159 测试）：AdminEndpointGuard、
+  WebInputValidation、ConverterPythonPolicy、StreamSessionManager、OpenAIApiKeyGuard、
+  HealthController、ModelCatalogService、ModelsController、TtsConverterStatus。
 - **模型目录校验**：新增 `tools/converter/verify_model_dir.py`（仅 stdlib，读取 safetensors header，
   校验必需文件/schema/tensor 数/dtype/offset/关键形状/config.json/sv_emb.npy，支持 `--json`、
   `--check-sources`、`--shared-bert`）；`native_safetensors.py` / `v2_converter.py` 默认在完整
@@ -54,9 +55,18 @@
 - **模型目录清单/校验 API**：`GET /api/tts/models`、`GET /api/tts/models/{id}`、
   `GET /api/tts/models/current`、`POST /api/tts/models/{modelId}/verify`（管理员，强制刷新）；
   列表不泄露绝对路径；`/api/tts/converter/status` 增加 `verifyScript`/`verifierAvailable`。
+- **混合采样率流式元数据修复**：`AstraTtsSdk.GetSamplingRateAsync(avatarId)` /
+  `TtsModelPoolRouter.GetSamplingRateAsync` 解析目标模型实际采样率（必要时惰性初始化）；
+  Web `predict-stream`、`stream/create`、`stream/{id}` 响应头/字段与 CLI 流式 WAV/播放/bench
+  均使用目标模型采样率（V5 48 kHz / V2 32 kHz）。
+- **服务端加固**：`PredictAsync` 增加可选 `CancellationToken` 并透传至租约；Web
+  `/api/tts/predict` 与 OpenAI `/v1/audio/speech` 传入 `RequestAborted`（取消返回 499）；
+  `GET /api/tts/fs/avatars` 纳入 `[AdminEndpoint]`；`WebInputValidation.IsPathWithinRoot`
+  新增逐段符号链接/目录联接 realpath 解析，防止 root 内链接逃逸；CFM per-call workspace
+  池增加上限 8（`MaxPooledWorkspaces`，超出不回收、由 GC 释放）。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- 测试：核心套件 **154/154** + Web 套件 **157/157** 全部通过。
+- 测试：核心套件 **157/157** + Web 套件 **159/159** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -200,16 +210,22 @@
   V5 prompt 快照隔离。
 - `AstraTTS.Tests/ConcurrentBackendSafetyTests.cs`：CFM Step/Condition 并发与串行基线逐位一致、
   共享 G2P 并发 ProcessFrontend 一致（真实权重测试在设置 `ASTRATTS_V5_MODELS` / `ASTRATTS_SHARED_DIR` 时运行）。
-- `AstraTTS.Web.Tests`（xunit，89 测试）：AdminEndpointGuard、WebInputValidation、
-  ConverterPythonPolicy、StreamSessionManager。
+- `AstraTTS.Web.Tests`（xunit，159 测试）：AdminEndpointGuard、WebInputValidation、
+  ConverterPythonPolicy、StreamSessionManager、OpenAIApiKeyGuard、HealthController、
+  ModelCatalogService、ModelsController、TtsConverterStatus。
 - `tools/converter/test_verify_model_dir.py`：13 个 verifier 自测（stdlib unittest）。
-- 新增 `MultiModelRoutingTests`、`OpenAIApiKeyGuardTests`、`HealthControllerTests`、
-  `ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`。
+- 新增 `MultiModelRoutingTests`（含 `GetSamplingRateAsync` 与取消测试）、`OpenAIApiKeyGuardTests`、
+  `HealthControllerTests`、`ModelCatalogServiceTests`、`ModelsControllerTests`、
+  `TtsConverterStatusTests`、`WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests`
+  `fs/avatars` 标注用例、`ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **154/154** + Web **157/157** 通过；Release 构建 0 错误。
+  核心 **157/157** + Web **159/159** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
-  返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；`/api/tts/models` 两者 `valid=true`；
-  `OpenAIApiKey` 下 `/v1/models` 无 key 401、Bearer 200；`/healthz`、`/readyz` 均 200。
+  返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
+  `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
+  CLI `--stream-file` 输出 WAV 头部采样率分别为 48000/32000，`--bench --json` 的 `sampleRate`
+  对 V5 为 48000；`/api/tts/models` 两者 `valid=true`；`OpenAIApiKey` 下 `/v1/models`
+  无 key 401、Bearer 200；`/healthz`、`/readyz` 均 200。
 - 回归命令：
 
 ```powershell
@@ -224,22 +240,16 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 
 ## 5. 已知缺口 / 后续优先级
 
-1. **混合采样率流式元数据**：多模型路由已支持 V2(32k)/V5(48k) 同进程；非流式响应
-   使用各自 `result.SampleRate`，但 Web `predict-stream`/`stream/{id}` 的 `X-Audio-Sample-Rate`
-   与 CLI WAV 输出仍取 `AstraTtsSdk.SamplingRate`（默认模型）。需要按 Avatar 查询采样率或在
-   流式首包元数据中携带实际采样率；否则混合模型下流式头/CLI 可能标错采样率。
-2. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
+1. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
    首次请求新模型需支付加载耗时；可考虑模型池空闲淘汰/预热列表。
-3. **CFM workspace 池与前端瓶颈**：per-call workspace 池当前不设上限（并发峰值决定常驻内存）；
-   共享 G2P/BERT 前端由 `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；
-   后续可加 workspace 池上限/淘汰，或按需独立前端实例。
-4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查为 `Path.GetFullPath`
-   后的词法校验（未解析符号链接）；`/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`；
-   `ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后旧缓存依赖 TTL；
-   浏览器 localStorage 中的 key 可被同源 XSS 读取。
-5. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
+2. **CFM 前端瓶颈**：per-call workspace 池已限制为 8（超出由 GC 释放）；共享 G2P/BERT 前端由
+   `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；后续可加按需独立前端实例。
+3. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
+   `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后
+   旧缓存依赖 TTL；浏览器 localStorage 中的 key 可被同源 XSS 读取。
+4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
-6. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
+5. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
    等旧目录仍只有 ONNX，清单中会显示 invalid；推荐发布目录为 `default` 与 `v5opt`，后续可清理旧目录。
-7. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
+6. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。
