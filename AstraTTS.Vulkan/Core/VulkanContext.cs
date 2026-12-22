@@ -145,11 +145,14 @@ public sealed unsafe class VulkanContext : IDisposable
         PhysicalDevice = physical[chosen];
         DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen);
 
-        // Choose a compute queue family: prefer pure compute over graphics|compute.
+        // Choose a compute queue family. Prefer Graphics|Compute (RCS): on Intel DG2/A770
+        // the pure-compute CCS family (QueueFamily=1) has a driver stall between
+        // consecutive cooperative-matrix dispatches (multi-ms per dispatch) and is also
+        // slower for F32 graphs; RCS avoids it and supports all our compute work.
         uint queueFamily = uint.MaxValue;
         foreach (var qf in DeviceInfo.QueueFamilies)
         {
-            if ((qf.Flags & VkQueueFlags.Compute) != 0 && (qf.Flags & VkQueueFlags.Graphics) == 0)
+            if ((qf.Flags & VkQueueFlags.Compute) != 0 && (qf.Flags & VkQueueFlags.Graphics) != 0)
             {
                 queueFamily = qf.Index;
                 break;

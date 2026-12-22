@@ -1,0 +1,92 @@
+#version 460
+// Split-K vec4 F32 GEMM (BM=32, BN=64, BK=16, 16x8 threads) for GPT encoder.
+// Requires K % 4 == 0 and N % 4 == 0 (all GPT hidden/FFN/QKV/BERT dims are multiples of 512).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer A { vec4 aVec[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 bVec[]; };
+layout(set = 0, binding = 2) buffer C { float cData[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint KS; } pc;
+shared float sA[16][33];
+shared vec4 sB[16][17];
+void main() {
+    uint ltx = gl_LocalInvocationID.x;
+    uint lty = gl_LocalInvocationID.y;
+    uint tid = lty * 16u + ltx;
+    uint rowBase = gl_WorkGroupID.y * 32u;
+    uint col4Base = (gl_WorkGroupID.x * 64u) >> 2u;
+    uint K4 = pc.K >> 2u;
+    uint N4 = pc.N >> 2u;
+    uint ks = gl_WorkGroupID.z;
+    uint kChunk = ((pc.K + pc.KS - 1u) / pc.KS + 15u) & ~15u;
+    uint kStart = ks * kChunk;
+    uint kEnd = min(pc.K, kStart + kChunk);
+    vec4 acc[4];
+    acc[0] = vec4(0.0);
+    acc[1] = vec4(0.0);
+    acc[2] = vec4(0.0);
+    acc[3] = vec4(0.0);
+    bool fullTile = (rowBase + 32u <= pc.M) && ((col4Base + 16u) <= N4);
+    if (kStart < kEnd) {
+        for (uint k0 = kStart; k0 < kEnd; k0 += 16u) {
+            uint k0_4 = k0 >> 2u;
+            if (fullTile && k0 + 16u <= kEnd) {
+                // 32 * 4 = 128 vec4 loads -> 1 load per thread
+                uint r = tid >> 2u;
+                uint c4 = tid & 3u;
+                vec4 v = aVec[(rowBase + r) * K4 + k0_4 + c4];
+                uint kk = c4 << 2u;
+                sA[kk][r] = v.x;
+                sA[kk + 1u][r] = v.y;
+                sA[kk + 2u][r] = v.z;
+                sA[kk + 3u][r] = v.w;
+                // 16 * 16 = 256 vec4 loads -> 2 loads per thread
+                uint br0 = tid >> 4u;
+                uint bc4 = tid & 15u;
+                sB[br0][bc4] = bVec[(k0 + br0) * N4 + col4Base + bc4];
+                sB[br0 + 8u][bc4] = bVec[(k0 + br0 + 8u) * N4 + col4Base + bc4];
+            } else {
+                uint r = tid >> 2u;
+                uint c4 = tid & 3u;
+                uint gr = rowBase + r;
+                uint gk4 = k0_4 + c4;
+                vec4 v = (gr < pc.M && gk4 * 4u + 3u < kEnd) ? aVec[gr * K4 + gk4] : vec4(0.0);
+                uint kk = c4 << 2u;
+                sA[kk][r] = v.x;
+                sA[kk + 1u][r] = v.y;
+                sA[kk + 2u][r] = v.z;
+                sA[kk + 3u][r] = v.w;
+                uint br0 = tid >> 4u;
+                uint bc4 = tid & 15u;
+                uint gc4 = col4Base + bc4;
+                uint gk0 = k0 + br0;
+                uint gk1 = gk0 + 8u;
+                sB[br0][bc4] = (gk0 < kEnd && gc4 < N4) ? bVec[gk0 * N4 + gc4] : vec4(0.0);
+                sB[br0 + 8u][bc4] = (gk1 < kEnd && gc4 < N4) ? bVec[gk1 * N4 + gc4] : vec4(0.0);
+            }
+            barrier();
+            for (uint kk = 0u; kk < 16u; kk++) {
+                vec4 bv = sB[kk][ltx];
+                acc[0] = fma(vec4(sA[kk][lty * 4u + 0u]), bv, acc[0]);
+                acc[1] = fma(vec4(sA[kk][lty * 4u + 1u]), bv, acc[1]);
+                acc[2] = fma(vec4(sA[kk][lty * 4u + 2u]), bv, acc[2]);
+                acc[3] = fma(vec4(sA[kk][lty * 4u + 3u]), bv, acc[3]);
+            }
+            barrier();
+        }
+    }
+    uint zOff = ks * pc.M * pc.N;
+    uint gc4 = col4Base + ltx;
+    if (gc4 < N4) {
+        uint colOff = gc4 << 2u;
+        for (uint i = 0u; i < 4u; i++) {
+            uint gr = rowBase + lty * 4u + i;
+            if (gr < pc.M) {
+                uint cBase = zOff + gr * pc.N + colOff;
+                cData[cBase] = acc[i].x;
+                cData[cBase + 1u] = acc[i].y;
+                cData[cBase + 2u] = acc[i].z;
+                cData[cBase + 3u] = acc[i].w;
+            }
+        }
+    }
+}

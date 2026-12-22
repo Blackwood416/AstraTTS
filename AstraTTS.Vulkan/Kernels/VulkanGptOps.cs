@@ -13,12 +13,12 @@ public static class VulkanGptOps
     public static void Embed(VulkanGraphRecorder r, VulkanBufferSlice ids, VulkanBufferSlice textEmb,
         VulkanBufferSlice audioEmb, VulkanBufferSlice posTable, VulkanBufferSlice bertOut,
         VulkanBufferSlice bertBias, VulkanBufferSlice output,
-        uint t, uint p, float textAlpha, float audioAlpha)
+        uint t, uint p, float textAlpha, float audioAlpha, uint bertKS = 1)
     {
         uint total = checked((t + p) * 512u);
-        r.Dispatch("gpt_embed_f32", 16, 7,
+        r.Dispatch("gpt_embed_f32", 20, 7,
             new[] { ids, textEmb, audioEmb, posTable, bertOut, bertBias, output },
-            VulkanCfmOps.Push(t, p, VulkanCfmOps.F32Bits(textAlpha), VulkanCfmOps.F32Bits(audioAlpha)),
+            VulkanCfmOps.Push(t, p, VulkanCfmOps.F32Bits(textAlpha), VulkanCfmOps.F32Bits(audioAlpha), bertKS),
             (total + 255) / 256);
     }
 
@@ -31,11 +31,69 @@ public static class VulkanGptOps
     }
 
     public static void Attention(VulkanGraphRecorder r, VulkanBufferSlice qkv, VulkanBufferSlice output,
-        uint t, uint l, uint heads, uint headDim, uint stride, uint hidden, float scale)
+        uint t, uint l, uint heads, uint headDim, uint stride, uint hidden, float scale,
+        bool useSubgroup32 = true)
     {
-        uint total = checked(heads * l);
-        r.Dispatch("gpt_attention_f32", 28, 2, new[] { qkv, output },
-            VulkanCfmOps.Push(t, l, heads, headDim, stride, hidden, VulkanCfmOps.F32Bits(scale)),
-            (total + 63) / 64);
+        if (useSubgroup32 && heads == 16 && headDim == 32 && hidden == 512 && stride == 1536)
+        {
+            r.Dispatch("gpt_attention_f32", 28, 2, new[] { qkv, output },
+                VulkanCfmOps.Push(t, l, heads, headDim, stride, hidden, VulkanCfmOps.F32Bits(scale)),
+                (l + 7) / 8, heads);
+        }
+        else
+        {
+            uint total = checked(heads * l);
+            r.Dispatch("gpt_attention_portable_f32", 28, 2, new[] { qkv, output },
+                VulkanCfmOps.Push(t, l, heads, headDim, stride, hidden, VulkanCfmOps.F32Bits(scale)),
+                (total + 63) / 64);
+        }
+    }
+
+    public static void GemmVec4SplitK(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b,
+        VulkanBufferSlice partialOut, uint m, uint n, uint k, uint ks, bool tile64x64)
+    {
+        if (tile64x64)
+        {
+            r.Dispatch("gpt_gemm_vec4_sk_64x64_f32", 16, 3, new[] { a, b, partialOut },
+                VulkanCfmOps.Push(m, n, k, ks), (n + 63) / 64, (m + 63) / 64, ks);
+        }
+        else
+        {
+            r.Dispatch("gpt_gemm_vec4_sk_32x64_f32", 16, 3, new[] { a, b, partialOut },
+                VulkanCfmOps.Push(m, n, k, ks), (n + 63) / 64, (m + 31) / 32, ks);
+        }
+    }
+
+    public static void ReduceBiasCache(VulkanGraphRecorder r, VulkanBufferSlice qkvRaw, VulkanBufferSlice bias,
+        VulkanBufferSlice qkvOut, VulkanBufferSlice kOut, VulkanBufferSlice vOut,
+        uint rows, uint hidden, uint ks)
+    {
+        uint total = checked(rows * hidden * 3u);
+        r.Dispatch("gpt_reduce_bias_cache_f32", 12, 5, new[] { qkvRaw, bias, qkvOut, kOut, vOut },
+            VulkanCfmOps.Push(rows, hidden, ks), (total + 255) / 256);
+    }
+
+    public static void ReduceBiasRelu(VulkanGraphRecorder r, VulkanBufferSlice raw, VulkanBufferSlice bias,
+        VulkanBufferSlice output, uint rows, uint cols, uint ks)
+    {
+        uint total = checked(rows * cols);
+        r.Dispatch("gpt_reduce_bias_relu_f32", 12, 3, new[] { raw, bias, output },
+            VulkanCfmOps.Push(rows, cols, ks), (total + 255) / 256);
+    }
+
+    public static void ReduceResBiasLayerNorm(VulkanGraphRecorder r, VulkanBufferSlice residual,
+        VulkanBufferSlice projRaw, VulkanBufferSlice bias, VulkanBufferSlice gamma, VulkanBufferSlice beta,
+        VulkanBufferSlice output, uint rows, uint ks, float eps, bool barrierAfter = true)
+    {
+        r.Dispatch("gpt_reduce_res_bias_ln_f32", 16, 6,
+            new[] { residual, projRaw, bias, gamma, beta, output },
+            VulkanCfmOps.Push(rows, ks, VulkanCfmOps.F32Bits(eps), 0), rows, barrierAfter: barrierAfter);
+    }
+
+    public static void MatVec(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice y, uint n, uint k, bool barrierAfter = true)
+    {
+        r.Dispatch("matvec_f32", 8, 3, new[] { w, x, y },
+            VulkanCfmOps.Push(n, k), (n + 255) / 256, barrierAfter: barrierAfter);
     }
 }

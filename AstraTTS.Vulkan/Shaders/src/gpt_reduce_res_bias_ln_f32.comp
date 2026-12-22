@@ -1,0 +1,55 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fused Split-K reduce + residual + bias + LayerNorm (cols = 512) for GPT out_proj / linear2.
+// Portable across subgroup sizes 8..64 (gl_NumSubgroups <= 32 for local_size_x = 256).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Residual { float resData[]; };
+layout(set = 0, binding = 1) readonly buffer ProjRaw { float projRaw[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 3) readonly buffer Gamma { float gammaData[]; };
+layout(set = 0, binding = 4) readonly buffer Beta { float betaData[]; };
+layout(set = 0, binding = 5) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint rows; uint ks; float eps; uint pad; } pc;
+shared float sSum[32];
+shared float sVar[32];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsg = gl_NumSubgroups;
+    uint total = pc.rows * 512u;
+    uint base = row * 512u;
+    uint i0 = base + tid;
+    uint i1 = i0 + 256u;
+
+    float p0 = 0.0;
+    float p1 = 0.0;
+    for (uint s = 0u; s < pc.ks; s++) {
+        uint off = s * total;
+        p0 += projRaw[off + i0];
+        p1 += projRaw[off + i1];
+    }
+    float v0 = resData[i0] + p0 + biasData[tid];
+    float v1 = resData[i1] + p1 + biasData[tid + 256u];
+
+    float pSum = subgroupAdd(v0 + v1);
+    if (lane == 0u) sSum[sg] = pSum;
+    barrier();
+    float totSum = 0.0;
+    for (uint s = 0u; s < nsg; s++) totSum += sSum[s];
+    float mean = totSum * (1.0 / 512.0);
+
+    float d0 = v0 - mean;
+    float d1 = v1 - mean;
+    float pVar = subgroupAdd(d0 * d0 + d1 * d1);
+    if (lane == 0u) sVar[sg] = pVar;
+    barrier();
+    float totVar = 0.0;
+    for (uint s = 0u; s < nsg; s++) totVar += sVar[s];
+    float inv = inversesqrt(max(totVar * (1.0 / 512.0), 0.0) + pc.eps);
+
+    outData[i0] = d0 * inv * gammaData[tid] + betaData[tid];
+    outData[i1] = d1 * inv * gammaData[tid + 256u] + betaData[tid + 256u];
+}

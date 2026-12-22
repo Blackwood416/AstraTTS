@@ -150,8 +150,10 @@ Inference:
   CfgRate: 0.0
   # 注：v5 的流式窗口（核心窗口 / 前视 / 交叉淡化 / 提前量）在模型 config.json 的
   # v5.stream_* 字段里，默认 200/12/4/50 帧，与上游 TTS.py 一致。
-  # 可选 v5.stream_core_frames_max（如 568）使首窗仍为 200、后窗放大；只在 CPU/native 未定桶路径生效。
-  # 初步 CPU ORT 实测长句总耗时约 −22%，首块延迟基本不变，需在无后台负载下复测；DML 固定桶维持单形状。
+  # 可选 v5.stream_core_frames_max（如 568）使首窗仍为小窗、后窗放大。
+  # A770 Vulkan 实测推荐：v5.stream_core_frames=160 + v5.stream_core_frames_max=568，
+  # 短句首块 ~1.0-1.1 s（原 568 为 ~1.5 s），长句首块 ~1.1 s（原 ~2.0-2.3 s），
+  # 短/长句 RTF 0.32-0.35 / 0.26-0.30，ASR CER 0.000（短 3/3、长 7/7）；需同步模型 config.json。
 
 # --- 语种与 G2P (文本转音素) 配置 ---
 G2P:

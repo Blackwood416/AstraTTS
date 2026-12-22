@@ -1,44 +1,68 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // GPT encoder attention (16 heads x 32, hidden 512, packed QKV stride 1536).
 // Text queries [0, T) attend bidirectionally to text keys [0, T); audio queries [T, L)
-// attend causally to [0, qi]. One invocation computes one (head, query) row with online softmax.
-layout(local_size_x = 64) in;
+// attend causally to [0, qi].
+// Optimized for subgroupSize == 32 (A770 default): 8 subgroups/workgroup (1 query per subgroup),
+// K/V tiled into SLM (BK=32), coalesced 32-lane dot product via subgroupAdd, online softmax.
+layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
 layout(set = 0, binding = 1) buffer Out { float outData[]; };
 layout(push_constant) uniform PC {
     uint T; uint L; uint heads; uint headDim; uint stride; uint hidden; float scale;
 } pc;
+shared float sK[32][32];
+shared float sV[32][32];
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint total = pc.heads * pc.L;
-    if (idx >= total) return;
-    uint head = idx / pc.L;
-    uint qi = idx - head * pc.L;
-    uint hoff = head * pc.headDim;
-    uint qBase = qi * pc.stride + hoff;
-    float q[32];
-    for (int d = 0; d < 32; d++) q[d] = qkv[qBase + uint(d)];
-    uint keyLimit = (qi < pc.T) ? pc.T : qi + 1u;
-    uint kOff = pc.headDim * pc.heads;
-    uint vOff = 2u * kOff;
+    uint d = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint head = gl_WorkGroupID.y;
+    uint wgQ0 = gl_WorkGroupID.x * 8u;
+    uint qi = wgQ0 + sg;
+    uint hoff = head * 32u;
+    uint kOff = 512u;
+    uint vOff = 1024u;
+
+    bool activeQ = (qi < pc.L);
+    float qv = activeQ ? qkv[qi * pc.stride + hoff + d] : 0.0;
+    uint keyLimit = activeQ ? ((qi < pc.T) ? pc.T : qi + 1u) : 0u;
+    uint wgMax = 0u;
+    for (uint i = 0u; i < 8u; i++) {
+        uint qg = wgQ0 + i;
+        if (qg < pc.L) {
+            uint lim = (qg < pc.T) ? pc.T : qg + 1u;
+            if (lim > wgMax) wgMax = lim;
+        }
+    }
+
+    float acc = 0.0;
     float m = -1e30;
     float s = 0.0;
-    float acc[32];
-    for (int d = 0; d < 32; d++) acc[d] = 0.0;
-    for (uint j = 0u; j < keyLimit; j++) {
-        uint kBase = j * pc.stride + kOff + hoff;
-        float dot = 0.0;
-        for (int d = 0; d < 32; d++) dot = fma(q[d], qkv[kBase + uint(d)], dot);
-        float score = dot * pc.scale;
-        float nm = max(m, score);
-        float e = exp(score - nm);
-        float alpha = exp(m - nm);
-        s = s * alpha + e;
-        uint vBase = j * pc.stride + vOff + hoff;
-        for (int d = 0; d < 32; d++) acc[d] = fma(acc[d], alpha, e * qkv[vBase + uint(d)]);
-        m = nm;
+    for (uint j0 = 0u; j0 < wgMax; j0 += 32u) {
+        for (uint r = sg; r < 32u; r += 8u) {
+            uint j = j0 + r;
+            if (j < wgMax) {
+                sK[r][d] = qkv[j * pc.stride + kOff + hoff + d];
+                sV[r][d] = qkv[j * pc.stride + vOff + hoff + d];
+            }
+        }
+        barrier();
+        uint tileLen = min(32u, wgMax - j0);
+        if (activeQ) {
+            uint validLen = (j0 < keyLimit) ? min(tileLen, keyLimit - j0) : 0u;
+            for (uint r = 0u; r < validLen; r++) {
+                float dot = subgroupAdd(qv * sK[r][d]) * pc.scale;
+                float nm = max(m, dot);
+                float e = exp(dot - nm);
+                float alpha = exp(m - nm);
+                s = s * alpha + e;
+                acc = fma(acc, alpha, e * sV[r][d]);
+                m = nm;
+            }
+        }
+        barrier();
     }
-    float inv = 1.0 / s;
-    uint oBase = qi * pc.hidden + hoff;
-    for (int d = 0; d < 32; d++) outData[oBase + uint(d)] = acc[d] * inv;
+    if (activeQ) {
+        outData[qi * pc.hidden + hoff + d] = acc / s;
+    }
 }

@@ -1,6 +1,6 @@
 #version 460
-// GPT encoder input embedding:
-//   text  row t: textEmb[id] + bertOut[t] + bertBias + textAlpha  * posTable[t]
+// GPT encoder input embedding (with optional Split-K reduction over bertOut slices).
+//   text  row t:   textEmb[id] + sum_s(bertOut[s, t]) + bertBias + textAlpha  * posTable[t]
 //   audio row T+p: audioEmb[id] + audioAlpha * posTable[p]
 // ids = [phonemeIds (T), promptIds (P)] as uint32.
 layout(local_size_x = 256) in;
@@ -11,7 +11,9 @@ layout(set = 0, binding = 3) readonly buffer PosTable { float posTable[]; };
 layout(set = 0, binding = 4) readonly buffer BertOut { float bertOut[]; };
 layout(set = 0, binding = 5) readonly buffer BertBias { float bertBias[]; };
 layout(set = 0, binding = 6) buffer Out { float outData[]; };
-layout(push_constant) uniform PC { uint T; uint P; float textAlpha; float audioAlpha; } pc;
+layout(push_constant) uniform PC {
+    uint T; uint P; float textAlpha; float audioAlpha; uint bertKS;
+} pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint L = pc.T + pc.P;
@@ -21,7 +23,13 @@ void main() {
     uint id = ids[row];
     float v;
     if (row < pc.T) {
-        v = textEmb[id * 512u + c] + bertOut[row * 512u + c] + bertBias[c]
+        float b = 0.0;
+        uint sliceStride = pc.T * 512u;
+        uint base = row * 512u + c;
+        for (uint s = 0u; s < pc.bertKS; s++) {
+            b += bertOut[s * sliceStride + base];
+        }
+        v = textEmb[id * 512u + c] + b + bertBias[c]
             + pc.textAlpha * posTable[row * 512u + c];
     } else {
         uint p = row - pc.T;

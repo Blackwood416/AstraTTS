@@ -1,0 +1,29 @@
+#version 460
+// Fused Split-K reduce + bias + compact K/V cache write for GPT in_proj.
+// qkvRaw: [KS, rows, 3*hidden]; qkvOut: [rows, 3*hidden]; kOut/vOut: [rows, hidden].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer QkvRaw { float raw[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 2) buffer QkvOut { float qkvOut[]; };
+layout(set = 0, binding = 3) buffer KOut { float kOut[]; };
+layout(set = 0, binding = 4) buffer VOut { float vOut[]; };
+layout(push_constant) uniform PC { uint rows; uint hidden; uint ks; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint stride = pc.hidden * 3u;
+    uint total = pc.rows * stride;
+    if (i >= total) return;
+    uint row = i / stride;
+    uint c = i - row * stride;
+    float sum = 0.0;
+    for (uint s = 0u; s < pc.ks; s++) {
+        sum += raw[s * total + i];
+    }
+    float v = sum + bias[c];
+    qkvOut[i] = v;
+    if (c >= pc.hidden && c < 2u * pc.hidden) {
+        kOut[row * pc.hidden + (c - pc.hidden)] = v;
+    } else if (c >= 2u * pc.hidden) {
+        vOut[row * pc.hidden + (c - 2u * pc.hidden)] = v;
+    }
+}

@@ -1218,3 +1218,13 @@ M5 第一步完成：V5 `gpt_encoder`（24 层 GPT 文本编码器）已由 Vulk
   - 非流式短句 4.04 s：总 1542 ms，ASR CER **0.000**。
 - **测试**：新增 `VulkanGptEncoderTests`（T=12/P=20 与 T=105/P=36，校验 topk indices/values、K/V cache 有效行与 padding 零值、x_len/y_len）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**101/101 通过**；Release 构建 0 错误。
 - **M5 剩余**：与 agy 优化已迁移内核、评估 BF16/FP16、复测小首窗；之后迁移 v2ProPlus `sovits`。
+
+## 35. Vulkan M5 优化：gpt_encoder 重写、RCS 队列族、FP16 评估与小首窗
+
+M5 优化完成（与 agy 协作，提交后工作树干净）：
+
+- **gpt_encoder 优化**：Split-K `vec4` F32 GEMM + 融合 reduce/bias/cache/ReLU/residual+LayerNorm + subgroup-32 SLM 分块 attention + 单 command buffer 持久 staging + 紧凑 `[24,L,512]` cache。独立微基准（含 cache 分配/下载，中位）：T=12/P=20 32.6 → **6.1 ms**（相对 CPU 28.1 ms 约 4.6×）；T=105/P=36 32.7 → **10.8 ms**（CPU 80.3 ms，约 7.5×）；T=160/P=60 37.2 → **13.7 ms**（CPU 110.6 ms，约 8.1×）。数值：topk indices 50/50，K/V rel `6.3e-7–8.5e-7`，cos 1.0，Validation Error=0。
+- **QueueFamily=0 (RCS) 修复**：A770 驱动 101.9261 的纯计算 CCS 队列（QF=1）在连续 CoopMat dispatch 间有 ~2.5 ms/次停顿（N=20 BF16cm 62.20 ms / 6.2 TFLOPS）；RCS（QF=0）下 N=20 **11.49 ms / 33.64 TFLOPS（5.41×）**，F32 cfm_step T=173 47.3→28.47 ms、T=632 77.2→63.72 ms。`VulkanContext` 已改为优先 Graphics|Compute 队列族。
+- **BF16/FP16 门禁评估**：`cfm_step` 混合精度 `fp16_io_f32`（input_embed/proj_out 保留 F32，22 层 DiT 132 个 GEMM 走 FP16 CoopMat）在 T=173/632 下 rel `6.75e-5 / 7.20e-5`、cos 1.0，严格通过 `2e-4 / 0.999999`；RCS 下 T=173/632/832 = 13.21/32.99/41.45 ms，较 M5 基线 **2.13–3.85×**；gpt_encoder 保持 F32（BF16 未过门禁，FP16 topk 漂移且不快）；vocoder stage 3/4 小通道 GEMM 占 49% 时间，优先专用多 tap F32 shader。
+- **V5 小首窗**：推荐 `stream_core_frames=160` + `stream_core_frames_max=568`（模型 config.json）。实测短句首块 **1014–1118 ms**（中位 ~1015 ms）、总 1473–1623 ms、RTF 0.316–0.350、CER 0.000（3/3）；长句首块 **1087–1181 ms**（中位 ~1128 ms）、总 2493–2743 ms、RTF 0.263–0.295、CER 0.000（7/7）；对比 core=568 首块 1491/2030–2345 ms。core=200 长句 8 次中 2 次 CER 异常，故选 160/568。
+- **验收**：Release 构建 0 错误；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**101/101 通过**；`ASTRATTS_VK_VALIDATION=1` 下 17 个 Vulkan 测试通过、0 Validation Error。

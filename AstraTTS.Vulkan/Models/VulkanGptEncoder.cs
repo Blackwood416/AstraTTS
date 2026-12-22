@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using AstraTTS.Inference;
+using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
 
@@ -8,8 +9,16 @@ namespace AstraTTS.Vulkan;
 /// 24-layer GPT (hidden 512, 16 heads x 32, FFN 2048 + ReLU), sinusoidal text/audio
 /// position embeddings, bidirectional text attention + causal audio attention, raw per-layer
 /// K/V cache output and top-50 next-token prediction. All activations are time-major [L, C].
+///
+/// Optimized execution:
+/// - Single command buffer submission per Encode() including staging H2D/D2H transfers.
+/// - Persistent host-visible upload/download staging buffers (zero per-call VkBuffer alloc).
+/// - Compact [24, L, 512] GPU K/V cache (zero GPU Fill); parallel CPU scatter + pad-zero.
+/// - Split-K vec4 F32 GEMMs with fused bias/cache/ReLU/residual+LayerNorm epilogues.
+/// - Subgroup-32 SLM-tiled K/V attention (portable fallback if subgroupSize != 32).
+/// - Pre-transposed predict matvec.
 /// </summary>
-public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
+public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 {
     private const int Hidden = 512;
     private const int Layers = 24;
@@ -38,23 +47,30 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
 
     private sealed class Ws
     {
-        public VulkanBufferSlice Hidden, QkvRaw, Qkv, AttnOut, Proj, NormTmp, Inter, InterAct;
-        public VulkanBufferSlice BertIn, BertT, BertOut, Ids, Logits;
+        public VulkanBufferSlice Hidden, HiddenAlt, Qkv, AttnOut, InterAct, Partial;
+        public VulkanBufferSlice BertIn, BertT, Ids, Logits;
         public VulkanBufferSlice CacheK, CacheV;
     }
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly bool _useSubgroup32Attn;
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
     private readonly Ws _ws = new();
-    private (int T, int P, int Rows) _wsKey;
+    private int _wsMaxT;
+    private int _wsMaxL;
+
+    private VulkanBuffer? _uploadStaging;
+    private void* _uploadPtr;
+    private VulkanBuffer? _downloadStaging;
+    private void* _downloadPtr;
 
     private readonly float _textAlpha;
     private readonly float _audioAlpha;
     private readonly VulkanBufferSlice _posTable, _textEmb, _audioEmb;
-    private readonly VulkanBufferSlice _bertProjW, _bertProjB, _predictW;
+    private readonly VulkanBufferSlice _bertProjW, _bertProjB, _predictWT;
     private readonly LayerW[] _layers = new LayerW[Layers];
 
     private bool _disposed;
@@ -101,10 +117,23 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
         return slice;
     }
 
+    private static float[] Transpose(float[] src, int rows, int cols)
+    {
+        var dst = new float[src.Length];
+        for (int r = 0; r < rows; r++)
+        {
+            int ro = r * cols;
+            for (int c = 0; c < cols; c++)
+                dst[c * rows + r] = src[ro + c];
+        }
+        return dst;
+    }
+
     private VulkanGptEncoder(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime)
     {
         _runtime = runtime;
         _ownsRuntime = ownsRuntime;
+        _useSubgroup32Attn = runtime.Context.DeviceInfo.SubgroupSize == 32;
         if (tensors.Count != 296)
             throw new InvalidDataException($"Expected 296 gpt_encoder tensors, found {tensors.Count}");
         _weights = new VulkanArena(runtime.Context, "gpt_encoder_weights", preserveOnGrow: true, initialCapacity: 384UL << 20);
@@ -119,7 +148,7 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
             _audioEmb = Upload(Get(tensors, "audio_embedding", AudioVocab, Hidden));
             _bertProjW = Upload(Get(tensors, "bert_proj.weight", 1024, Hidden));
             _bertProjB = Upload(Get(tensors, "bert_proj.bias", Hidden));
-            _predictW = Upload(Get(tensors, "predict.weight", Hidden, PredictVocab));
+            _predictWT = Upload(Transpose(Get(tensors, "predict.weight", Hidden, PredictVocab), Hidden, PredictVocab));
 
             for (int n = 0; n < Layers; n++)
             {
@@ -151,50 +180,103 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
 
     private static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
 
-    private void EnsureWorkspace(int t, int p, int rows)
-    {
-        var key = (t, p, rows);
-        if (key == _wsKey && _workspace.Used > 0) return;
-        int l = checked(t + p);
-        ulong cacheElems = (ulong)Layers * (ulong)rows * Hidden;
+    private static uint ChooseBertKs(int t) => t <= 256 ? 16u : 8u;
+    private static uint ChooseInProjKs(int l) => l <= 64 ? 8u : (l <= 256 ? 4u : 2u);
+    private static uint ChooseOutProjKs(int l) => l <= 256 ? 8u : 4u;
+    private static uint ChooseLin1Ks(int l) => l <= 64 ? 8u : (l <= 256 ? 4u : 1u);
+    private static uint ChooseLin2Ks(int l) => l <= 256 ? 16u : 8u;
 
-        ulong[] sizes =
+    private static ulong MaxPartialElems(int maxT, int maxL)
+    {
+        ulong e = (ulong)maxT * ChooseBertKs(maxT) * Hidden;
+        e = Math.Max(e, (ulong)maxL * ChooseInProjKs(maxL) * (3 * Hidden));
+        e = Math.Max(e, (ulong)maxL * ChooseOutProjKs(maxL) * Hidden);
+        e = Math.Max(e, (ulong)maxL * ChooseLin1Ks(maxL) * Ffn);
+        e = Math.Max(e, (ulong)maxL * ChooseLin2Ks(maxL) * Hidden);
+        // Also cover smaller L within [1, maxL] where KS tier steps up (e.g., L=64 uses KS=8 for lin1).
+        int cap64 = Math.Min(maxL, 64);
+        e = Math.Max(e, (ulong)cap64 * 8UL * Ffn);
+        int cap256 = Math.Min(maxL, 256);
+        e = Math.Max(e, (ulong)cap256 * 4UL * Ffn);
+        e = Math.Max(e, (ulong)cap256 * 16UL * Hidden);
+        int capT256 = Math.Min(maxT, 256);
+        e = Math.Max(e, (ulong)capT256 * 16UL * Hidden);
+        return e;
+    }
+
+    private void EnsureWorkspace(int t, int l)
+    {
+        bool needWs = t > _wsMaxT || l > _wsMaxL || _workspace.Used == 0;
+        if (needWs)
         {
-            (ulong)l * Hidden,                 // Hidden
-            (ulong)l * 3 * Hidden,             // QkvRaw
-            (ulong)l * 3 * Hidden,             // Qkv
-            (ulong)l * Hidden,                 // AttnOut
-            (ulong)l * Hidden,                 // Proj
-            (ulong)l * Hidden,                 // NormTmp
-            (ulong)l * Ffn,                    // Inter
-            (ulong)l * Ffn,                    // InterAct
-            (ulong)t * 1024,                   // BertIn
-            (ulong)t * 1024,                   // BertT
-            (ulong)t * Hidden,                 // BertOut
-            (ulong)l,                          // Ids (uint32)
-            (ulong)PredictVocab,               // Logits
-            cacheElems,                        // CacheK
-            cacheElems,                        // CacheV
-        };
-        ulong total = 0;
-        foreach (var s in sizes) total += Align256(s * 4UL);
-        _workspace.EnsureCapacity(total);
-        _workspace.Reset();
-        VulkanBufferSlice A(ulong elems) => _workspace.Allocate(elems * 4UL);
-        _ws.Hidden = A(sizes[0]); _ws.QkvRaw = A(sizes[1]); _ws.Qkv = A(sizes[2]);
-        _ws.AttnOut = A(sizes[3]); _ws.Proj = A(sizes[4]); _ws.NormTmp = A(sizes[5]);
-        _ws.Inter = A(sizes[6]); _ws.InterAct = A(sizes[7]);
-        _ws.BertIn = A(sizes[8]); _ws.BertT = A(sizes[9]); _ws.BertOut = A(sizes[10]);
-        _ws.Ids = A(sizes[11]); _ws.Logits = A(sizes[12]);
-        _ws.CacheK = A(sizes[13]); _ws.CacheV = A(sizes[14]);
-        _wsKey = key;
+            int newT = Math.Max(_wsMaxT, t);
+            int newL = Math.Max(_wsMaxL, l);
+            ulong cacheElems = (ulong)Layers * (ulong)newL * Hidden;
+            ulong partialElems = MaxPartialElems(newT, newL);
+
+            ulong[] sizes =
+            {
+                (ulong)newL * Hidden,              // Hidden
+                (ulong)newL * Hidden,              // HiddenAlt
+                (ulong)newL * 3 * Hidden,          // Qkv
+                (ulong)newL * Hidden,              // AttnOut
+                (ulong)newL * Ffn,                 // InterAct
+                partialElems,                      // Partial (Split-K scratch)
+                (ulong)newT * 1024,                // BertIn
+                (ulong)newT * 1024,                // BertT
+                (ulong)newL,                       // Ids (uint32)
+                (ulong)PredictVocab,               // Logits
+                cacheElems,                        // CacheK (compact [24, L, 512])
+                cacheElems,                        // CacheV (compact [24, L, 512])
+            };
+            ulong total = 0;
+            foreach (var s in sizes) total += Align256(s * 4UL);
+            _workspace.EnsureCapacity(total);
+            _workspace.Reset();
+            VulkanBufferSlice A(ulong elems) => _workspace.Allocate(elems * 4UL);
+            _ws.Hidden = A(sizes[0]); _ws.HiddenAlt = A(sizes[1]); _ws.Qkv = A(sizes[2]);
+            _ws.AttnOut = A(sizes[3]); _ws.InterAct = A(sizes[4]); _ws.Partial = A(sizes[5]);
+            _ws.BertIn = A(sizes[6]); _ws.BertT = A(sizes[7]);
+            _ws.Ids = A(sizes[8]); _ws.Logits = A(sizes[9]);
+            _ws.CacheK = A(sizes[10]); _ws.CacheV = A(sizes[11]);
+            _wsMaxT = newT;
+            _wsMaxL = newL;
+        }
+
+        ulong upNeed = Align256((ulong)t * 1024UL * 4UL) + Align256((ulong)l * 4UL);
+        if (_uploadStaging == null || _uploadStaging.Size < upNeed)
+        {
+            if (_uploadStaging != null)
+            {
+                _uploadStaging.Unmap();
+                _uploadStaging.Dispose();
+                _uploadPtr = null;
+            }
+            ulong cap = Math.Max(upNeed, 2UL << 20);
+            _uploadStaging = _runtime.Context.CreateBuffer(cap, VkBufferUsageFlags.TransferSrc,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
+            _uploadPtr = _uploadStaging.Map();
+        }
+
+        ulong compactBytes = (ulong)Layers * (ulong)l * Hidden * 4UL;
+        ulong dlNeed = Align256((ulong)PredictVocab * 4UL) + Align256(compactBytes) * 2UL;
+        if (_downloadStaging == null || _downloadStaging.Size < dlNeed)
+        {
+            if (_downloadStaging != null)
+            {
+                _downloadStaging.Unmap();
+                _downloadStaging.Dispose();
+                _downloadPtr = null;
+            }
+            ulong cap = Math.Max(dlNeed, 32UL << 20);
+            _downloadStaging = _runtime.Context.CreateBuffer(cap, VkBufferUsageFlags.TransferDst,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+            _downloadPtr = _downloadStaging.Map();
+        }
     }
 
     private static VulkanBufferSlice Sub(VulkanBufferSlice s, ulong elemOffset, ulong elemCount)
         => new(s.Buffer, s.Offset + elemOffset * 4UL, elemCount * 4UL);
-
-    private static void DownloadFloats(VulkanBufferSlice slice, float[] dst)
-        => slice.Buffer.Download(MemoryMarshal.AsBytes(dst.AsSpan()), slice.Offset);
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
     {
@@ -230,67 +312,137 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
         }
 
         var logits = new float[PredictVocab];
-        float[] kCache, vCache;
+        float[] kCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
+        float[] vCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
+
+        uint uT = (uint)t, uP = (uint)p, uL = (uint)l;
+        uint bertKs = ChooseBertKs(t);
+        uint inKs = ChooseInProjKs(l);
+        uint outKs = ChooseOutProjKs(l);
+        uint lin1Ks = ChooseLin1Ks(l);
+        uint lin2Ks = ChooseLin2Ks(l);
+        bool tile64Small = l <= 64;
+
         var ctx = _runtime.Context;
+        var api = ctx.DeviceApi;
         lock (ctx.SyncRoot)
         {
-            EnsureWorkspace(t, p, rows);
-            _workspace.Upload(_ws.BertIn, MemoryMarshal.AsBytes(bertFeature.AsSpan()));
-            _workspace.Upload(_ws.Ids, MemoryMarshal.AsBytes(ids.AsSpan()));
+            EnsureWorkspace(t, l);
+
+            // Populate persistently mapped upload staging buffer.
+            ulong bertBytes = (ulong)bertFeature.Length * 4UL;
+            ulong idsBytes = (ulong)l * 4UL;
+            ulong idsOff = Align256(bertBytes);
+            MemoryMarshal.AsBytes(bertFeature.AsSpan()).CopyTo(new Span<byte>(_uploadPtr, (int)bertBytes));
+            MemoryMarshal.AsBytes(ids.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + idsOff, (int)idsBytes));
+
+            ulong logitsBytes = (ulong)PredictVocab * 4UL;
+            ulong compactLayerElems = (ulong)l * Hidden;
+            ulong compactBytes = (ulong)Layers * compactLayerElems * 4UL;
+            ulong kDlOff = Align256(logitsBytes);
+            ulong vDlOff = kDlOff + Align256(compactBytes);
 
             var rec = _recorder;
             rec.Begin();
-            uint uT = (uint)t, uP = (uint)p, uL = (uint)l;
+            var cmd = ctx.CommandBuffer;
 
-            // Zero cache rows [L, rows) for every layer; written rows [0, L) are filled per layer below.
-            uint cacheCount = checked((uint)(Layers * rows * Hidden));
-            VulkanEncpOps.Fill(rec, _ws.CacheK, cacheCount, 0f);
-            VulkanEncpOps.Fill(rec, _ws.CacheV, cacheCount, 0f);
+            // Upload H2D copies into workspace inside the same command buffer.
+            ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+            var upBert = new VkBufferCopy { srcOffset = 0, dstOffset = _ws.BertIn.Offset, size = bertBytes };
+            var upIds = new VkBufferCopy { srcOffset = idsOff, dstOffset = _ws.Ids.Offset, size = idsBytes };
+            api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, _ws.BertIn.Buffer.Buffer, 1, &upBert);
+            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, _ws.Ids.Buffer.Buffer, 1, &upIds);
+            ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
 
-            // 1. BERT projection: transpose [1024, T] -> [T, 1024], GEMM -> [T, 512].
-            VulkanGptOps.Transpose2D(rec, _ws.BertIn, _ws.BertT, 1024, uT);
-            VulkanCfmOps.GemmF32(rec, _ws.BertT, _bertProjW, _ws.BertOut, uT, Hidden, 1024);
+            // Exact-sized workspace slices for current (t, l).
+            var bertIn = Sub(_ws.BertIn, 0, (ulong)t * 1024);
+            var bertT = Sub(_ws.BertT, 0, (ulong)t * 1024);
+            var idsSlice = Sub(_ws.Ids, 0, uL);
+            var hidden = Sub(_ws.Hidden, 0, (ulong)l * Hidden);
+            var hiddenAlt = Sub(_ws.HiddenAlt, 0, (ulong)l * Hidden);
+            var qkv = Sub(_ws.Qkv, 0, (ulong)l * 3 * Hidden);
+            var attnOut = Sub(_ws.AttnOut, 0, (ulong)l * Hidden);
+            var interAct = Sub(_ws.InterAct, 0, (ulong)l * Ffn);
 
-            // 2. Input embeddings (text + audio) with position tables and BERT bias.
-            VulkanGptOps.Embed(rec, _ws.Ids, _textEmb, _audioEmb, _posTable, _ws.BertOut, _bertProjB,
-                _ws.Hidden, uT, uP, _textAlpha, _audioAlpha);
+            var pBert = Sub(_ws.Partial, 0, (ulong)t * bertKs * Hidden);
+            var pIn = Sub(_ws.Partial, 0, (ulong)l * inKs * 3 * Hidden);
+            var pOut = Sub(_ws.Partial, 0, (ulong)l * outKs * Hidden);
+            var pLin1 = Sub(_ws.Partial, 0, (ulong)l * lin1Ks * Ffn);
+            var pLin2 = Sub(_ws.Partial, 0, (ulong)l * lin2Ks * Hidden);
 
-            // 3. 24 transformer layers.
-            ulong layerStride = (ulong)rows * Hidden;
+            // 1. BERT projection: transpose [1024, T] -> [T, 1024], Split-K GEMM -> [bertKS, T, 512].
+            VulkanGptOps.Transpose2D(rec, bertIn, bertT, 1024, uT);
+            VulkanGptOps.GemmVec4SplitK(rec, bertT, _bertProjW, pBert, uT, Hidden, 1024, bertKs, tile64x64: true);
+
+            // 2. Input embeddings (fuses Split-K reduction over bertOut).
+            VulkanGptOps.Embed(rec, idsSlice, _textEmb, _audioEmb, _posTable, pBert, _bertProjB,
+                hidden, uT, uP, _textAlpha, _audioAlpha, bertKs);
+
+            // 3. 24 transformer layers (9 fused dispatches per layer).
             for (int n = 0; n < Layers; n++)
             {
                 var w = _layers[n];
-                VulkanCfmOps.GemmF32(rec, _ws.Hidden, w.InProjW, _ws.QkvRaw, uL, 3 * Hidden, Hidden);
-                VulkanCfmOps.BiasAct(rec, _ws.QkvRaw, w.InProjB, _ws.Qkv, uL, 3 * Hidden);
-                var kSlice = Sub(_ws.CacheK, (ulong)n * layerStride, (ulong)l * Hidden);
-                var vSlice = Sub(_ws.CacheV, (ulong)n * layerStride, (ulong)l * Hidden);
-                VulkanGptOps.CacheKv(rec, _ws.Qkv, kSlice, vSlice, uL, Hidden, 3 * Hidden);
-                VulkanGptOps.Attention(rec, _ws.Qkv, _ws.AttnOut, uT, uL, Heads, HeadDim, 3 * Hidden, Hidden, QkScaleSq);
+                VulkanGptOps.GemmVec4SplitK(rec, hidden, w.InProjW, pIn, uL, 3 * Hidden, Hidden, inKs, tile64x64: tile64Small);
+                var kSlice = Sub(_ws.CacheK, (ulong)n * compactLayerElems, compactLayerElems);
+                var vSlice = Sub(_ws.CacheV, (ulong)n * compactLayerElems, compactLayerElems);
+                VulkanGptOps.ReduceBiasCache(rec, pIn, w.InProjB, qkv, kSlice, vSlice, uL, Hidden, inKs);
+                VulkanGptOps.Attention(rec, qkv, attnOut, uT, uL, Heads, HeadDim, 3 * Hidden, Hidden,
+                    QkScaleSq, _useSubgroup32Attn);
 
-                VulkanCfmOps.GemmF32(rec, _ws.AttnOut, w.OutProjW, _ws.Proj, uL, Hidden, Hidden);
-                VulkanCfmOps.CfmResidualBias(rec, _ws.Hidden, _ws.Proj, w.OutProjB, _ws.NormTmp,
-                    checked(uL * Hidden), Hidden);
-                VulkanCfmOps.LayerNorm(rec, _ws.NormTmp, w.Norm1G, w.Norm1B, _ws.Hidden, uL, Hidden, LayerNormEps);
+                VulkanGptOps.GemmVec4SplitK(rec, attnOut, w.OutProjW, pOut, uL, Hidden, Hidden, outKs, tile64x64: !tile64Small);
+                VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pOut, w.OutProjB, w.Norm1G, w.Norm1B,
+                    hiddenAlt, uL, outKs, LayerNormEps);
+                (hidden, hiddenAlt) = (hiddenAlt, hidden);
 
-                VulkanCfmOps.GemmF32(rec, _ws.Hidden, w.Lin1W, _ws.Inter, uL, Ffn, Hidden);
-                VulkanCfmOps.BiasAct(rec, _ws.Inter, w.Lin1B, _ws.InterAct, uL, Ffn,
-                    VulkanActivation.LeakyRelu, 0f);
-                VulkanCfmOps.GemmF32(rec, _ws.InterAct, w.Lin2W, _ws.Proj, uL, Hidden, Ffn);
-                VulkanCfmOps.CfmResidualBias(rec, _ws.Hidden, _ws.Proj, w.Lin2B, _ws.NormTmp,
-                    checked(uL * Hidden), Hidden);
-                VulkanCfmOps.LayerNorm(rec, _ws.NormTmp, w.Norm2G, w.Norm2B, _ws.Hidden, uL, Hidden, LayerNormEps);
+                VulkanGptOps.GemmVec4SplitK(rec, hidden, w.Lin1W, pLin1, uL, Ffn, Hidden, lin1Ks, tile64x64: false);
+                VulkanGptOps.ReduceBiasRelu(rec, pLin1, w.Lin1B, interAct, uL, Ffn, lin1Ks);
+                VulkanGptOps.GemmVec4SplitK(rec, interAct, w.Lin2W, pLin2, uL, Hidden, Ffn, lin2Ks, tile64x64: tile64Small);
+                VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pLin2, w.Lin2B, w.Norm2G, w.Norm2B,
+                    hiddenAlt, uL, lin2Ks, LayerNormEps);
+                (hidden, hiddenAlt) = (hiddenAlt, hidden);
             }
 
-            // 4. Predict next-token logits from the last hidden row.
-            var lastRow = Sub(_ws.Hidden, (ulong)(l - 1) * Hidden, Hidden);
-            VulkanCfmOps.GemmF32(rec, lastRow, _predictW, _ws.Logits, 1, PredictVocab, Hidden);
+            // 4. Predict next-token logits from the last hidden row via pre-transposed matvec.
+            var lastRow = Sub(hidden, (ulong)(l - 1) * Hidden, Hidden);
+            VulkanGptOps.MatVec(rec, _predictWT, lastRow, _ws.Logits, PredictVocab, Hidden, barrierAfter: false);
+
+            // Download D2H copies (logits + compact [24, L, 512] K/V caches) in the same command buffer.
+            ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+            var dlLogits = new VkBufferCopy { srcOffset = _ws.Logits.Offset, dstOffset = 0, size = logitsBytes };
+            var dlK = new VkBufferCopy { srcOffset = _ws.CacheK.Offset, dstOffset = kDlOff, size = compactBytes };
+            var dlV = new VkBufferCopy { srcOffset = _ws.CacheV.Offset, dstOffset = vDlOff, size = compactBytes };
+            api.vkCmdCopyBuffer(cmd, _ws.Logits.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlLogits);
+            api.vkCmdCopyBuffer(cmd, _ws.CacheK.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlK);
+            api.vkCmdCopyBuffer(cmd, _ws.CacheV.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlV);
+            ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+
             rec.EndAndWait();
 
-            DownloadFloats(_ws.Logits, logits);
-            kCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
-            vCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
-            DownloadFloats(_ws.CacheK, kCache);
-            DownloadFloats(_ws.CacheV, vCache);
+            // Copy logits + scatter compact [24, L, 512] -> [24, rows, 512] with explicit padding zero.
+            new ReadOnlySpan<float>(_downloadPtr, PredictVocab).CopyTo(logits);
+            nint kSrcBase = (nint)((byte*)_downloadPtr + kDlOff);
+            nint vSrcBase = (nint)((byte*)_downloadPtr + vDlOff);
+            int validElems = l * Hidden;
+            int padElems = (rows - l) * Hidden;
+            int maxDop = Math.Min(8, Environment.ProcessorCount);
+            Parallel.For(0, Layers, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, n =>
+            {
+                int srcOff = n * validElems;
+                int dstOff = n * rows * Hidden;
+                var kSrc = new ReadOnlySpan<float>((float*)kSrcBase + srcOff, validElems);
+                var vSrc = new ReadOnlySpan<float>((float*)vSrcBase + srcOff, validElems);
+                kSrc.CopyTo(kCache.AsSpan(dstOff, validElems));
+                vSrc.CopyTo(vCache.AsSpan(dstOff, validElems));
+                if (padElems > 0)
+                {
+                    Array.Clear(kCache, dstOff + validElems, padElems);
+                    Array.Clear(vCache, dstOff + validElems, padElems);
+                }
+            });
         }
 
         var topkValues = new float[TopK];
@@ -330,6 +482,28 @@ public sealed class VulkanGptEncoder : IGptEncoder, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try
+        {
+            if (_uploadStaging != null)
+            {
+                if (_uploadPtr != null) _uploadStaging.Unmap();
+                _uploadStaging.Dispose();
+                _uploadStaging = null;
+                _uploadPtr = null;
+            }
+        }
+        catch { }
+        try
+        {
+            if (_downloadStaging != null)
+            {
+                if (_downloadPtr != null) _downloadStaging.Unmap();
+                _downloadStaging.Dispose();
+                _downloadStaging = null;
+                _downloadPtr = null;
+            }
+        }
+        catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
         if (_ownsRuntime) _runtime.Dispose();
