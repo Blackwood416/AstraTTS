@@ -60,6 +60,9 @@ builder.Services.AddSingleton<StreamSessionManager>();
 // 管理端点访问策略（EnableAdminEndpoints / AdminApiKey）
 builder.Services.AddSingleton<AstraTTS.Web.Middleware.AdminEndpointGuard>();
 
+// OpenAI 兼容端点访问策略（OpenAIApiKey）
+builder.Services.AddSingleton<AstraTTS.Web.Middleware.OpenAIApiKeyGuard>();
+
 // Register AstraTTS.Core SDK as Singleton
 builder.Services.AddSingleton<AstraTtsSdk>(sp =>
 {

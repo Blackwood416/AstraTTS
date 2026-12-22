@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json.Serialization;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Utils;
+using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.Mvc;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -39,6 +40,7 @@ namespace AstraTTS.Web.Controllers
     /// </summary>
     [ApiController]
     [Route("v1")]
+    [OpenAIApiKey]
     public class OpenAIAudioController : ControllerBase
     {
         private readonly AstraTtsSdk _sdk;
