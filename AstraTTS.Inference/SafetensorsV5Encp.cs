@@ -1,5 +1,6 @@
+using System.Buffers;
 using System.Diagnostics;
-using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -12,7 +13,6 @@ namespace AstraTTS.Inference;
 public sealed class SafetensorsV5Encp : IV5Encp
 {
     private const int Hidden = 192;
-    private const int Filter = 768;
     private const int Heads = 2;
     private const int HeadDim = 96;
     private const int Window = 4;
@@ -22,7 +22,8 @@ public sealed class SafetensorsV5Encp : IV5Encp
     private const int MrteHeadDim = 128;
     private const int WnHidden = 512;
     private const int WnLayers = 8;
-    private const int WnKernel = 5;
+
+    [ThreadStatic] private static float[]? _threadScores;
 
     private readonly Dictionary<string, SafeTensor> _t;
     private readonly float[] _codebook;          // [1024, 768]
@@ -65,11 +66,11 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
         Require("ref_enc.spectral.0.fc.weight", 704, 128);
         Require("ref_enc.spectral.0.fc.bias", 128);
-        _refW0 = tensors["ref_enc.spectral.0.fc.weight"].Data;
+        _refW0 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.0.fc.weight"].Data, 704, 128);
         _refB0 = tensors["ref_enc.spectral.0.fc.bias"].Data;
         Require("ref_enc.spectral.3.fc.weight", 128, 128);
         Require("ref_enc.spectral.3.fc.bias", 128);
-        _refW3 = tensors["ref_enc.spectral.3.fc.weight"].Data;
+        _refW3 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.3.fc.weight"].Data, 128, 128);
         _refB3 = tensors["ref_enc.spectral.3.fc.bias"].Data;
         _refTemporal0 = new Conv1d(tensors, "ref_enc.temporal.0.conv1.conv");
         _refTemporal1 = new Conv1d(tensors, "ref_enc.temporal.1.conv1.conv");
@@ -81,17 +82,17 @@ public sealed class SafetensorsV5Encp : IV5Encp
         Require("ref_enc.slf_attn.w_vs.bias", 128);
         Require("ref_enc.slf_attn.fc.weight", 128, 128);
         Require("ref_enc.slf_attn.fc.bias", 128);
-        _refWq = tensors["ref_enc.slf_attn.w_qs.weight"].Data;
+        _refWq = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_qs.weight"].Data, 128, 128);
         _refBq = tensors["ref_enc.slf_attn.w_qs.bias"].Data;
-        _refWk = tensors["ref_enc.slf_attn.w_ks.weight"].Data;
+        _refWk = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_ks.weight"].Data, 128, 128);
         _refBk = tensors["ref_enc.slf_attn.w_ks.bias"].Data;
-        _refWv = tensors["ref_enc.slf_attn.w_vs.weight"].Data;
+        _refWv = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_vs.weight"].Data, 128, 128);
         _refBv = tensors["ref_enc.slf_attn.w_vs.bias"].Data;
-        _refWfc = tensors["ref_enc.slf_attn.fc.weight"].Data;
+        _refWfc = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.fc.weight"].Data, 128, 128);
         _refBfc = tensors["ref_enc.slf_attn.fc.bias"].Data;
         Require("ref_enc.fc.fc.weight", 128, 512);
         Require("ref_enc.fc.fc.bias", 512);
-        _refWout = tensors["ref_enc.fc.fc.weight"].Data;
+        _refWout = NativeBlas.PackWeightB(tensors["ref_enc.fc.fc.weight"].Data, 128, 512);
         _refBout = tensors["ref_enc.fc.fc.bias"].Data;
 
         _sslProj = new Conv1d(tensors, "enc_p.ssl_proj");
@@ -141,15 +142,17 @@ public sealed class SafetensorsV5Encp : IV5Encp
         if (referSpec.Length < 1025 * referSpecLen)
             throw new ArgumentException("referSpec too short for 1025 channels");
 
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         var sw = timing ? Stopwatch.StartNew() : null;
-        var ge = RefEncode(referSpec, referSpecLen);
+        var ge = RefEncode(referSpec, referSpecLen, po);
         double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
         sw?.Restart();
-        var feaRef = DecodeEncp(promptSemantic, promptPhones, ge, timing, "ref");
+        var feaRef = DecodeEncp(promptSemantic, promptPhones, ge, po, timing, "ref");
         double tRefDec = sw?.Elapsed.TotalMilliseconds ?? 0;
         sw?.Restart();
-        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, timing, "todo");
+        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
         if (sw != null)
             Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms refDec={tRefDec:F1}ms todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
         return (feaRef, promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, ge);
@@ -157,7 +160,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
     // ---------------------------------------------------------------- reference style encoder
 
-    private float[] RefEncode(float[] referSpec, int frames)
+    private unsafe float[] RefEncode(float[] referSpec, int frames, ParallelOptions po)
     {
         // Channel-major [1025, T] -> time-major [T, 704] (first 704 linear-spectrogram channels).
         var x = new float[frames * 704];
@@ -166,9 +169,9 @@ public sealed class SafetensorsV5Encp : IV5Encp
             int dst = t * 704;
             for (int c = 0; c < 704; c++) x[dst + c] = referSpec[c * frames + t];
         }
-        x = LinearAdd(x, frames, 704, _refW0, _refB0, 128);
+        x = LinearAddPacked(x, frames, 704, _refW0, _refB0, 128);
         MishInPlace(x);
-        x = LinearAdd(x, frames, 128, _refW3, _refB3, 128);
+        x = LinearAddPacked(x, frames, 128, _refW3, _refB3, 128);
         MishInPlace(x);
 
         // Temporal Conv1dGLU x2 (channel-major [128, T]).
@@ -183,73 +186,162 @@ public sealed class SafetensorsV5Encp : IV5Encp
             for (int c = 0; c < 128; c++) x[t * 128 + c] = cm[c * frames + t];
 
         // Self-attention: 2 heads x 64, temperature sqrt(d_model)=sqrt(128).
-        var q = LinearAdd(x, frames, 128, _refWq, _refBq, 128);
-        var k = LinearAdd(x, frames, 128, _refWk, _refBk, 128);
-        var v = LinearAdd(x, frames, 128, _refWv, _refBv, 128);
+        var q = LinearAddPacked(x, frames, 128, _refWq, _refBq, 128);
+        var k = LinearAddPacked(x, frames, 128, _refWk, _refBk, 128);
+        var v = LinearAddPacked(x, frames, 128, _refWv, _refBv, 128);
         var attn = new float[frames * 128];
         float invTemp = 1f / MathF.Sqrt(128f);
-        Parallel.For(0, frames, i =>
+        bool avx = MathOps.HasAvx2Fma;
+        Parallel.For(0, frames, po, i =>
         {
-            Span<float> scores = frames <= 1024 ? stackalloc float[frames] : new float[frames];
-            for (int h = 0; h < 2; h++)
+            var scores = _threadScores;
+            if (scores == null || scores.Length < frames)
             {
-                int ho = h * 64;
-                int qi = i * 128 + ho;
-                float max = float.NegativeInfinity;
-                for (int j = 0; j < frames; j++)
+                scores = new float[frames];
+                _threadScores = scores;
+            }
+            fixed (float* qp = q, kp = k, vp = v, ap = attn, sc = scores)
+            {
+                for (int h = 0; h < 2; h++)
                 {
-                    int kj = j * 128 + ho;
-                    float dot = 0;
-                    for (int d = 0; d < 64; d++) dot += q[qi + d] * k[kj + d];
-                    dot *= invTemp;
-                    scores[j] = dot;
-                    if (dot > max) max = dot;
-                }
-                float sum = 0;
-                for (int j = 0; j < frames; j++)
-                {
-                    float e = MathF.Exp(scores[j] - max);
-                    scores[j] = e;
-                    sum += e;
-                }
-                float invSum = 1f / sum;
-                int oi = i * 128 + ho;
-                for (int d = 0; d < 64; d++)
-                {
-                    float acc = 0;
-                    for (int j = 0; j < frames; j++)
-                        acc += scores[j] * v[j * 128 + ho + d];
-                    attn[oi + d] = acc * invSum;
+                    int ho = h * 64;
+                    float* qr = qp + (long)i * 128 + ho;
+                    if (avx)
+                    {
+                        for (int j = 0; j < frames; j++)
+                        {
+                            float* kr = kp + (long)j * 128 + ho;
+                            var d0 = Vector256<double>.Zero;
+                            var d1 = Vector256<double>.Zero;
+                            for (int d = 0; d < 64; d += 8)
+                            {
+                                var qv = Avx.LoadVector256(qr + d);
+                                var kv = Avx.LoadVector256(kr + d);
+                                d0 = Fma.MultiplyAdd(Avx.ConvertToVector256Double(qv.GetLower()), Avx.ConvertToVector256Double(kv.GetLower()), d0);
+                                d1 = Fma.MultiplyAdd(Avx.ConvertToVector256Double(qv.GetUpper()), Avx.ConvertToVector256Double(kv.GetUpper()), d1);
+                            }
+                            sc[j] = (float)Vector256.Sum(d0 + d1) * invTemp;
+                        }
+                        // Exact MathF.Exp + double accumulation in RefEncode (small frame count)
+                        // minimizes rounding amplification in ge (|ge| up to ~171).
+                        float max = float.NegativeInfinity;
+                        for (int j = 0; j < frames; j++) if (sc[j] > max) max = sc[j];
+                        double sum = 0;
+                        for (int j = 0; j < frames; j++)
+                        {
+                            float e = MathF.Exp(sc[j] - max);
+                            sc[j] = e;
+                            sum += e;
+                        }
+                        float invSum = 1f / (float)sum;
+                        var invV = Vector256.Create(invSum);
+                        int jj = 0;
+                        for (; jj + 8 <= frames; jj += 8)
+                            Avx.Store(sc + jj, Avx.Multiply(Avx.LoadVector256(sc + jj), invV));
+                        for (; jj < frames; jj++) sc[jj] *= invSum;
+                        float* orow = ap + (long)i * 128 + ho;
+                        for (int dc = 0; dc < 64; dc += 32)
+                        {
+                            var a0 = Vector256<double>.Zero; var a1 = Vector256<double>.Zero;
+                            var a2 = Vector256<double>.Zero; var a3 = Vector256<double>.Zero;
+                            var a4 = Vector256<double>.Zero; var a5 = Vector256<double>.Zero;
+                            var a6 = Vector256<double>.Zero; var a7 = Vector256<double>.Zero;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                var pv = Vector256.Create((double)sc[j]);
+                                float* vr = vp + (long)j * 128 + ho + dc;
+                                var v0 = Avx.LoadVector256(vr + 0);
+                                var v1 = Avx.LoadVector256(vr + 8);
+                                var v2 = Avx.LoadVector256(vr + 16);
+                                var v3 = Avx.LoadVector256(vr + 24);
+                                a0 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v0.GetLower()), a0);
+                                a1 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v0.GetUpper()), a1);
+                                a2 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v1.GetLower()), a2);
+                                a3 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v1.GetUpper()), a3);
+                                a4 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v2.GetLower()), a4);
+                                a5 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v2.GetUpper()), a5);
+                                a6 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v3.GetLower()), a6);
+                                a7 = Fma.MultiplyAdd(pv, Avx.ConvertToVector256Double(v3.GetUpper()), a7);
+                            }
+                            Avx.Store(orow + dc + 0, Vector256.Create(Avx.ConvertToVector128Single(a0), Avx.ConvertToVector128Single(a1)));
+                            Avx.Store(orow + dc + 8, Vector256.Create(Avx.ConvertToVector128Single(a2), Avx.ConvertToVector128Single(a3)));
+                            Avx.Store(orow + dc + 16, Vector256.Create(Avx.ConvertToVector128Single(a4), Avx.ConvertToVector128Single(a5)));
+                            Avx.Store(orow + dc + 24, Vector256.Create(Avx.ConvertToVector128Single(a6), Avx.ConvertToVector128Single(a7)));
+                        }
+                    }
+                    else
+                    {
+                        float max = float.NegativeInfinity;
+                        for (int j = 0; j < frames; j++)
+                        {
+                            float* kr = kp + (long)j * 128 + ho;
+                            float dot = 0;
+                            for (int d = 0; d < 64; d++) dot += qr[d] * kr[d];
+                            dot *= invTemp;
+                            sc[j] = dot;
+                            if (dot > max) max = dot;
+                        }
+                        float sum = 0;
+                        for (int j = 0; j < frames; j++)
+                        {
+                            float e = MathF.Exp(sc[j] - max);
+                            sc[j] = e;
+                            sum += e;
+                        }
+                        float invSum = 1f / sum;
+                        float* orow = ap + (long)i * 128 + ho;
+                        for (int d = 0; d < 64; d++)
+                        {
+                            float acc = 0;
+                            for (int j = 0; j < frames; j++) acc += sc[j] * vp[(long)j * 128 + ho + d];
+                            orow[d] = acc * invSum;
+                        }
+                    }
                 }
             }
         });
-        var proj = LinearAdd(attn, frames, 128, _refWfc, _refBfc, 128);
-        for (int i = 0; i < x.Length; i++) x[i] = proj[i] + x[i];
+        var proj = LinearAddPacked(attn, frames, 128, _refWfc, _refBfc, 128);
+        AddInPlace(x, proj);
 
         // fc LinearNorm 128 -> 512 and temporal average pool.
-        var feats = LinearAdd(x, frames, 128, _refWout, _refBout, 512);
+        var feats = LinearAddPacked(x, frames, 128, _refWout, _refBout, 512);
         var ge = new float[512];
-        float invFrames = 1f / frames;
+        var geSum = new double[512];
         for (int t = 0; t < frames; t++)
         {
             int off = t * 512;
-            for (int c = 0; c < 512; c++) ge[c] += feats[off + c];
+            for (int c = 0; c < 512; c++) geSum[c] += feats[off + c];
         }
-        for (int c = 0; c < 512; c++) ge[c] *= invFrames;
+        double invFrames = 1.0 / frames;
+        for (int c = 0; c < 512; c++) ge[c] = (float)(geSum[c] * invFrames);
         return ge;
     }
 
-    private static void Conv1dGluInPlace(Conv1d conv, float[] x, int frames)
+    private static unsafe void Conv1dGluInPlace(Conv1d conv, float[] x, int frames)
     {
         var y = conv.Forward(x, frames); // [2*C, T]
         int c = y.Length / (2 * frames);
-        for (int ch = 0; ch < c; ch++)
+        fixed (float* xp = x, yp = y)
         {
-            int xo = ch * frames;
-            int y1 = ch * frames;
-            int y2 = (ch + c) * frames;
-            for (int t = 0; t < frames; t++)
-                x[xo + t] += y[y1 + t] * MathOps.Sigmoid(y[y2 + t]);
+            bool avx = MathOps.HasAvx2Fma && frames >= 8;
+            for (int ch = 0; ch < c; ch++)
+            {
+                float* xd = xp + (long)ch * frames;
+                float* y1 = yp + (long)ch * frames;
+                float* y2 = yp + (long)(ch + c) * frames;
+                int t = 0;
+                if (avx)
+                {
+                    for (; t + 8 <= frames; t += 8)
+                    {
+                        var v = Fma.MultiplyAdd(Avx.LoadVector256(y1 + t),
+                                                MathOps.Sigmoid256(Avx.LoadVector256(y2 + t)),
+                                                Avx.LoadVector256(xd + t));
+                        Avx.Store(xd + t, v);
+                    }
+                }
+                for (; t < frames; t++) xd[t] += y1[t] * MathOps.Sigmoid(y2[t]);
+            }
         }
     }
 
@@ -263,10 +355,10 @@ public sealed class SafetensorsV5Encp : IV5Encp
         }
     }
 
-    private static float[] LinearAdd(float[] x, int rows, int k, float[] w, float[] bias, int n)
+    private static float[] LinearAddPacked(float[] x, int rows, int k, float[] packedW, float[] bias, int n)
     {
         var y = new float[checked(rows * n)];
-        NativeBlas.Sgemm(rows, n, k, x, k, w, n, y, n);
+        NativeBlas.SgemmPackedB(rows, n, k, x, k, packedW, y, n, maxThreads: Math.Min(NativeBlas.Threads, 12));
         for (int r = 0; r < rows; r++)
         {
             int ro = r * n;
@@ -277,7 +369,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
     // ---------------------------------------------------------------- decode_encp
 
-    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, bool timing = false, string tag = "")
+    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, ParallelOptions po, bool timing = false, string tag = "")
     {
         var sw = timing ? Stopwatch.StartNew() : null;
         double tQuant = 0, tSsl = 0, tEncSsl = 0, tText = 0, tMrte = 0, tEnc2 = 0, tBridge = 0, tWn = 0;
@@ -298,7 +390,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
         y = _sslProj.Forward(y, frames);       // [192, 2*T]
         Mark(ref tSsl);
-        y = _encoderSsl.Forward(y, frames);
+        y = _encoderSsl.Forward(y, frames, po);
         Mark(ref tEncSsl);
 
         int phoneFrames = phones.Length;
@@ -310,12 +402,12 @@ public sealed class SafetensorsV5Encp : IV5Encp
             int src = (int)id * Hidden;
             for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
         }
-        text = _encoderText.Forward(text, phoneFrames);
+        text = _encoderText.Forward(text, phoneFrames, po);
         Mark(ref tText);
 
-        y = Mrte(y, frames, text, phoneFrames, ge);
+        y = Mrte(y, frames, text, phoneFrames, ge, po);
         Mark(ref tMrte);
-        y = _encoder2.Forward(y, frames);
+        y = _encoder2.Forward(y, frames, po);
         Mark(ref tEnc2);
 
         y = _bridge.Forward(y, frames);        // [512, 2*T]
@@ -326,7 +418,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
         Mark(ref tBridge);
 
         y = _wnPre.Forward(y, outFrames);      // [512, 4*T]
-        y = WnForward(y, outFrames, ge);
+        y = WnForward(y, outFrames, ge, po);
         y = _wnProj.Forward(y, outFrames);
         Mark(ref tWn);
         if (sw != null)
@@ -334,7 +426,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return y;
     }
 
-    private float[] Mrte(float[] sslEnc, int tFrames, float[] textEnc, int pFrames, float[] ge)
+    private unsafe float[] Mrte(float[] sslEnc, int tFrames, float[] textEnc, int pFrames, float[] ge, ParallelOptions po)
     {
         var cPre = _cPre.Forward(sslEnc, tFrames);        // [512, T]
         var textPre = _textPre.Forward(textEnc, pFrames); // [512, P]
@@ -342,133 +434,239 @@ public sealed class SafetensorsV5Encp : IV5Encp
         var k = _crossK.Forward(textPre, pFrames);        // [512, P]
         var v = _crossV.Forward(textPre, pFrames);        // [512, P]
 
+        var qt = ArrayPool<float>.Shared.Rent(tFrames * MrteHidden);
+        var kt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
+        var vt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
+        var attnT = ArrayPool<float>.Shared.Rent(tFrames * MrteHidden);
         var attn = new float[MrteHidden * tFrames];
-        float scale = 1f / MathF.Sqrt(MrteHeadDim);
-        Parallel.For(0, tFrames, i =>
+        try
         {
-            Span<float> scores = pFrames <= 1024 ? stackalloc float[pFrames] : new float[pFrames];
-            for (int h = 0; h < MrteHeads; h++)
+            TransposeCToT(q, MrteHidden, tFrames, qt);
+            TransposeCToT(k, MrteHidden, pFrames, kt);
+            TransposeCToT(v, MrteHidden, pFrames, vt);
+
+            float scale = 1f / MathF.Sqrt(MrteHeadDim);
+            bool avx = MathOps.HasAvx2Fma;
+            Parallel.For(0, MrteHeads * tFrames, po, task =>
             {
+                int h = task / tFrames;
+                int i = task % tFrames;
                 int ho = h * MrteHeadDim;
-                int qo = i; // channel-major index: (ho + d) * tFrames + i
-                float max = float.NegativeInfinity;
-                for (int j = 0; j < pFrames; j++)
+                var scores = _threadScores;
+                if (scores == null || scores.Length < pFrames)
                 {
-                    float dot = 0;
-                    for (int d = 0; d < MrteHeadDim; d++)
-                        dot += q[(ho + d) * tFrames + i] * k[(ho + d) * pFrames + j];
-                    dot *= scale;
-                    scores[j] = dot;
-                    if (dot > max) max = dot;
+                    scores = new float[pFrames];
+                    _threadScores = scores;
                 }
-                float sum = 0;
-                for (int j = 0; j < pFrames; j++)
+                fixed (float* qp = qt, kp = kt, vp = vt, ap = attnT, sc = scores)
                 {
-                    float e = MathF.Exp(scores[j] - max);
-                    scores[j] = e;
-                    sum += e;
+                    float* qr = qp + (long)i * MrteHidden + ho;
+                    if (avx)
+                    {
+                        for (int j = 0; j < pFrames; j++)
+                        {
+                            float* kr = kp + (long)j * MrteHidden + ho;
+                            var acc0 = Vector256<float>.Zero;
+                            var acc1 = Vector256<float>.Zero;
+                            var acc2 = Vector256<float>.Zero;
+                            var acc3 = Vector256<float>.Zero;
+                            for (int d = 0; d < MrteHeadDim; d += 32)
+                            {
+                                acc0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + d), Avx.LoadVector256(kr + d), acc0);
+                                acc1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + d + 8), Avx.LoadVector256(kr + d + 8), acc1);
+                                acc2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + d + 16), Avx.LoadVector256(kr + d + 16), acc2);
+                                acc3 = Fma.MultiplyAdd(Avx.LoadVector256(qr + d + 24), Avx.LoadVector256(kr + d + 24), acc3);
+                            }
+                            sc[j] = HorizontalSum((acc0 + acc1) + (acc2 + acc3)) * scale;
+                        }
+                        SoftmaxRowAvx2(sc, pFrames);
+                        float* orow = ap + (long)i * MrteHidden + ho;
+                        for (int dc = 0; dc < MrteHeadDim; dc += 64)
+                        {
+                            var a0 = Vector256<float>.Zero; var a1 = Vector256<float>.Zero;
+                            var a2 = Vector256<float>.Zero; var a3 = Vector256<float>.Zero;
+                            var a4 = Vector256<float>.Zero; var a5 = Vector256<float>.Zero;
+                            var a6 = Vector256<float>.Zero; var a7 = Vector256<float>.Zero;
+                            for (int j = 0; j < pFrames; j++)
+                            {
+                                var pv = Avx.BroadcastScalarToVector256(sc + j);
+                                float* vr = vp + (long)j * MrteHidden + ho + dc;
+                                a0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), a0);
+                                a1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), a1);
+                                a2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), a2);
+                                a3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), a3);
+                                a4 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 32), a4);
+                                a5 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 40), a5);
+                                a6 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 48), a6);
+                                a7 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 56), a7);
+                            }
+                            Avx.Store(orow + dc + 0, a0); Avx.Store(orow + dc + 8, a1);
+                            Avx.Store(orow + dc + 16, a2); Avx.Store(orow + dc + 24, a3);
+                            Avx.Store(orow + dc + 32, a4); Avx.Store(orow + dc + 40, a5);
+                            Avx.Store(orow + dc + 48, a6); Avx.Store(orow + dc + 56, a7);
+                        }
+                    }
+                    else
+                    {
+                        float max = float.NegativeInfinity;
+                        for (int j = 0; j < pFrames; j++)
+                        {
+                            float* kr = kp + (long)j * MrteHidden + ho;
+                            float dot = 0;
+                            for (int d = 0; d < MrteHeadDim; d++) dot += qr[d] * kr[d];
+                            dot *= scale;
+                            sc[j] = dot;
+                            if (dot > max) max = dot;
+                        }
+                        float sum = 0;
+                        for (int j = 0; j < pFrames; j++)
+                        {
+                            float e = MathF.Exp(sc[j] - max);
+                            sc[j] = e;
+                            sum += e;
+                        }
+                        float invSum = 1f / sum;
+                        float* orow = ap + (long)i * MrteHidden + ho;
+                        for (int d = 0; d < MrteHeadDim; d++)
+                        {
+                            float acc = 0;
+                            for (int j = 0; j < pFrames; j++) acc += sc[j] * vp[(long)j * MrteHidden + ho + d];
+                            orow[d] = acc * invSum;
+                        }
+                    }
                 }
-                float invSum = 1f / sum;
-                for (int d = 0; d < MrteHeadDim; d++)
-                {
-                    float acc = 0;
-                    int ko = (ho + d) * pFrames;
-                    for (int j = 0; j < pFrames; j++) acc += scores[j] * v[ko + j];
-                    attn[(ho + d) * tFrames + i] = acc * invSum;
-                }
-            }
-        });
-        var o = _crossO.Forward(attn, tFrames); // [512, T]
-        for (int c = 0; c < MrteHidden; c++)
+            });
+            TransposeTToC(attnT, MrteHidden, tFrames, attn);
+        }
+        finally
         {
-            float g = ge[c];
-            int off = c * tFrames;
-            for (int t = 0; t < tFrames; t++)
-                o[off + t] += cPre[off + t] + g;
+            ArrayPool<float>.Shared.Return(qt);
+            ArrayPool<float>.Shared.Return(kt);
+            ArrayPool<float>.Shared.Return(vt);
+            ArrayPool<float>.Shared.Return(attnT);
+        }
+        var o = _crossO.Forward(attn, tFrames); // [512, T]
+        fixed (float* op = o, cp = cPre)
+        {
+            bool avx = MathOps.HasAvx2Fma && tFrames >= 8;
+            for (int c = 0; c < MrteHidden; c++)
+            {
+                float g = ge[c];
+                var gv = Vector256.Create(g);
+                int off = c * tFrames;
+                int t = 0;
+                if (avx)
+                {
+                    for (; t + 8 <= tFrames; t += 8)
+                    {
+                        var v0 = Avx.Add(Avx.LoadVector256(op + off + t), Avx.Add(Avx.LoadVector256(cp + off + t), gv));
+                        Avx.Store(op + off + t, v0);
+                    }
+                }
+                for (; t < tFrames; t++) op[off + t] += cp[off + t] + g;
+            }
         }
         return _cPost.Forward(o, tFrames); // [192, T]
     }
 
-    private unsafe float[] WnForward(float[] x, int frames, float[] ge)
+    private unsafe float[] WnForward(float[] x, int frames, float[] ge, ParallelOptions po)
     {
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         long tIn = 0, tGate = 0, tSkip = 0;
         var g = _wnCond.Forward(ge, 1); // [8192, 1] -> flattened [8192]
         var output = new float[WnHidden * frames];
-        for (int i = 0; i < WnLayers; i++)
+        var acts = ArrayPool<float>.Shared.Rent(WnHidden * frames);
+        try
         {
-            long t0 = timing ? Stopwatch.GetTimestamp() : 0;
-            var xIn = _wnIn[i].Forward(x, frames); // [1024, T]
-            if (timing) tIn += Stopwatch.GetTimestamp() - t0;
-            t0 = timing ? Stopwatch.GetTimestamp() : 0;
-            int gOff = i * 2 * WnHidden;
-            var acts = new float[WnHidden * frames];
-            if (MathOps.HasAvx2Fma && frames >= 8)
+            for (int i = 0; i < WnLayers; i++)
             {
-                int wnThreads = Math.Max(1, NativeBlas.Threads);
-                Parallel.For(0, WnHidden, new ParallelOptions { MaxDegreeOfParallelism = wnThreads }, c =>
+                long t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                var xIn = _wnIn[i].Forward(x, frames); // [1024, T]
+                if (timing) tIn += Stopwatch.GetTimestamp() - t0;
+                t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                int gOff = i * 2 * WnHidden;
+                if (MathOps.HasAvx2Fma && frames >= 8)
                 {
-                    float gt = g[gOff + c];
-                    float gs = g[gOff + WnHidden + c];
-                    int io = c * frames;
-                    int is2 = (WnHidden + c) * frames;
-                    fixed (float* xp = xIn)
-                    fixed (float* ap = acts)
+                    Parallel.For(0, WnHidden, po, c =>
                     {
-                        float* srcA = xp + io;
-                        float* srcB = xp + is2;
-                        float* dst = ap + io;
-                        var gtV = Vector256.Create(gt);
-                        var gsV = Vector256.Create(gs);
-                        int t = 0;
-                        for (; t + 8 <= frames; t += 8)
+                        float gt = g[gOff + c];
+                        float gs = g[gOff + WnHidden + c];
+                        int io = c * frames;
+                        int is2 = (WnHidden + c) * frames;
+                        fixed (float* xp = xIn, ap = acts)
                         {
-                            var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
-                            var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
-                            Avx.Store(dst + t, a * b);
+                            float* srcA = xp + io;
+                            float* srcB = xp + is2;
+                            float* dst = ap + io;
+                            var gtV = Vector256.Create(gt);
+                            var gsV = Vector256.Create(gs);
+                            var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+                            var minNormal = Vector256.Create(1.17549435e-38f);
+                            int t = 0;
+                            for (; t + 8 <= frames; t += 8)
+                            {
+                                var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
+                                var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
+                                var p = Avx.Multiply(a, b);
+                                // Flush subnormals (< FLT_MIN) to +0.0f so Haswell avoids ~100-cycle
+                                // microcode assists during the following _wnResSkip GEMM.
+                                var normMask = Avx.CompareGreaterThanOrEqual(Avx.And(p, absMask), minNormal);
+                                Avx.Store(dst + t, Avx.And(p, normMask));
+                            }
+                            for (; t < frames; t++)
+                            {
+                                float p = MathF.Tanh(srcA[t] + gt) * MathOps.Sigmoid(srcB[t] + gs);
+                                dst[t] = MathF.Abs(p) >= 1.17549435e-38f ? p : 0f;
+                            }
                         }
-                        for (; t < frames; t++)
-                            dst[t] = MathF.Tanh(srcA[t] + gt) * MathOps.Sigmoid(srcB[t] + gs);
-                    }
-                });
-            }
-            else
-            {
-                for (int c = 0; c < WnHidden; c++)
+                    });
+                }
+                else
                 {
-                    float gt = g[gOff + c];
-                    float gs = g[gOff + WnHidden + c];
-                    int io = c * frames;
-                    int is2 = (WnHidden + c) * frames;
-                    for (int t = 0; t < frames; t++)
+                    for (int c = 0; c < WnHidden; c++)
                     {
-                        float a = MathF.Tanh(xIn[io + t] + gt);
-                        float b = MathOps.Sigmoid(xIn[is2 + t] + gs);
-                        acts[io + t] = a * b;
+                        float gt = g[gOff + c];
+                        float gs = g[gOff + WnHidden + c];
+                        int io = c * frames;
+                        int is2 = (WnHidden + c) * frames;
+                        for (int t = 0; t < frames; t++)
+                            acts[io + t] = MathF.Tanh(xIn[io + t] + gt) * MathOps.Sigmoid(xIn[is2 + t] + gs);
                     }
                 }
-            }
-            if (timing) tGate += Stopwatch.GetTimestamp() - t0;
-            t0 = timing ? Stopwatch.GetTimestamp() : 0;
-            var rs = _wnResSkip[i].Forward(acts, frames); // [1024,T] or [512,T]
-            if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
-            if (i < WnLayers - 1)
-            {
-                for (int c = 0; c < WnHidden; c++)
+                if (timing) tGate += Stopwatch.GetTimestamp() - t0;
+                t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                var rs = _wnResSkip[i].Forward(acts, frames); // [1024,T] or [512,T]
+                if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
+                if (i < WnLayers - 1)
                 {
-                    int co = c * frames;
-                    int so = (WnHidden + c) * frames;
-                    for (int t = 0; t < frames; t++)
+                    fixed (float* xp = x, op = output, rp = rs)
                     {
-                        x[co + t] += rs[co + t];
-                        output[co + t] += rs[so + t];
+                        int half = WnHidden * frames;
+                        int t = 0;
+                        if (MathOps.HasAvx2Fma)
+                        {
+                            for (; t + 8 <= half; t += 8)
+                            {
+                                Avx.Store(xp + t, Avx.Add(Avx.LoadVector256(xp + t), Avx.LoadVector256(rp + t)));
+                                Avx.Store(op + t, Avx.Add(Avx.LoadVector256(op + t), Avx.LoadVector256(rp + half + t)));
+                            }
+                        }
+                        for (; t < half; t++)
+                        {
+                            xp[t] += rp[t];
+                            op[t] += rp[half + t];
+                        }
                     }
                 }
+                else
+                {
+                    AddInPlace(output, rs);
+                }
             }
-            else
-            {
-                for (int k = 0; k < output.Length; k++) output[k] += rs[k];
-            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(acts);
         }
         if (timing)
             Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
@@ -491,6 +689,98 @@ public sealed class SafetensorsV5Encp : IV5Encp
             }
         }
         return y;
+    }
+
+    private static unsafe void TransposeCToT(float[] src, int channels, int frames, float[] dst)
+    {
+        fixed (float* sp = src, dp = dst)
+        {
+            for (int t = 0; t < frames; t++)
+            {
+                float* dRow = dp + (long)t * channels;
+                for (int c = 0; c < channels; c++)
+                    dRow[c] = sp[(long)c * frames + t];
+            }
+        }
+    }
+
+    private static unsafe void TransposeTToC(float[] srcTM, int channels, int frames, float[] dst)
+    {
+        fixed (float* sp = srcTM, dp = dst)
+        {
+            for (int c = 0; c < channels; c++)
+            {
+                float* dRow = dp + (long)c * frames;
+                for (int t = 0; t < frames; t++)
+                    dRow[t] = sp[(long)t * channels + c];
+            }
+        }
+    }
+
+    private static unsafe void AddInPlace(float[] dst, float[] src)
+    {
+        int len = dst.Length;
+        fixed (float* dp = dst, sp = src)
+        {
+            int i = 0;
+            if (MathOps.HasAvx2Fma)
+            {
+                for (; i + 8 <= len; i += 8)
+                    Avx.Store(dp + i, Avx.Add(Avx.LoadVector256(dp + i), Avx.LoadVector256(sp + i)));
+            }
+            for (; i < len; i++) dp[i] += sp[i];
+        }
+    }
+
+    private static unsafe void SoftmaxRowAvx2(float* row, int len)
+    {
+        var vmax = Vector256.Create(float.NegativeInfinity);
+        int j = 0;
+        for (; j + 8 <= len; j += 8)
+            vmax = Avx.Max(vmax, Avx.LoadVector256(row + j));
+        float max = HorizontalMax(vmax);
+        for (; j < len; j++) if (row[j] > max) max = row[j];
+
+        var maxV = Vector256.Create(max);
+        var sumD = Vector256<double>.Zero;
+        j = 0;
+        for (; j + 8 <= len; j += 8)
+        {
+            var e = MathOps.Exp256(Avx.Subtract(Avx.LoadVector256(row + j), maxV));
+            Avx.Store(row + j, e);
+            sumD = Avx.Add(sumD, Avx.ConvertToVector256Double(e.GetLower()));
+            sumD = Avx.Add(sumD, Avx.ConvertToVector256Double(e.GetUpper()));
+        }
+        double sum = Vector256.Sum(sumD);
+        for (; j < len; j++)
+        {
+            float e = MathF.Exp(row[j] - max);
+            row[j] = e;
+            sum += e;
+        }
+        float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
+        var invV = Vector256.Create(inv);
+        j = 0;
+        for (; j + 8 <= len; j += 8)
+            Avx.Store(row + j, Avx.Multiply(Avx.LoadVector256(row + j), invV));
+        for (; j < len; j++) row[j] *= inv;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float HorizontalSum(Vector256<float> v)
+    {
+        var s = v.GetLower() + v.GetUpper();
+        var s2 = s.GetLower() + s.GetUpper();
+        return s2.ToScalar() + s2.GetElement(1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float HorizontalMax(Vector256<float> v)
+    {
+        var s = Avx.Max(v.GetLower(), v.GetUpper());
+        var lo = s.GetLower();
+        var hi = s.GetUpper();
+        return MathF.Max(MathF.Max(lo.ToScalar(), lo.GetElement(1)), MathF.Max(hi.ToScalar(), hi.GetElement(1)));
     }
 
     // ---------------------------------------------------------------- Conformer encoder
@@ -541,103 +831,297 @@ public sealed class SafetensorsV5Encp : IV5Encp
             return st.Data;
         }
 
-        public float[] Forward(float[] x, int frames)
+        public float[] Forward(float[] x, int frames, ParallelOptions po)
         {
             foreach (var layer in _layers)
             {
-                var y = Attention(layer, x, frames);
-                for (int i = 0; i < x.Length; i++) x[i] += y[i];
-                LayerNorm(x, frames, Hidden, layer.Norm1Gamma, layer.Norm1Beta);
+                var y = Attention(layer, x, frames, po);
+                AddInPlace(x, y);
+                LayerNorm(x, frames, Hidden, layer.Norm1Gamma, layer.Norm1Beta, po);
 
                 var f = layer.Ffn1.Forward(x, frames); // [768, T], padding 1 each side
-                for (int i = 0; i < f.Length; i++) if (f[i] < 0f) f[i] = 0f; // ReLU
+                ReluInPlace(f);
                 f = layer.Ffn2.Forward(f, frames);     // [192, T]
-                for (int i = 0; i < x.Length; i++) x[i] += f[i];
-                LayerNorm(x, frames, Hidden, layer.Norm2Gamma, layer.Norm2Beta);
+                AddInPlace(x, f);
+                LayerNorm(x, frames, Hidden, layer.Norm2Gamma, layer.Norm2Beta, po);
             }
             return x;
         }
 
-        private static float[] Attention(ConformerLayer layer, float[] x, int frames)
+        private static unsafe void ReluInPlace(float[] data)
+        {
+            int len = data.Length;
+            fixed (float* dp = data)
+            {
+                int i = 0;
+                if (MathOps.HasAvx2Fma)
+                {
+                    var zero = Vector256<float>.Zero;
+                    for (; i + 8 <= len; i += 8)
+                        Avx.Store(dp + i, Avx.Max(Avx.LoadVector256(dp + i), zero));
+                }
+                for (; i < len; i++) if (dp[i] < 0f) dp[i] = 0f;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static unsafe float[] Attention(ConformerLayer layer, float[] x, int frames, ParallelOptions po)
         {
             var q = layer.Q.Forward(x, frames); // [192, T]
             var k = layer.K.Forward(x, frames);
             var v = layer.V.Forward(x, frames);
+            var qt = ArrayPool<float>.Shared.Rent(frames * Hidden);
+            var kt = ArrayPool<float>.Shared.Rent(frames * Hidden);
+            var vt = ArrayPool<float>.Shared.Rent(frames * Hidden);
+            var attnT = ArrayPool<float>.Shared.Rent(frames * Hidden);
             var attn = new float[Hidden * frames];
-            float scale = 1f / MathF.Sqrt(HeadDim);
-            Parallel.For(0, frames, i =>
+            try
             {
-                Span<float> scores = frames <= 1024 ? stackalloc float[frames] : new float[frames];
-                for (int h = 0; h < Heads; h++)
+                TransposeCToT(q, Hidden, frames, qt);
+                TransposeCToT(k, Hidden, frames, kt);
+                TransposeCToT(v, Hidden, frames, vt);
+
+                float scale = 1f / MathF.Sqrt(HeadDim);
+                bool avx = MathOps.HasAvx2Fma;
+                Parallel.For(0, Heads * frames, po, task =>
                 {
+                    int h = task / frames;
+                    int i = task % frames;
                     int ho = h * HeadDim;
-                    float max = float.NegativeInfinity;
-                    for (int j = 0; j < frames; j++)
+                    var scores = _threadScores;
+                    if (scores == null || scores.Length < frames)
                     {
-                        float dot = 0;
-                        for (int d = 0; d < HeadDim; d++)
-                            dot += q[(ho + d) * frames + i] * k[(ho + d) * frames + j];
-                        dot *= scale;
-                        int rel = j - i + Window;
-                        if ((uint)rel < RelCount)
+                        scores = new float[frames];
+                        _threadScores = scores;
+                    }
+                    fixed (float* qp = qt, kp = kt, vp = vt, ap = attnT, sc = scores, rkp = layer.RelK, rvp = layer.RelV)
+                    {
+                        float* qr = qp + (long)i * Hidden + ho;
+                        if (avx)
                         {
-                            int ro = rel * HeadDim;
-                            float rdot = 0;
+                            // Precompute relative key biases for this query (window 9 entries).
+                            Span<float> relBias = stackalloc float[RelCount];
+                            for (int rel = 0; rel < RelCount; rel++)
+                            {
+                                float* rk = rkp + rel * HeadDim;
+                                var r0 = Avx.Multiply(Avx.LoadVector256(qr), Avx.LoadVector256(rk));
+                                var r1 = Avx.Multiply(Avx.LoadVector256(qr + 8), Avx.LoadVector256(rk + 8));
+                                var r2 = Avx.Multiply(Avx.LoadVector256(qr + 16), Avx.LoadVector256(rk + 16));
+                                r0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 24), Avx.LoadVector256(rk + 24), r0);
+                                r1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 32), Avx.LoadVector256(rk + 32), r1);
+                                r2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 40), Avx.LoadVector256(rk + 40), r2);
+                                r0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 48), Avx.LoadVector256(rk + 48), r0);
+                                r1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 56), Avx.LoadVector256(rk + 56), r1);
+                                r2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 64), Avx.LoadVector256(rk + 64), r2);
+                                r0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 72), Avx.LoadVector256(rk + 72), r0);
+                                r1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 80), Avx.LoadVector256(rk + 80), r1);
+                                r2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 88), Avx.LoadVector256(rk + 88), r2);
+                                relBias[rel] = HorizontalSum(r0 + r1 + r2) * scale;
+                            }
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float* kr = kp + (long)j * Hidden + ho;
+                                var a0 = Avx.Multiply(Avx.LoadVector256(qr), Avx.LoadVector256(kr));
+                                var a1 = Avx.Multiply(Avx.LoadVector256(qr + 8), Avx.LoadVector256(kr + 8));
+                                var a2 = Avx.Multiply(Avx.LoadVector256(qr + 16), Avx.LoadVector256(kr + 16));
+                                a0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 24), Avx.LoadVector256(kr + 24), a0);
+                                a1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 32), Avx.LoadVector256(kr + 32), a1);
+                                a2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 40), Avx.LoadVector256(kr + 40), a2);
+                                a0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 48), Avx.LoadVector256(kr + 48), a0);
+                                a1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 56), Avx.LoadVector256(kr + 56), a1);
+                                a2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 64), Avx.LoadVector256(kr + 64), a2);
+                                a0 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 72), Avx.LoadVector256(kr + 72), a0);
+                                a1 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 80), Avx.LoadVector256(kr + 80), a1);
+                                a2 = Fma.MultiplyAdd(Avx.LoadVector256(qr + 88), Avx.LoadVector256(kr + 88), a2);
+                                float s = HorizontalSum(a0 + a1 + a2) * scale;
+                                int rel = j - i + Window;
+                                if ((uint)rel < RelCount) s += relBias[rel];
+                                sc[j] = s;
+                            }
+                            SoftmaxRowAvx2(sc, frames);
+
+                            // P @ V (96 floats = 12 YMM accumulators, 14 live total -> zero spills).
+                            var o0 = Vector256<float>.Zero; var o1 = Vector256<float>.Zero;
+                            var o2 = Vector256<float>.Zero; var o3 = Vector256<float>.Zero;
+                            var o4 = Vector256<float>.Zero; var o5 = Vector256<float>.Zero;
+                            var o6 = Vector256<float>.Zero; var o7 = Vector256<float>.Zero;
+                            var o8 = Vector256<float>.Zero; var o9 = Vector256<float>.Zero;
+                            var o10 = Vector256<float>.Zero; var o11 = Vector256<float>.Zero;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                var pv = Avx.BroadcastScalarToVector256(sc + j);
+                                float* vr = vp + (long)j * Hidden + ho;
+                                o0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), o0);
+                                o1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), o1);
+                                o2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), o2);
+                                o3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), o3);
+                                o4 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 32), o4);
+                                o5 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 40), o5);
+                                o6 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 48), o6);
+                                o7 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 56), o7);
+                                o8 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 64), o8);
+                                o9 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 72), o9);
+                                o10 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 80), o10);
+                                o11 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 88), o11);
+                            }
+                            // Relative value term: only up to 9 valid window positions.
+                            for (int rel = 0; rel < RelCount; rel++)
+                            {
+                                int j = i + rel - Window;
+                                if ((uint)j >= (uint)frames) continue;
+                                var pv = Avx.BroadcastScalarToVector256(sc + j);
+                                float* rv = rvp + rel * HeadDim;
+                                o0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 0), o0);
+                                o1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 8), o1);
+                                o2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 16), o2);
+                                o3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 24), o3);
+                                o4 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 32), o4);
+                                o5 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 40), o5);
+                                o6 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 48), o6);
+                                o7 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 56), o7);
+                                o8 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 64), o8);
+                                o9 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 72), o9);
+                                o10 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 80), o10);
+                                o11 = Fma.MultiplyAdd(pv, Avx.LoadVector256(rv + 88), o11);
+                            }
+                            float* orow = ap + (long)i * Hidden + ho;
+                            Avx.Store(orow + 0, o0); Avx.Store(orow + 8, o1);
+                            Avx.Store(orow + 16, o2); Avx.Store(orow + 24, o3);
+                            Avx.Store(orow + 32, o4); Avx.Store(orow + 40, o5);
+                            Avx.Store(orow + 48, o6); Avx.Store(orow + 56, o7);
+                            Avx.Store(orow + 64, o8); Avx.Store(orow + 72, o9);
+                            Avx.Store(orow + 80, o10); Avx.Store(orow + 88, o11);
+                        }
+                        else
+                        {
+                            float max = float.NegativeInfinity;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float* kr = kp + (long)j * Hidden + ho;
+                                float dot = 0;
+                                for (int d = 0; d < HeadDim; d++) dot += qr[d] * kr[d];
+                                dot *= scale;
+                                int rel = j - i + Window;
+                                if ((uint)rel < RelCount)
+                                {
+                                    float* rk = rkp + rel * HeadDim;
+                                    float rdot = 0;
+                                    for (int d = 0; d < HeadDim; d++) rdot += qr[d] * rk[d];
+                                    dot += rdot * scale;
+                                }
+                                sc[j] = dot;
+                                if (dot > max) max = dot;
+                            }
+                            float sum = 0;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float e = MathF.Exp(sc[j] - max);
+                                sc[j] = e;
+                                sum += e;
+                            }
+                            float invSum = 1f / sum;
+                            float* orow = ap + (long)i * Hidden + ho;
                             for (int d = 0; d < HeadDim; d++)
-                                rdot += q[(ho + d) * frames + i] * layer.RelK[ro + d];
-                            dot += rdot * scale;
+                            {
+                                float acc = 0;
+                                for (int j = 0; j < frames; j++) acc += sc[j] * vp[(long)j * Hidden + ho + d];
+                                for (int rel = 0; rel < RelCount; rel++)
+                                {
+                                    int j = i + rel - Window;
+                                    if ((uint)j < (uint)frames) acc += sc[j] * rvp[rel * HeadDim + d];
+                                }
+                                orow[d] = acc * invSum;
+                            }
                         }
-                        scores[j] = dot;
-                        if (dot > max) max = dot;
                     }
-                    float sum = 0;
-                    for (int j = 0; j < frames; j++)
-                    {
-                        float e = MathF.Exp(scores[j] - max);
-                        scores[j] = e;
-                        sum += e;
-                    }
-                    float invSum = 1f / sum;
-                    for (int d = 0; d < HeadDim; d++)
-                    {
-                        float acc = 0;
-                        int ko = (ho + d) * frames;
-                        for (int j = 0; j < frames; j++) acc += scores[j] * v[ko + j];
-                        // relative value term: sum_j p[i,j] * emb_rel_v[j-i+Window]
-                        for (int j = 0; j < frames; j++)
-                        {
-                            int rel = j - i + Window;
-                            if ((uint)rel < RelCount)
-                                acc += scores[j] * layer.RelV[rel * HeadDim + d];
-                        }
-                        attn[(ho + d) * frames + i] = acc * invSum;
-                    }
-                }
-            });
+                });
+                TransposeTToC(attnT, Hidden, frames, attn);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(qt);
+                ArrayPool<float>.Shared.Return(kt);
+                ArrayPool<float>.Shared.Return(vt);
+                ArrayPool<float>.Shared.Return(attnT);
+            }
             return layer.O.Forward(attn, frames);
         }
 
-        private static void LayerNorm(float[] x, int frames, int channels, float[] gamma, float[] beta)
+        private static unsafe void LayerNorm(float[] x, int frames, int channels, float[] gamma, float[] beta, ParallelOptions po)
         {
-            Parallel.For(0, frames, t =>
+            // Keep eps = 1e-6f matching the original ONNX export and accumulate mean/variance in
+            // Vector256<double> across 8 contiguous frames at a time in [C, T] layout.
+            const float eps = 1e-6f;
+            if (MathOps.HasAvx2Fma && frames >= 8)
             {
-                double sum = 0;
-                for (int c = 0; c < channels; c++) sum += x[c * frames + t];
-                double mean = sum / channels;
-                double var = 0;
-                for (int c = 0; c < channels; c++)
+                int vecBlocks = frames / 8;
+                Parallel.For(0, vecBlocks, po, b =>
                 {
-                    double d = x[c * frames + t] - mean;
-                    var += d * d;
-                }
-                float inv = 1f / MathF.Sqrt((float)(var / channels) + 1e-6f);
-                float meanF = (float)mean;
-                for (int c = 0; c < channels; c++)
-                {
-                    int idx = c * frames + t;
-                    x[idx] = (x[idx] - meanF) * inv * gamma[c] + beta[c];
-                }
-            });
+                    int t = b * 8;
+                    fixed (float* xp = x, gp = gamma, bp = beta)
+                    {
+                        var sum0 = Vector256<double>.Zero;
+                        var sum1 = Vector256<double>.Zero;
+                        for (int c = 0; c < channels; c++)
+                        {
+                            var v8 = Avx.LoadVector256(xp + (long)c * frames + t);
+                            sum0 = Avx.Add(sum0, Avx.ConvertToVector256Double(v8.GetLower()));
+                            sum1 = Avx.Add(sum1, Avx.ConvertToVector256Double(v8.GetUpper()));
+                        }
+                        var invCh = Vector256.Create(1.0 / channels);
+                        var mean0 = Avx.Multiply(sum0, invCh);
+                        var mean1 = Avx.Multiply(sum1, invCh);
+
+                        var var0 = Vector256<double>.Zero;
+                        var var1 = Vector256<double>.Zero;
+                        for (int c = 0; c < channels; c++)
+                        {
+                            var v8 = Avx.LoadVector256(xp + (long)c * frames + t);
+                            var d0 = Avx.Subtract(Avx.ConvertToVector256Double(v8.GetLower()), mean0);
+                            var d1 = Avx.Subtract(Avx.ConvertToVector256Double(v8.GetUpper()), mean1);
+                            var0 = Fma.MultiplyAdd(d0, d0, var0);
+                            var1 = Fma.MultiplyAdd(d1, d1, var1);
+                        }
+                        var meanF = Vector256.Create(Avx.ConvertToVector128Single(mean0), Avx.ConvertToVector128Single(mean1));
+                        var v0f = Avx.ConvertToVector128Single(Avx.Multiply(var0, invCh));
+                        var v1f = Avx.ConvertToVector128Single(Avx.Multiply(var1, invCh));
+                        var varF = Vector256.Create(v0f, v1f);
+                        var invStd = Avx.Divide(Vector256<float>.One, Avx.Sqrt(Avx.Add(varF, Vector256.Create(eps))));
+
+                        for (int c = 0; c < channels; c++)
+                        {
+                            float* p = xp + (long)c * frames + t;
+                            var n = Avx.Multiply(Avx.Subtract(Avx.LoadVector256(p), meanF), invStd);
+                            Avx.Store(p, Fma.MultiplyAdd(n, Vector256.Create(gp[c]), Vector256.Create(bp[c])));
+                        }
+                    }
+                });
+                int tailStart = vecBlocks * 8;
+                for (int t = tailStart; t < frames; t++)
+                    LayerNormScalarFrame(x, frames, channels, gamma, beta, t, eps);
+                return;
+            }
+            Parallel.For(0, frames, po, t => LayerNormScalarFrame(x, frames, channels, gamma, beta, t, eps));
+        }
+
+        private static void LayerNormScalarFrame(float[] x, int frames, int channels, float[] gamma, float[] beta, int t, float eps)
+        {
+            double sum = 0;
+            for (int c = 0; c < channels; c++) sum += x[c * frames + t];
+            double mean = sum / channels;
+            double var = 0;
+            for (int c = 0; c < channels; c++)
+            {
+                double d = x[c * frames + t] - mean;
+                var += d * d;
+            }
+            float inv = 1f / MathF.Sqrt((float)(var / channels) + eps);
+            float meanF = (float)mean;
+            for (int c = 0; c < channels; c++)
+            {
+                int idx = c * frames + t;
+                x[idx] = (x[idx] - meanF) * inv * gamma[c] + beta[c];
+            }
         }
     }
 }

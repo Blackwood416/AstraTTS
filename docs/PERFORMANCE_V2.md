@@ -877,6 +877,19 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      SSL 6 s 538 → **263.1 ms**（反超 ORT ~300 ms）；gpt_encoder 100 → **45.6 ms**。
    - 数值：bert maxabs 5.34e-5（padding 掩码回归无 NaN）、ssl 7.69e-6、gpt k/v cache 9.89e-6/9.54e-6，
      topk 50/50；`dotnet test` 83/83 通过。
+17. **P4 `v5_encp` + `Conv1d` 卷积/注意力提速（agy 直接实现）**：
+   - `Layers.cs`：`Conv1d` kernel==1 加载期 `PackWeightB` 预打包 + `ForwardK1`（frames==1 零转置直调
+     `SgemmPackedB`，frames>1 用 ArrayPool + AVX2 8×8 转置，避开 4K aliasing）；大 dilation /
+     WaveNet 5×1 大卷积按 tap 预打包 `ForwardTapPacked`（消除 halo tile 膨胀）；tileCount<threads
+     时共享 tile 只填一次；向量化 FillTile LeakyReLU 与 KernelConvGeneric 尾块。
+   - `SafetensorsV5Encp.cs`：RefEncode 全部 Linear 预打包；Conformer/MRTE 注意力 AVX2+FMA +
+     `Exp256` + `Vector256<double>` 归一化 + 9-tap RelV；LayerNorm 8 帧一组 double 累加；
+     WnForward gating 后无分支清零次正规数（修复 Haswell 次正规数 assist 导致 skip GEMM 2.5× 变慢）。
+   - 实测：v5_encp Tp=105/Tr=500 **356.7 → 212.0 ms**（-40.6%；相对早期 392 ms 1.85×）；
+     Tp=8/Tt=10 102.5 → 64.0 ms；[wn] frames=420 in 56→43 ms、skip 24.5→9.6 ms（2.5×）；
+     encSsl/encText/mrte/enc2 1.8–2.1×；vocoder 440 帧 1204 → 1126 ms（略快）。
+   - 数值：fea_ref 6.21e-5、fea_todo 6.01e-5、ge 1.068e-4（|ge|max=171.1 时 1 ULP=1.53e-5，
+     相对 6.2e-7，cos 1.0）、vocoder 4.11e-5；`dotnet test` 83/83 通过。
 
 ---
 
