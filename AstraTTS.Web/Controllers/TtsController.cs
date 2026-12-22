@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Utils;
+using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using System.Diagnostics;
@@ -196,15 +197,32 @@ namespace AstraTTS.Web.Controllers
 
         /// <summary>
         /// 获取流式音频数据。返回 PCM Float32 音频流。
+        /// 同一会话只允许被原子启动一次；并发/重复请求返回 409 Conflict。
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpGet("stream/{sessionId}")]
         public async Task GetStream(string sessionId)
         {
-            var session = _sessionManager.GetSession(sessionId);
+            var session = _sessionManager.TryStartSession(sessionId);
             if (session == null)
             {
-                Response.StatusCode = 404;
+                if (_sessionManager.GetSession(sessionId) != null)
+                {
+                    Response.StatusCode = StatusCodes.Status409Conflict;
+                    await Response.WriteAsJsonAsync(new { error = "Stream session has already been started or completed." });
+                }
+                else
+                {
+                    Response.StatusCode = StatusCodes.Status404NotFound;
+                }
+                return;
+            }
+
+            if (!session.TryGetCancellationToken(out var sessionToken))
+            {
+                _sessionManager.RemoveSession(sessionId);
+                Response.StatusCode = StatusCodes.Status409Conflict;
+                await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
                 return;
             }
 
@@ -227,13 +245,13 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = session.CfgRate
             };
 
-            var cancellationToken = session.CancellationTokenSource.Token;
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
             var streamToken = linkedCts.Token;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, streamToken))
                 {
+                    _sessionManager.TouchSession(sessionId);
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);
                     await Response.Body.WriteAsync(bytes, streamToken);
@@ -253,22 +271,21 @@ namespace AstraTTS.Web.Controllers
             finally
             {
                 _sessionManager.RemoveSession(sessionId);
+                // 若清理/取消线程已将会话移出字典但未释放 CTS，在此幂等释放。
+                session.DisposeCancellationTokenSource();
             }
         }
 
         /// <summary>
-        /// 取消流式合成会话。
+        /// 取消流式合成会话。活跃流只发取消信号，由 GetStream 的 finally 移除并释放；
+        /// 未启动/已完成的会话立即移除并释放。
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpDelete("stream/{sessionId}")]
         public IActionResult CancelStreamSession(string sessionId)
         {
-            var session = _sessionManager.GetSession(sessionId);
-            if (session == null)
+            if (!_sessionManager.CancelSession(sessionId))
                 return NotFound(new { error = "Session not found" });
-
-            _sessionManager.CancelSession(sessionId);
-            _sessionManager.RemoveSession(sessionId);
 
             return Ok(new { message = "Session cancelled" });
         }
@@ -279,6 +296,7 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("stream/sessions")]
         public IActionResult GetStreamSessions()
         {
+            var now = DateTime.UtcNow;
             var sessions = _sessionManager.GetAllSessions()
                 .Select(s => new
                 {
@@ -291,7 +309,12 @@ namespace AstraTTS.Web.Controllers
                     s.CfgRate,
                     s.CreatedAt,
                     s.IsCompleted,
-                    Age = (DateTime.UtcNow - s.CreatedAt).TotalSeconds
+                    s.IsStarted,
+                    s.IsStreaming,
+                    s.IsActive,
+                    s.LastActivityAt,
+                    Age = (now - s.CreatedAt).TotalSeconds,
+                    IdleSeconds = (now - (s.LastActivityAt == default ? s.CreatedAt : s.LastActivityAt)).TotalSeconds
                 });
 
             return Ok(sessions);
@@ -359,6 +382,7 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 热重载配置。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("reload")]
         public async Task<IActionResult> Reload()
@@ -422,6 +446,7 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 获取完整配置。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("config")]
         public IActionResult GetConfig()
@@ -432,6 +457,7 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 更新并保存配置。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("config")]
         public async Task<IActionResult> UpdateConfig([FromBody] TTSConfig newConfig)
@@ -454,6 +480,7 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 重置设置为默认配置
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("config/reset")]
         public async Task<IActionResult> ResetConfig()
@@ -490,11 +517,25 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 添加或更新音色。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("avatars")]
         public async Task<IActionResult> AddOrUpdateAvatar([FromBody] Avatar avatar)
         {
-            if (string.IsNullOrEmpty(avatar.Id)) return BadRequest("Avatar ID is required.");
+            if (avatar is null)
+                return BadRequest(new { error = "Avatar body is required.", message = "Avatar body is required." });
+            if (!WebInputValidation.IsValidResourceId(avatar.Id))
+                return BadRequest(new
+                {
+                    error = "Avatar ID is required and may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
+                    message = "Invalid avatar ID."
+                });
+            if (avatar.References != null && avatar.References.Any(r => r == null || !WebInputValidation.IsValidResourceId(r.Id)))
+                return BadRequest(new
+                {
+                    error = "Reference IDs may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
+                    message = "Invalid reference ID."
+                });
 
             var existing = _sdk.Config.Avatars.Find(a => a.Id == avatar.Id);
             if (existing != null)
@@ -509,10 +550,14 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 删除音色。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpDelete("avatars/{id}")]
         public async Task<IActionResult> DeleteAvatar(string id)
         {
+            if (!WebInputValidation.IsValidResourceId(id))
+                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
+
             var avatar = _sdk.Config.Avatars.Find(a => a.Id == id);
             if (avatar == null) return NotFound($"Avatar '{id}' not found.");
 
@@ -528,10 +573,16 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 为指定音色添加/更新参考音频。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("avatars/{avatarId}/references")]
         public async Task<IActionResult> AddReference(string avatarId, [FromBody] ReferenceAudio reference)
         {
+            if (!WebInputValidation.IsValidResourceId(avatarId))
+                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
+            if (reference is null || !WebInputValidation.IsValidResourceId(reference.Id))
+                return BadRequest(new { error = "Invalid reference ID.", message = "Invalid reference ID." });
+
             var avatar = _sdk.Config.Avatars.Find(a => a.Id == avatarId);
             if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 
@@ -548,10 +599,14 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 删除参考音频。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpDelete("avatars/{avatarId}/references/{refId}")]
         public async Task<IActionResult> DeleteReference(string avatarId, string refId)
         {
+            if (!WebInputValidation.IsValidResourceId(avatarId) || !WebInputValidation.IsValidResourceId(refId))
+                return BadRequest(new { error = "Invalid avatar or reference ID.", message = "Invalid avatar or reference ID." });
+
             var avatar = _sdk.Config.Avatars.Find(a => a.Id == avatarId);
             if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 
@@ -621,11 +676,18 @@ namespace AstraTTS.Web.Controllers
         /// 列出指定音色目录下 references/ 中的音频文件。
         /// </summary>
         /// <param name="avatarId">音色 ID / 目录名</param>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("fs/avatars/{avatarId}/references")]
         public IActionResult ListReferenceFiles(string avatarId)
         {
-            var refsDir = Path.Combine(_sdk.Config.AvatarsDir, avatarId, "references");
+            if (!WebInputValidation.IsValidResourceId(avatarId))
+                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
+
+            var avatarsRoot = Path.GetFullPath(_sdk.Config.AvatarsDir);
+            var refsDir = Path.GetFullPath(Path.Combine(avatarsRoot, avatarId, "references"));
+            if (!WebInputValidation.IsPathWithinRoot(refsDir, avatarsRoot))
+                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
             if (!Directory.Exists(refsDir))
                 return Ok(Array.Empty<string>());
 
@@ -663,26 +725,67 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 浏览文件系统，列出文件和子目录。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("fs/browse")]
         public IActionResult BrowseFileSystem([FromQuery] string? path = null, [FromQuery] string? pattern = null)
         {
             try
             {
-                var dir = string.IsNullOrWhiteSpace(path)
-                    ? (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows) ? Environment.GetFolderPath(Environment.SpecialFolder.Desktop) : "/")
-                    : path;
+                if (WebInputValidation.ContainsNullChar(path))
+                    return BadRequest(new { error = "Invalid path.", message = "Invalid path." });
 
-                // If default desktop doesn't exist (e.g., some Windows Server or headless), fallback to C: or /
-                if (!Directory.Exists(dir))
+                if (!string.IsNullOrWhiteSpace(pattern) && !WebInputValidation.IsValidBrowsePattern(pattern))
+                    return BadRequest(new { error = "Invalid pattern.", message = "Invalid pattern." });
+
+                var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
+                var configuredRoots = _sdk.Config.AllowedBrowseRoots;
+                var hasAllowListConfig = configuredRoots != null && configuredRoots.Any(r => !string.IsNullOrWhiteSpace(r));
+                var allowedRoots = WebInputValidation.NormalizeBrowseRoots(configuredRoots);
+
+                if (hasAllowListConfig && allowedRoots.Count == 0)
+                    return StatusCode(403, new { error = "No valid allowed browse roots are configured.", message = "Browse is not permitted." });
+
+                string dir;
+                if (string.IsNullOrWhiteSpace(path))
                 {
-                    dir = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows) ? "C:\\" : "/";
+                    if (allowedRoots.Count > 0)
+                    {
+                        dir = allowedRoots.FirstOrDefault(Directory.Exists) ?? allowedRoots[0];
+                    }
+                    else
+                    {
+                        dir = isWindows ? Environment.GetFolderPath(Environment.SpecialFolder.Desktop) : "/";
+                        // If default desktop doesn't exist (e.g., some Windows Server or headless), fallback to C: or /
+                        if (!Directory.Exists(dir))
+                            dir = isWindows ? "C:\\" : "/";
+                    }
+                }
+                else
+                {
+                    dir = path!;
                 }
 
-                if (!Directory.Exists(dir))
-                    return BadRequest(new { error = "Directory does not exist", path = dir });
+                string fullDir;
+                try
+                {
+                    fullDir = Path.GetFullPath(dir);
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    return BadRequest(new { error = "Invalid path.", message = "Invalid path." });
+                }
 
-                var dirInfo = new DirectoryInfo(dir);
+                if (allowedRoots.Count > 0
+                    && !allowedRoots.Any(root => WebInputValidation.IsPathWithinRoot(fullDir, root)))
+                {
+                    return StatusCode(403, new { error = "Path is outside allowed browse roots.", message = "Path is outside allowed browse roots." });
+                }
+
+                if (!Directory.Exists(fullDir))
+                    return BadRequest(new { error = "Directory does not exist", message = "Directory does not exist", path = fullDir });
+
+                var dirInfo = new DirectoryInfo(fullDir);
                 var entries = new List<object>();
 
                 // Subdirectories
@@ -703,6 +806,13 @@ namespace AstraTTS.Web.Controllers
                     catch { /* skip inaccessible */ }
                 }
 
+                var parent = dirInfo.Parent?.FullName;
+                if (parent != null && allowedRoots.Count > 0
+                    && !allowedRoots.Any(root => WebInputValidation.IsPathWithinRoot(parent, root)))
+                {
+                    parent = null;
+                }
+
                 // Drive list for root navigation
                 var drives = DriveInfo.GetDrives()
                     .Where(d => d.IsReady)
@@ -712,7 +822,7 @@ namespace AstraTTS.Web.Controllers
                 return Ok(new
                 {
                     current = dirInfo.FullName,
-                    parent = dirInfo.Parent?.FullName,
+                    parent,
                     drives,
                     entries
                 });
@@ -757,12 +867,13 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 获取模型转换器状态
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("converter/status")]
         public IActionResult GetConverterStatus()
         {
             var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
-            var pythonPath = ResolveConverterPython(converterDir);
+            var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, _sdk.Config.ConverterPython);
 
             var v1Script = Path.Combine(converterDir, "v1_converter.py");
             var v2Script = Path.Combine(converterDir, "v2_converter.py");
@@ -772,7 +883,7 @@ namespace AstraTTS.Web.Controllers
 
             bool isPythonAvailable = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
                 ? System.IO.File.Exists(pythonPath)
-                : (System.IO.File.Exists(pythonPath) || pythonPath == "python3"); // 如果是系统 python3，我们假设它存在，或者由调用方实际验证
+                : (!Path.IsPathRooted(pythonPath) || System.IO.File.Exists(pythonPath)); // 系统 python3/python 按 PATH 解析，由调用方实际验证
 
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
@@ -799,12 +910,20 @@ namespace AstraTTS.Web.Controllers
         /// v5 导出需要上游 GPT-SoVITS 的完整依赖链（transformers / librosa / x_transformers ...），
         /// 打包内置的 Python runtime 并不包含，所以允许调用方指定另一个解释器。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("converter/probe")]
         public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null)
         {
             var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
-            var pythonPath = string.IsNullOrWhiteSpace(python) ? ResolveConverterPython(converterDir) : python!;
+            var configuredPython = _sdk.Config.ConverterPython;
+            var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
+            if (!string.IsNullOrWhiteSpace(python))
+            {
+                if (!ConverterPythonPolicy.TryResolveAllowedPython(python, converterDir, configuredPython, out var resolvedPython, out var pythonError))
+                    return BadRequest(new { pythonPath = python, error = pythonError, message = pythonError });
+                pythonPath = resolvedPython;
+            }
 
             if (_converterDepCache.TryGetValue(pythonPath, out var cached))
                 return Ok(new { pythonPath, modules = cached });
@@ -859,57 +978,69 @@ namespace AstraTTS.Web.Controllers
             }
         }
 
-        /// <summary>按平台解析转换器使用的 Python：Windows 用内嵌 runtime，其他平台优先 venv。</summary>
-        private static string ResolveConverterPython(string converterDir)
-        {
-            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
-                return Path.Combine(converterDir, "runtime", "python.exe");
-
-            var localVenv = Path.Combine(converterDir, ".venv", "bin", "python3");
-            var dockerVenv = "/opt/venv/bin/python3";
-            if (System.IO.File.Exists(localVenv)) return localVenv;
-            if (System.IO.File.Exists(dockerVenv)) return dockerVenv;
-            return "python3";
-        }
-
+        [AdminEndpoint]
         [HttpPost("fs/copy-file")]
         public IActionResult CopyFile([FromQuery] string sourcePath, [FromQuery] string targetDir)
         {
             try
             {
+                if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetDir))
+                    return BadRequest(new { error = "sourcePath and targetDir are required.", message = "sourcePath and targetDir are required." });
+                if (WebInputValidation.ContainsNullChar(sourcePath) || WebInputValidation.ContainsNullChar(targetDir))
+                    return BadRequest(new { error = "Invalid path.", message = "Invalid path." });
+                if (WebInputValidation.HasTraversalSegment(targetDir))
+                    return BadRequest(new { error = "targetDir must not contain '..' segments.", message = "Invalid targetDir." });
                 if (!System.IO.File.Exists(sourcePath))
-                    return BadRequest("Source file does not exist.");
+                    return BadRequest(new { error = "Source file does not exist.", message = "Source file does not exist." });
 
-                // 处理相对路径：如果以 resources/ 开头，则映射到 SDK 配置的物理目录
+                var resourcesRoot = Path.GetFullPath(_sdk.Config.ResourcesDir);
                 string physicalTargetDir;
                 if (!Path.IsPathRooted(targetDir))
                 {
                     if (targetDir.Replace('\\', '/').StartsWith("resources/", StringComparison.OrdinalIgnoreCase))
                     {
-                        // 去掉开头的 resources/，与 _sdk.Config.ResourcesDir 结合
+                        // 保留既有 resources/ 相对映射：映射到 SDK 配置的物理 ResourcesDir
                         var relativeToResources = targetDir.Substring("resources/".Length).TrimStart('\\', '/');
-                        physicalTargetDir = Path.Combine(_sdk.Config.ResourcesDir, relativeToResources);
+                        physicalTargetDir = Path.GetFullPath(Path.Combine(resourcesRoot, relativeToResources));
                     }
                     else
                     {
-                        // 其它相对路径默认相对于程序运行目录的父级（如果是 bin/Debug/... 下运行）
+                        // 其它相对路径默认相对于程序运行目录（保持既有语义，随后由白名单校验拦截越界）
                         physicalTargetDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, targetDir));
                     }
                 }
                 else
                 {
-                    physicalTargetDir = targetDir;
+                    physicalTargetDir = Path.GetFullPath(targetDir);
                 }
+
+                if (!WebInputValidation.IsPathWithinRoot(physicalTargetDir, resourcesRoot))
+                {
+                    return StatusCode(403, new
+                    {
+                        error = "targetDir must resolve inside ResourcesDir.",
+                        message = "targetDir must resolve inside ResourcesDir."
+                    });
+                }
+
+                var fileName = Path.GetFileName(sourcePath);
+                if (string.IsNullOrEmpty(fileName))
+                    return BadRequest(new { error = "Invalid source file name.", message = "Invalid source file name." });
+
+                var destPath = Path.GetFullPath(Path.Combine(physicalTargetDir, fileName));
+                if (!WebInputValidation.IsPathWithinRoot(destPath, resourcesRoot))
+                    return StatusCode(403, new { error = "Destination path escapes ResourcesDir.", message = "Invalid destination path." });
 
                 if (!Directory.Exists(physicalTargetDir))
                     Directory.CreateDirectory(physicalTargetDir);
 
-                var fileName = Path.GetFileName(sourcePath);
-                var destPath = Path.Combine(physicalTargetDir, fileName);
-
                 System.IO.File.Copy(sourcePath, destPath, true);
 
                 return Ok(new { success = true, fileName, destPath });
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return BadRequest(new { error = ex.Message, message = "Invalid path." });
             }
             catch (Exception ex)
             {
@@ -921,6 +1052,7 @@ namespace AstraTTS.Web.Controllers
         /// <summary>
         /// 启动模型转换进程，通过 SSE 流式推送日志。
         /// </summary>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("converter/run")]
         public async Task ConverterRun(
@@ -950,23 +1082,36 @@ namespace AstraTTS.Web.Controllers
             try
             {
                 // Resolve paths
+                var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
                 var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
-                string pythonPath = ResolveConverterPython(converterDir);
+                var configuredPython = _sdk.Config.ConverterPython;
+                string pythonPath;
                 if (!string.IsNullOrWhiteSpace(python))
                 {
-                    if (!System.IO.File.Exists(python))
+                    if (!ConverterPythonPolicy.TryResolveAllowedPython(python, converterDir, configuredPython, out var resolvedPython, out var pythonError))
+                    {
+                        await SendEvent("error", pythonError ?? "不允许的 Python 解释器");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+                    pythonPath = resolvedPython;
+                    if (Path.IsPathRooted(pythonPath) && !System.IO.File.Exists(pythonPath))
                     {
                         await SendEvent("error", $"指定的 Python 解释器不存在: {python}");
                         await SendEvent("done", "Process finished with error.");
                         return;
                     }
-                    pythonPath = python!;
                     await SendEvent("info", $"使用指定的 Python 解释器: {pythonPath}");
                 }
-                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
-                    && !System.IO.File.Exists(pythonPath))
+                else
                 {
-                    await SendEvent("error", "Windows Python runtime not found: " + pythonPath);
+                    pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
+                }
+                if (Path.IsPathRooted(pythonPath) && !System.IO.File.Exists(pythonPath))
+                {
+                    await SendEvent("error", isWindows
+                        ? "Windows Python runtime not found: " + pythonPath
+                        : "Python interpreter not found: " + pythonPath);
                     await SendEvent("done", "Process finished with error.");
                     return;
                 }
@@ -984,6 +1129,50 @@ namespace AstraTTS.Web.Controllers
                     await SendEvent("done", "Process finished with error.");
                     return;
                 }
+                if (!WebInputValidation.IsValidResourceId(avatarId))
+                {
+                    await SendEvent("error", "音色 ID 只能包含字母、数字、下划线、连字符和点，且不能包含路径分隔符或 '..'");
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
+
+                // 校验用户提供的权重/上游路径：拒绝 NUL 字符，指定时必须存在（允许任意绝对路径）。
+                async Task<bool> ValidateFileInput(string? value, string label)
+                {
+                    if (string.IsNullOrWhiteSpace(value)) return true;
+                    if (WebInputValidation.ContainsNullChar(value))
+                    {
+                        await SendEvent("error", $"{label} 路径包含非法字符");
+                        await SendEvent("done", "Process finished with error.");
+                        return false;
+                    }
+                    if (!System.IO.File.Exists(value))
+                    {
+                        await SendEvent("error", $"{label} 文件不存在: {value}");
+                        await SendEvent("done", "Process finished with error.");
+                        return false;
+                    }
+                    return true;
+                }
+
+                if (!await ValidateFileInput(ckpt, "GPT 权重 (.ckpt)")) return;
+                if (!await ValidateFileInput(pth, "SoVITS 权重 (.pth)")) return;
+                if (!await ValidateFileInput(vocoder, "声码器权重 (.pth)")) return;
+                if (!string.IsNullOrWhiteSpace(upstream))
+                {
+                    if (WebInputValidation.ContainsNullChar(upstream))
+                    {
+                        await SendEvent("error", "上游目录路径包含非法字符");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+                    if (!System.IO.Directory.Exists(upstream) && !System.IO.File.Exists(upstream))
+                    {
+                        await SendEvent("error", $"上游目录不存在: {upstream}");
+                        await SendEvent("done", "Process finished with error.");
+                        return;
+                    }
+                }
 
                 var scriptName = format == "v1" ? "v1_converter.py" : "v2_converter.py";
                 var scriptPath = Path.Combine(converterDir, scriptName);
@@ -996,7 +1185,14 @@ namespace AstraTTS.Web.Controllers
 
                 // v1 产出 models_v1/{id}（vits.onnx）；v2/v5 产出 models_v2/{id}
                 var modelRoot = format == "v1" ? "models_v1" : "models_v2";
-                var outDir = Path.Combine(_sdk.Config.ResourcesDir, modelRoot, avatarId);
+                var modelRootDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, modelRoot));
+                var outDir = Path.GetFullPath(Path.Combine(modelRootDir, avatarId));
+                if (!WebInputValidation.IsPathWithinRoot(outDir, modelRootDir))
+                {
+                    await SendEvent("error", "输出目录必须位于模型资源目录内");
+                    await SendEvent("done", "Process finished with error.");
+                    return;
+                }
                 var args = new List<string> { scriptPath };
 
                 if (format == "v1")

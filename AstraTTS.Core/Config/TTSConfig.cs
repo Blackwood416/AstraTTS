@@ -568,6 +568,34 @@ namespace AstraTTS.Core.Config
             string.IsNullOrEmpty(G2P.CustomDictPath) ? null : Path.Combine(SharedDir, G2P.CustomDictPath);
 
         // ============================================================
+        // Web 管理端点安全
+        // ============================================================
+
+        /// <summary>
+        /// 是否启用管理/写操作端点（/api/tts/config、/avatars 写操作、/fs/*、/converter/*）。
+        /// 设为 false 时这些端点返回 403；/api/tts/predict、predict-stream、avatars 查询、
+        /// info/status 与 OpenAI 兼容端点不受影响。默认 true 以兼容本地开发。
+        /// </summary>
+        public bool EnableAdminEndpoints { get; set; } = true;
+
+        /// <summary>
+        /// 管理端点 API Key。非空时要求请求头 Authorization: Bearer &lt;key&gt;
+        /// 或 X-Admin-Key: &lt;key&gt;。留空表示不鉴权（本地开发默认）。
+        /// </summary>
+        public string? AdminApiKey { get; set; }
+
+        /// <summary>
+        /// /api/tts/fs/browse 允许浏览的根目录白名单。留空/未配置 = 不限制（仅拒绝非法路径）。
+        /// </summary>
+        public List<string>? AllowedBrowseRoots { get; set; }
+
+        /// <summary>
+        /// 转换器使用的 Python 解释器路径。留空时自动解析内置 runtime / venv / python3。
+        /// 同时作为 converter/probe 与 converter/run 的 python 参数白名单来源。
+        /// </summary>
+        public string? ConverterPython { get; set; }
+
+        // ============================================================
         // 配置加载与保存
         // ============================================================
 
