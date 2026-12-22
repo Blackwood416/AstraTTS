@@ -17,6 +17,24 @@ public interface ISovits
     /// </summary>
     float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale);
+
+    /// <summary>
+    /// Creates an incremental streaming session.  Speaker conditioning (ref_enc + sv_emb + PReLU)
+    /// and text encoding are computed once; <see cref="IVitsStream.Push"/> then decodes only newly
+    /// generated semantic codes using a bounded left-context window with overlap crossfade.
+    /// </summary>
+    IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale);
+}
+
+/// <summary>Incremental 32 kHz SoVITS decoder session.</summary>
+public interface IVitsStream : IDisposable
+{
+    /// <summary>
+    /// Append newly generated semantic codes and return newly available 32 kHz PCM.
+    /// Set <paramref name="isFinal"/> on the last call to flush the held overlap tail.
+    /// </summary>
+    float[] Push(long[] newCodes, bool isFinal);
 }
 
 /// <summary>
@@ -185,6 +203,18 @@ public sealed class SafetensorsSovits : ISovits
                 throw new InvalidDataException($"{name}: shape [{string.Join(",", st.Shape)}] != [{string.Join(",", shape)}]");
     }
 
+    public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale)
+    {
+        if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
+        if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive", nameof(referSpecLen));
+        if (referSpec == null || referSpec.Length < 1025 * referSpecLen)
+            throw new ArgumentException("referSpec too short for 1025 channels", nameof(referSpec));
+        if (svEmb != null && svEmb.Length != SvDim)
+            throw new ArgumentException($"svEmb must have {SvDim} floats", nameof(svEmb));
+        return new SovitsStream(this, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+    }
+
     public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale)
     {
@@ -201,7 +231,22 @@ public sealed class SafetensorsSovits : ISovits
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
         var sw = timing ? Stopwatch.StartNew() : null;
 
-        // 1. ge = PReLU(ref_enc(refer_spec[:, :704]) + sv_emb @ W_sv + b_sv)
+        // 1. ge = PReLU(ref_enc(refer_spec[:, :704]) + sv_emb @ W_sv + b_sv) + ge_to512
+        var (ge, ge512) = ComputeGe(referSpec, referSpecLen, svEmb, po);
+        double tGe = sw?.Elapsed.TotalMilliseconds ?? 0;
+
+        // 2-5. quantizer/enc_p/flow/dec
+        var textEnc = EncodeText(textSeq, po);
+        var audio = SynthesizeCore(codes, textEnc, textSeq.Length, ge, ge512, noiseScale,
+            perFrameNoise: false, frameOffset: 0, po, timing,
+            out double tEncP, out double tFlow, out double tDec);
+        if (sw != null)
+            Console.WriteLine($"[sovits] codes={codes.Length} frames={codes.Length * 2} ge={tGe:F1}ms encp={tEncP:F1}ms flow={tFlow:F1}ms dec={tDec:F1}ms");
+        return audio;
+    }
+
+    private (float[] Ge, float[] Ge512) ComputeGe(float[] referSpec, int referSpecLen, float[]? svEmb, ParallelOptions po)
+    {
         var ge = RefEncode(referSpec, referSpecLen, po);
         if (svEmb != null)
         {
@@ -217,10 +262,28 @@ public sealed class SafetensorsSovits : ISovits
             if (ge[i] < 0f) ge[i] *= _preluSlope[i];
         }
         var ge512 = LinearAddPacked(ge, 1, Gin, _geTo512Packed, _geTo512Bias, 512);
-        double tGe = sw?.Elapsed.TotalMilliseconds ?? 0;
-        sw?.Restart();
+        return (ge, ge512);
+    }
 
-        // 2. quantizer.decode + nearest x2
+    private float[] EncodeText(long[] textSeq, ParallelOptions po)
+    {
+        int phoneFrames = textSeq.Length;
+        var text = new float[Hidden * phoneFrames];
+        for (int p = 0; p < phoneFrames; p++)
+        {
+            long id = textSeq[p];
+            if (id < 0 || id >= TextVocab) throw new ArgumentException($"phone id out of range: {id}");
+            int src = (int)id * Hidden;
+            for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
+        }
+        return _encoderText.Forward(text, phoneFrames, po);
+    }
+
+    private unsafe float[] EncodeZ(long[] codes, float[] textEnc, int phoneFrames,
+        float[] ge, float[] ge512, float noiseScale, bool perFrameNoise, int frameOffset,
+        ParallelOptions po, bool timing, out double tEncP, out double tFlow, out int frames)
+    {
+        var sw = timing ? Stopwatch.StartNew() : null;
         int codeFrames = codes.Length;
         var q = new float[768 * codeFrames];
         for (int t = 0; t < codeFrames; t++)
@@ -231,29 +294,21 @@ public sealed class SafetensorsSovits : ISovits
             for (int c = 0; c < 768; c++) q[c * codeFrames + t] = _codebook[src + c];
         }
         var y = Upsample2(q, 768, codeFrames);
-        int frames = codeFrames * 2;
+        frames = codeFrames * 2;
 
-        // 3. enc_p: ssl_proj -> encoder_ssl -> text_embedding/encoder_text -> MRTE -> encoder2 -> proj
+        // enc_p: ssl_proj -> encoder_ssl -> MRTE(textEnc) -> encoder2 -> proj
         y = _sslProj.Forward(y, frames);
         y = _encoderSsl.Forward(y, frames, po);
-        int phoneFrames = textSeq.Length;
-        var text = new float[Hidden * phoneFrames];
-        for (int p = 0; p < phoneFrames; p++)
-        {
-            long id = textSeq[p];
-            if (id < 0 || id >= TextVocab) throw new ArgumentException($"phone id out of range: {id}");
-            int src = (int)id * Hidden;
-            for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
-        }
-        text = _encoderText.Forward(text, phoneFrames, po);
-        y = Mrte(y, frames, text, phoneFrames, ge512, po);
+        y = Mrte(y, frames, textEnc, phoneFrames, ge512, po);
         y = _encoder2.Forward(y, frames, po);
         var stats = _proj.Forward(y, frames); // [384, T] = m (0..191), logs (192..383)
         int statsLen = Hidden * frames;
         var z = new float[statsLen];
         if (noiseScale != 0f)
         {
-            var noise = GaussianNoise(statsLen, 0x5EED1234UL);
+            var noise = perFrameNoise
+                ? GaussianNoiseFrames(frameOffset, frames, Hidden)
+                : GaussianNoise(statsLen, 0x5EED1234UL);
             for (int i = 0; i < statsLen; i++)
             {
                 float logVar = stats[statsLen + i];
@@ -264,23 +319,193 @@ public sealed class SafetensorsSovits : ISovits
         {
             Array.Copy(stats, 0, z, 0, statsLen);
         }
-        double tEncP = sw?.Elapsed.TotalMilliseconds ?? 0;
+        tEncP = sw?.Elapsed.TotalMilliseconds ?? 0;
         sw?.Restart();
 
-        // 4. flow reverse: for i = 3..0: Flip; ResidualCouplingLayer reverse
+        // flow reverse: for i = 3..0: Flip; ResidualCouplingLayer reverse
         for (int i = 3; i >= 0; i--)
         {
             FlipChannels(z, Hidden, frames);
             z = FlowReverse(_flows[i], z, frames, ge, po);
         }
-        double tFlow = sw?.Elapsed.TotalMilliseconds ?? 0;
-        sw?.Restart();
+        tFlow = sw?.Elapsed.TotalMilliseconds ?? 0;
+        return z;
+    }
 
-        // 5. dec Generator (32 kHz, upsample factor 640)
+    private unsafe float[] SynthesizeCore(long[] codes, float[] textEnc, int phoneFrames,
+        float[] ge, float[] ge512, float noiseScale, bool perFrameNoise, int frameOffset,
+        ParallelOptions po, bool timing, out double tEncP, out double tFlow, out double tDec)
+    {
+        var z = EncodeZ(codes, textEnc, phoneFrames, ge, ge512, noiseScale, perFrameNoise, frameOffset,
+            po, timing, out tEncP, out tFlow, out int frames);
+        var sw = timing ? Stopwatch.StartNew() : null;
         var audio = Decode(z, frames, ge, po);
-        if (sw != null)
-            Console.WriteLine($"[sovits] codes={codeFrames} frames={frames} ge={tGe:F1}ms encp={tEncP:F1}ms flow={tFlow:F1}ms dec={sw.Elapsed.TotalMilliseconds:F1}ms");
+        tDec = sw?.Elapsed.TotalMilliseconds ?? 0;
         return audio;
+    }
+
+    private static float[] GaussianNoiseFrames(int frameStart, int frameCount, int channels)
+    {
+        // Deterministic per-absolute-frame noise so overlapping windows see identical noise
+        // for the same absolute frames (improves crossfade continuity).
+        var result = new float[checked(frameCount * channels)];
+        int pos = 0;
+        for (int f = 0; f < frameCount; f++)
+        {
+            ulong state = 0x5EED1234UL + (ulong)(frameStart + f) * 0x9E3779B97F4A7C15UL;
+            for (int c = 0; c < channels; c += 2)
+            {
+                double u1 = NextUnit(ref state);
+                double u2 = NextUnit(ref state);
+                double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
+                double theta = 2.0 * Math.PI * u2;
+                result[pos + c] = (float)(r * Math.Cos(theta));
+                if (c + 1 < channels) result[pos + c + 1] = (float)(r * Math.Sin(theta));
+            }
+            pos += channels;
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Sliding-window streaming decoder: keeps speaker/text conditioning fixed, decodes
+    /// [left context + new codes] with the full enc_p/flow/dec chain and crossfades the
+    /// held overlap tail in the waveform domain.
+    /// </summary>
+    private sealed class SovitsStream : IVitsStream
+    {
+        private const int SamplesPerCode = 1280; // 2 frames/code * 640 upsample
+        private readonly SafetensorsSovits _owner;
+        private readonly float[] _textEnc;
+        private readonly int _phoneFrames;
+        private readonly float[] _ge;
+        private readonly float[] _ge512;
+        private readonly float _noiseScale;
+        private readonly ParallelOptions _po;
+        private readonly List<long> _allCodes = new();
+        private readonly int _contextCodes;
+        private readonly int _overlapCodes;
+        private readonly int _lookaheadCodes;
+        private readonly bool _timing;
+        private float[] _held = Array.Empty<float>();
+        private int _processedCodes;
+        private bool _disposed;
+
+        public SovitsStream(SafetensorsSovits owner, long[] textSeq, float[] referSpec, int referSpecLen,
+            float[]? svEmb, float noiseScale)
+        {
+            _owner = owner;
+            _noiseScale = noiseScale;
+            _po = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
+            (_ge, _ge512) = owner.ComputeGe(referSpec, referSpecLen, svEmb, _po);
+            _phoneFrames = textSeq.Length;
+            _textEnc = owner.EncodeText(textSeq, _po);
+            _contextCodes = ParseEnvInt("ASTRATTS_V2_STREAM_CONTEXT", 12, 0, 64);
+            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 2, 0, 16), _contextCodes);
+            _lookaheadCodes = ParseEnvInt("ASTRATTS_V2_STREAM_LOOKAHEAD", 0, 0, 64);
+            _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
+        }
+
+        private static int ParseEnvInt(string name, int def, int min, int max)
+        {
+            string? s = Environment.GetEnvironmentVariable(name);
+            return int.TryParse(s, out int v) ? Math.Clamp(v, min, max) : def;
+        }
+
+        public float[] Push(long[] newCodes, bool isFinal)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
+            int newLen = newCodes?.Length ?? 0;
+            if (newLen > 0)
+            {
+                for (int i = 0; i < newLen; i++)
+                {
+                    long id = newCodes![i];
+                    if (id < 0 || id >= 1024) throw new ArgumentException($"semantic code out of range: {id}");
+                }
+                _allCodes.AddRange(newCodes!);
+            }
+            int total = _allCodes.Count;
+            int S = _processedCodes;
+            int E = isFinal ? total : total - _lookaheadCodes;
+            if (E <= S)
+            {
+                if (!isFinal || _held.Length == 0) return Array.Empty<float>();
+                var flush = _held;
+                _held = Array.Empty<float>();
+                return flush;
+            }
+
+            int winStart = Math.Max(0, S - _contextCodes);
+            int winEnd = Math.Min(total, E + _lookaheadCodes);
+            int winLen = winEnd - winStart;
+
+            long t0 = _timing ? Stopwatch.GetTimestamp() : 0;
+            // Full-prefix enc_p + flow keeps Conformer/MRTE self-attention identical to the
+            // non-streaming path; only the dominant convolutional decoder is windowed.
+            var allCodes = _allCodes.ToArray();
+            var zFull = _owner.EncodeZ(allCodes, _textEnc, _phoneFrames, _ge, _ge512,
+                _noiseScale, perFrameNoise: true, frameOffset: 0, _po, timing: false,
+                out _, out _, out int totalFrames);
+            int winStartFrame = winStart * 2;
+            int winFrames = winLen * 2;
+            var zSlice = new float[Hidden * winFrames];
+            for (int c = 0; c < Hidden; c++)
+                Array.Copy(zFull, c * totalFrames + winStartFrame, zSlice, c * winFrames, winFrames);
+            var audioWin = _owner.Decode(zSlice, winFrames, _ge, _po);
+            double ms = _timing ? Stopwatch.GetElapsedTime(t0).TotalMilliseconds : 0;
+
+            int regionCodes = E - S;
+            int regionSamples = regionCodes * SamplesPerCode;
+            int offsetS = (S - winStart) * SamplesPerCode;
+            int holdCodes = isFinal ? 0 : Math.Min(_overlapCodes, regionCodes);
+            int holdSamples = holdCodes * SamplesPerCode;
+            int heldLen = _held.Length;
+            var output = new float[heldLen + regionSamples - holdSamples];
+            int outPos = 0;
+            if (heldLen > 0)
+            {
+                int heldOffset = offsetS - heldLen;
+                if (heldOffset >= 0)
+                {
+                    for (int j = 0; j < heldLen; j++)
+                    {
+                        float t = (j + 0.5f) / heldLen;
+                        float wIn = MathF.Sin(0.5f * MathF.PI * t);
+                        float wOut = MathF.Cos(0.5f * MathF.PI * t);
+                        output[outPos + j] = _held[j] * wOut + audioWin[heldOffset + j] * wIn;
+                    }
+                }
+                else
+                {
+                    Array.Copy(_held, 0, output, outPos, heldLen);
+                }
+                outPos += heldLen;
+            }
+            int copyNew = regionSamples - holdSamples;
+            Array.Copy(audioWin, offsetS, output, outPos, copyNew);
+            outPos += copyNew;
+            if (holdSamples > 0)
+            {
+                _held = new float[holdSamples];
+                Array.Copy(audioWin, offsetS + copyNew, _held, 0, holdSamples);
+            }
+            else
+            {
+                _held = Array.Empty<float>();
+            }
+            _processedCodes = E;
+            if (_timing)
+                Console.WriteLine($"[sovits-stream] new={newLen} region={S}..{E} win={winStart}..{winEnd} final={isFinal} ms={ms:F1} emit={output.Length}");
+            return output;
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            _held = Array.Empty<float>();
+            _allCodes.Clear();
+        }
     }
 
     private unsafe float[] RefEncode(float[] referSpec, int frames, ParallelOptions po)

@@ -1270,9 +1270,20 @@ namespace AstraTTS.Core.Core
             // ========== 2. GPT Step Loop with Retry ==========
             int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
             // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
-            int maxRetries = _isV5 ? 1 : options.MaxRetries!.Value;
+            // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
+            bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
+            int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
             int retryCount = 0;
             bool success = false;
+
+            float[]? flatReferSpec = null;
+            if (useNativeSovitsStream)
+            {
+                int specDim = referSpec.GetLength(0);
+                int specLen = referSpec.GetLength(1);
+                flatReferSpec = new float[checked(specDim * specLen)];
+                Buffer.BlockCopy(referSpec, 0, flatReferSpec, 0, flatReferSpec.Length * sizeof(float));
+            }
 
             V5StreamingSynthesizer? v5Stream = null;
             // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
@@ -1296,9 +1307,17 @@ namespace AstraTTS.Core.Core
                 retryCount++;
                 generatedTokens.Clear();
                 GptStepCache? gptKvCache = null;
+                IVitsStream? sovitsStream = null;
                 try
                 {
                     if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
+
+                    if (useNativeSovitsStream)
+                    {
+                        sovitsStream = _sovitsBackend!.CreateStream(phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale);
+                    }
+                    int sovitsEmittedTokens = 0;
+                    bool sovitsFinalized = false;
 
                     long currentToken = SampleTopK(topkValues, topkIndices, temperature);
                     generatedTokens.Add(currentToken);
@@ -1360,6 +1379,23 @@ namespace AstraTTS.Core.Core
                                 }
                                 lastEmitPosition = generatedTokens.Count;
                             }
+                            else if (sovitsStream != null)
+                            {
+                                var deltaTokens = tokensForVocoder.Length > sovitsEmittedTokens
+                                    ? tokensForVocoder[sovitsEmittedTokens..]
+                                    : Array.Empty<long>();
+                                if (deltaTokens.Length > 0 || isEOS)
+                                {
+                                    long st = Stopwatch.GetTimestamp();
+                                    var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
+                                    Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
+                                    Stats.SovitsCalls++;
+                                    sovitsEmittedTokens = tokensForVocoder.Length;
+                                    if (isEOS) sovitsFinalized = true;
+                                    if (chunkAudio.Length > 0) yield return chunkAudio;
+                                }
+                                lastEmitPosition = generatedTokens.Count;
+                            }
                             else if (tokensForVocoder.Length > 0)
                             {
                                 var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate);
@@ -1394,6 +1430,29 @@ namespace AstraTTS.Core.Core
                         Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
                                           $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
                                           "可用更大的 cache_len 或拆分文本。");
+                    }
+
+                    if (sovitsStream != null)
+                    {
+                        if (!sovitsFinalized)
+                        {
+                            var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
+                            var delta = tailTokens.Length > sovitsEmittedTokens
+                                ? tailTokens[sovitsEmittedTokens..]
+                                : Array.Empty<long>();
+                            long st = Stopwatch.GetTimestamp();
+                            var tailAudio = sovitsStream.Push(delta, true);
+                            Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
+                            Stats.SovitsCalls++;
+                            if (tailAudio.Length > 0) yield return tailAudio;
+                            sovitsFinalized = true;
+                        }
+                        DebugLog($"[V2] native SoVITS 流式完成: {generatedTokens.Count} tokens, " +
+                                 $"{Stats.SovitsCalls} calls, {Stats.SovitsMs:F0}ms");
+                        if (generatedTokens.Count < minExpectedTokens && DebugMode)
+                            DebugLog($"[InferStream] native SoVITS token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
+                        success = true;
+                        break;
                     }
 
                     if (v5Stream != null)
@@ -1438,6 +1497,7 @@ namespace AstraTTS.Core.Core
                 }
                 finally
                 {
+                    sovitsStream?.Dispose();
                     gptKvCache?.Dispose();
                 }
             }
