@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  A high-performance speech synthesis solution based on ONNX Runtime, supporting streaming output, concurrent inference, and multi-voice management.
+  A high-performance cross-platform speech synthesis solution based on .NET 10 with native safetensors / Vulkan (V2 has no ONNX Runtime dependency; V1 remains compatible).
 </p>
 
 <p align="center">
@@ -27,26 +27,22 @@
 
 ## 🚧 In Development (main branch, not released yet)
 
-- 🆕 **GPT-SoVITS v5 support**: 48 kHz conditional flow matching (CFM) inference with native
-  ONNX export of five subgraphs; the real `s2Gv5turbo.pth` weights pass ASR content
-  verification (CER 0.000), and the WebUI converter page can convert v5 directly.
-- 📦 **fp16 weight export (default)**: subgraph total 1527 MB → 797 MB, while `cfm_step`
-  velocity stays accurate to ~1e-6.
-- 🌊 **True windowed streaming**: a line-by-line port of upstream `stream_v5_windows`,
-  sample-identical to upstream at the algorithm layer.
-- ⚡ **Second performance round**: ONNX Runtime upgraded to 1.31.1 (vocoder −25%, load
-  14.7s → 7.5s), the autoregressive `gpt_step` now gets its own 8-thread limit (−7.6%/step);
-  DirectML measured 17–20× faster per graph, but it compiles shaders per concrete shape
-  (9–53 s the first time a shape appears), so it is shipped only as an opt-in build.
-- 🚀 **Third performance round (v5 reaches real time)**: streaming acoustic windows now
-  overlap with semantic-token generation on a background thread, one DirectML shape per
-  sentence (fixed buckets), and `tools/v5_optimize_gpt.py` post-processes `gpt_step`
-  (KV shrink + dynamic INT8 + slot graph where the engine owns the KV cache zero-copy),
-  taking `gpt_step` from 23.7 to 12.7 ms/step; streaming RTF **0.96** (4.4 s sentence) /
-  **0.70** (10.5 s sentence), CER 0.000 for both.
-- 📄 See [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md),
-  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) and
-  [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md).
+- 🧩 **V2 fully de-ONNX**: all 10 V5 subgraphs and all 6 v2ProPlus subgraphs now run on
+  pure managed `.safetensors` inference (`AstraTTS.Inference`); the V2 engine has removed
+  its ONNX Runtime path, while V1 keeps ONNX Runtime for compatibility.
+- ⚡ **Vulkan GPU backend (`AstraTTS.Vulkan`)**: generic F32 shader path by default for V5
+  `cfm_step`/`cfm_cond`/`vocoder`/`v5_encp`/`gpt_encoder` and v2ProPlus `sovits`;
+  cooperative-matrix FP16 is an opt-in acceleration.
+- 🚀 **Streaming performance**: all-native V5 streaming RTF 0.888 (short) / 0.778 (long);
+  on Vulkan F32, 80-character long text reaches V5 RTF 0.173 and v2ProPlus RTF 0.293
+  with ASR CER 0.000.
+- 🌊 **Streaming**: V5 windowed streaming (port of upstream `stream_v5_windows`) and
+  incremental native SoVITS streaming for v2ProPlus; 1024-slot GPT KV cache for long text.
+- 🛠️ **Engineering**: per-request avatar/reference switching, SDK/pool lifecycle,
+  unified native converter, OpenAI Audio-compatible endpoints (`/v1/audio/speech`,
+  `/v1/models`), admin endpoint protection and streaming session management.
+- 📄 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md),
+  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) and [docs/ENGINEERING.md](docs/ENGINEERING.md).
 
 ---
 
@@ -70,10 +66,10 @@ AstraTTS v1.2.1 brings comprehensive deployment optimizations and experience upg
 
 ## ✨ Features
 
-- 🚀 **High-Performance Inference** - Powered by ONNX Runtime and deeply optimized for CPU instruction sets, making inference speeds far faster than traditional Python execution.
+- 🚀 **High-Performance Inference** - V2 uses pure managed AVX2/FMA kernels and optional Vulkan compute shaders; V1 keeps ONNX Runtime compatibility.
 - ⚖️ **High Concurrency Support** - Built-in inference pool design allows simultaneous processing of multiple synthesis requests, fully utilizing multi-core CPU resources.
 - 🎵 **Streaming Output** - Millisecond-level first-chunk latency, supporting "play-while-synthesizing" to say goodbye to stuttering.
-- 🎚️ **48 kHz High Fidelity (v5)** - The V2 engine supports GPT-SoVITS v5 conditional flow matching (CFM) models with 48 kHz output, fp16 weight storage, and windowed streaming synthesis.
+- 🎚️ **48 kHz High Fidelity (v5)** - The V2 engine supports GPT-SoVITS v5 conditional flow matching (CFM) models with 48 kHz output, windowed streaming synthesis and native safetensors inference.
 - 🎭 **Visual Management** - Powerful WebUI dashboard covering voice bank management, model conversion, and parameter tuning.
 
 <table>
@@ -131,7 +127,7 @@ For users in mainland China, it is highly recommended to download the fully inte
 
 #### For macOS Users (`-macOS-arm64.dmg` / `-macOS-x64.dmg` or `.tar.gz`):
 
-Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs, using the V1 inference engine only.
+Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs; both V1 and V2 CPU inference are available (V2 Vulkan needs a system Vulkan driver and falls back to CPU otherwise).
 
 **Method A: DMG Installer (Recommended)**
 1. **Download** the `AstraTTS-v*-macOS-arm64.dmg` (Apple Silicon) or `-macOS-x64.dmg` (Intel) corresponding to your Mac architecture.
@@ -147,7 +143,7 @@ Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs, using the V1 inference engi
    - Web Service: `./astra-server`, and visit `http://localhost:5000` in your browser.
    - CLI Experience: `./astra-cli "Hello World"`.
 
-> Note: The macOS version only enables the **V1 inference engine**. V2 / V2ProPlus are not supported on macOS yet.
+> Note: V2 CPU inference is cross-platform; Vulkan acceleration requires a system Vulkan driver and falls back to CPU when unavailable.
 
 ### 2. Docker Deployment (Recommended for Servers)
 The project includes a Dockerfile optimized by multi-stage builds. You can deploy it by downloading the standalone model package (`resources-minimal`):
@@ -221,7 +217,7 @@ GPT-SoVITS models and already supports v2ProPlus and v5.
 | Version | Output rate | Required files in the model directory | Notes |
 | :--- | ---: | :--- | :--- |
 | `v2ProPlus` | 32 kHz | `ssl/bert/gpt_encoder/gpt_step/vq_encoder/sovits.safetensors` + `sv_emb.npy` + `config.json` | Pure managed safetensors (no ONNX Runtime) |
-| `v5turbo` | **48 kHz** | `ssl/bert/gpt_encoder/gpt_step/vq_encoder.safetensors` + `v5_frontend/cfm_cond/cfm_step/v5_encp/vocoder.safetensors` + `config.json` | Recommend 4 steps / CFG 0; zero-shot pretrained |
+| `v5turbo` / `v5opt` | **48 kHz** | `ssl/bert/gpt_encoder/gpt_step/vq_encoder.safetensors` + `v5_frontend/cfm_cond/cfm_step/v5_encp/vocoder.safetensors` + `config.json` | Recommend 4 steps / CFG 0; zero-shot pretrained |
 | `v5dev` | **48 kHz** | Same as `v5turbo` | Recommend 32 steps / CFG 1.3 (needs official weights) |
 
 v5 reuses the v2 GPT / BERT / HuBERT subgraphs (upstream v2→v5 only swaps SoVITS + vocoder),
@@ -242,9 +238,8 @@ resources/
 │   └── {avatarId}/              # Core vits.onnx location
 ├── models_v2/                   # V2 Engine Models
 │   ├── {avatarId}/              # v2ProPlus: sovits.onnx, etc.
-│   └── v5turbo/                 # v5: v5_encp.onnx / cfm_step.onnx / vocoder_48k.onnx
-│                                #     plus the shared GPT/BERT/HuBERT, 11 files total
-│                                #     ~0.8 GB with fp16 weights, ~1.5 GB with fp32
+│   └── v5opt/                   # v5: native safetensors (frontend/cfm_cond/cfm_step/encp/vocoder)
+│                                #     plus shared GPT/BERT/HuBERT and config.json
 ├── shared/                      # Base Resources
 │   ├── g2p/                     # JA/ZH/EN dictionaries & models
 │   ├── v1_extra/                # Common Bert/Hubert components
@@ -358,6 +353,13 @@ Inference:
   SampleSteps: 4               # 4/8/16/32 (turbo 4, dev 32)
   CfgRate: 0.0                 # [0, 2] (turbo 0.0, dev 1.3)
 
+# Admin endpoint security (optional)
+EnableAdminEndpoints: true    # false disables /config, avatar writes, fs/*, converter/*
+AdminApiKey: ""               # when set, require Authorization: Bearer <key> or X-Admin-Key: <key>
+# AllowedBrowseRoots:          # allowed roots for fs/browse (unset = unrestricted)
+#   - "resources"
+# ConverterPython: ""         # custom converter Python path (must be whitelisted)
+
 # Voice Definitions
 Avatars:
 - Id: default
@@ -380,7 +382,7 @@ Avatars:
   - **Linux Playback**: In CLI mode, it's recommended to install `alsa-utils` (`aplay`) or `pulseaudio` (`paplay`).
 - **macOS**: macOS 11 (Big Sur) or above, supporting Apple Silicon (arm64) and Intel (x64).
   - **macOS Playback**: For CLI streaming playback, `brew install ffmpeg` is recommended (provides `ffplay`). The system-default `afplay` only supports non-streaming playback.
-  - The macOS version only uses the V1 inference engine.
+  - The V2 CPU backend is cross-platform; Vulkan requires a system Vulkan driver and falls back to CPU when unavailable.
 
 ### Build & Publish
 - **Windows**: Run `publish.ps1`.
@@ -388,31 +390,32 @@ Avatars:
 - **macOS**: Run `publish-mac.sh` (automatically detects architecture, optionally pass `arm64` / `x64`).
   - Generate `.tar.gz` package: `./pack-release.sh`
   - Generate `.dmg` installer: `./pack-mac-dmg.sh` (needs to be executed on a macOS host).
-- **Optional GPU (DirectML) build**: `dotnet build -c Release -p:OrtDirectML=true`.
-  The default build uses onnxruntime 1.31.1 on pure CPU; the DML build pins 1.24.4 (upstream
-  stopped publishing the DirectML package after 1.24.4) and needs `UseDirectML: true` in the config.
-  Note that DirectML compiles shaders per concrete input shape (9–53 s the first time a shape
-  appears), so it pays off for long-running services whose shapes repeat, and loses for one-shot CLI runs.
+- **GPU acceleration (Vulkan)**: the V2 engine uses `AstraTTS.Vulkan`; set `V2Accelerator: vulkan`
+  (or `auto`) and choose `VulkanModules`. The default `VulkanPrecision: f32` runs the generic
+  shader path; `fp16/auto` is an opt-in cooperative-matrix path for V5 `cfm_step` only.
+  It falls back to CPU when no Vulkan device is available or loading fails (`VulkanFallbackToCpu`).
+  The legacy V1 engine still supports an optional DirectML build via `-p:OrtDirectML=true`
+  (unrelated to V2).
 
 ### Synthesize your first sentence with a v5 model
 
-1. Export the v5 artifacts into `resources/models_v2/v5turbo` as described in "Model Conversion".
+1. Export the v5 artifacts into `resources/models_v2/v5opt` (recommended; or use the existing `v5opt`).
 2. Create a config pointing at that model (run from the repository root):
 
 ```yaml
 # config.v5.yaml (run from the repository root)
 ResourcesDir: "resources"
 UseEngineV2: true
-DefaultAvatarId: "v5turbo"
+DefaultAvatarId: "v5opt"
 
 Avatars:
-  - Id: "v5turbo"
+  - Id: "v5opt"
     Name: "V5 Turbo"
     UseEngineV2: true
     DefaultReferenceId: "normal"
     References:
       - Id: "normal"
-        AudioPath: "normal.wav"        # → resources/avatars/v5turbo/references/normal.wav
+        AudioPath: "normal.wav"        # → resources/avatars/v5opt/references/normal.wav
         Text: "The transcript of the reference clip."   # must match the audio word by word
         Language: "en"
 ```
@@ -422,7 +425,7 @@ Avatars:
 > phonemes, so a wrong transcript directly degrades quality.
 
 3. Put a reference clip (3–10 s recommended) at
-   `resources/avatars/v5turbo/references/normal.wav`, then:
+   `resources/avatars/v5opt/references/normal.wav`, then:
 
 ```powershell
 # Whole-sentence synthesis → 48 kHz WAV
@@ -432,24 +435,47 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5_stream.wav --debug -s -- "Hello from AstraTTS."
 ```
 
-> The first run loads nearly a gigabyte of subgraphs into memory (about 6–9 s on CPU);
-> each subsequent sentence takes a few more seconds. With the real weights, v5turbo
-> achieves ASR content CER = 0.000 — see
-> [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md).
+> The first run loads native safetensors weights and warms up. See
+> [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) and [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md)
+> for measured RTF, first-chunk latency and ASR CER on native/Vulkan paths.
+> Use `--stream-file test_outputs\v5_stream.wav` for streaming to file (no playback);
+> `--bench` prints stage timings and `--json` / `--bench-json` emits machine-readable results.
+
+## ⌨️ Common CLI Options
+
+```powershell
+# Positional argument is the text; -c config, -O output path
+astra-cli -c config.yaml -O out.wav -- "Hello from AstraTTS."
+
+# Avatar/reference and sampling overrides
+astra-cli -c config.yaml --avatar default --ref normal --speed 1.1 --top-k 15 --temperature 1.0 -- "Hello"
+
+# Streaming to file (no playback) and staged benchmark
+astra-cli -c config.yaml --stream-file out_stream.wav -- "Hello"
+astra-cli -c config.yaml --bench 3 -- "Hello"
+astra-cli -c config.yaml --bench 3 --json -- "Hello"          # pure JSON on stdout
+astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
+```
+
+- Options: `--avatar`, `--ref`, `--speed` (0.5–2.0), `--noise` (0–2), `--temperature` ((0,2]),
+  `--top-k` (1–50), `--chunk-size` (1–256), `--sample-steps` (4/8/16/32), `--cfg` (0–2);
+  both `--flag value` and `--flag=value` are accepted.
+- Exit code 0 for success/help/interactive `/exit`; 1 for parse/range errors, config/init failures
+  and synthesis failures.
 
 ## 📚 Documentation Index
 
 | Document | Contents |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Dual-engine architecture, frontend pipeline, v5 status |
-| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 engine performance: methodology, KV cache, graph opts, int8 findings |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Current architecture: V2 native safetensors/Vulkan, frontend, streaming and lifecycle |
+| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 performance: CPU/Vulkan, streaming, long text and ORT comparison |
 | [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 model tensor contracts |
 | [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus conversion guide |
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 conversion guide (contracts, fp16, streaming, verification) |
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 real-model integration report with reproducible commands |
-| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes |
+| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes (historical) |
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU backend (M0-M8) |
-| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, Web/API, converters, config, tests |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, resource refcounting, Web/security, CLI, converters, tests |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio-compatible endpoints (/v1/audio/speech, /v1/models) |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 
@@ -460,7 +486,7 @@ MIT License
 - [Genie-TTS](https://github.com/High-Logic/Genie-TTS) - Core architecture reference for the V1 inference engine.
 - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) - Algorithm source for the V2 engine.
 - [GPT-SoVITS Minimal Inference](https://github.com/GPT-SoVITS-Devel/GPT-SoVITS_minimal_inference) - C# inference implementation reference for V2.
-- [ONNX Runtime](https://onnxruntime.ai/) - High-performance cross-platform inference backend.
+- [ONNX Runtime](https://onnxruntime.ai/) - Inference backend for the legacy V1 engine (removed from V2).
 - [NAudio](https://github.com/naudio/NAudio) - .NET audio processing.
 - [wasapi_relink](https://github.com/Litttlefish/wasapi_relink) - WASAPI low-latency helper component.
 - [BreakingBad (AI-Hobbyist)](https://www.ai-hobbyist.com/thread-1143-1-1.html) - Source of the built-in default models for the integration package.

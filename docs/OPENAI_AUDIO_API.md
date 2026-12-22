@@ -75,6 +75,7 @@ with client.audio.speech.with_streaming_response.create(
 
 ## 说明与限制
 
-- 端点目前不做 API Key 鉴权（与 AstraTTS.Web 现有管理端点一致）；公网部署请置于反向代理/网关鉴权之后。
+- OpenAI 端点当前不做 API Key 鉴权；公网部署请置于反向代理/网关鉴权之后。
+  （`/api/tts/*` 管理端点另有 `EnableAdminEndpoints` / `AdminApiKey` 保护，不影响本端点。）
 - 不提供 `/v1/audio/transcriptions` / `/v1/audio/translations`（本项目不包含语音识别模型）。
 - 单次请求使用 `AstraTtsSdk.PredictAsync`，非流式；`response_format=wav/pcm` 无需 ffmpeg。

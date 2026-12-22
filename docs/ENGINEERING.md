@@ -15,9 +15,26 @@
 - **共享 CPU 后端并发安全**：`SafetensorsV5CfmStep.Step/Warmup` 与
   `SafetensorsV5CfmCondition.Compute` 加实例锁，保护 `ReuseMemory=true + PoolCapacity>1` 共享的
   实例级 workspace（`SafetensorsGptStep` 原有步锁、Vulkan 由 `SyncRoot` 串行化）。
+- **共享资源引用计数**：`InferenceEngineV2.SharedModelResources` 与 `TtsEngineV2.SharedFrontendResources`
+  通过原子引用计数管理全部后端/VulkanRuntime/BERT 提取器/日语 G2P；模板先于共享实例 Dispose
+  仍安全，最后一个持有者释放时资源只释放一次；`LoadModels` / `LoadAsync` 失败会回滚已创建资源
+  （不释放外部传入的 `sharedBertBackend`）。
+- **管理端点保护与路径校验**：新增配置 `EnableAdminEndpoints`（默认 true）、`AdminApiKey`（可选，
+  `Authorization: Bearer` 或 `X-Admin-Key`，SHA-256 定长比较）、`AllowedBrowseRoots`、`ConverterPython`；
+  14 个管理/写操作端点加 `[AdminEndpoint]`；`avatarId`/`referenceId` 白名单；`fs/copy-file`
+  限制目标在 `ResourcesDir` 内；`fs/browse` 可选根目录白名单；`converter/probe|run` 的 `python`
+  只允许内置 runtime / `ConverterPython` / 系统 `python3`/`python`。
+- **流式会话生命周期**：`StreamSessionManager.TryStartSession` 原子占用（同一 session 并发 GET
+  只有一个 200，另一个 409）；`CleanupOldSessions` 不再清理正在输出且持续活跃的流，只清理
+  已完成/空闲超时会话；会话上限 256，取消活跃流只发取消信号、由 `GetStream` finally 释放 CTS。
+- **CLI 工程化**：`Main` 返回退出码（成功/help 0，解析/范围/加载/合成失败 1）；新增
+  `--avatar/--ref/--speed/--noise/--temperature/--top-k/--chunk-size/--sample-steps/--cfg`
+  与 `--json`/`--bench-json [path]`；banner 版本从程序集读取。
+- **文档更新**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 已按 V2 原生 safetensors +
+  Vulkan 当前架构重写；README/README_EN 同步。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- 全量测试 **125/125 通过**（含新增 `V2ReferenceSwitchingTests` 等）。
+- 全量测试 **136/136 通过**（含新增 `V2ReferenceSwitchingTests`、`SharedResourceOwnershipTests` 等）。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -32,8 +49,17 @@
   - `InitializeAsync` 串行化（`_initLock`），并发初始化只加载一次模板；模板在 `LoadAsync`
     之前就纳入失败清理列表，加载失败不会泄漏半初始化引擎。
   - 租约计数 `_activeLeases`；`Dispose` 时若有在途租约，引擎（含共享模板/后端）延迟到
-    最后一个租约归还后再释放，避免共享资源的 use-after-free。
+    最后一个租约归还后再释放；配合 `InferenceEngineV2.SharedModelResources` /
+    `TtsEngineV2.SharedFrontendResources` 引用计数，模板或任意共享实例先 Dispose 都安全。
   - 支持测试注入引擎工厂（`TtsEnginePool(config, engineFactory)`）。
+- **资源所有权**
+  - `InferenceEngineV2.LoadModels` 成功后创建 `SharedModelResources`（初始 refcount=1），
+    `ShareModelsFrom` Acquire 同一持有者；`Dispose` 幂等释放自身引用，最后一个引用释放时
+    一次性释放全部后端与 VulkanRuntime。
+  - `TtsEngineV2` 只释放自己拥有的前端资源（`SharedFrontendResources` 管理 `_bert` 与
+    日语 G2P）；中文/英文/Mixed G2P 非 `IDisposable`，不释放。
+  - 原生 BERT 所有权在 `LoadModels` 成功后转交给 `InferenceEngineV2`；`RobertaFeatureExtractor.Dispose`
+    只释放自己的 ONNX session，不释放借用的 native BERT。
 - **`InferenceStats` / `TtsResult`**
   - `PredictAsync` 返回 `Stats.Clone()` 快照，`PredictStreamAsync` 每次请求开始 `Reset()`；
     `TtsResult.SampleRate` 随结果返回，Web 写 WAV/响应头不再二次读取 SDK 全局采样率。
@@ -43,10 +69,32 @@
 - **流式取消与资源回收**
   - `GetStream` / `PredictStream` 使用 `CreateLinkedTokenSource(session/request)` 链接客户端
     `RequestAborted`；取消后不再尝试修改已发送的响应状态（避免 “response already started”）。
-  - `StreamSessionManager` 清理所有超时会话（含异常断开的未完成会话），取消/移除带
-    `ObjectDisposedException` 防护；`GetStream` 提前捕获取消令牌避免 CTS 竞态。
+  - `StreamSessionManager.TryStartSession` 原子占用会话：同一 session 并发 GET 只有一个 200，
+    其余返回 409；会话记录 `LastActivityAt`/`IsStarted`/`IsStreaming`，流式块写入前 `TouchSession`。
+  - `CleanupOldSessions` 跳过持续活跃输出的流，只清理已完成/空闲超时/未启动会话；会话上限
+    256，创建时按“已完成→未开始→最久空闲”淘汰；取消活跃流只发取消信号，CTS 由 `GetStream`
+    finally 幂等释放；`CancelSession` 对未启动/已完成会话立即移除并释放。
   - `InferenceEngineV2.InferStream` 新增 `CancellationToken` 并在自回归步/窗口边界检查；
     `finally` 等待后台 `pendingBlocks`/`pendingSovits` 落地后才归还租约。
+- **管理端点保护 / 输入校验**
+  - 配置项：`EnableAdminEndpoints`（默认 true）、`AdminApiKey`（默认空）、`AllowedBrowseRoots`
+    （默认空=不限制）、`ConverterPython`（默认空=自动解析）。
+  - `[AdminEndpoint]` 授权过滤器（模型绑定前执行）保护：`/config`（GET/POST）、`config/reset`、
+    `reload`、`avatars` 写操作、`avatars/{id}/references` 写操作、`fs/browse`、
+    `fs/avatars/{id}/references`、`fs/copy-file`、`converter/status`、`converter/probe`、
+    `converter/run`。禁用返回 403 JSON；配置了 key 时缺少返回 401（`WWW-Authenticate: Bearer`），
+    错误返回 403；未配置 key 时放行并首次打印警告。公开合成端点、`/api/tts/info|status`、
+    `/v1/audio/*` 不受影响。
+  - `avatarId` / `referenceId` 只允许 `[A-Za-z0-9_.-]+`（拒绝路径分隔符与 `..`）；
+    `fs/copy-file` 目标目录必须在 `ResourcesDir` 内；`fs/browse` 配置 `AllowedBrowseRoots` 后
+    强制前缀包含，`pattern` 禁止路径分隔符；`converter/probe|run` 的 `python` 仅允许
+    内置 runtime / `ConverterPython` / 非 Windows 的 `python3`/`python`。
+- **CLI**
+  - 支持 `--avatar`、`--ref`、`--speed`、`--noise`、`--temperature`、`--top-k`、`--chunk-size`、
+    `--sample-steps`、`--cfg`（`--flag value` 与 `--flag=value`）；范围校验失败/未知参数/
+    配置或初始化失败/合成失败返回退出码 1，成功/help/交互 `/exit` 返回 0。
+  - `--bench --json` 输出纯 JSON（抑制 banner 与 Core 日志），`--bench-json [path]` 同时写入文件；
+    JSON 包含每轮 wall/audio/RTF/tokens/分阶段耗时与平均值。
 - **错误模型**
   - 新增 `TtsValidationException`（语种/输入校验）；中间件映射：
     `TtsValidationException`/`ArgumentException` → 400，`InvalidOperationException`（模型未加载等
@@ -94,12 +142,14 @@
 
 ## 4. 测试与验证
 
-- 新增 `AstraTTS.Tests/EngineeringCoreTests.cs`：
-  - 并发初始化只加载一次模板 + 租约容量/取消；
-  - 模板加载失败自动释放半初始化引擎；
-  - `Dispose` 在途租约延迟释放、幂等租约 Dispose；
-  - `TTSConfig` YAML 保存不含派生路径；
-  - `InferenceStats.Clone` 独立快照。
+- `AstraTTS.Tests/EngineeringCoreTests.cs`：并发初始化/租约容量/取消、加载失败清理、
+  在途租约延迟释放、YAML 保存不含派生路径、`InferenceStats.Clone` 独立快照。
+- `AstraTTS.Tests/SharedResourceOwnershipTests.cs`：共享模型/前端资源引用计数并发 Acquire/Release、
+  模板先 Dispose 后共享实例仍可用、最后持有者释放一次、池共享释放顺序。
+- `AstraTTS.Tests/V2ReferenceSwitchingTests.cs`：按请求 AvatarId/ReferenceId 解析、缓存、并发隔离、
+  V5 prompt 快照隔离。
+- 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`）
+  **136/136 通过**；Release 构建 0 错误。
 - 回归命令：
 
 ```powershell
@@ -117,20 +167,15 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 1. **V2 多模型目录**：已支持同一已加载模型下按请求切换参考音频/文本（`AvatarId`/`ReferenceId`）；
    但模型权重目录仍由 `DefaultAvatarId` 决定，按请求切换不同 `models_v2/<id>` 需要重载权重
    （尚未实现；建议按 Avatar 分桶模型池或显式切换模型 API）。
-2. **共享资源引用计数**：`InferenceEngineV2.ShareModelsFrom` 仅复制引用；虽然池级延迟释放
-   已避免池销毁时的 UAF，但模板先于共享引擎单独 Dispose 仍不安全。建议加入引用计数并让
-   `TtsEngineV2.Dispose` 只释放自己拥有的 G2P/BERT。
-3. **共享 CPU 后端**：已为 `SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 加实例锁；
+2. **共享 CPU 后端**：已为 `SafetensorsV5CfmStep` / `SafetensorsV5CfmCondition` 加实例锁；
    后续可改为每租约独立 workspace 以恢复 `ReuseMemory=true` 下的真正并行。
+3. **管理端点使用体验**：配置 `AdminApiKey` 后浏览器 WebUI 不会自动附加请求头，需要反向代理
+   注入或后续给前端增加 key 输入；路径包含检查为 `Path.GetFullPath` 后的词法校验（未解析符号链接）；
+   `/api/tts/fs/avatars` 目录枚举当前未加 `[AdminEndpoint]`（只读，可按需纳入）。
 4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已可用；无 API Key 鉴权，mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
-5. **V5 参考/模型目录资源**：`resources/models_v2/v5turbo` 等旧目录仍只有 ONNX；推荐发布
-   目录为 `default`（v2ProPlus）与 `v5opt`（V5，含全部 safetensors）。后续可增加
+5. **V5 模型目录资源**：`resources/models_v2/v5turbo` 等旧目录仍只有 ONNX；推荐发布目录为
+   `default`（v2ProPlus）与 `v5opt`（V5，含全部 safetensors）。后续可增加
    `verify_model_dir.py`/manifest 校验。
-6. **安全与运维**：管理端点（`/config`、`/avatars` 写操作、`/fs/*`、`/converter/*`）尚无
-   鉴权与路径白名单；`converter/run` 可指定任意 Python；建议增加 `EnableAdminEndpoints`
-   开关、`avatarId` 白名单和路径前缀校验。
-7. **CLI**：帮助信息/README 已对齐位置参数；退出码（失败非 0）、`--avatar/--ref/--speed`
-   等参数与 `--bench` JSON 输出仍待补充。
-8. **文档**：`docs/ARCHITECTURE.md`、`docs/MODEL_SPECIFICATION.md` 仍保留较多 ONNX 时代
-   描述；历史交接文档需标记归档。
+6. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
+   `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。

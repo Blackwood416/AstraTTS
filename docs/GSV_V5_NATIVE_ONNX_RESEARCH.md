@@ -1,5 +1,6 @@
 # GPT-SoVITS V5 原生 ONNX 预研与接入设计（已实现）
 
+> **历史预研文档（已归档）**：V2 引擎现已移除 ONNX Runtime 路径，当前运行时架构见 `docs/ARCHITECTURE.md`。
 > 本文档记录上游 GPT-SoVITS v5 的真实结构、ONNX 解耦设计与 AstraTTS 的接入方式。
 > 早期版本曾把 `cfm_step` 描述成 `semantic + prompt_mel + spk_emb` 输入、把声码器
 > 描述成 BigVGAN/Vocos、把 v5 声学谱描述成 48 kHz/hop 512，这些都是错的，现已全部纠正。

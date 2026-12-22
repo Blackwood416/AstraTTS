@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  基于 ONNX Runtime 的高性能语音合成解决方案，支持流式输出、高性能并发推理、多音色管理。
+  基于 .NET 10 与原生 safetensors / Vulkan 的高性能跨平台语音合成解决方案，支持流式输出、并发推理与多音色管理（V2 引擎无 ONNX Runtime 依赖，V1 保留兼容）。
 </p>
 
 <p align="center">
@@ -27,20 +27,20 @@
 
 ## 🚧 开发中（main 分支，尚未随版本发布）
 
-- 🆕 **GPT-SoVITS v5 支持**：48 kHz 条件流匹配（CFM）推理，五子图原生 ONNX 导出，
-  真实 `s2Gv5turbo.pth` 权重已通过 ASR 内容验收（CER 0.000）；WebUI 转换页亦可直接转换 v5。
-- 📦 **fp16 权重导出（默认）**：子图总体积 1527 MB → 797 MB，`cfm_step` 的 velocity 仍保持 1e-6 级一致。
-- 🌊 **窗口式真流式**：逐行移植上游 `stream_v5_windows`，算法层与上游**逐样本一致**。
-- ⚡ **性能第二轮**：ONNX Runtime 升级到 1.31.1（声码器 −25%、加载 14.7s→7.5s）、
-  自回归 `gpt_step` 单独限 8 线程（−7.6%/步）；DirectML 实测单图快 17~20 倍，
-  但按形状编译着色器（新形状首次 9~53s），故只做成可选构建。
-- 🚀 **性能第三轮（v5 跑进实时）**：流式声学窗口与语义 token 生成**异步重叠**，
-  一句只用一个 DirectML 形状（定长桶），`tools/v5_optimize_gpt.py` 把 `gpt_step` 做
-  cache 缩容 + 动态 INT8 + slot 版图（引擎自持 KV cache、零拷贝），`gpt_step` 23.7 → 12.7 ms/步；
-  流式 RTF **0.96**（4.4s 短句）/ **0.70**（10.5s 长句），CER 均 0.000。
-- 📄 详见 [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md)、
-  [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) 与
-  [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md)。
+- 🧩 **V2 全面去 ONNX**：V5 全部 10 个子图与 v2ProPlus 全部 6 个子图均已迁移为纯托管
+  `.safetensors` 推理（`AstraTTS.Inference`），V2 引擎已移除 ONNX Runtime 路径；
+  仅 V1 保留 ONNX Runtime 兼容。
+- ⚡ **Vulkan GPU 后端（AstraTTS.Vulkan）**：默认通用 F32 着色器路径，支持 V5
+  `cfm_step`/`cfm_cond`/`vocoder`/`v5_encp`/`gpt_encoder` 与 v2ProPlus `sovits`；
+  cooperative matrix FP16 为可选加速。
+- 🚀 **流式性能**：V5 全 native 流式 RTF 0.888（短句）/ 0.778（长句）；Vulkan F32 下
+  80 字长文本 V5 RTF 0.173、v2ProPlus RTF 0.293，ASR CER 0.000。
+- 🌊 **流式能力**：V5 窗口式流式（上游 `stream_v5_windows` 移植）+ v2ProPlus 增量原生
+  SoVITS 流式；支持 1024-slot GPT KV cache 长文本。
+- 🛠️ **工程化**：按请求切换音色/参考音频、SDK/引擎池生命周期、原生转换器整合、
+  OpenAI Audio 兼容端点（`/v1/audio/speech`、`/v1/models`）、管理端点保护与流式会话管理。
+- 📄 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md)、
+  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md)、[docs/ENGINEERING.md](docs/ENGINEERING.md)。
 
 ---
 
@@ -64,10 +64,10 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 
 ## ✨ 项目特性
 
-- 🚀 **高性能推理** - 基于 ONNX Runtime，针对 CPU 指令集深度优化，推理速度远快于传统的 Python 推理。
+- 🚀 **高性能推理** - V2 引擎使用纯托管 AVX2/FMA 原生内核与可选 Vulkan 计算着色器；V1 引擎保留 ONNX Runtime 兼容。
 - ⚖️ **高并发支持** - 内置推理池设计，支持多路并发合成，充分利用多核 CPU 资源。
 - 🎵 **流式输出** - 毫秒级首包延迟，支持边合成边播放，告别卡顿。
-- 🎚️ **48 kHz 高保真 (v5)** - V2 引擎支持 GPT-SoVITS v5 条件流匹配（CFM）模型，输出 48 kHz 音频，并支持 fp16 权重存储与窗口式流式合成。
+- 🎚️ **48 kHz 高保真 (v5)** - V2 引擎支持 GPT-SoVITS v5 条件流匹配（CFM）模型，输出 48 kHz 音频，支持窗口式流式合成与原生 safetensors 推理。
 - 🎭 **可视化管理** - 强大的 WebUI 面板，涵盖音色管理、模型转换与参数调节。
 
 <table>
@@ -125,7 +125,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 
 #### 对于 macOS 用户 (`-macOS-arm64.dmg` / `-macOS-x64.dmg` 或 `.tar.gz`)：
 
-支持 Apple Silicon (M1/M2/M3/M4) 与 Intel Mac，仅使用 v1 推理引擎。
+支持 Apple Silicon (M1/M2/M3/M4) 与 Intel Mac；V1 与 V2 CPU 推理均可用（V2 Vulkan 需系统 Vulkan 驱动，未启用时自动回退 CPU）。
 
 **方式 A：DMG 安装包（推荐）**
 1. **下载** 与你的 Mac 架构对应的 `AstraTTS-v*-macOS-arm64.dmg`（Apple Silicon）或 `-macOS-x64.dmg`（Intel）。
@@ -195,11 +195,11 @@ docker run -d --name astratts \
 
 V2 引擎面向 GPT-SoVITS 原生模型，已支持 v2ProPlus 与 v5；默认配置模板 `config.template.yaml` 启用 V2（`DefaultAvatarId: default` → `resources/models_v2/default`）。旧 V1 引擎（ONNX Runtime）保留兼容，`resources-minimal` 发布包使用 `config.template.v1.yaml`。
 
-| 特性 | V1 引擎 (推荐) | V2 引擎 |
+| 特性 | V1 引擎 (兼容) | V2 引擎 (当前主路径) |
 | :--- | :--- | :--- |
 | **项目来源** | 基于 [Genie-TTS](https://github.com/High-Logic/Genie-TTS) | 基于 [GPT-SoVITS-Minimal](https://github.com/GPT-SoVITS-Devel/GPT-SoVITS_minimal_inference) + GPT-SoVITS 官方 v5 |
 | **状态** | ✅ 稳定 | ✅ `v2ProPlus` / `v5` 已跑通并通过 ASR 内容验收 |
-| **支持模型** | v2ProPlus 导出的 `vits.onnx`（模型克隆） | `v2ProPlus` / `v5turbo` / `v5dev` |
+| **支持模型** | v2ProPlus 导出的 `vits.onnx`（模型克隆） | `v2ProPlus` / `v5turbo` / `v5dev`（safetensors） |
 | **语种能力** | ✅ 中日混读 / 中英混读 | ✅ 中英（默认）、中英日（`Languages` 配置） |
 | **采样参数** | ❌ 确定性生成 | ✅ TopK / Temp / NoiseScale；v5 另有 Euler 步数与 CFG |
 | **流式能力** | ✅ | ✅ v2：按 token 分块；v5：窗口式（上游 `stream_v5_windows` 移植） |
@@ -221,7 +221,7 @@ v5 复用 v2 的 GPT / BERT / HuBERT 子图（上游 v2→v5 只换 SoVITS + 声
 1. `vq_encoder` 必须从 **v5 checkpoint** 重新导出（量化器被重训过）；
 2. v5 不需要也不应该存在 `sovits.safetensors`，引擎在 v5 模式下不会尝试加载它。
 
-> V2 引擎当前加载 `DefaultAvatarId` 对应的单个 `resources/models_v2/{DefaultAvatarId}` 模型目录；模型目录内参考音频由默认 Avatar/Reference 提供。V5 多音色参考切换与按请求切换模型目录仍在路线图中。
+> V2 引擎加载 `DefaultAvatarId` 对应的单个 `resources/models_v2/{DefaultAvatarId}` 模型目录；同一模型目录下已支持按请求切换 `AvatarId` / `ReferenceId`（参考音频/文本）。按请求切换不同 `models_v2/<id>` 权重目录尚未实现（需切换 `DefaultAvatarId` 并重载）。
 
 ---
 
@@ -236,7 +236,7 @@ resources/
 ├── models_v2/                   # V2 引擎模型（safetensors 原生）
 │   ├── default/                 # v2ProPlus：ssl/bert/gpt_encoder/gpt_step/
 │   │                            #   vq_encoder/sovits.safetensors + sv_emb.npy + config.json
-│   └── v5turbo/ (或 v5opt/)     # v5：上述共享子图 + v5_frontend/cfm_cond/cfm_step/
+│   └── v5opt/                   # v5：上述共享子图 + v5_frontend/cfm_cond/cfm_step/
 │                                #   v5_encp/vocoder.safetensors + config.json
 │                                #   转换器默认同时产出 ONNX（调试/兼容）与 safetensors
 ├── shared/                      # 基础库
@@ -349,6 +349,13 @@ Inference:
   SampleSteps: 4               # 合法值 4/8/16/32（turbo 4，dev 32）
   CfgRate: 0.0                 # [0, 2]（turbo 0.0，dev 1.3）
 
+# 管理端点安全（可选）
+EnableAdminEndpoints: true    # false 时禁用 /config、avatars 写、fs/*、converter/*
+AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-Admin-Key: <key>
+# AllowedBrowseRoots:          # fs/browse 允许的根目录白名单（不配 = 不限制）
+#   - "resources"
+# ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）
+
 # 音色定义
 Avatars:
 - Id: default
@@ -371,7 +378,7 @@ Avatars:
   - **Linux 播音**: CLI 模式下推荐安装 `alsa-utils` (`aplay`) 或 `pulseaudio` (`paplay`)。
 - **macOS**: macOS 11 (Big Sur) 及以上，支持 Apple Silicon (arm64) 与 Intel (x64)。
   - **macOS 播音**: CLI 流式播放推荐 `brew install ffmpeg`（提供 `ffplay`）。系统自带 `afplay` 仅支持非流式播放。
-  - macOS 版仅使用 v1 推理引擎。
+  - V2 CPU 后端跨平台可用；Vulkan 需系统提供 Vulkan 驱动（未启用时自动使用 CPU）。
 
 ### 构建与发布
 - **Windows**: 运行 `publish.ps1`。
@@ -379,30 +386,30 @@ Avatars:
 - **macOS**: 运行 `publish-mac.sh`（自动检测架构，可选传 `arm64` / `x64`）。
   - 生成 `.tar.gz` 整合包：`./pack-release.sh`
   - 生成 `.dmg` 安装包：`./pack-mac-dmg.sh`（需在 macOS 主机上执行）
-- **可选 GPU（DirectML）构建**：`dotnet build -c Release -p:OrtDirectML=true`。
-  默认构建用 onnxruntime 1.31.1 纯 CPU；带 DML 的构建会固定到 1.24.4（上游停发 1.24.4 之后的 DirectML 包），
-  并在配置里配合 `UseDirectML: true`。注意 DirectML 按**具体形状**编译着色器，
-  新形状首次要 9~53 秒，适合形状会反复出现的常驻服务，一次性 CLI 合成反而更慢。。
+- **GPU 加速（Vulkan）**：V2 引擎使用 `AstraTTS.Vulkan`，配置 `V2Accelerator: vulkan`（或 `auto`）并选择 `VulkanModules`；
+  默认 `VulkanPrecision: f32` 通用着色器路径，`fp16/auto` 仅用于 V5 `cfm_step` 的 cooperative matrix 可选加速。
+  无 Vulkan 设备或加载失败时按 `VulkanFallbackToCpu` 回退 CPU。旧 V1 引擎仍可选 DirectML 构建
+  `dotnet build -c Release -p:OrtDirectML=true`（与 V2 无关）。
 
 ### 用 v5 模型跑通第一句
 
-1. 按上文「模型转换」把 v5 产物导出到 `resources\models_v2\v5turbo`。
+1. 按上文「模型转换」把 v5 产物导出到 `resources\models_v2\v5opt`（推荐目录名；或使用已有的 `v5opt`）。
 2. 新建一个指向该模型的配置（以仓库根目录为工作目录）：
 
 ```yaml
 # config.v5.yaml（在仓库根目录下运行）
 ResourcesDir: "resources"
 UseEngineV2: true
-DefaultAvatarId: "v5turbo"
+DefaultAvatarId: "v5opt"
 
 Avatars:
-  - Id: "v5turbo"
+  - Id: "v5opt"
     Name: "V5 Turbo"
     UseEngineV2: true
     DefaultReferenceId: "normal"
     References:
       - Id: "normal"
-        AudioPath: "normal.wav"            # → resources/avatars/v5turbo/references/normal.wav
+        AudioPath: "normal.wav"            # → resources/avatars/v5opt/references/normal.wav
         Text: "良宵方始，不必心急。"          # 参考音频的文本，必须与音频内容一致
         Language: "zh"
 ```
@@ -410,7 +417,7 @@ Avatars:
 > `AudioPath` 写相对于 `resources/avatars/{avatarId}/references/` 的文件名；
 > `Text` 是参考音频的**逐字文本**，G2P 会用它在参考音频上算 prompt 音素，写错会直接影响音质。
 
-3. 把参考音频（建议 3~10 秒）放到 `resources/avatars/v5turbo/references/normal.wav`，然后：
+3. 把参考音频（建议 3~10 秒）放到 `resources/avatars/v5opt/references/normal.wav`，然后：
 
 ```powershell
 # 整句合成 → 48 kHz WAV
@@ -420,23 +427,46 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\v5_stream.wav --debug -s -- "今天天气很不错。"
 ```
 
-> 首次运行会把近 GB 的子图加载进内存，CPU 上大约需要 6~9 秒；后续推理每句再花几秒。
-> 真实权重下 v5turbo 的验收结果是 ASR 内容 CER = 0.000（详见
-> [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md)）。
+> 首次运行会加载原生 safetensors 权重并做 warmup；V5 全 native / Vulkan 路径的实测
+> RTF、首块延迟与 ASR CER 见 [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) 与
+> [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md)。
+> 流式写文件可用 `--stream-file test_outputs\v5_stream.wav`（不播放）；
+> `--bench` 输出分阶段耗时，`--json` / `--bench-json` 可输出机器可读结果。
+
+## ⌨️ CLI 常用参数
+
+```powershell
+# 位置参数即文本；-c 配置，-O 输出路径
+astra-cli -c config.yaml -O out.wav -- "今天天气很不错。"
+
+# 指定音色/参考与采样参数
+astra-cli -c config.yaml --avatar default --ref normal --speed 1.1 --top-k 15 --temperature 1.0 -- "你好"
+
+# 流式写文件（不播放）与分阶段性能测试
+astra-cli -c config.yaml --stream-file out_stream.wav -- "你好"
+astra-cli -c config.yaml --bench 3 -- "你好"
+astra-cli -c config.yaml --bench 3 --json -- "你好"          # stdout 纯 JSON
+astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
+```
+
+- 支持 `--avatar`、`--ref`、`--speed`（0.5–2.0）、`--noise`（0–2）、`--temperature`（(0,2]）、
+  `--top-k`（1–50）、`--chunk-size`（1–256）、`--sample-steps`（4/8/16/32）、`--cfg`（0–2），
+  均支持 `--flag value` 与 `--flag=value`。
+- 成功/help/交互 `/exit` 退出码 0；参数错误、配置/初始化失败、合成失败返回 1。
 
 ## 📚 文档索引
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 双引擎架构、前端流水线、v5 落地情况 |
-| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 引擎性能优化：测量方法、KV Cache、图优化、int8 结论 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前架构：V2 原生 safetensors/Vulkan、前端、流式与生命周期 |
+| [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md) | V2 引擎性能优化：CPU/Vulkan、流式、长文本与 ORT 对比 |
 | [docs/MODEL_SPECIFICATION.md](docs/MODEL_SPECIFICATION.md) | V2 模型张量规范契约 |
 | [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) | V2 / v2ProPlus 转换指南 |
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 转换指南（张量契约、fp16、流式、验收） |
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 真实模型接入报告（含可复现命令） |
-| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 原生 ONNX 演进预研 |
+| [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 原生 ONNX 演进预研（历史记录） |
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU 后端（M0–M8：模块、性能、验证） |
-| [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、Web/API、转换器、配置与测试 |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、资源引用计数、Web/安全、CLI、转换器与测试 |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio 兼容端点（/v1/audio/speech、/v1/models） |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
@@ -447,7 +477,7 @@ MIT License
 - [Genie-TTS](https://github.com/High-Logic/Genie-TTS) - V1 推理引擎核心架构参考。
 - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) - V2 引擎算法来源。
 - [GPT-SoVITS Minimal Inference](https://github.com/GPT-SoVITS-Devel/GPT-SoVITS_minimal_inference) - V2 C# 推理实现参考。
-- [ONNX Runtime](https://onnxruntime.ai/) - 高性能跨平台推理后端。
+- [ONNX Runtime](https://onnxruntime.ai/) - V1 兼容引擎的推理后端（V2 已移除 ORT 依赖）。
 - [NAudio](https://github.com/naudio/NAudio) - .NET 音频处理。
 - [wasapi_relink](https://github.com/Litttlefish/wasapi_relink) - WASAPI 低延迟优化辅助组件。
 - [BreakingBad (AI-Hobbyist)](https://www.ai-hobbyist.com/thread-1143-1-1.html) - 整合包内置默认模型来源。

@@ -1,5 +1,7 @@
 # AstraTTS V5 真实模型接入 Handoff
 
+> **历史交接文档（已归档）**：当前架构请见 `docs/ARCHITECTURE.md`，工程化状态见 `docs/ENGINEERING.md`。
+>
 > **状态：已完成。** 本文件是接手时的任务交接记录，里面的「当前状态」章节描述的是接手前的情况。
 > 实际的修复内容、数值/ASR 验收结果与复核命令见 `docs/V5_REAL_MODEL_INTEGRATION.md`，
 > 转换契约见 `docs/MODEL_CONVERSION_V5.md`。
