@@ -145,7 +145,7 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         if (t > MaxPositions)
             throw new ArgumentException($"sequence length {t} exceeds max positions {MaxPositions}");
         int threads = Math.Max(1, NativeBlas.Threads);
-        int st = Math.Min(threads, 12);
+        int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
         // 1. Embeddings: word + token_type + position, then LayerNorm.

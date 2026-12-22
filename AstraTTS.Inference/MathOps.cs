@@ -57,6 +57,28 @@ internal static class MathOps
         return Avx.And(p * scale, zeroMask);
     }
 
+    /// <summary>
+    /// Faster AVX2 exp for non-positive inputs (x &lt;= 0, e.g. softmax after max subtraction).
+    /// Skips the upper-bound clamps since exp(x) is guaranteed in [0, 1].
+    /// </summary>
+    public static Vector256<float> Exp256Neg(Vector256<float> x)
+    {
+        var zeroMask = Avx.CompareGreaterThan(x, Vector256.Create(-87.33654475f));
+        var xc = Avx.Max(x, Vector256.Create(-87.33654475f));
+        var n = Avx.RoundToNearestInteger(xc * Vector256.Create(1.4426950408889634f));
+        var r = Fma.MultiplyAdd(n, Vector256.Create(-0.6931471805599453f), xc);
+        var p = Vector256.Create(1f / 720f);
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(1f / 120f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(1f / 24f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(1f / 6f));
+        p = Fma.MultiplyAdd(p, r, Vector256.Create(0.5f));
+        p = Fma.MultiplyAdd(p, r, Vector256<float>.One);
+        p = Fma.MultiplyAdd(p, r, Vector256<float>.One);
+        var ni = Avx2.Add(Avx.ConvertToVector256Int32(n), Vector256.Create(127));
+        var scale = Avx2.ShiftLeftLogical(ni.AsUInt32(), 23).AsSingle();
+        return Avx.And(p * scale, zeroMask);
+    }
+
     public static Vector256<float> Tanh256(Vector256<float> x)
     {
         var signBits = Avx2.And(x.AsUInt32(), Vector256.Create(0x80000000u));

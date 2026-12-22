@@ -97,17 +97,228 @@ internal static class NativeBlas
     }
 
     /// <summary>
+    /// Fused multi-tap time-major packed SGEMM for dilated Conv1d:
+    /// Y[t, :] = sum_{tap} X[t + shifts[tap], :] * packedTaps[tap] (zero-padded outside [0, m)).
+    /// Keeps each worker's C tile resident in L2 across all taps, eliminates per-tap xTap copies,
+    /// and uses a single parallel region instead of one per tap.
+    /// </summary>
+    public static unsafe void SgemmPackedBTaps(int m, int n, int k, float[] xTM, float[][] packedTaps,
+        int[] shifts, float[] yTM, int maxThreads = 0)
+    {
+        if (m <= 0 || n <= 0 || k <= 0 || packedTaps.Length == 0) return;
+        int numTaps = packedTaps.Length;
+        if (shifts.Length != numTaps) throw new ArgumentException("shifts length must match packedTaps length");
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
+        if (!(Avx2.IsSupported && Fma.IsSupported && n >= NR))
+        {
+            var tmp = ArrayPool<float>.Shared.Rent(checked(m * k));
+            try
+            {
+                int rowBytes = k * sizeof(float);
+                for (int tap = 0; tap < numTaps; tap++)
+                {
+                    int shift = shifts[tap];
+                    int tStart = Math.Max(0, -shift);
+                    int tEnd = Math.Min(m, m - shift);
+                    int copyCount = Math.Max(0, tEnd - tStart);
+                    if (tStart > 0) Array.Clear(tmp, 0, tStart * k);
+                    int tailStart = tStart + copyCount;
+                    if (tailStart < m) Array.Clear(tmp, tailStart * k, (m - tailStart) * k);
+                    if (copyCount > 0)
+                    {
+                        fixed (float* src = xTM, dst = tmp)
+                        {
+                            long bytes = (long)copyCount * rowBytes;
+                            Buffer.MemoryCopy(src + (long)(tStart + shift) * k, dst + (long)tStart * k, bytes, bytes);
+                        }
+                    }
+                    SgemmPackedB(m, n, k, tmp, k, packedTaps[tap], yTM, n, accumulate: tap > 0, maxThreads: threads);
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(tmp);
+            }
+            return;
+        }
+
+        int nPanels = (n + NR - 1) / NR;
+        int totalMPanels = (m + MR - 1) / MR;
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        int mBlocks, nBlocks;
+        if (threads <= 1) { mBlocks = 1; nBlocks = 1; }
+        else (mBlocks, nBlocks) = Choose2DGrid(m, n, totalMPanels, nPanels, threads);
+
+        int totalTasks = mBlocks * nBlocks;
+        int maxRowsPerTask = ((totalMPanels + mBlocks - 1) / mBlocks) * MR;
+        int mcSub = maxRowsPerTask <= 180 ? maxRowsPerTask : MC;
+        int packASize = ((mcSub + MR - 1) / MR) * KCP * MR;
+
+        void RunTask(int task)
+        {
+            int mb = task / nBlocks;
+            int nb = task % nBlocks;
+            int p0 = mb * totalMPanels / mBlocks;
+            int p1 = (mb + 1) * totalMPanels / mBlocks;
+            int rowStart = p0 * MR;
+            int rows = Math.Min(m, p1 * MR) - rowStart;
+            if (rows <= 0) return;
+            int jp0 = nb * nPanels / nBlocks;
+            int jp1 = (nb + 1) * nPanels / nBlocks;
+            if (jp1 <= jp0) return;
+
+            var pa = _threadPackA;
+            if (pa == null || pa.Length < packASize)
+            {
+                pa = new float[packASize];
+                _threadPackA = pa;
+            }
+            fixed (float* ap = xTM)
+            fixed (float* cp = yTM)
+            fixed (float* pap = pa)
+            {
+                for (int rOff = 0; rOff < rows; rOff += mcSub)
+                {
+                    int subRowStart = rowStart + rOff;
+                    int subRows = Math.Min(mcSub, rows - rOff);
+                    int mPanels = (subRows + MR - 1) / MR;
+                    for (int tap = 0; tap < numTaps; tap++)
+                    {
+                        int shift = shifts[tap];
+                        fixed (float* bp = packedTaps[tap])
+                        {
+                            for (int pc = 0; pc < k; pc += KCP)
+                            {
+                                int kc = Math.Min(KCP, k - pc);
+                                bool first = tap == 0 && pc == 0;
+                                PackAChunkShifted(ap, m, k, subRowStart, subRows, shift, kc, pc, pap);
+                                for (int jp = jp0; jp < jp1; jp++)
+                                {
+                                    int col = jp * NR;
+                                    int cols = Math.Min(NR, n - col);
+                                    float* pbPanel = bp + (long)jp * k * NR + (long)pc * NR;
+                                    for (int ip = 0; ip < mPanels; ip++)
+                                    {
+                                        int row = subRowStart + ip * MR;
+                                        int valid = Math.Min(MR, subRows - ip * MR);
+                                        float* paPanel = pap + (long)ip * kc * MR;
+                                        float* cTile = cp + (long)row * n + col;
+                                        if (valid == MR && cols == NR)
+                                            Kernel6x16Packed(kc, paPanel, pbPanel, cTile, n, first);
+                                        else
+                                            KernelGenericPacked(kc, paPanel, pbPanel, cTile, n, valid, cols, first);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (threads <= 1 || totalTasks == 1)
+        {
+            for (int t = 0; t < totalTasks; t++) RunTask(t);
+        }
+        else
+        {
+            Parallel.For(0, totalTasks, po, RunTask);
+        }
+    }
+
+    private static unsafe void PackAChunkShifted(float* a, int m, int lda, int rowStart, int rows, int shift, int kb, int pc, float* pa)
+    {
+        int panels = (rows + MR - 1) / MR;
+        for (int p = 0; p < panels; p++)
+        {
+            int i0 = p * MR;
+            int valid = Math.Min(MR, rows - i0);
+            float* dst = pa + (long)p * kb * MR;
+            int s0 = rowStart + i0 + shift;
+            if (valid == MR && s0 >= 0 && s0 + MR <= m)
+            {
+                float* r0 = a + (long)(s0 + 0) * lda + pc;
+                float* r1 = r0 + lda;
+                float* r2 = r1 + lda;
+                float* r3 = r2 + lda;
+                float* r4 = r3 + lda;
+                float* r5 = r4 + lda;
+                int kk = 0;
+                for (; kk + 4 <= kb; kk += 4)
+                {
+                    var v0 = Sse.LoadVector128(r0 + kk);
+                    var v1 = Sse.LoadVector128(r1 + kk);
+                    var v2 = Sse.LoadVector128(r2 + kk);
+                    var v3 = Sse.LoadVector128(r3 + kk);
+                    var v4 = Sse.LoadVector128(r4 + kk);
+                    var v5 = Sse.LoadVector128(r5 + kk);
+
+                    var t0 = Sse.UnpackLow(v0, v1);
+                    var t1 = Sse.UnpackHigh(v0, v1);
+                    var t2 = Sse.UnpackLow(v2, v3);
+                    var t3 = Sse.UnpackHigh(v2, v3);
+                    var c0 = Sse.Shuffle(t0, t2, 0x44);
+                    var c1 = Sse.Shuffle(t0, t2, 0xEE);
+                    var c2 = Sse.Shuffle(t1, t3, 0x44);
+                    var c3 = Sse.Shuffle(t1, t3, 0xEE);
+
+                    var u0 = Sse.UnpackLow(v4, v5).AsDouble();
+                    var u1 = Sse.UnpackHigh(v4, v5).AsDouble();
+
+                    float* d = dst + kk * 6;
+                    Sse.Store(d + 0, c0);
+                    *(double*)(d + 4) = u0.GetElement(0);
+                    Sse.Store(d + 6, c1);
+                    *(double*)(d + 10) = u0.GetElement(1);
+                    Sse.Store(d + 12, c2);
+                    *(double*)(d + 16) = u1.GetElement(0);
+                    Sse.Store(d + 18, c3);
+                    *(double*)(d + 22) = u1.GetElement(1);
+                }
+                for (; kk < kb; kk++)
+                {
+                    float* d = dst + kk * 6;
+                    d[0] = r0[kk]; d[1] = r1[kk]; d[2] = r2[kk];
+                    d[3] = r3[kk]; d[4] = r4[kk]; d[5] = r5[kk];
+                }
+            }
+            else
+            {
+                for (int r = 0; r < valid; r++)
+                {
+                    int sr = s0 + r;
+                    if ((uint)sr < (uint)m)
+                    {
+                        float* src = a + (long)sr * lda + pc;
+                        for (int kk = 0; kk < kb; kk++) dst[kk * MR + r] = src[kk];
+                    }
+                    else
+                    {
+                        for (int kk = 0; kk < kb; kk++) dst[kk * MR + r] = 0f;
+                    }
+                }
+                for (int r = valid; r < MR; r++)
+                    for (int kk = 0; kk < kb; kk++) dst[kk * MR + r] = 0f;
+            }
+        }
+    }
+
+    /// <summary>
     /// Row-major C = A * B (or C += A * B) where B is pre-packed with <see cref="PackWeightB"/>.
     /// Eliminates runtime B packing and uses a single parallel region per call.
     /// </summary>
     public static unsafe void SgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,
         float[] c, int ldc, bool accumulate = false, int maxThreads = 0)
+        => SgemmPackedBOffset(m, n, k, a, lda, packedB, c, ldc, accumulate, maxThreads, 0);
+
+    public static unsafe void SgemmPackedBOffset(int m, int n, int k, float[] a, int lda, float[] packedB,
+        float[] c, int ldc, bool accumulate, int maxThreads, int aOffset)
     {
         if (m <= 0 || n <= 0 || k <= 0) return;
         int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
         if (Avx2.IsSupported && Fma.IsSupported && n >= NR)
         {
-            Avx2SgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads);
+            Avx2SgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads, aOffset);
             return;
         }
         int width = Vector<float>.Count;
@@ -117,7 +328,7 @@ internal static class NativeBlas
             fixed (float* bp = packedB)
             fixed (float* cp = c)
             {
-                float* aRow = ap + (long)i * lda;
+                float* aRow = ap + aOffset + (long)i * lda;
                 float* cRow = cp + (long)i * ldc;
                 for (int j = 0; j < n; j++)
                 {
@@ -135,7 +346,7 @@ internal static class NativeBlas
     }
 
     private static unsafe void Avx2SgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,
-        float[] c, int ldc, bool accumulate, int threads)
+        float[] c, int ldc, bool accumulate, int threads, int aOffset)
     {
         int nPanels = (n + NR - 1) / NR;
         int totalMPanels = (m + MR - 1) / MR;
@@ -186,11 +397,12 @@ internal static class NativeBlas
                 pa = new float[packASize];
                 _threadPackA = pa;
             }
-            fixed (float* ap = a)
+            fixed (float* ap0 = a)
             fixed (float* bp = packedB)
             fixed (float* cp = c)
             fixed (float* pap = pa)
             {
+                float* ap = ap0 + aOffset;
                 // Loop order within each disjoint 2D tile:
                 // pc (KCP=256) -> ic (MC=120) -> jp -> ip.
                 // Each worker already owns a narrow N slice, so packing A once per (pc, ic)
@@ -801,25 +1013,142 @@ internal static class NativeBlas
     {
         if (cols == NR)
         {
-            for (int r = 0; r < rows; r++)
+            // Process all tail rows (1..5) in a single pass over pb so weights are never re-read
+            // from DRAM/L3 once per row (huge win for small-M shapes like BERT seq=9/10/16/32).
+            float* pbP = pb;
+            float* paP = pa;
+            switch (rows)
             {
-                float* cRow = c + (long)r * ldc;
-                var c0 = first ? Vector256<float>.Zero : Avx.LoadVector256(cRow);
-                var c1 = first ? Vector256<float>.Zero : Avx.LoadVector256(cRow + 8);
-                float* paR = pa + r;
-                float* pbP = pb;
-                for (int p = 0; p < kc; p++)
+                case 1:
                 {
-                    var av = Avx.BroadcastScalarToVector256(paR);
-                    c0 = Fma.MultiplyAdd(av, Avx.LoadVector256(pbP), c0);
-                    c1 = Fma.MultiplyAdd(av, Avx.LoadVector256(pbP + 8), c1);
-                    paR += MR;
-                    pbP += NR;
+                    var c00 = first ? Vector256<float>.Zero : Avx.LoadVector256(c);
+                    var c01 = first ? Vector256<float>.Zero : Avx.LoadVector256(c + 8);
+                    for (int p = 0; p < kc; p++, paP += MR, pbP += NR)
+                    {
+                        var a0 = Avx.BroadcastScalarToVector256(paP);
+                        c00 = Fma.MultiplyAdd(a0, Avx.LoadVector256(pbP), c00);
+                        c01 = Fma.MultiplyAdd(a0, Avx.LoadVector256(pbP + 8), c01);
+                    }
+                    Avx.Store(c, c00); Avx.Store(c + 8, c01);
+                    return;
                 }
-                Avx.Store(cRow, c0);
-                Avx.Store(cRow + 8, c1);
+                case 2:
+                {
+                    float* r1 = c + ldc;
+                    var c00 = first ? Vector256<float>.Zero : Avx.LoadVector256(c);
+                    var c01 = first ? Vector256<float>.Zero : Avx.LoadVector256(c + 8);
+                    var c10 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1);
+                    var c11 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1 + 8);
+                    for (int p = 0; p < kc; p++, paP += MR, pbP += NR)
+                    {
+                        var b0 = Avx.LoadVector256(pbP);
+                        var b1 = Avx.LoadVector256(pbP + 8);
+                        var a0 = Avx.BroadcastScalarToVector256(paP + 0);
+                        var a1 = Avx.BroadcastScalarToVector256(paP + 1);
+                        c00 = Fma.MultiplyAdd(a0, b0, c00); c01 = Fma.MultiplyAdd(a0, b1, c01);
+                        c10 = Fma.MultiplyAdd(a1, b0, c10); c11 = Fma.MultiplyAdd(a1, b1, c11);
+                    }
+                    Avx.Store(c, c00); Avx.Store(c + 8, c01);
+                    Avx.Store(r1, c10); Avx.Store(r1 + 8, c11);
+                    return;
+                }
+                case 3:
+                {
+                    float* r1 = c + ldc;
+                    float* r2 = r1 + ldc;
+                    var c00 = first ? Vector256<float>.Zero : Avx.LoadVector256(c);
+                    var c01 = first ? Vector256<float>.Zero : Avx.LoadVector256(c + 8);
+                    var c10 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1);
+                    var c11 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1 + 8);
+                    var c20 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2);
+                    var c21 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2 + 8);
+                    for (int p = 0; p < kc; p++, paP += MR, pbP += NR)
+                    {
+                        var b0 = Avx.LoadVector256(pbP);
+                        var b1 = Avx.LoadVector256(pbP + 8);
+                        var a0 = Avx.BroadcastScalarToVector256(paP + 0);
+                        var a1 = Avx.BroadcastScalarToVector256(paP + 1);
+                        c00 = Fma.MultiplyAdd(a0, b0, c00); c01 = Fma.MultiplyAdd(a0, b1, c01);
+                        c10 = Fma.MultiplyAdd(a1, b0, c10); c11 = Fma.MultiplyAdd(a1, b1, c11);
+                        a0 = Avx.BroadcastScalarToVector256(paP + 2);
+                        c20 = Fma.MultiplyAdd(a0, b0, c20); c21 = Fma.MultiplyAdd(a0, b1, c21);
+                    }
+                    Avx.Store(c, c00); Avx.Store(c + 8, c01);
+                    Avx.Store(r1, c10); Avx.Store(r1 + 8, c11);
+                    Avx.Store(r2, c20); Avx.Store(r2 + 8, c21);
+                    return;
+                }
+                case 4:
+                {
+                    float* r1 = c + ldc;
+                    float* r2 = r1 + ldc;
+                    float* r3 = r2 + ldc;
+                    var c00 = first ? Vector256<float>.Zero : Avx.LoadVector256(c);
+                    var c01 = first ? Vector256<float>.Zero : Avx.LoadVector256(c + 8);
+                    var c10 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1);
+                    var c11 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1 + 8);
+                    var c20 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2);
+                    var c21 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2 + 8);
+                    var c30 = first ? Vector256<float>.Zero : Avx.LoadVector256(r3);
+                    var c31 = first ? Vector256<float>.Zero : Avx.LoadVector256(r3 + 8);
+                    for (int p = 0; p < kc; p++, paP += MR, pbP += NR)
+                    {
+                        var b0 = Avx.LoadVector256(pbP);
+                        var b1 = Avx.LoadVector256(pbP + 8);
+                        var a0 = Avx.BroadcastScalarToVector256(paP + 0);
+                        var a1 = Avx.BroadcastScalarToVector256(paP + 1);
+                        c00 = Fma.MultiplyAdd(a0, b0, c00); c01 = Fma.MultiplyAdd(a0, b1, c01);
+                        c10 = Fma.MultiplyAdd(a1, b0, c10); c11 = Fma.MultiplyAdd(a1, b1, c11);
+                        a0 = Avx.BroadcastScalarToVector256(paP + 2);
+                        a1 = Avx.BroadcastScalarToVector256(paP + 3);
+                        c20 = Fma.MultiplyAdd(a0, b0, c20); c21 = Fma.MultiplyAdd(a0, b1, c21);
+                        c30 = Fma.MultiplyAdd(a1, b0, c30); c31 = Fma.MultiplyAdd(a1, b1, c31);
+                    }
+                    Avx.Store(c, c00); Avx.Store(c + 8, c01);
+                    Avx.Store(r1, c10); Avx.Store(r1 + 8, c11);
+                    Avx.Store(r2, c20); Avx.Store(r2 + 8, c21);
+                    Avx.Store(r3, c30); Avx.Store(r3 + 8, c31);
+                    return;
+                }
+                case 5:
+                {
+                    float* r1 = c + ldc;
+                    float* r2 = r1 + ldc;
+                    float* r3 = r2 + ldc;
+                    float* r4 = r3 + ldc;
+                    var c00 = first ? Vector256<float>.Zero : Avx.LoadVector256(c);
+                    var c01 = first ? Vector256<float>.Zero : Avx.LoadVector256(c + 8);
+                    var c10 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1);
+                    var c11 = first ? Vector256<float>.Zero : Avx.LoadVector256(r1 + 8);
+                    var c20 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2);
+                    var c21 = first ? Vector256<float>.Zero : Avx.LoadVector256(r2 + 8);
+                    var c30 = first ? Vector256<float>.Zero : Avx.LoadVector256(r3);
+                    var c31 = first ? Vector256<float>.Zero : Avx.LoadVector256(r3 + 8);
+                    var c40 = first ? Vector256<float>.Zero : Avx.LoadVector256(r4);
+                    var c41 = first ? Vector256<float>.Zero : Avx.LoadVector256(r4 + 8);
+                    for (int p = 0; p < kc; p++, paP += MR, pbP += NR)
+                    {
+                        var b0 = Avx.LoadVector256(pbP);
+                        var b1 = Avx.LoadVector256(pbP + 8);
+                        var a0 = Avx.BroadcastScalarToVector256(paP + 0);
+                        var a1 = Avx.BroadcastScalarToVector256(paP + 1);
+                        c00 = Fma.MultiplyAdd(a0, b0, c00); c01 = Fma.MultiplyAdd(a0, b1, c01);
+                        c10 = Fma.MultiplyAdd(a1, b0, c10); c11 = Fma.MultiplyAdd(a1, b1, c11);
+                        a0 = Avx.BroadcastScalarToVector256(paP + 2);
+                        a1 = Avx.BroadcastScalarToVector256(paP + 3);
+                        c20 = Fma.MultiplyAdd(a0, b0, c20); c21 = Fma.MultiplyAdd(a0, b1, c21);
+                        c30 = Fma.MultiplyAdd(a1, b0, c30); c31 = Fma.MultiplyAdd(a1, b1, c31);
+                        a0 = Avx.BroadcastScalarToVector256(paP + 4);
+                        c40 = Fma.MultiplyAdd(a0, b0, c40); c41 = Fma.MultiplyAdd(a0, b1, c41);
+                    }
+                    Avx.Store(c, c00); Avx.Store(c + 8, c01);
+                    Avx.Store(r1, c10); Avx.Store(r1 + 8, c11);
+                    Avx.Store(r2, c20); Avx.Store(r2 + 8, c21);
+                    Avx.Store(r3, c30); Avx.Store(r3 + 8, c31);
+                    Avx.Store(r4, c40); Avx.Store(r4 + 8, c41);
+                    return;
+                }
             }
-            return;
         }
         Span<float> acc = stackalloc float[MR * NR];
         acc.Clear();

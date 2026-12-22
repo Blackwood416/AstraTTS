@@ -234,7 +234,7 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
         if (audio16k.Length < ConvKernels[0])
             throw new ArgumentException($"audio must have at least {ConvKernels[0]} samples", nameof(audio16k));
         int threads = Math.Max(1, NativeBlas.Threads);
-        int st = Math.Min(threads, 12);
+        int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
         // 1. Feature extractor directly in time-major [T, 512] layout (avoids channel->time transpose

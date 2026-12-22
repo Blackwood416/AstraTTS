@@ -47,6 +47,16 @@ public sealed class SafetensorsV5Encp : IV5Encp
     private readonly float[] _refWq, _refBq, _refWk, _refBk, _refWv, _refBv, _refWfc, _refBfc;
     private readonly float[] _refWout, _refBout;
 
+    // Exact-content single-slot cache for reference style (ge) and prompt features (feaRef).
+    // Streaming calls Compute multiple times with identical prompt/reference inputs.
+    private readonly object _cacheLock = new();
+    private float[]? _cachedRefSpec;
+    private int _cachedRefSpecLen;
+    private float[]? _cachedGe;
+    private long[]? _cachedPromptSem;
+    private long[]? _cachedPromptPhones;
+    private float[]? _cachedFeaRef;
+
     public string ComputeBackend => NativeBlas.BackendName;
 
     public static SafetensorsV5Encp Load(string path, int? blasThreads = null)
@@ -146,16 +156,57 @@ public sealed class SafetensorsV5Encp : IV5Encp
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         var sw = timing ? Stopwatch.StartNew() : null;
-        var ge = RefEncode(referSpec, referSpecLen, po);
+
+        float[]? ge = null;
+        float[]? feaRef = null;
+        int specElems = checked(1025 * referSpecLen);
+        lock (_cacheLock)
+        {
+            if (_cachedRefSpec != null && _cachedRefSpecLen == referSpecLen &&
+                _cachedRefSpec.AsSpan(0, specElems).SequenceEqual(referSpec.AsSpan(0, specElems)))
+            {
+                ge = _cachedGe;
+                if (_cachedFeaRef != null && _cachedPromptSem != null && _cachedPromptPhones != null &&
+                    _cachedPromptSem.AsSpan().SequenceEqual(promptSemantic.AsSpan()) &&
+                    _cachedPromptPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()))
+                {
+                    feaRef = _cachedFeaRef;
+                }
+            }
+        }
+        bool refHit = ge != null;
+        bool feaRefHit = feaRef != null;
+        if (ge == null)
+            ge = RefEncode(referSpec, referSpecLen, po);
         double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
         sw?.Restart();
-        var feaRef = DecodeEncp(promptSemantic, promptPhones, ge, po, timing, "ref");
+        if (feaRef == null)
+            feaRef = DecodeEncp(promptSemantic, promptPhones, ge, po, timing, "ref");
         double tRefDec = sw?.Elapsed.TotalMilliseconds ?? 0;
+        if (!refHit || !feaRefHit)
+        {
+            lock (_cacheLock)
+            {
+                if (!refHit)
+                {
+                    _cachedRefSpec = referSpec.AsSpan(0, specElems).ToArray();
+                    _cachedRefSpecLen = referSpecLen;
+                    _cachedGe = ge;
+                    _cachedFeaRef = null;
+                }
+                if (!feaRefHit)
+                {
+                    _cachedPromptSem = (long[])promptSemantic.Clone();
+                    _cachedPromptPhones = (long[])promptPhones.Clone();
+                    _cachedFeaRef = feaRef;
+                }
+            }
+        }
         sw?.Restart();
         var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
         if (sw != null)
-            Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms refDec={tRefDec:F1}ms todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
-        return (feaRef, promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, ge);
+            Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} refDec={tRefDec:F1}ms{(feaRefHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
+        return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
     // ---------------------------------------------------------------- reference style encoder
@@ -358,7 +409,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
     private static float[] LinearAddPacked(float[] x, int rows, int k, float[] packedW, float[] bias, int n)
     {
         var y = new float[checked(rows * n)];
-        NativeBlas.SgemmPackedB(rows, n, k, x, k, packedW, y, n, maxThreads: Math.Min(NativeBlas.Threads, 12));
+        NativeBlas.SgemmPackedB(rows, n, k, x, k, packedW, y, n, maxThreads: Math.Min(NativeBlas.Threads, 16));
         for (int r = 0; r < rows; r++)
         {
             int ro = r * n;
@@ -417,9 +468,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
         int outFrames = frames * 2;
         Mark(ref tBridge);
 
-        y = _wnPre.Forward(y, outFrames);      // [512, 4*T]
-        y = WnForward(y, outFrames, ge, po);
-        y = _wnProj.Forward(y, outFrames);
+        y = WnForwardAll(y, outFrames, ge, po);
         Mark(ref tWn);
         if (sw != null)
             Console.WriteLine($"[encp:{tag}] frames={outFrames} quant={tQuant:F1} sslProj={tSsl:F1} encSsl={tEncSsl:F1} encText={tText:F1} mrte={tMrte:F1} enc2={tEnc2:F1} bridge={tBridge:F1} wn={tWn:F1}");
@@ -569,19 +618,144 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return _cPost.Forward(o, tFrames); // [192, T]
     }
 
-    private unsafe float[] WnForward(float[] x, int frames, float[] ge, ParallelOptions po)
+    private unsafe float[] WnForwardAll(float[] yChannelMajor, int frames, float[] ge, ParallelOptions po)
     {
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         long tIn = 0, tGate = 0, tSkip = 0;
         var g = _wnCond.Forward(ge, 1); // [8192, 1] -> flattened [8192]
-        var output = new float[WnHidden * frames];
-        var acts = ArrayPool<float>.Shared.Rent(WnHidden * frames);
+        int half = checked(WnHidden * frames);
+        int full = checked(2 * WnHidden * frames);
+        var output = new float[half];
+
+        bool useTM = _wnPre.SupportsTimeMajor && _wnProj.SupportsTimeMajor;
+        for (int i = 0; i < WnLayers && useTM; i++)
+            useTM = _wnIn[i].SupportsTimeMajor && _wnResSkip[i].SupportsTimeMajor;
+
+        if (useTM)
+        {
+            var xRawTM = ArrayPool<float>.Shared.Rent(half);
+            var xTM = ArrayPool<float>.Shared.Rent(half);
+            var outTM = ArrayPool<float>.Shared.Rent(half);
+            var xInTM = ArrayPool<float>.Shared.Rent(full);
+            var actsTM = ArrayPool<float>.Shared.Rent(half);
+            var rsTM = ArrayPool<float>.Shared.Rent(full);
+            try
+            {
+                TransposeCToT(yChannelMajor, WnHidden, frames, xRawTM);
+                _wnPre.ForwardTimeMajor(xRawTM, frames, xTM);
+                Array.Clear(outTM, 0, half);
+                bool avx = MathOps.HasAvx2Fma;
+                for (int i = 0; i < WnLayers; i++)
+                {
+                    long t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                    _wnIn[i].ForwardTimeMajor(xTM, frames, xInTM);
+                    if (timing) tIn += Stopwatch.GetTimestamp() - t0;
+
+                    t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                    int gOff = i * 2 * WnHidden;
+                    Parallel.For(0, frames, po, t =>
+                    {
+                        fixed (float* ip = xInTM, ap = actsTM, gp = g)
+                        {
+                            float* srcA = ip + (long)t * 2 * WnHidden;
+                            float* srcB = srcA + WnHidden;
+                            float* dst = ap + (long)t * WnHidden;
+                            float* gt = gp + gOff;
+                            float* gs = gt + WnHidden;
+                            int c = 0;
+                            if (avx)
+                            {
+                                var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+                                var minNormal = Vector256.Create(1.17549435e-38f);
+                                for (; c + 8 <= WnHidden; c += 8)
+                                {
+                                    var a = MathOps.Tanh256(Avx.Add(Avx.LoadVector256(srcA + c), Avx.LoadVector256(gt + c)));
+                                    var b = MathOps.Sigmoid256(Avx.Add(Avx.LoadVector256(srcB + c), Avx.LoadVector256(gs + c)));
+                                    var p = Avx.Multiply(a, b);
+                                    var normMask = Avx.CompareGreaterThanOrEqual(Avx.And(p, absMask), minNormal);
+                                    Avx.Store(dst + c, Avx.And(p, normMask));
+                                }
+                            }
+                            for (; c < WnHidden; c++)
+                            {
+                                float p = MathF.Tanh(srcA[c] + gt[c]) * MathOps.Sigmoid(srcB[c] + gs[c]);
+                                dst[c] = MathF.Abs(p) >= 1.17549435e-38f ? p : 0f;
+                            }
+                        }
+                    });
+                    if (timing) tGate += Stopwatch.GetTimestamp() - t0;
+
+                    t0 = timing ? Stopwatch.GetTimestamp() : 0;
+                    _wnResSkip[i].ForwardTimeMajor(actsTM, frames, rsTM);
+                    if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
+
+                    if (i < WnLayers - 1)
+                    {
+                        fixed (float* xp = xTM, op = outTM, rp = rsTM)
+                        {
+                            for (int t = 0; t < frames; t++)
+                            {
+                                float* xRow = xp + (long)t * WnHidden;
+                                float* oRow = op + (long)t * WnHidden;
+                                float* r0 = rp + (long)t * 2 * WnHidden;
+                                float* r1 = r0 + WnHidden;
+                                int c = 0;
+                                if (avx)
+                                {
+                                    for (; c + 8 <= WnHidden; c += 8)
+                                    {
+                                        Avx.Store(xRow + c, Avx.Add(Avx.LoadVector256(xRow + c), Avx.LoadVector256(r0 + c)));
+                                        Avx.Store(oRow + c, Avx.Add(Avx.LoadVector256(oRow + c), Avx.LoadVector256(r1 + c)));
+                                    }
+                                }
+                                for (; c < WnHidden; c++)
+                                {
+                                    xRow[c] += r0[c];
+                                    oRow[c] += r1[c];
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        fixed (float* op = outTM, rp = rsTM)
+                        {
+                            int c = 0;
+                            if (avx)
+                            {
+                                for (; c + 8 <= half; c += 8)
+                                    Avx.Store(op + c, Avx.Add(Avx.LoadVector256(op + c), Avx.LoadVector256(rp + c)));
+                            }
+                            for (; c < half; c++) op[c] += rp[c];
+                        }
+                    }
+                }
+                _wnProj.ForwardTimeMajor(outTM, frames, xRawTM);
+                TransposeTToC(xRawTM, WnHidden, frames, output);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(xRawTM);
+                ArrayPool<float>.Shared.Return(xTM);
+                ArrayPool<float>.Shared.Return(outTM);
+                ArrayPool<float>.Shared.Return(xInTM);
+                ArrayPool<float>.Shared.Return(actsTM);
+                ArrayPool<float>.Shared.Return(rsTM);
+            }
+            if (timing)
+                Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
+            return output;
+        }
+
+        // Fallback channel-major path.
+        var x = _wnPre.Forward(yChannelMajor, frames);
+        var acts = ArrayPool<float>.Shared.Rent(half);
         try
         {
             for (int i = 0; i < WnLayers; i++)
             {
                 long t0 = timing ? Stopwatch.GetTimestamp() : 0;
-                var xIn = _wnIn[i].Forward(x, frames); // [1024, T]
+                var xIn = _wnIn[i].Forward(x, frames);
                 if (timing) tIn += Stopwatch.GetTimestamp() - t0;
                 t0 = timing ? Stopwatch.GetTimestamp() : 0;
                 int gOff = i * 2 * WnHidden;
@@ -608,8 +782,6 @@ public sealed class SafetensorsV5Encp : IV5Encp
                                 var a = MathOps.Tanh256(Avx.LoadVector256(srcA + t) + gtV);
                                 var b = MathOps.Sigmoid256(Avx.LoadVector256(srcB + t) + gsV);
                                 var p = Avx.Multiply(a, b);
-                                // Flush subnormals (< FLT_MIN) to +0.0f so Haswell avoids ~100-cycle
-                                // microcode assists during the following _wnResSkip GEMM.
                                 var normMask = Avx.CompareGreaterThanOrEqual(Avx.And(p, absMask), minNormal);
                                 Avx.Store(dst + t, Avx.And(p, normMask));
                             }
@@ -635,13 +807,12 @@ public sealed class SafetensorsV5Encp : IV5Encp
                 }
                 if (timing) tGate += Stopwatch.GetTimestamp() - t0;
                 t0 = timing ? Stopwatch.GetTimestamp() : 0;
-                var rs = _wnResSkip[i].Forward(acts, frames); // [1024,T] or [512,T]
+                var rs = _wnResSkip[i].Forward(acts, frames);
                 if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
                 if (i < WnLayers - 1)
                 {
                     fixed (float* xp = x, op = output, rp = rs)
                     {
-                        int half = WnHidden * frames;
                         int t = 0;
                         if (MathOps.HasAvx2Fma)
                         {
@@ -670,7 +841,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
         }
         if (timing)
             Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
-        return output;
+        return _wnProj.Forward(output, frames);
     }
 
     private static float[] Upsample2(float[] x, int channels, int frames)

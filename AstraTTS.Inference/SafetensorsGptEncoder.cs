@@ -153,7 +153,7 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         if (l > MaxCache)
             throw new ArgumentException($"text + prompt length {l} exceeds cache length {MaxCache}");
         int threads = Math.Max(1, NativeBlas.Threads);
-        int st = Math.Min(threads, 12);
+        int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
         // 1. Embeddings: text = word_emb + bert_proj(bert^T) + alpha_text * pos_table[t];

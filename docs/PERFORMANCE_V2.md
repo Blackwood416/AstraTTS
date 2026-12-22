@@ -978,6 +978,51 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    - 说明：短句 RTF<1 依赖 `stream_core_frames: 568`（首窗变大、首块变慢但换得单窗；默认 200 +
      max=568 的 2 窗自适应短句 RTF ~1.29）。已在本地 `resources/models_v2/v5opt/config.json` 设为 568。
    - 数值全部门禁通过，`dotnet test` 83/83 通过。
+25. **v2ProPlus 全 native 非流式（无 ONNX）**：
+   - 新增 `AstraTTS.Inference/SafetensorsSovits.cs`（`ISovits`）与
+     `tools/converter/sovits_safetensors.py`：543 个 F32 tensor / 337 MB，折叠 weight_norm，
+     实现 ref_enc + sv_emb/PReLU/ge_to512 + codebook×2 + Conformer enc_p/MRTE + 4 层 flow 反向 +
+     32 kHz VITS Generator；`noise_scale=0` 与 `sovits.onnx` 对拍 audio maxabs `4.9e-6`、cos 1.0。
+   - 新增 `SafetensorsGptStepF32.cs`（`IGptStep`）：24 层 F32 GPT 单步，8 线程 spin pool，
+     权重按 `[out,in]` 存储做 AVX2/FMA 点积；与 `gpt_step.onnx` 两步对拍 topk 50/50、
+     k/v_new maxabs `7.6e-6`/`5.2e-6`，约 7.9–9.9 ms/步（含 315 MB 权重流式读取）。
+   - 转换器：`vq_encoder_safetensors.py` 兼容 v2ProPlus F32 命名；`gpt_step_safetensors.py` 自动识别
+     V5 int8 / v2ProPlus F32；`SovitsBackend: safetensors` 接入 `InferenceEngineV2.RunSoVITS`；
+     `SafetensorsGptStepLoader.LoadAny` 按 schema 选择 int8/F32 实现；加载期 `WarmUpNativeV2` 预热
+     gpt_encoder/gpt_step/sovits/ssl/vq（~0.8 s）。
+   - 端到端（`test_models/exp_native/config.v2native.yaml`，全部 6 个后端 safetensors）：
+     • 短句 `--bench 1`：total 2378 ms / audio 4.24 s / **RTF 0.561**（frontend 93, gpt_step 835/106 步
+       7.88 ms/步, sovits 1234）；单次 `PredictAsync` 2834 ms，ASR CER 0.000。
+     • 长句 `--bench 1`：total 5746 ms / audio 10.84 s / **RTF 0.530**（gpt_step 2431/271 步
+       8.97 ms/步, sovits 2943）；单次 5809 ms，ASR CER 0.000。
+     • 同机同句全 ONNX 基线单次 6266 ms（CER 0.000）。
+   - 数值门禁：SSL `9.8e-6`、VQ 24/24 codes、GPT Step F32 topk 50/50 / k/v `7.6e-6`/`5.2e-6`、
+     SoVITS audio `4.9e-6`；`dotnet test` 83/83。
+26. **P9 与 agy 协作再优化（V5 全 native 稳定 RTF < 1）**：
+   - 改动：
+     • `NativeBlas`：新增融合多 tap `SgemmPackedBTaps`（每 worker 的 C tile 跨 tap 驻留 L2，
+       消除逐 tap xTap 复制与多次并行区）、4×24 微内核与 `mcSub<=180`、修复 `KernelGenericPacked`
+       单遍路径；保留原 10 参数 `SgemmPackedB`（反射兼容），11 参数偏移版改名 `SgemmPackedBOffset`。
+     • `Layers.cs`：Conv1d/ConvTranspose1d 的 WaveNet/vocoder 多 tap、4×24 分块与 tileFrames
+       修正，消除 460 帧声码器的性能悬崖。
+     • `cfm_cond`：持久工作区 + 向量化深度卷积/GELU，892 帧热态 45.8 → **26.9 ms**；
+       e2e cond 122–151 ms → **28–39 ms**。
+     • `cfm_step`：attention/GroupedConv/softmax 细节与工作区复用，T=832 **535 → 499.6 ms**
+       （qkv 150.1 / attn 110.3 / out 49.3 / ff 189.6）。
+     • `v5_encp`：WaveNet 全程时间主序 `[T,C]` + ArrayPool 复用（消除 8 层层间转置/分配），
+       线程上限 16，带内容校验与锁的单槽 ge/feaRef 缓存（返回 clone）；Tp=105/Tr=500 首次
+       184–193 ms，NativeParity 热态（命中缓存）85 ms，e2e 2 次调用 268–278 ms。
+     • BERT/SSL/GPT Encoder SGEMM 线程上限 12 → 16（BERT seq32 55.8 → 51.5 ms，
+       SSL 4.2 s 145.5 → 132.9 ms）。
+   - 洁净负载端到端（`config.v5native_all.yaml`，`stream_core_frames=568`，短句单窗/长句两窗）：
+     • 短句 3 次：总 4299 / 3777 / 3938 ms，音频 4.84 / 4.08 / 4.52 s，
+       **RTF 0.888 / 0.926 / 0.871（中位数 0.888）**；首块 3.8–4.3 s；
+       其中 2 次 CER 0.000，1 次尾部随机采样误识别 CER 0.1176（ASR 门禁 passed=true）。
+     • 长句：10.32 s 音频总 **8034 ms**，**RTF 0.778**，首块 5.14 s，CER 0.000。
+     • 所有测量轮 RTF 均 < 1（短句 0.87–0.93，长句 0.78）。
+   - 数值门禁全部通过：cfm_cond 7.15e-6、cfm_step velocity 5.72e-6、encp 6.21e-5/6.01e-5、
+     vocoder 4.24e-5、bert 5.34e-5、ssl 7.69e-6、gpt k/v 9.89e-6/9.54e-6、gpt_step topk 50/50、
+     vq 110/110；`dotnet test` 83/83。
 
 ---
 
