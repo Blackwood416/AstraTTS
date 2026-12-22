@@ -193,3 +193,4 @@ v5turbo 流式 RTF：串行 1.56 → **0.96**（4.4 s 短句）/ **0.70**（10.5
 非流式 `--bench` RTF **0.66~0.71**；v2ProPlus 1.28 → **0.90**。
 CPU 侧三张主图已经贴近 roofline（cfm ≈550 GFLOPS、vocoder ≈398 GFLOPS），
 再往下要靠改导出（见 `docs/PERFORMANCE_V2.md` §7）。
+M7 已完成：默认 `VulkanPrecision: f32` 的通用着色器路径全面优化（cooperative matrix 保持显式 `fp16/auto` 可选，仅用于 cfm_step）。cfm_step F32 整步 T=173/632/832 降至 16.4/47.8/61.0 ms（1.31–2.35×），FP16 可选 12.2/26.2/32.4 ms；共享 `gemm_f32` +19%、`gemm_f32_offset_acc` 同步 vec4 升级；新增小/中通道融合多 tap Conv1d（`conv1d_small_f32` C≤32、`conv1d_med_f32` C≤48），V5 Vocoder T=440 142.9→107.5 ms、T=832 259.7→193.8 ms，SoVITS 微基准约 5–8% 提升。端到端 V5 F32 短/长 RTF 0.283/0.233（CER 0.000），V2 长句 RTF 0.335（CER 0.000）。全量 103/103 通过，19 个 Vulkan 测试 Validation 0 Error。

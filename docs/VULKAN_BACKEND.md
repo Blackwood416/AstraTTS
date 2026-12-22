@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M6（V5 cfm_step FP16 混合精度 + attention 优化；v2ProPlus sovits 已迁移到 Vulkan F32，非流式与流式均接入引擎）**
+> 状态：**M7（默认 F32 通用着色器路径优化；cooperative matrix 仅作为 `VulkanPrecision: fp16/auto` 的 cfm_step 显式可选路径）**
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -413,3 +413,67 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - vocoder stage 3/4（C=32/16）小通道多 tap F32 直算 Conv1d（占 conv GEMM 约 49%）；
 - SoVITS：与 agy 优化 Vulkan 内核（Conformer attention、decoder ResBlock/ConvT、多 tap 融合、流式调用次数/窗口开销）；
 - V5 默认配置是否将 `VulkanPrecision` 切为 `auto`（当前默认仍 `f32`）与 `stream_core_frames=160/568` 推荐配置的落地评估。
+
+## 13. M7：默认 F32 通用着色器路径优化（cooperative matrix 保持显式可选）
+
+> 方向确认：`VulkanPrecision: f32` 为默认且优先优化的通用着色器路径（跨平台）；cooperative matrix 仅在显式 `fp16` / `auto` 时用于 V5 `cfm_step`，其余模块始终 F32。M7 全部为 F32 通用路径优化。
+
+### 13.1 cfm_step F32 通用路径（与 agy 协作）
+
+- **共享 `gemm_f32.comp`**：`sA[16][65]` + 打包 `shared vec4 sB[16][16]`（SLM 8,256 B），`vec4` 累加器；保持 `float[]` SSBO / push constant / 任意 M/N/K 边界接口。10 组奇数边界（1×1×1 到 130×131×100）vs double 参考 `rel <= 5.78e-7`；热态 1000×3072×3072 7.41–7.53 TFLOPS（M6 基线 6.31 TFLOPS，+19%）。
+- **`gemm_f32_offset_acc.comp`**：同步升级为相同 `sA[16][65]` + `vec4 sB[16][16]` + `vec4` 累加器布局，保留 `aRowOffset` / `accumulate` / 任意边界；用于 Vocoder / SoVITS / encp 多 tap Conv1d。
+- **新增/优化 cfm 专用 shader**：
+  - `cfm_gemm_32x64_f32`：`m <= 256` 的小 T 路径（BM=32/BN=64/BK=16，vec4 SSBO）。
+  - `cfm_grouped_conv31_f32`：SLM 分块 + 权重 `[g,tap,k,o]` 预打包 + 融合 bias/Mish/可选 residual；T=173/632/832 `1.64→0.54 ms`（3.04×）/ `6.00→0.89 ms`（6.71×）/ `7.90→0.98 ms`（8.05×）。
+  - `cfm_layernorm_modulate_f32`：融合 LayerNorm(gamma=1,beta=0)+AdaLN Modulate，消除 45 次 dispatch/barrier。
+  - `cfm_matvec_bias_f32`：vec4 + subgroupAdd MatVec+bias+可选 SiLU；22× `attn_norm` `2.02→1.53 ms`。
+- **`VulkanV5CfmStep`**：`time_mlp` 移到 GPU（移除 CPU 1.38 ms/step 标量 MatVec）；常驻映射 upload/download staging + 单次 `vkQueueSubmit`；复用 scratch；高水位 workspace 视图；F32 `RecordLinearF32` 按 `m<=256` 走 32×64、其余走 64×64。
+- **cfm_step 整步 wall（7 次中位，含 H2D/D2H + time_mlp + 转置）**：
+
+| T | 精度 | M6 | **M7** | 相对 M6 |
+|---:|---|---:|---:|---:|
+| 173 | F32 | 38.6 ms | **16.4 ms** | 2.35× |
+| 632 | F32 | 64.3 ms | **47.8 ms** | 1.34× |
+| 832 | F32 | 80.6 ms | **61.0 ms** | 1.33× |
+| 173 | FP16 可选 | 20.2 ms | **12.2 ms** | 1.65× |
+| 632 | FP16 可选 | 35.4 ms | **26.2 ms** | 1.35× |
+| 832 | FP16 可选 | 44.2 ms | **32.4 ms** | 1.36× |
+
+- **数值门禁**：F32 `rel 4.65e-7..5.15e-7`、cos 1.0（T=1/173/632/832）；FP16 可选 `rel 1.438e-4（T=1）/ 6.539e-5 / 7.192e-5 / 7.389e-5`、cos 1.0；Validation Error=0。
+
+### 13.2 V5 Vocoder / v2ProPlus SoVITS 小通道多 tap 融合 Conv1d
+
+- **新增 `conv1d_small_f32`**（C<=32，SLM ~18.8 KB；设备 `maxComputeSharedMemorySize >= 20 KB` 才启用）：一个 dispatch 替代 `PadTime + kernel×GemmOffsetAcc + BiasAct/ResidualBias`；输入 tile 一次载入 SLM（融合边界零填充 + LeakyReLU），权重按 tap 流式载入 SLM，支持 kernel 3/7/11、dilation 1/3/5、pad<=25；每线程最多 2 输出通道 × 4 时间行；可选 residual 融合。
+- **新增 `conv1d_med_f32`**（C<=48，SLM ~31 KB；设备 SLM >= 32 KB 才启用）：每线程 3 输出通道槽，用于 SoVITS decoder stage3（C=48）。
+- **接入**：V5 Vocoder stage3/4（C=32/16，k3/7/11）；SoVITS decoder stage3/4（C=48/24，k3/7/11）；低 SLM 设备自动回退原 generic 路径。
+- **Vocoder 性能（`vkcfmbench`，A770 F32）**：
+
+| T | CPU | M6 Vulkan | **M7 Vulkan** | 相对 M6 | maxdiff |
+|---:|---:|---:|---:|---:|---:|
+| 440 | 547.7 ms | 142.9 ms | **107.5 ms** | **1.33×** | 4.43e-5 |
+| 832 | 1159.6 ms | 259.7 ms | **193.8 ms** | **1.34×** | 6.21e-5 |
+
+- **SoVITS 微基准**（`noiseScale=0.35`, phones=36, refFrames=500，A770 F32；仅比较 small/med conv 开关，共享 GEMM 同为 M7 版）：
+  - 非流式 codes=32/64/128/256：`58.7 / 99.6 / 182.2 / 347.5 ms`（关闭 small/med 为 `60.5 / 104.6 / 196.1 / 370.4 ms`，约 5–8% 提升）。
+  - 流式 codes=64：first `50.7 ms` / total `172.6 ms`；codes=256：first `47.3 ms` / total `764.4 ms`（关闭 small/med 为 `177.2 / 791.2 ms`）。
+
+### 13.3 端到端验证（A770，默认通用 F32 路径）
+
+- **V5 全 Vulkan F32（`VulkanPrecision: f32`，core=568）**：
+  - 短句（4.56 s）：总 **1291 ms，RTF 0.283**，首块 1288 ms；gpt_enc 28 ms、gpt_step 546 ms/114、encp 99 ms/2、cfm 266 ms/4、cond 8 ms/1、voc 133 ms/1；ASR CER **0.000**。
+  - 长句（9.56 s）：总 **2227 ms，RTF 0.233**，首块 1841 ms；gpt_enc 35 ms、gpt_step 1138 ms/239、encp 178 ms/3、cfm 614 ms/8、cond 23 ms/2、voc 264 ms/2；ASR CER **0.000**。
+  - 对比 M6 F32（短/长 RTF 0.333/0.283）→ 通用 F32 路径已与 M6 FP16 可选路径相当。
+- **V5 全 Vulkan + `VulkanPrecision: fp16`（可选）**：长句（8.88 s）总 **2255 ms，RTF 0.254**，首块 2005 ms；cfm 566 ms/8；CER **0.000**（FP16 收益已明显缩小，默认保持 F32 通用路径）。
+- **v2ProPlus Vulkan SoVITS（`VulkanModules: [sovits]`）**：
+  - 短句（4.40 s）：首块 1070 ms、总 **2002 ms，RTF 0.455**、SoVITS **438 ms/5 calls**，CER **0.000**。
+  - 长句（9.64 s）：首块 1034 ms、总 **3227 ms，RTF 0.335**、SoVITS **1127 ms/11 calls**，CER **0.000**（M6：3527 ms / RTF 0.340 / 1062 ms/11 calls）。
+
+### 13.4 验收与后续
+
+- Release 构建 0 错误；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**103/103 通过**；`ASTRATTS_VK_VALIDATION=1` 下 **19/19 Vulkan 测试通过、0 Validation Error**。
+- **下一步（按收益排序）**：
+  1. `encp_attention_f32` 通用重构：用 subgroupAdd + SLM 分块 K/V 替代每 key 7 步 shared 归约/barrier（V5 encp 与 SoVITS Conformer/MRTE/RefEncode 共用，预计 2.5–4×）；
+  2. SoVITS 单 command buffer / 常驻映射 staging（把 EncodeZ、噪声、Flow、Decode 的 3 次 submit 合并，流式避免 z 往返）；
+  3. `vocoder_convt_f32` 按 `(T_in tile, phase, C_out tile)` 重构，减少 SoVITS 高通道 ConvT 重复输入读取/LeakyReLU；
+  4. Vocoder stage0–2 / SoVITS stage0–2 大通道多 tap：`gemm_f32_offset_acc` 已获 +31–40% 预期收益；可继续做 `fullTile` 专用 GEMM 变体（当前任意边界分支比原型低约 15%）；
+  5. 逐渐加长端到端用例（短→长→多句 20–30 s）验证 RTF/CER 与流式接缝稳定性。

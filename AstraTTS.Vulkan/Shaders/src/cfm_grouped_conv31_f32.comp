@@ -1,32 +1,62 @@
 #version 460
-layout(local_size_x = 256) in;
-layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
-layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
-layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
-layout(set = 0, binding = 3) readonly buffer Resid { float residData[]; };
-layout(set = 0, binding = 4) buffer Out { float outData[]; };
+// SLM-tiled grouped Conv1d (16 groups x 64 ch, kernel 31, pad 15) + bias + Mish + optional residual.
+// Prepacked weight layout: [g=16, tap=31, k=64, o=64] (coalesced vec4 loads along output channel o).
+// Tiles BM=32 output frames per workgroup; loads [32+30, 64] = 15,872 B (<= 16 KB) into SLM once.
+// Dispatch: (ceil(T / 32), 16, 1).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer W { vec4 wVec[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { vec4 biasVec[]; };
+layout(set = 0, binding = 3) readonly buffer Resid { vec4 residVec[]; };
+layout(set = 0, binding = 4) buffer Out { vec4 outVec[]; };
 layout(push_constant) uniform PC { uint T; uint hasResidual; } pc;
+shared vec4 sX[62][16];
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.T * 1024u) return;
-    uint t = i / 1024u;
-    uint oc = i % 1024u;
-    uint g = oc / 64u;
-    uint o = oc % 64u;
-    float acc = biasData[oc];
-    for (int tap = 0; tap < 31; tap++) {
-        int ts = int(t) - 15 + tap;
-        if (ts < 0 || ts >= int(pc.T)) continue;
-        uint inBase = uint(ts) * 1024u + g * 64u;
-        uint wBase = (((g * 31u + uint(tap)) * 64u + o) * 64u);
-        for (uint c = 0u; c < 64u; c++) {
-            acc = fma(xData[inBase + c], wData[wBase + c], acc);
+    uint ltx = gl_LocalInvocationID.x;
+    uint lty = gl_LocalInvocationID.y;
+    uint tid = lty * 16u + ltx;
+    uint g = gl_WorkGroupID.y;
+    uint tBase = gl_WorkGroupID.x * 32u;
+    uint gVecOff = g * 16u;
+    for (uint idx = tid; idx < 62u * 16u; idx += 128u) {
+        uint tr = idx >> 4u;
+        uint c4 = idx & 15u;
+        int ts = int(tBase) - 15 + int(tr);
+        sX[tr][c4] = (ts >= 0 && ts < int(pc.T)) ? xVec[uint(ts) * 256u + gVecOff + c4] : vec4(0.0);
+    }
+    barrier();
+    vec4 bVal = biasVec[gVecOff + ltx];
+    vec4 acc0 = bVal, acc1 = bVal, acc2 = bVal, acc3 = bVal;
+    uint sRow = lty * 4u;
+    uint wGroupBase = g * (31u * 64u * 16u);
+    for (uint tap = 0u; tap < 31u; tap++) {
+        uint wTapBase = wGroupBase + tap * (64u * 16u);
+        uint sr0 = sRow + tap;
+        for (uint k4 = 0u; k4 < 16u; k4++) {
+            uint kk = k4 << 2u;
+            vec4 w0 = wVec[wTapBase + (kk + 0u) * 16u + ltx];
+            vec4 w1 = wVec[wTapBase + (kk + 1u) * 16u + ltx];
+            vec4 w2 = wVec[wTapBase + (kk + 2u) * 16u + ltx];
+            vec4 w3 = wVec[wTapBase + (kk + 3u) * 16u + ltx];
+            vec4 x0 = sX[sr0 + 0u][k4];
+            vec4 x1 = sX[sr0 + 1u][k4];
+            vec4 x2 = sX[sr0 + 2u][k4];
+            vec4 x3 = sX[sr0 + 3u][k4];
+            acc0 = fma(vec4(x0.x), w0, acc0); acc0 = fma(vec4(x0.y), w1, acc0); acc0 = fma(vec4(x0.z), w2, acc0); acc0 = fma(vec4(x0.w), w3, acc0);
+            acc1 = fma(vec4(x1.x), w0, acc1); acc1 = fma(vec4(x1.y), w1, acc1); acc1 = fma(vec4(x1.z), w2, acc1); acc1 = fma(vec4(x1.w), w3, acc1);
+            acc2 = fma(vec4(x2.x), w0, acc2); acc2 = fma(vec4(x2.y), w1, acc2); acc2 = fma(vec4(x2.z), w2, acc2); acc2 = fma(vec4(x2.w), w3, acc2);
+            acc3 = fma(vec4(x3.x), w0, acc3); acc3 = fma(vec4(x3.y), w1, acc3); acc3 = fma(vec4(x3.z), w2, acc3); acc3 = fma(vec4(x3.w), w3, acc3);
         }
     }
-    float v = acc;
-    float xc = clamp(v, -20.0, 20.0);
-    float e = exp(xc);
-    float factor = 1.0 - 2.0 / (e * e + 2.0 * e + 2.0);
-    float act = v * factor;
-    outData[i] = (pc.hasResidual != 0u) ? (residData[i] + act) : act;
+    vec4 outs[4] = vec4[4](acc0, acc1, acc2, acc3);
+    for (uint i = 0u; i < 4u; i++) {
+        uint t = tBase + sRow + i;
+        if (t >= pc.T) break;
+        vec4 v = outs[i];
+        vec4 xc = clamp(v, vec4(-20.0), vec4(20.0));
+        vec4 e = exp(xc);
+        vec4 act = v * (vec4(1.0) - vec4(2.0) / (e * e + 2.0 * e + 2.0));
+        uint outIdx = t * 256u + gVecOff + ltx;
+        outVec[outIdx] = (pc.hasResidual != 0u) ? (residVec[outIdx] + act) : act;
+    }
 }

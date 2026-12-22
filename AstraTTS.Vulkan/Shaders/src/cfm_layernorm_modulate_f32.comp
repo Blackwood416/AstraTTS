@@ -1,0 +1,38 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fused LayerNorm(gamma=1, beta=0, cols=1024) + AdaLN Modulate(x*(1+scale)+shift).
+// Portable across subgroup sizes 8..64 (gl_NumSubgroups <= 32 for local_size_x = 256).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer Shift { vec4 shiftVec[]; };
+layout(set = 0, binding = 2) readonly buffer Scale { vec4 scaleVec[]; };
+layout(set = 0, binding = 3) buffer Out { vec4 outVec[]; };
+layout(push_constant) uniform PC { uint rows; float eps; } pc;
+shared float sSum[32];
+shared float sVar[32];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsg = gl_NumSubgroups;
+    uint idx = row * 256u + tid;
+    vec4 v = xVec[idx];
+    float pSum = subgroupAdd((v.x + v.y) + (v.z + v.w));
+    if (lane == 0u) sSum[sg] = pSum;
+    barrier();
+    float totSum = 0.0;
+    for (uint s = 0u; s < nsg; s++) totSum += sSum[s];
+    float mean = totSum * (1.0 / 1024.0);
+    vec4 d = v - vec4(mean);
+    float pVar = subgroupAdd(dot(d, d));
+    if (lane == 0u) sVar[sg] = pVar;
+    barrier();
+    float totVar = 0.0;
+    for (uint s = 0u; s < nsg; s++) totVar += sVar[s];
+    float inv = inversesqrt(max(totVar * (1.0 / 1024.0), 0.0) + pc.eps);
+    vec4 sc = scaleVec[tid];
+    vec4 sh = shiftVec[tid];
+    outVec[idx] = fma(d * inv, vec4(1.0) + sc, sh);
+}

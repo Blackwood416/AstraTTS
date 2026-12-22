@@ -1,0 +1,134 @@
+#version 460
+
+// Fused small-channel multi-tap F32 Conv1d for time-major activations [T, C].
+// Designed for V5 vocoder / SoVITS decoder ResBlock stages with C <= 32 (C=32/24/16),
+// where the generic 64x64 GEMM tiles are 50-75% idle and kernel sizes are 3/7/11
+// (dilations 1/3/5, pad up to 25).
+//
+// Each workgroup computes a TM=64 row x C_out tile:
+//   - the raw input tile (bounds-checked + leaky ReLU fused) is staged in SLM once,
+//   - weights are streamed one tap at a time into SLM (<= 4 KB for C=32),
+//   - each thread owns up to 2 output channels and 4 time rows,
+//   - optional residual add fuses the ResBlock skip connection,
+//   - one dispatch replaces PadTime + kernel*GemmOffsetAcc + BiasAct + ResidualBias.
+//
+// push_constant: uint T, inC, outC, kernel, dilation, pad, tapStrideFloats, addResidual; float slope
+// binding 0: input  x [T, inC] (raw, unpadded; leaky applied on load)
+// binding 1: weight packed [kernel][tapStrideFloats] (per-tap [inC, outC] row-major)
+// binding 2: bias [outC]
+// binding 3: residual [T, outC] (read only when addResidual != 0)
+// binding 4: output [T, outC]
+// dispatch: (1, ceil(T / 64), 1)
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float bData[]; };
+layout(set = 0, binding = 3) readonly buffer Res { float rData[]; };
+layout(set = 0, binding = 4) buffer Y { float yData[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint inC;
+    uint outC;
+    uint kernel;
+    uint dilation;
+    uint pad;
+    uint tapStrideFloats;
+    uint addResidual;
+    float slope;
+} pc;
+
+const uint TM = 64u;
+const uint MAX_C = 32u;
+const uint MAX_PAD = 25u;
+shared float sW[MAX_C * MAX_C];
+shared float sB[MAX_C];
+shared float sX[(TM + 2u * MAX_PAD) * MAX_C];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint blockRow = gl_WorkGroupID.y * TM;
+
+    uint inC = pc.inC;
+    uint outC = pc.outC;
+    uint kernel = pc.kernel;
+    uint tapSize = inC * outC;
+    if (tid < outC) sB[tid] = bData[tid];
+
+    uint loadRows = TM + 2u * pc.pad;
+    uint xTotal = loadRows * inC;
+    for (uint i = tid; i < xTotal; i += 256u) {
+        uint lr = i / inC;
+        uint c = i - lr * inC;
+        int rawRow = int(blockRow) - int(pc.pad) + int(lr);
+        float v = 0.0;
+        if (rawRow >= 0 && rawRow < int(pc.T)) {
+            v = xData[uint(rawRow) * inC + c];
+            if (v < 0.0) v *= pc.slope;
+        }
+        sX[i] = v;
+    }
+    barrier();
+
+    bool hasO0 = tx < outC;
+    bool hasO1 = (tx + 16u) < outC;
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+
+    for (uint k = 0; k < kernel; k++) {
+        uint wBase = k * pc.tapStrideFloats;
+        for (uint i = tid; i < tapSize; i += 256u) sW[i] = wData[wBase + i];
+        barrier();
+
+        uint rowOff = k * pc.dilation;
+        for (uint c = 0; c < inC; c++) {
+            float xv0 = sX[(ty + 0u + rowOff) * inC + c];
+            float xv1 = sX[(ty + 16u + rowOff) * inC + c];
+            float xv2 = sX[(ty + 32u + rowOff) * inC + c];
+            float xv3 = sX[(ty + 48u + rowOff) * inC + c];
+            if (hasO0) {
+                float w0 = sW[c * outC + tx];
+                a00 = fma(w0, xv0, a00);
+                a01 = fma(w0, xv1, a01);
+                a02 = fma(w0, xv2, a02);
+                a03 = fma(w0, xv3, a03);
+            }
+            if (hasO1) {
+                float w1 = sW[c * outC + tx + 16u];
+                a10 = fma(w1, xv0, a10);
+                a11 = fma(w1, xv1, a11);
+                a12 = fma(w1, xv2, a12);
+                a13 = fma(w1, xv3, a13);
+            }
+        }
+        barrier();
+    }
+
+    bool addRes = pc.addResidual != 0u;
+    if (hasO0) {
+        float b = sB[tx];
+        uint o = tx;
+        uint t0 = blockRow + ty;
+        if (t0 < pc.T) { uint idx = t0 * outC + o; float v = a00 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t1 = t0 + 16u;
+        if (t1 < pc.T) { uint idx = t1 * outC + o; float v = a01 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t2 = t0 + 32u;
+        if (t2 < pc.T) { uint idx = t2 * outC + o; float v = a02 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t3 = t0 + 48u;
+        if (t3 < pc.T) { uint idx = t3 * outC + o; float v = a03 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+    }
+    if (hasO1) {
+        float b = sB[tx + 16u];
+        uint o = tx + 16u;
+        uint t0 = blockRow + ty;
+        if (t0 < pc.T) { uint idx = t0 * outC + o; float v = a10 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t1 = t0 + 16u;
+        if (t1 < pc.T) { uint idx = t1 * outC + o; float v = a11 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t2 = t0 + 32u;
+        if (t2 < pc.T) { uint idx = t2 * outC + o; float v = a12 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+        uint t3 = t0 + 48u;
+        if (t3 < pc.T) { uint idx = t3 * outC + o; float v = a13 + b; if (addRes) v += rData[idx]; yData[idx] = v; }
+    }
+}

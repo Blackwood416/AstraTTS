@@ -120,6 +120,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private float[]? _cachedTextEnc;
 
     private bool _disposed;
+    private readonly bool _useSmallConv;
+    private readonly bool _useMedConv;
 
     public string ComputeBackend => "Vulkan F32";
 
@@ -276,6 +278,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
     {
         _runtime = runtime;
         _ownsRuntime = ownsRuntime;
+        _useSmallConv = runtime.Context.DeviceInfo.MaxComputeSharedMemorySize >= 20 * 1024;
+        _useMedConv = runtime.Context.DeviceInfo.MaxComputeSharedMemorySize >= 32 * 1024;
         if (tensors.Count != 543)
             throw new InvalidDataException($"Expected 543 sovits tensors, found {tensors.Count}");
         _weights = new VulkanArena(runtime.Context, "sovits_weights", preserveOnGrow: true, initialCapacity: 320UL << 20);
@@ -419,28 +423,60 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
     }
 
-    private static void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice x,
+    private void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice x,
         VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
         uint frames, uint channels)
     {
         var cur = x;
         var alt = resAlt;
         uint count = checked(frames * channels);
+        bool small = channels <= 32u && _useSmallConv;
+        bool med = !small && channels <= 48u && _useMedConv;
         for (int i = 0; i < 3; i++)
         {
             var c1 = block.Conv1[i];
-            VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
-            for (int k = 0; k < c1.Kernel; k++)
-                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
-                    frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
-            VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+            if (small)
+            {
+                VulkanVocoderOps.ConvSmall(rec, cur, c1.Weight, c1.Bias, padded, temp,
+                    frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                    (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+            }
+            else if (med)
+            {
+                VulkanVocoderOps.ConvMed(rec, cur, c1.Weight, c1.Bias, padded, temp,
+                    frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                    (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+            }
+            else
+            {
+                VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
+                for (int k = 0; k < c1.Kernel; k++)
+                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
+                        frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
+                VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+            }
 
             var c2 = block.Conv2[i];
-            VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
-            for (int k = 0; k < c2.Kernel; k++)
-                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
-                    frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-            VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+            if (small)
+            {
+                VulkanVocoderOps.ConvSmall(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                    frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                    (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+            }
+            else if (med)
+            {
+                VulkanVocoderOps.ConvMed(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                    frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                    (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+            }
+            else
+            {
+                VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
+                for (int k = 0; k < c2.Kernel; k++)
+                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
+                        frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
+                VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+            }
             (cur, alt) = (alt, cur);
         }
         VulkanVocoderOps.Copy(rec, cur, x, count);

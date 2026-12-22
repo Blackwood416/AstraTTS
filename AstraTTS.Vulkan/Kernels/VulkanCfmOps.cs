@@ -29,6 +29,38 @@ public static class VulkanCfmOps
             barrierAfter: barrierAfter);
     }
 
+    public static void CfmGemm32x64F32(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
+        uint m, uint n, uint k, bool barrierAfter = true)
+    {
+        r.Dispatch("cfm_gemm_32x64_f32", 12, 3, new[] { a, b, c }, Push(m, n, k), (n + 63) / 64, (m + 31) / 32,
+            barrierAfter: barrierAfter);
+    }
+
+    public static void CfmLayerNormModulate(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice shift,
+        VulkanBufferSlice scale, VulkanBufferSlice output, uint rows, float eps)
+    {
+        r.Dispatch("cfm_layernorm_modulate_f32", 8, 4, new[] { x, shift, scale, output },
+            Push(rows, F32Bits(eps)), rows);
+    }
+
+    public static void CfmMatVecBias(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k, bool applySilu, uint subgroupSize)
+    {
+        if (subgroupSize >= 8 && subgroupSize <= 64 && (k & 3u) == 0u)
+        {
+            uint sgPerWg = 256u / subgroupSize;
+            uint gx = (n + sgPerWg - 1u) / sgPerWg;
+            r.Dispatch("cfm_matvec_bias_f32", 12, 4, new[] { w, x, bias, y },
+                Push(n, k, applySilu ? 1u : 0u), gx);
+        }
+        else
+        {
+            r.Dispatch("matvec_bias_f32", 8, 4, new[] { w, x, bias, y }, Push(n, k), (n + 255) / 256);
+            if (applySilu)
+                throw new NotSupportedException("SiLU fallback in CfmMatVecBias requires subgroupSize in [8,64] and k%4==0.");
+        }
+    }
+
     public static void PadF32ToFp16(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst,
         uint m, uint k, uint mPadded, uint kPadded)
     {
@@ -123,9 +155,8 @@ public static class VulkanCfmOps
     public static void CfmGroupedConv31(VulkanGraphRecorder r, VulkanBufferSlice input, VulkanBufferSlice weight,
         VulkanBufferSlice bias, VulkanBufferSlice residual, VulkanBufferSlice output, uint frames, bool hasResidual)
     {
-        uint total = checked(frames * 1024u);
         r.Dispatch("cfm_grouped_conv31_f32", 8, 5, new[] { input, weight, bias, residual, output },
-            Push(frames, hasResidual ? 1u : 0u), (total + 255) / 256);
+            Push(frames, hasResidual ? 1u : 0u), (frames + 31) / 32, 16);
     }
 
     public static void CfmBiasRope(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,

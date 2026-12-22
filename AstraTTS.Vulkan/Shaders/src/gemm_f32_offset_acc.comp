@@ -6,6 +6,9 @@
 //   binding 1: B [K, N] row-major
 //   binding 2: C [M, N] row-major; if accumulate != 0: C += A*B, else C = A*B
 //   dispatch: (ceil(N / 64), ceil(M / 64), 1)
+//
+// Same A770-tuned layout as gemm_f32.comp: transposed sA[16][65] + packed vec4 sB[16][16]
+// (8,256 B <= 16 KB occupancy cliff), vec4 accumulators, arbitrary odd M/N/K and offsets.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) readonly buffer B { float b[]; };
@@ -13,7 +16,7 @@ layout(set = 0, binding = 2) buffer C { float cbuf[]; };
 layout(push_constant) uniform PC { uint M; uint N; uint K; uint aRowOffset; uint accumulate; } pc;
 
 shared float sA[16][65];
-shared float sB[16][65];
+shared vec4 sB[16][16];
 
 void main() {
     uint tx = gl_LocalInvocationID.x;
@@ -23,9 +26,10 @@ void main() {
     uint blockCol = gl_WorkGroupID.x * 64u;
     bool fullTile = (blockRow + 64u <= pc.M) && (blockCol + 64u <= pc.N);
 
-    float acc[4][4];
-    for (int r = 0; r < 4; r++)
-        for (int c = 0; c < 4; c++) acc[r][c] = 0.0;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
 
     uint rb = ty * 4u;
     uint cb = tx * 4u;
@@ -34,7 +38,7 @@ void main() {
         if (fullTile && k0 + 16u <= pc.K) {
             {
                 uint r = tid >> 2u;
-                uint c = (tid & 3u) * 4u;
+                uint c = (tid & 3u) << 2u;
                 uint base = (blockRow + r + pc.aRowOffset) * pc.K + k0 + c;
                 float v0 = a[base];
                 float v1 = a[base + 1u];
@@ -47,62 +51,47 @@ void main() {
             }
             {
                 uint r = tid >> 4u;
-                uint c = (tid & 15u) * 4u;
-                uint base = (k0 + r) * pc.N + blockCol + c;
-                float v0 = b[base];
-                float v1 = b[base + 1u];
-                float v2 = b[base + 2u];
-                float v3 = b[base + 3u];
-                sB[r][c] = v0;
-                sB[r][c + 1u] = v1;
-                sB[r][c + 2u] = v2;
-                sB[r][c + 3u] = v3;
+                uint c4 = tid & 15u;
+                uint base = (k0 + r) * pc.N + blockCol + (c4 << 2u);
+                sB[r][c4] = vec4(b[base], b[base + 1u], b[base + 2u], b[base + 3u]);
             }
         } else {
             for (uint i = 0u; i < 4u; i++) {
                 uint idx = tid + i * 256u;
-                uint r = idx / 16u;
-                uint c = idx % 16u;
+                uint r = idx >> 4u;
+                uint c = idx & 15u;
                 uint gr = blockRow + r;
                 uint gk = k0 + c;
                 sA[c][r] = (gr < pc.M && gk < pc.K) ? a[(gr + pc.aRowOffset) * pc.K + gk] : 0.0;
             }
-            for (uint i = 0u; i < 4u; i++) {
-                uint idx = tid + i * 256u;
-                uint r = idx / 64u;
-                uint c = idx % 64u;
+            {
+                uint r = tid >> 4u;
+                uint c4 = tid & 15u;
                 uint gk = k0 + r;
-                uint gc = blockCol + c;
-                sB[r][c] = (gk < pc.K && gc < pc.N) ? b[gk * pc.N + gc] : 0.0;
+                uint gc = blockCol + (c4 << 2u);
+                if (gk < pc.K && gc + 3u < pc.N) {
+                    uint base = gk * pc.N + gc;
+                    sB[r][c4] = vec4(b[base], b[base + 1u], b[base + 2u], b[base + 3u]);
+                } else if (gk < pc.K && gc < pc.N) {
+                    uint base = gk * pc.N + gc;
+                    float v0 = b[base];
+                    float v1 = (gc + 1u < pc.N) ? b[base + 1u] : 0.0;
+                    float v2 = (gc + 2u < pc.N) ? b[base + 2u] : 0.0;
+                    float v3 = (gc + 3u < pc.N) ? b[base + 3u] : 0.0;
+                    sB[r][c4] = vec4(v0, v1, v2, v3);
+                } else {
+                    sB[r][c4] = vec4(0.0);
+                }
             }
         }
         barrier();
 
         for (uint kk = 0u; kk < 16u; kk++) {
-            float av0 = sA[kk][rb];
-            float av1 = sA[kk][rb + 1u];
-            float av2 = sA[kk][rb + 2u];
-            float av3 = sA[kk][rb + 3u];
-            float bv0 = sB[kk][cb];
-            float bv1 = sB[kk][cb + 1u];
-            float bv2 = sB[kk][cb + 2u];
-            float bv3 = sB[kk][cb + 3u];
-            acc[0][0] = fma(av0, bv0, acc[0][0]);
-            acc[0][1] = fma(av0, bv1, acc[0][1]);
-            acc[0][2] = fma(av0, bv2, acc[0][2]);
-            acc[0][3] = fma(av0, bv3, acc[0][3]);
-            acc[1][0] = fma(av1, bv0, acc[1][0]);
-            acc[1][1] = fma(av1, bv1, acc[1][1]);
-            acc[1][2] = fma(av1, bv2, acc[1][2]);
-            acc[1][3] = fma(av1, bv3, acc[1][3]);
-            acc[2][0] = fma(av2, bv0, acc[2][0]);
-            acc[2][1] = fma(av2, bv1, acc[2][1]);
-            acc[2][2] = fma(av2, bv2, acc[2][2]);
-            acc[2][3] = fma(av2, bv3, acc[2][3]);
-            acc[3][0] = fma(av3, bv0, acc[3][0]);
-            acc[3][1] = fma(av3, bv1, acc[3][1]);
-            acc[3][2] = fma(av3, bv2, acc[3][2]);
-            acc[3][3] = fma(av3, bv3, acc[3][3]);
+            vec4 bv = sB[kk][tx];
+            acc0 = fma(vec4(sA[kk][rb]),      bv, acc0);
+            acc1 = fma(vec4(sA[kk][rb + 1u]), bv, acc1);
+            acc2 = fma(vec4(sA[kk][rb + 2u]), bv, acc2);
+            acc3 = fma(vec4(sA[kk][rb + 3u]), bv, acc3);
         }
         barrier();
     }
@@ -111,30 +100,41 @@ void main() {
     uint colBase = blockCol + cb;
     bool add = pc.accumulate != 0u;
     if (fullTile) {
-        for (uint r = 0u; r < 4u; r++) {
-            uint base = (rowBase + r) * pc.N + colBase;
-            if (add) {
-                cbuf[base]      += acc[r][0];
-                cbuf[base + 1u] += acc[r][1];
-                cbuf[base + 2u] += acc[r][2];
-                cbuf[base + 3u] += acc[r][3];
-            } else {
-                cbuf[base]      = acc[r][0];
-                cbuf[base + 1u] = acc[r][1];
-                cbuf[base + 2u] = acc[r][2];
-                cbuf[base + 3u] = acc[r][3];
-            }
+        uint base0 = rowBase * pc.N + colBase;
+        if (add) {
+            cbuf[base0] += acc0.x; cbuf[base0 + 1u] += acc0.y; cbuf[base0 + 2u] += acc0.z; cbuf[base0 + 3u] += acc0.w;
+            uint base1 = base0 + pc.N;
+            cbuf[base1] += acc1.x; cbuf[base1 + 1u] += acc1.y; cbuf[base1 + 2u] += acc1.z; cbuf[base1 + 3u] += acc1.w;
+            uint base2 = base1 + pc.N;
+            cbuf[base2] += acc2.x; cbuf[base2 + 1u] += acc2.y; cbuf[base2 + 2u] += acc2.z; cbuf[base2 + 3u] += acc2.w;
+            uint base3 = base2 + pc.N;
+            cbuf[base3] += acc3.x; cbuf[base3 + 1u] += acc3.y; cbuf[base3 + 2u] += acc3.z; cbuf[base3 + 3u] += acc3.w;
+        } else {
+            cbuf[base0] = acc0.x; cbuf[base0 + 1u] = acc0.y; cbuf[base0 + 2u] = acc0.z; cbuf[base0 + 3u] = acc0.w;
+            uint base1 = base0 + pc.N;
+            cbuf[base1] = acc1.x; cbuf[base1 + 1u] = acc1.y; cbuf[base1 + 2u] = acc1.z; cbuf[base1 + 3u] = acc1.w;
+            uint base2 = base1 + pc.N;
+            cbuf[base2] = acc2.x; cbuf[base2 + 1u] = acc2.y; cbuf[base2 + 2u] = acc2.z; cbuf[base2 + 3u] = acc2.w;
+            uint base3 = base2 + pc.N;
+            cbuf[base3] = acc3.x; cbuf[base3 + 1u] = acc3.y; cbuf[base3 + 2u] = acc3.z; cbuf[base3 + 3u] = acc3.w;
         }
     } else {
+        vec4 rows[4] = vec4[4](acc0, acc1, acc2, acc3);
         for (uint r = 0u; r < 4u; r++) {
             uint gr = rowBase + r;
-            if (gr >= pc.M) continue;
-            for (uint c = 0u; c < 4u; c++) {
-                uint gc = colBase + c;
-                if (gc >= pc.N) continue;
-                uint idx = gr * pc.N + gc;
-                if (add) cbuf[idx] += acc[r][c];
-                else cbuf[idx] = acc[r][c];
+            if (gr >= pc.M) break;
+            uint base = gr * pc.N + colBase;
+            if (colBase < pc.N) {
+                if (add) cbuf[base] += rows[r].x; else cbuf[base] = rows[r].x;
+            }
+            if (colBase + 1u < pc.N) {
+                if (add) cbuf[base + 1u] += rows[r].y; else cbuf[base + 1u] = rows[r].y;
+            }
+            if (colBase + 2u < pc.N) {
+                if (add) cbuf[base + 2u] += rows[r].z; else cbuf[base + 2u] = rows[r].z;
+            }
+            if (colBase + 3u < pc.N) {
+                if (add) cbuf[base + 3u] += rows[r].w; else cbuf[base + 3u] = rows[r].w;
             }
         }
     }

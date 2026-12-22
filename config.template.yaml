@@ -100,7 +100,7 @@ UseDirectML: false
 # VulkanValidation: false        # 开发时可开 Validation Layer
 # VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
 # VulkanFallbackToCpu: true      # Vulkan 初始化/执行失败时回退 CPU native
-# VulkanPrecision: f32           # f32（默认）| fp16（仅 V5 cfm_step 的 fp16_io_f32 混合精度，其余模块保持 F32）| auto（支持则 cfm_step 用 fp16）
+# VulkanPrecision: f32           # f32（默认，通用着色器路径，跨平台）| fp16（显式启用 V5 cfm_step cooperative matrix fp16_io_f32，其余模块保持 F32）| auto（设备支持则 cfm_step 用 fp16）
 # StreamPipeline: 流式时把声学窗口放到后台线程，与语义 token 生成重叠（V5 与 v2ProPlus 均支持，
 # 默认 true）。关掉只用于对照实验。
 # StreamPipeline: true

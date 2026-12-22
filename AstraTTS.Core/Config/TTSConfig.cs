@@ -360,7 +360,7 @@ namespace AstraTTS.Core.Config
         /// <summary>Vulkan 初始化/执行失败时是否回退到 CPU native 后端（默认 true）。</summary>
         public bool VulkanFallbackToCpu { get; set; } = true;
 
-        /// <summary>Vulkan 计算精度：f32（默认）/ fp16（仅 V5 cfm_step 混合精度 fp16_io_f32）/ auto（设备支持则 cfm_step 用 fp16）；其余模块保持 F32。</summary>
+        /// <summary>Vulkan 计算精度：f32（默认，通用着色器路径，跨平台）/ fp16（显式启用 V5 cfm_step 的 cooperative matrix fp16_io_f32 混合精度）/ auto（设备支持时启用 fp16）；其余模块始终保持 F32。</summary>
         public string VulkanPrecision { get; set; } = "f32";
 
         /// <summary>

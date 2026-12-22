@@ -1238,3 +1238,18 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - **V5 全 Vulkan + FP16 端到端（core=568）**：短句 4.68 s 总 **1324 ms / RTF 0.283**（首块 1322 ms，cfm 230 ms/4），CER 0.000；长句 3 次 9.32–10.12 s 总 **2190–2234 ms / RTF 0.221–0.231**（首块 1821–1876 ms，cfm 419–436 ms/8），CER 0.000（3/3）。对比 M5 F32 短/长 RTF 0.333/0.283。
 - **验收**：Release 构建 0 错误；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**103/103 通过**；`ASTRATTS_VK_VALIDATION=1` 下 19 个 Vulkan 测试通过、0 Validation Error。
 - **后续**：cfm_step 常驻 staging/单 cmdbuf（预计再省 ~6–9 ms/step）；attn_norm FP16（省 ~277 MB）；vocoder stage3/4 小通道 Conv1d；SoVITS 内核与流式优化（可交 agy）。
+
+## 37. Vulkan M7：默认 F32 通用着色器路径优化（cooperative matrix 仅显式可选）
+
+- **策略**：默认 `VulkanPrecision: f32` 走跨平台通用着色器；`fp16`/`auto` 仅显式启用 V5 `cfm_step` 的 cooperative matrix `fp16_io_f32`，其他模块保持 F32。M7 全部为 F32 通用路径优化。
+- **cfm_step F32（与 agy）**：共享 `gemm_f32` 升级 `vec4 sB` + `vec4` 累加（+19% @1000×3072×3072；10 组奇数边界 rel≤5.78e-7）；`gemm_f32_offset_acc` 同步升级；新增 `cfm_gemm_32x64_f32`（m≤256）、`cfm_layernorm_modulate_f32`（消 45 dispatch/barrier）、`cfm_matvec_bias_f32`（22× attn_norm 2.02→1.53 ms）、`cfm_grouped_conv31_f32` SLM 分块（T=173/632/832 1.64→0.54 / 6.00→0.89 / 7.90→0.98 ms）；`VulkanV5CfmStep` time_mlp 上 GPU、常驻映射 staging 单 submit、scratch 复用。
+  - 整步 wall：F32 T=173/632/832 `38.6/64.3/80.6 → 16.4/47.8/61.0 ms`（1.31–2.35×）；FP16 可选 `20.2/35.4/44.2 → 12.2/26.2/32.4 ms`；F32 rel 4.65e-7–5.15e-7、FP16 rel 6.54e-5–7.39e-5（T=1 1.438e-4），cos 1.0。
+- **Vocoder/SoVITS 小通道融合 Conv1d**：新增 `conv1d_small_f32`（C≤32，SLM 18.8 KB，>=20 KB 设备启用）与 `conv1d_med_f32`（C≤48，SLM 31 KB，>=32 KB 设备启用），支持 k3/7/11、dilation 1/3/5、pad≤25，单 dispatch 融合 PadTime+多 tap+bias+residual；接入 V5 Vocoder stage3/4（C=32/16）与 SoVITS decoder stage3/4（C=48/24）。
+  - Vocoder：T=440 `142.9→107.5 ms`（1.33×，CPU 547.7 ms / 5.09×），T=832 `259.7→193.8 ms`（1.34×，CPU 1159.6 ms / 5.98×），maxdiff 4.43e-5 / 6.21e-5。
+  - SoVITS 微基准（noiseScale=0.35）：非流式 codes=32/64/128/256 `58.7/99.6/182.2/347.5 ms`（关 small/med `60.5/104.6/196.1/370.4 ms`）；流式 codes=256 first 47.3 ms / total 764.4 ms（关 `791.2 ms`）。
+- **端到端（默认 F32 通用路径）**：
+  - V5 F32 core=568：短句 4.56 s 总 **1291 ms / RTF 0.283**（首块 1288 ms，cfm 266 ms/4，voc 133 ms/1），CER 0.000；长句 9.56 s 总 **2227 ms / RTF 0.233**（首块 1841 ms，cfm 614 ms/8，voc 264 ms/2），CER 0.000。对比 M6 F32 短/长 RTF 0.333/0.283。
+  - V5 F32 vs FP16 可选：FP16 长句 8.88 s 总 2255 ms / RTF 0.254（首块 2005 ms，cfm 566 ms/8），CER 0.000；FP16 相对 F32 收益已缩小，默认保持 F32。
+  - V2 SoVITS Vulkan：短句 4.40 s 总 **2002 ms / RTF 0.455**（首块 1070 ms，SoVITS 438 ms/5），CER 0.000；长句 9.64 s 总 **3227 ms / RTF 0.335**（首块 1034 ms，SoVITS 1127 ms/11），CER 0.000（M6 长句 3527 ms / RTF 0.340）。
+- **验收**：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` 19/19 Vulkan 测试通过、0 Validation Error。
+- **后续**：`encp_attention_f32` 通用重构（subgroupAdd + SLM 分块 K/V，V5 encp/SoVITS 共用，预期 2.5–4×）；SoVITS 单 command buffer / 常驻 staging（合并 EncodeZ/噪声/Flow/Decode 3 次 submit）；`vocoder_convt_f32` tiled 重构；`fullTile` 专用 GEMM 变体；逐步加长端到端用例。

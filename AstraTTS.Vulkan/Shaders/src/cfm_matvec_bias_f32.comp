@@ -1,0 +1,28 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Vectorized subgroup MatVec + bias (+ optional SiLU for time_mlp).
+// Requires K % 4 == 0 and 16-byte aligned buffer offsets. Portable across subgroup sizes 8..64.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { vec4 wVec[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 2) readonly buffer B { float bData[]; };
+layout(set = 0, binding = 3) buffer Y { float yData[]; };
+layout(push_constant) uniform PC { uint n; uint k; uint applySilu; } pc;
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + sg;
+    if (row >= pc.n) return;
+    uint k4 = pc.k >> 2u;
+    uint base = row * k4;
+    float sum = 0.0;
+    for (uint j = lane; j < k4; j += gl_SubgroupSize) {
+        sum += dot(wVec[base + j], xVec[j]);
+    }
+    float total = subgroupAdd(sum);
+    if (lane == 0u) {
+        float v = total + bData[row];
+        if (pc.applySilu != 0u) v = v / (1.0 + exp(-v));
+        yData[row] = v;
+    }
+}
