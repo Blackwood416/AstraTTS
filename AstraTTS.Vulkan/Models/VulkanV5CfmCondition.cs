@@ -37,6 +37,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
+    private readonly VulkanStaging _staging;
     private readonly Block[] _blocks = new Block[Blocks];
     private readonly VulkanBufferSlice _posEmbed;
     private readonly VulkanBufferSlice _projWeightMel;
@@ -99,6 +100,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         _weights = new VulkanArena(runtime.Context, "cfm_cond_weights", preserveOnGrow: true, initialCapacity: 64UL << 20);
         _workspace = new VulkanArena(runtime.Context, "cfm_cond_workspace", preserveOnGrow: false);
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        _staging = new VulkanStaging(runtime.Context);
         try
         {
             var projW = Get(tensors, "input_embed.proj.weight", Hidden, 712);
@@ -141,6 +143,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         }
         catch
         {
+            _staging.Dispose();
             _workspace.Dispose();
             _weights.Dispose();
             throw;
@@ -221,17 +224,20 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         lock (ctx.SyncRoot)
         {
             EnsureWorkspace(frames);
-            _workspace.Upload(_condIn, MemoryMarshal.AsBytes(condition.AsSpan()));
             var melT = new float[frames * MelChannels];
             for (int c = 0; c < MelChannels; c++)
             {
                 int src = c * frames;
                 for (int i = 0; i < frames; i++) melT[i * MelChannels + c] = promptX[src + i];
             }
-            _workspace.Upload(_melT, MemoryMarshal.AsBytes(melT.AsSpan()));
 
             var rec = _recorder;
             rec.Begin();
+            ulong upReserve = Align((ulong)condition.Length * 4UL) + Align((ulong)melT.Length * 4UL);
+            ulong dlReserve = Align(checked((ulong)frames * Hidden * 4UL)) * 2UL;
+            _staging.Begin(upReserve, dlReserve);
+            _staging.Upload(rec, _condIn, MemoryMarshal.AsBytes(condition.AsSpan()));
+            _staging.Upload(rec, _melT, MemoryMarshal.AsBytes(melT.AsSpan()));
             VulkanCfmOps.CfmPosAdd(rec, _condIn, _posEmbed, _x, (uint)frames);
             var x = _x;
             var xAlt = _xAlt;
@@ -255,12 +261,14 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
             VulkanCfmOps.GemmF32(rec, _melT, _projWeightMel, _staticMel, (uint)frames, Hidden, MelChannels);
             VulkanCfmOps.CfmProjFinal(rec, _negRaw, _staticMel, _projBias, _negative, _staticOut,
                 checked((uint)frames * Hidden), Hidden);
+            _staging.Download(rec, _negative, frames * Hidden * 4);
+            _staging.Download(rec, _staticOut, frames * Hidden * 4);
             rec.EndAndWait();
 
             var negative = new float[frames * Hidden];
             var staticOut = new float[frames * Hidden];
-            DownloadFloats(_negative, negative);
-            DownloadFloats(_staticOut, staticOut);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(negative.AsSpan()), 0);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(staticOut.AsSpan()), 1);
             return (staticOut, negative);
         }
     }
@@ -269,6 +277,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
         if (_ownsRuntime) _runtime.Dispose();

@@ -56,6 +56,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
+    private readonly VulkanStaging _staging;
     private readonly Ws _ws = new();
     private (int RefFrames, int MaxCodes, int MaxPhones) _wsKey;
 
@@ -215,6 +216,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         _weights = new VulkanArena(runtime.Context, "encp_weights", preserveOnGrow: true, initialCapacity: 256UL << 20);
         _workspace = new VulkanArena(runtime.Context, "encp_workspace", preserveOnGrow: false);
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        _staging = new VulkanStaging(runtime.Context);
         try
         {
             _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
@@ -255,6 +257,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         }
         catch
         {
+            _staging.Dispose();
             _workspace.Dispose();
             _weights.Dispose();
             throw;
@@ -320,6 +323,14 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
         VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
+        if (activation == VulkanActivation.None && conv.InC % 16 == 0)
+        {
+            float slope = conv.Kernel == 1 ? 1f : leakySlope;
+            VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
+                frames, (uint)conv.InC, (uint)conv.OutC, (uint)conv.Kernel, (uint)conv.Dilation,
+                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope);
+            return;
+        }
         if (conv.Kernel == 1)
         {
             VulkanCfmOps.GemmF32(rec, input, conv.Tap(0), convTmp, frames, (uint)conv.OutC, (uint)conv.InC);
@@ -369,9 +380,10 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         var ctx = _runtime.Context;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(_ws.RSpec, MemoryMarshal.AsBytes(specTM.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            _staging.Begin();
+            _staging.Upload(rec, _ws.RSpec, MemoryMarshal.AsBytes(specTM.AsSpan()));
             uint uT = (uint)frames;
             // spectral MLP: 704 -> 128 + Mish, 128 -> 128 + Mish
             VulkanCfmOps.GemmF32(rec, _ws.RSpec, _refW0.Tap(0), _ws.DConvTmp, uT, 128, 704);
@@ -394,10 +406,11 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             // fc 128 -> 512 and temporal average pool
             VulkanCfmOps.GemmF32(rec, _ws.RH, _refWout.Tap(0), _ws.DConvTmp, uT, 512, 128);
             VulkanCfmOps.BiasAct(rec, _ws.DConvTmp, _refWout.Bias, _ws.RFeats, uT, 512);
+            _staging.Download(rec, _ws.RFeats, frames * 512 * 4);
             rec.EndAndWait();
 
             var feats = new float[frames * 512];
-            DownloadFloats(_ws.RFeats, feats);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(feats.AsSpan()));
             var geSum = new double[512];
             for (int t = 0; t < frames; t++)
             {
@@ -441,12 +454,14 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         var ctx = _runtime.Context;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(_ws.DY, MemoryMarshal.AsBytes(qTM.AsSpan()));
-            _workspace.Upload(_ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
-            _workspace.Upload(_ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
-
             var rec = _recorder;
             rec.Begin();
+            ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textTM.Length * 4UL) + Align256((ulong)ge.Length * 4UL);
+            ulong dlReserve = Align256(checked((ulong)outFrames * 512UL * 4UL));
+            _staging.Begin(upReserve, dlReserve);
+            _staging.Upload(rec, _ws.DY, MemoryMarshal.AsBytes(qTM.AsSpan()));
+            _staging.Upload(rec, _ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
+            _staging.Upload(rec, _ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
             uint uF2 = (uint)frames2;
             uint uP = (uint)phoneFrames;
             uint uOut = (uint)outFrames;
@@ -494,10 +509,11 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
                     VulkanVocoderOps.AddInPlace(rec, _ws.DOut, _ws.DRs, checked(uOut * 512));
             }
             RecordConv(rec, _wnProj, _ws.DOut, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uOut);
+            _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
             rec.EndAndWait();
 
             var tm = new float[outFrames * 512];
-            DownloadFloats(_ws.DUp, tm);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
             var result = new float[512 * outFrames];
             for (int t = 0; t < outFrames; t++)
             {
@@ -574,6 +590,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
         if (_ownsRuntime) _runtime.Dispose();

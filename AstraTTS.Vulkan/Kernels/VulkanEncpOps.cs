@@ -22,6 +22,47 @@ public static class VulkanEncpOps
         uint tq, uint tk, uint headDim, uint totalDim, uint heads, uint window, float scale)
     {
         if (headDim > 128) throw new ArgumentException("headDim must be <= 128");
+        if (tq == 0 || tk == 0 || heads == 0) return;
+
+        var di = r.Context.DeviceInfo;
+        // Fast subgroup shaders support SIMD32 (zero inner barriers) plus SIMD16/SIMD8 fallback
+        // (1 ping-pong barrier/key) because drivers like Intel IGC may pick SIMD16 per-shader even
+        // when default subgroupSize == 32. Require MaxSubgroupSize <= 32 so no lane can fall through.
+        bool sgOk = di.SubgroupSize == 32
+            && (di.MinSubgroupSize == 0 || di.MinSubgroupSize >= 8)
+            && di.MaxSubgroupSize > 0 && di.MaxSubgroupSize <= 32;
+
+        if (sgOk && window == 0)
+        {
+            if (headDim == 64 && (totalDim & 1u) == 0u
+                && di.MaxComputeWorkGroupInvocations >= 512 && di.MaxComputeSharedMemorySize >= 12288
+                && ((q.Offset | k.Offset | v.Offset | output.Offset) & 7UL) == 0UL)
+            {
+                r.Dispatch("encp_attention_d64_f32", 24, 6, new[] { q, k, v, output, relK, relV },
+                    VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+                    (tq + 15) / 16, heads);
+                return;
+            }
+            if (headDim == 128 && (totalDim & 3u) == 0u
+                && di.MaxComputeWorkGroupInvocations >= 512 && di.MaxComputeSharedMemorySize >= 20480
+                && ((q.Offset | k.Offset | v.Offset | output.Offset) & 15UL) == 0UL)
+            {
+                r.Dispatch("encp_attention_d128_f32", 24, 6, new[] { q, k, v, output, relK, relV },
+                    VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+                    (tq + 15) / 16, heads);
+                return;
+            }
+        }
+
+        if (sgOk && headDim <= 96
+            && di.MaxComputeWorkGroupInvocations >= 256 && di.MaxComputeSharedMemorySize >= 16384)
+        {
+            r.Dispatch("encp_attention_rel_f32", 24, 6, new[] { q, k, v, output, relK, relV },
+                VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+                (tq + 7) / 8, heads);
+            return;
+        }
+
         r.Dispatch("encp_attention_f32", 24, 6, new[] { q, k, v, output, relK, relV },
             VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
             (tq + 7) / 8, heads);

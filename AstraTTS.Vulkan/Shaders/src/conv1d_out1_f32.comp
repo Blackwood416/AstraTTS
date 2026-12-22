@@ -1,0 +1,69 @@
+#version 460
+
+// Fused single-output-channel Conv1d (outC == 1) for final vocoder / SoVITS post convs.
+// Tile of 128 output frames per workgroup, input tile staged in SLM with zero-padding +
+// leaky ReLU fused, all tap weights staged in SLM, optional tanh activation.
+//   push_constant: uint T, inC, kernel, dilation, pad, tapStrideFloats, actType; float slope
+//   binding 0: X [T, inC] raw input
+//   binding 1: W packed [kernel][tapStrideFloats] (outC=1 => per-tap [inC])
+//   binding 2: Bias [1]
+//   binding 3: Y [T] output
+//   dispatch: (ceil(T / 128), 1, 1)
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float bData[]; };
+layout(set = 0, binding = 3) buffer Y { float yData[]; };
+layout(push_constant) uniform PC {
+    uint T; uint inC; uint kernel; uint dilation; uint pad;
+    uint tapStrideFloats; uint actType; float slope;
+} pc;
+
+const uint TILE_T = 128u;
+const uint MAX_IN = 24u;
+const uint MAX_PAD = 4u;
+const uint MAX_K = 11u;
+shared float sW[MAX_K * MAX_IN];
+shared float sX[(TILE_T + 2u * MAX_PAD) * MAX_IN];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint blockRow = gl_WorkGroupID.x * TILE_T;
+    uint inC = pc.inC;
+    uint kernel = pc.kernel;
+
+    uint wTotal = kernel * inC;
+    for (uint i = tid; i < wTotal; i += 128u) {
+        uint k = i / inC;
+        uint c = i - k * inC;
+        sW[i] = wData[k * pc.tapStrideFloats + c];
+    }
+
+    uint loadRows = TILE_T + 2u * pc.pad;
+    uint xTotal = loadRows * inC;
+    for (uint i = tid; i < xTotal; i += 128u) {
+        uint lr = i / inC;
+        uint c = i - lr * inC;
+        int rawRow = int(blockRow) - int(pc.pad) + int(lr);
+        float v = 0.0;
+        if (rawRow >= 0 && rawRow < int(pc.T)) {
+            v = xData[uint(rawRow) * inC + c];
+            if (v < 0.0) v *= pc.slope;
+        }
+        sX[i] = v;
+    }
+    barrier();
+
+    uint t = blockRow + tid;
+    if (t >= pc.T) return;
+    float acc = bData[0];
+    for (uint k = 0u; k < kernel; k++) {
+        uint rowBase = (tid + k * pc.dilation) * inC;
+        uint wBase = k * inC;
+        for (uint c = 0u; c < inC; c++)
+            acc = fma(sX[rowBase + c], sW[wBase + c], acc);
+    }
+    if (pc.actType == 5u) acc = tanh(clamp(acc, -20.0, 20.0));
+    else if (pc.actType == 1u) acc = 0.5 * acc * (1.0 + tanh(clamp(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc), -20.0, 20.0)));
+    yData[t] = acc;
+}

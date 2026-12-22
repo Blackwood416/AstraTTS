@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M7（默认 F32 通用着色器路径优化；cooperative matrix 仅作为 `VulkanPrecision: fp16/auto` 的 cfm_step 显式可选路径）**
+> 状态：**M8（通用 F32 路径：subgroup 注意力 7.5–23.7×、融合隐式 GEMM Conv1d/ConvT、单 submit staging；cooperative matrix 仍仅 `VulkanPrecision: fp16/auto` 显式可选）**
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -477,3 +477,51 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
   3. `vocoder_convt_f32` 按 `(T_in tile, phase, C_out tile)` 重构，减少 SoVITS 高通道 ConvT 重复输入读取/LeakyReLU；
   4. Vocoder stage0–2 / SoVITS stage0–2 大通道多 tap：`gemm_f32_offset_acc` 已获 +31–40% 预期收益；可继续做 `fullTile` 专用 GEMM 变体（当前任意边界分支比原型低约 15%）；
   5. 逐渐加长端到端用例（短→长→多句 20–30 s）验证 RTF/CER 与流式接缝稳定性。
+
+## 14. M8：通用 F32 注意力、融合 Conv1d/ConvT 与单 submit staging
+
+### 14.1 通用 F32 注意力（与 agy 协作；V5 encp 与 v2ProPlus SoVITS 共享）
+
+- 新增 3 个 subgroup 优化 shader（保持 `encp_attention_f32` 为通用 fallback）：
+  - `encp_attention_d64_f32`：`window==0 && headDim==64`（RefEncode），16 q/WG、BK=16 SLM K/V、vec2；
+  - `encp_attention_d128_f32`：`window==0 && headDim==128`（MRTE cross-attn），16 q/WG、vec4；
+  - `encp_attention_rel_f32`：`headDim<=96` 且支持任意 `window>=0`（Conformer W=4），8 q/WG、on-the-fly relK/relV、SLM 12.5 KB。
+- 解决 Intel IGC 隐式 SIMD16 降级：shader 内按 `gl_SubgroupSize` 分流（SIMD32 零内循环 barrier；SIMD16/8 单 barrier ping-pong；其他设备回退原版）；`VulkanEncpOps.Attention` 按设备 subgroup/SLM/对齐条件运行时分派。
+- 隔离 GPU timestamp 基准（9-run 中位）：Conformer 105/210/500/532 `0.4286→0.0571`（7.51×）/ `0.8324→0.1052`（7.91×）/ `1.9253→0.2449`（7.86×）/ `2.0467→0.2658`（7.70×）；Ref500 `1.8871→0.0795 ms`（**23.73×**）；MRTE210 `0.1382→0.0122 ms`（**11.30×**）、MRTE532 `0.2707→0.0236 ms`（11.47×）。
+- 精度：21 项边界校验（Tq/Tk=1、交叉、奇数、window 0/1/4/8、d48/64/80/96/97/127/128）vs CPU rel `≤2.60e-7`、cos 1.0；VulkanV5EncpTests 误差较 M7 降低 >2×（todo rel 1.095e-6，ge rel 2.299e-7）。
+
+### 14.2 融合 F32 Conv1d / ConvT（通用隐式 GEMM）
+
+- **`conv1d_gemm_f32`**：要求 `inC % 16 == 0`，把 Conv1d 写成 `K = kernel * inC` 的隐式 GEMM（每 16-K 块恰好落在一个 tap 内），单 dispatch 融合：raw 输入边界零填充 + LeakyReLU、多 tap 累加、bias、可选 residual；沿用 `sA[16][65] + vec4 sB[16][16]` 布局与任意 N/T 边界。接入 V5 vocoder ResBlock stage0–2、V5 encp 全部 Conv/Conformer/WaveNet（inC%16 且 activation None）、SoVITS 全部 RecordConv/ResBlock stage0–2；取代 `PadTime + kernel×GemmOffsetAcc + BiasAct/Residual`。
+- **`conv1d_out1_f32`**：`outC == 1` 最终 post conv（V5 vocoder 16→1 k7 tanh、SoVITS decPost 24→1 k7 tanh）；128 帧/WG，输入 tile + 全 tap 权重驻留 SLM（~14 KB，跨平台 16 KB 内），融合 leaky/bias/tanh。
+- **`convt_gemm_f32`**：ConvTranspose1d 按 `(phase, tap)` 分派 tiled GEMM（M=T_in, N=C_out, K=C_in），融合输入边界 + LeakyReLU、首 tap bias、phase-strided 输出行；替代原逐元素朴素 ConvT。
+- **单 submit staging（`VulkanStaging`）**：常驻映射 upload/download staging 把 H2D/D2H 与 compute 录进同一 command buffer（每个 graph 1 次 `vkQueueSubmit`），接入 V5 Vocoder / V5 CfmCondition / V5 Encp / SoVITS；`Begin(reserveUploadBytes, reserveDownloadBytes)` 提前预留容量。
+- **关键修复（debug-agy）**：发现并修复 `VulkanStaging` 录制期扩容 UAF——同一 command buffer 多次 Upload/Download 时若中途扩容并立即销毁旧 staging `VkBuffer`，已录制的 `vkCmdCopyBuffer` 引用已释放显存，导致间歇 `ErrorDeviceLost` / `ErrorOutOfDeviceMemory`（validation detailed 日志抓到 `VkBuffer was destroyed` VUID）。修复：旧缓冲移入 `_retired` 延迟到下一次 `Begin()`（上一 submit 完成后）回收；`_downloads` 记录各自 `BasePtr/Offset/Size`；倍增扩容并预留总容量。修复后 V5 长句 3/3 稳定、`debug_m8` 强制扩容/大 frames 校验 exact bit match + 0 Validation Error。
+
+### 14.3 性能结果（A770，默认 F32 通用路径）
+
+- **Vocoder**（m8bench 7-run 中位，含 warmup）：T=440 M6 `142.9` → M7 `107.5` → **M8 `72.1 ms`**（2.0× vs M6；CPU 534.5 ms / 7.4×）；T=832 M6 `259.7` → M7 `193.8` → **M8 `127.4 ms`**（2.04× vs M6；CPU 1157.5 ms / 9.1×）。
+- **V5 encp**：cold `52.1`（M7）→ **`39.2–39.9 ms`**（CPU ~167 ms / 4.2–5.0×）；warm `26.1` → **`18.4–18.8 ms`**（CPU ~75 ms / 4.0×）。
+- **v2ProPlus SoVITS 微基准**（noiseScale=0.35, phones=36, refFrames=500，M7 `8b00424` → M8）：
+  - 非流式 codes=32/64/128/256：`59.1/100.4/182.2/349.0` → **`45.9/69.9/118.1/222.5 ms`**（**1.29×–1.57×**）；
+  - 流式 codes=64：first `50.6→39.1 ms`、total `173.0→130.0 ms`；codes=256：first `47.5→36.8 ms`、total `771.5→562.7 ms`（1.30×–1.37×）。
+- **cfm_step（保持 M7）**：F32 T=173/632/832 `16.3/47.0/60.8 ms`；FP16 可选 `12.5/26.3/32.6 ms`。
+
+### 14.4 端到端与加长用例
+
+- **V5 全 Vulkan F32（core=568）**：
+  - 短句 4.28 s：总 **1160 ms，RTF 0.271**，首块 1158 ms；gpt_enc 13 ms、gpt_step 530 ms/107、encp 49 ms/2、cfm 255 ms/4、cond 5 ms/1、voc 94 ms/1；ASR CER **0.000**。
+  - 长句 3 次（8.92–10.48 s）：总 **1921–2121 ms，RTF 0.190–0.220**，首块 **1594–1777 ms**；CER **0.000（3/3）**。
+  - 中等加长（44 字，10.88 s）：总 **2097 ms，RTF 0.193**，首块 1591 ms；CER **0.000**。
+- **v2ProPlus Vulkan SoVITS**：
+  - 短句 4.52 s：首块 1009 ms、总 2449 ms、RTF 0.542、SoVITS **306 ms/5 calls**，CER **0.000**；
+  - 长句 9.72 s：首块 1150 ms、总 **3222 ms，RTF 0.331**、SoVITS **575 ms/11 calls**（M7 1127 ms，约 2×），CER **0.000**。
+- **长文本上限发现（非 M8 回归）**：约 52 字输入（V5/V2）触发既有 GPT KV cache 上限 `cache write position 512 out of range [0, 512)`（native gpt_step 固定 `[24,1,512,512]`）；后续若需 20–30 s 长句应扩展 gpt_step cache 容量/修正 `GetMaxArSteps` 对 `xLen+yLen` 的预算。
+- **验收**：Release 0 错误；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**103/103 通过**；`ASTRATTS_VK_VALIDATION=1` **19/19 Vulkan 测试通过、0 Validation Error**；`debug_m8` 强制 staging 扩容/大 frames parity 通过。
+
+### 14.5 后续方向
+
+- 扩展 GPT KV cache（512→1024/2000）或修正 `GetMaxArSteps` 预算，支持 20–30 s 长句并继续加长端到端测试；
+- SoVITS/V5 Encoder 进一步单 submit 串联（EncodeZ→Flow→Decode 合并、GPU 噪声）；
+- Vocoder/SoVITS stage0–2 `fullTile` 专用 GEMM 变体、ConvT 多 phase 融合；
+- `VulkanReleaseCpuWeights` 低内存策略与 Linux/多卡验证。

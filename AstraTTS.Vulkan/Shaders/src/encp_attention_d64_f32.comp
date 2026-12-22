@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fast F32 attention specialized for window == 0, headDim == 64 (RefEncode self-attn).
+// Dispatched with 16 queries/WG (local_size_x = 512), BK = 16 SLM K/V tile, vec2 loads.
+// Interface matches encp_attention_f32 (push_constant 24 B, 6 bindings; RelK/RelV unused).
+// Supports subgroup sizes 32 (zero inner barriers), 16 and 8 (1 ping-pong barrier/key);
+// VulkanEncpOps falls back to portable encp_attention_f32 otherwise.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec2 qV[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec2 kV[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec2 vV[]; };
+layout(set = 0, binding = 3) buffer Out { vec2 outV[]; };
+layout(set = 0, binding = 4) readonly buffer RelK { float relK[]; };
+layout(set = 0, binding = 5) readonly buffer RelV { float relV[]; };
+layout(push_constant) uniform PC {
+    uint Tq; uint Tk; uint headDim; uint totalDim; uint window; float scale;
+} pc;
+
+shared vec2 sK[16][32];
+shared vec2 sV[16][32];
+shared float sRed[2][16][4];
+
+void main() {
+    if (pc.Tq == 0u || pc.Tk == 0u) return;
+    const float LOG2E = 1.4426950408889634;
+    uint tdV = pc.totalDim >> 1u;
+    uint hV = (gl_WorkGroupID.y * pc.headDim) >> 1u;
+    float qScale = pc.scale * LOG2E;
+
+    if (gl_SubgroupSize == 32u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint qiG = gl_WorkGroupID.x * 16u + sg;
+        vec2 qReg = (qiG < pc.Tq) ? qV[qiG * tdV + hV + lane] * qScale : vec2(0.0);
+        vec2 acc = vec2(0.0);
+        float m = -3.4e38, s = 0.0;
+        for (uint j0 = 0u; j0 < pc.Tk; j0 += 16u) {
+            uint j = j0 + sg;
+            if (j < pc.Tk) {
+                uint b = j * tdV + hV + lane;
+                sK[sg][lane] = kV[b];
+                sV[sg][lane] = vV[b];
+            }
+            barrier();
+            uint tileLen = min(16u, pc.Tk - j0);
+            if (qiG < pc.Tq) {
+                for (uint r = 0u; r < tileLen; r++) {
+                    uint jCur = j0 + r;
+                    float d = subgroupAdd(dot(qReg, sK[r][lane]));
+                    float nm = max(m, d);
+                    float e = (jCur == 0u) ? 1.0 : exp2(d - nm);
+                    float a = (jCur == 0u) ? 0.0 : exp2(m - nm);
+                    s = s * a + e;
+                    m = nm;
+                    acc = fma(acc, vec2(a), e * sV[r][lane]);
+                }
+            }
+            barrier();
+        }
+        if (qiG < pc.Tq) outV[qiG * tdV + hV + lane] = acc * (1.0 / s);
+    } else if (gl_SubgroupSize == 16u || gl_SubgroupSize == 8u) {
+        uint tid = gl_LocalInvocationID.x;
+        uint gLocal = tid >> 5u;
+        uint d32 = tid & 31u;
+        uint qiG = gl_WorkGroupID.x * 16u + gLocal;
+        uint sgSize = gl_SubgroupSize;
+        uint subPerQuery = 32u / sgSize;
+        uint subIdx = d32 / sgSize;
+        bool isLeader = (d32 & (sgSize - 1u)) == 0u;
+        vec2 qReg = (qiG < pc.Tq) ? qV[qiG * tdV + hV + d32] * qScale : vec2(0.0);
+        vec2 acc = vec2(0.0);
+        float m = -3.4e38, s = 0.0;
+        for (uint j0 = 0u; j0 < pc.Tk; j0 += 16u) {
+            uint j = j0 + gLocal;
+            if (j < pc.Tk) {
+                uint b = j * tdV + hV + d32;
+                sK[gLocal][d32] = kV[b];
+                sV[gLocal][d32] = vV[b];
+            }
+            barrier();
+            uint tileLen = min(16u, pc.Tk - j0);
+            for (uint r = 0u; r < tileLen; r++) {
+                uint jCur = j0 + r;
+                uint slot = r & 1u;
+                float part = subgroupAdd(dot(qReg, sK[r][d32]));
+                if (isLeader) sRed[slot][gLocal][subIdx] = part;
+                barrier();
+                float d = sRed[slot][gLocal][0] + sRed[slot][gLocal][1];
+                if (subPerQuery == 4u) d += sRed[slot][gLocal][2] + sRed[slot][gLocal][3];
+                float nm = max(m, d);
+                float e = (jCur == 0u) ? 1.0 : exp2(d - nm);
+                float a = (jCur == 0u) ? 0.0 : exp2(m - nm);
+                s = s * a + e;
+                m = nm;
+                acc = fma(acc, vec2(a), e * sV[r][d32]);
+            }
+            barrier();
+        }
+        if (qiG < pc.Tq) outV[qiG * tdV + hV + d32] = acc * (1.0 / s);
+    }
+}

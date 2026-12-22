@@ -44,6 +44,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
+    private readonly VulkanStaging _staging;
     private readonly ConvW _pre;
     private readonly ConvW _post;
     private readonly UpW[] _ups = new UpW[5];
@@ -162,6 +163,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         _weights = new VulkanArena(runtime.Context, "vocoder_weights", preserveOnGrow: true, initialCapacity: 96UL << 20);
         _workspace = new VulkanArena(runtime.Context, "vocoder_workspace", preserveOnGrow: false);
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        _staging = new VulkanStaging(runtime.Context);
         try
         {
             _pre = UploadConv(tensors, "conv_pre", 1);
@@ -194,6 +196,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         }
         catch
         {
+            _staging.Dispose();
             _workspace.Dispose();
             _weights.Dispose();
             throw;
@@ -245,6 +248,14 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
     private static void RecordConv(VulkanGraphRecorder rec, ConvW conv, VulkanBufferSlice input, VulkanBufferSlice output,
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope, VulkanActivation activation)
     {
+        if (conv.OutC == 1 && conv.InC <= 24 && conv.Kernel <= 11 && conv.Pad <= 4 &&
+            (activation == VulkanActivation.None || activation == VulkanActivation.Tanh))
+        {
+            VulkanVocoderOps.ConvOut1(rec, input, conv.Weight, conv.Bias, output,
+                frames, (uint)conv.InC, (uint)conv.Kernel, (uint)conv.Dilation, (uint)conv.Pad,
+                (uint)(conv.TapStrideBytes / 4), (uint)activation, leakySlope);
+            return;
+        }
         VulkanVocoderOps.PadTime(rec, input, padded, frames, (uint)conv.InC, (uint)conv.Pad, leakySlope);
         for (int k = 0; k < conv.Kernel; k++)
         {
@@ -274,11 +285,20 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
             }
             else
             {
-                VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
-                for (int k = 0; k < c1.Kernel; k++)
-                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
-                        frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
-                VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+                if (channels % 16u == 0u)
+                {
+                    VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
+                        frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                        (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+                }
+                else
+                {
+                    VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
+                    for (int k = 0; k < c1.Kernel; k++)
+                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
+                            frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
+                    VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+                }
             }
 
             // conv2: temp (leaky 0.1) -> convTmp, then cur + convTmp + bias -> alt
@@ -291,11 +311,20 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
             }
             else
             {
-                VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
-                for (int k = 0; k < c2.Kernel; k++)
-                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
-                        frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-                VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+                if (channels % 16u == 0u)
+                {
+                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                        frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                        (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+                }
+                else
+                {
+                    VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
+                    for (int k = 0; k < c2.Kernel; k++)
+                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
+                            frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
+                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+                }
             }
             (cur, alt) = (alt, cur);
         }
@@ -320,9 +349,10 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         lock (ctx.SyncRoot)
         {
             EnsureWorkspace(frames);
-            _workspace.Upload(_melTM, MemoryMarshal.AsBytes(melTM.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            _staging.Begin();
+            _staging.Upload(rec, _melTM, MemoryMarshal.AsBytes(melTM.AsSpan()));
 
             // conv_pre: [frames,100] -> [frames,512]
             RecordConv(rec, _pre, _melTM, _a, _convTmp, _padded, (uint)frames, 1f, VulkanActivation.None);
@@ -363,10 +393,11 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                 throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
             // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
             RecordConv(rec, _post, _a, _postOut, _convTmp, _padded, (uint)outLen, 0.01f, VulkanActivation.Tanh);
+            _staging.Download(rec, _postOut, outLen * 4);
             rec.EndAndWait();
 
             output = new float[outLen];
-            _postOut.Buffer.Download(MemoryMarshal.AsBytes(output.AsSpan()), _postOut.Offset);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(output.AsSpan()));
         }
         return output;
     }
@@ -375,6 +406,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
         if (_ownsRuntime) _runtime.Dispose();

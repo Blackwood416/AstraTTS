@@ -81,6 +81,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
+    private readonly VulkanStaging _staging;
 
     // CPU-side tensors (codebook/text/speaker embedding).
     private readonly float[] _codebook;
@@ -122,6 +123,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private bool _disposed;
     private readonly bool _useSmallConv;
     private readonly bool _useMedConv;
+    private readonly bool _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
 
     public string ComputeBackend => "Vulkan F32";
 
@@ -285,6 +287,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
         _weights = new VulkanArena(runtime.Context, "sovits_weights", preserveOnGrow: true, initialCapacity: 320UL << 20);
         _workspace = new VulkanArena(runtime.Context, "sovits_workspace", preserveOnGrow: false);
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        _staging = new VulkanStaging(runtime.Context);
         try
         {
             _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
@@ -355,6 +358,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
         catch
         {
+            _staging.Dispose();
             _workspace.Dispose();
             _weights.Dispose();
             throw;
@@ -383,6 +387,22 @@ public sealed class VulkanSovits : ISovits, IDisposable
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
         VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
+        if (conv.OutC == 1 && conv.InC <= 24 && conv.Kernel <= 11 && conv.Pad <= 4 &&
+            (activation == VulkanActivation.None || activation == VulkanActivation.Tanh))
+        {
+            VulkanVocoderOps.ConvOut1(rec, input, conv.Weight, conv.Bias, output,
+                frames, (uint)conv.InC, (uint)conv.Kernel, (uint)conv.Dilation, (uint)conv.Pad,
+                (uint)(conv.TapStrideBytes / 4), (uint)activation, leakySlope);
+            return;
+        }
+        if (activation == VulkanActivation.None && conv.InC % 16 == 0)
+        {
+            float slope = conv.Kernel == 1 ? 1f : leakySlope;
+            VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
+                frames, (uint)conv.InC, (uint)conv.OutC, (uint)conv.Kernel, (uint)conv.Dilation,
+                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope);
+            return;
+        }
         if (conv.Kernel == 1)
         {
             VulkanCfmOps.GemmF32(rec, input, conv.Tap(0), convTmp, frames, (uint)conv.OutC, (uint)conv.InC);
@@ -449,11 +469,20 @@ public sealed class VulkanSovits : ISovits, IDisposable
             }
             else
             {
-                VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
-                for (int k = 0; k < c1.Kernel; k++)
-                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
-                        frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
-                VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+                if (channels % 16u == 0u)
+                {
+                    VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
+                        frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                        (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+                }
+                else
+                {
+                    VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
+                    for (int k = 0; k < c1.Kernel; k++)
+                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
+                            frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
+                    VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+                }
             }
 
             var c2 = block.Conv2[i];
@@ -471,11 +500,20 @@ public sealed class VulkanSovits : ISovits, IDisposable
             }
             else
             {
-                VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
-                for (int k = 0; k < c2.Kernel; k++)
-                    VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
-                        frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-                VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+                if (channels % 16u == 0u)
+                {
+                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                        frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                        (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+                }
+                else
+                {
+                    VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
+                    for (int k = 0; k < c2.Kernel; k++)
+                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
+                            frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
+                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+                }
             }
             (cur, alt) = (alt, cur);
         }
@@ -606,9 +644,10 @@ public sealed class VulkanSovits : ISovits, IDisposable
         var ctx = _runtime.Context;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            _staging.Begin();
+            _staging.Upload(rec, spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
             uint uR = (uint)frames;
             VulkanCfmOps.GemmF32(rec, spec, _refW0.Tap(0), convTmp, uR, 128, 704);
             VulkanEncpOps.MishBias(rec, convTmp, _refW0.Bias, h, uR, 128);
@@ -628,10 +667,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
             RecordConv(rec, _refWfc, attn, proj, convTmp, padded, uR);
             VulkanVocoderOps.AddInPlace(rec, h, proj, checked(uR * 128));
             RecordConv(rec, _refWout, h, feats, convTmp, padded, uR);
+            _staging.Download(rec, feats, frames * 1024 * 4);
             rec.EndAndWait();
 
             var featsCpu = new float[frames * 1024];
-            DownloadFloats(feats, featsCpu);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(featsCpu.AsSpan()));
             var sum = new double[1024];
             for (int t = 0; t < frames; t++)
             {
@@ -720,13 +760,15 @@ public sealed class VulkanSovits : ISovits, IDisposable
         float[] result;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(x, MemoryMarshal.AsBytes(textTM.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            _staging.Begin();
+            _staging.Upload(rec, x, MemoryMarshal.AsBytes(textTM.AsSpan()));
             RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+            _staging.Download(rec, x, p * Hidden * 4);
             rec.EndAndWait();
             result = new float[p * Hidden];
-            DownloadFloats(x, result);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(result.AsSpan()));
         }
         lock (_cacheLock)
         {
@@ -793,14 +835,17 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
         float[] zTM;
         var ctx = _runtime.Context;
+        long ta = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(q, MemoryMarshal.AsBytes(qTM.AsSpan()));
-            _workspace.Upload(text, MemoryMarshal.AsBytes(textEnc.AsSpan()));
-            _workspace.Upload(ge512Slice, MemoryMarshal.AsBytes(ge512.AsSpan()));
-
             var rec = _recorder;
             rec.Begin();
+            ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textEnc.Length * 4UL) + Align256((ulong)ge512.Length * 4UL);
+            ulong dlReserve = Align256(checked((ulong)frames * 384UL * 4UL));
+            _staging.Begin(upReserve, dlReserve);
+            _staging.Upload(rec, q, MemoryMarshal.AsBytes(qTM.AsSpan()));
+            _staging.Upload(rec, text, MemoryMarshal.AsBytes(textEnc.AsSpan()));
+            _staging.Upload(rec, ge512Slice, MemoryMarshal.AsBytes(ge512.AsSpan()));
             uint uF = (uint)frames;
             uint uP = (uint)p;
             RecordConv(rec, _sslProj, q, y, convTmp, padded, uF);
@@ -818,10 +863,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
             RecordConv(rec, _cPost, mrte, y, convTmp, padded, uF);
             RecordConformer(rec, _encoder2, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
             RecordConv(rec, _proj, y, stats, convTmp, padded, uF);
+            _staging.Download(rec, stats, frames * 384 * 4);
             rec.EndAndWait();
 
             var statsCpu = new float[frames * 384];
-            DownloadFloats(stats, statsCpu);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(statsCpu.AsSpan()));
             zTM = new float[frames * Hidden];
             if (noiseScale != 0f)
             {
@@ -845,7 +891,10 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 for (int t = 0; t < frames; t++)
                     Array.Copy(statsCpu, t * 384, zTM, t * Hidden, Hidden);
             }
+            if (_timing)
+                Console.WriteLine($"[sovits-vk-encp] graphA+noise={System.Diagnostics.Stopwatch.GetElapsedTime(ta).TotalMilliseconds:F1}ms frames={frames}");
         }
+        long tf = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Flow reverse: 4 blocks, each preceded by FlipChannels.
         var fws = AllocWs(new ulong[]
@@ -869,10 +918,13 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(z, MemoryMarshal.AsBytes(zTM.AsSpan()));
-            _workspace.Upload(geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            ulong upReserve = Align256((ulong)zTM.Length * 4UL) + Align256((ulong)ge1024.Length * 4UL);
+            ulong dlReserve = Align256(checked((ulong)frames * Hidden * 4UL));
+            _staging.Begin(upReserve, dlReserve);
+            _staging.Upload(rec, z, MemoryMarshal.AsBytes(zTM.AsSpan()));
+            _staging.Upload(rec, geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
             uint uF = (uint)frames;
             for (int i = 3; i >= 0; i--)
             {
@@ -897,9 +949,12 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 RecordConv(rec, flow.Post, outBuf, postOut, fConvTmp, fPadded, uF);
                 VulkanSovitsOps.SubHalf(rec, z, postOut, uF, Hidden, 96);
             }
+            _staging.Download(rec, z, frames * Hidden * 4);
             rec.EndAndWait();
             var zOut = new float[frames * Hidden];
-            DownloadFloats(z, zOut);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(zOut.AsSpan()));
+            if (_timing)
+                Console.WriteLine($"[sovits-vk-flow] flow={System.Diagnostics.Stopwatch.GetElapsedTime(tf).TotalMilliseconds:F1}ms frames={frames}");
             return zOut;
         }
     }
@@ -960,10 +1015,13 @@ public sealed class VulkanSovits : ISovits, IDisposable
         var ctx = _runtime.Context;
         lock (ctx.SyncRoot)
         {
-            _workspace.Upload(zIn, MemoryMarshal.AsBytes(zTM.AsSpan()));
-            _workspace.Upload(geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
             var rec = _recorder;
             rec.Begin();
+            ulong upReserve = Align256((ulong)zTM.Length * 4UL) + Align256((ulong)ge1024.Length * 4UL);
+            ulong dlReserve = Align256(checked((ulong)outFramesFinal * 4UL));
+            _staging.Begin(upReserve, dlReserve);
+            _staging.Upload(rec, zIn, MemoryMarshal.AsBytes(zTM.AsSpan()));
+            _staging.Upload(rec, geIn, MemoryMarshal.AsBytes(ge1024.AsSpan()));
             uint uF = (uint)frames;
             RecordConv(rec, _decPre, zIn, A, convTmp, padded, uF);
             RecordConv(rec, _decCond, geIn, cond, convTmp, padded, 1);
@@ -998,10 +1056,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
             if (curF != outFramesFinal || curC != 24)
                 throw new InvalidDataException($"SoVITS decoder length mismatch: frames={frames}, workFrames={curF}, channels={curC}");
             RecordConv(rec, _decPost, A, postOut, convTmp, padded, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+            _staging.Download(rec, postOut, outFramesFinal * 4);
             rec.EndAndWait();
 
             var audio = new float[outFramesFinal];
-            DownloadFloats(postOut, audio);
+            _staging.ReadDownload(MemoryMarshal.AsBytes(audio.AsSpan()));
             return audio;
         }
     }
@@ -1022,9 +1081,18 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
         var (ge, ge512) = GetGe(referSpec, referSpecLen, svEmb);
         var textEnc = GetTextEnc(textSeq);
+        long t0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var zTM = EncodeZ(codes, textEnc, textSeq.Length, ge, ge512, noiseScale,
             perFrameNoise: false, frameOffset: 0, out int frames);
-        return Decode(zTM, frames, ge);
+        long t1 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        var audio = Decode(zTM, frames, ge);
+        if (_timing)
+        {
+            double encMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds;
+            double decMs = System.Diagnostics.Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+            Console.WriteLine($"[sovits-vk] codes={codes.Length} frames={frames} enc={encMs:F1}ms dec={decMs:F1}ms total={encMs + decMs:F1}ms");
+        }
+        return audio;
     }
 
     public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
@@ -1213,6 +1281,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
         if (_ownsRuntime) _runtime.Dispose();

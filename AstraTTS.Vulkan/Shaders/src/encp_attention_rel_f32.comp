@@ -1,0 +1,219 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fast F32 multi-head attention with optional Conformer relative position window (headDim <= 96, arbitrary window).
+// Dispatched with 8 queries/WG (local_size_x = 256), BK = 16 SLM K/V tile, 3 floats/logical lane.
+// On-the-fly relative K/V accumulation avoids rel-score local arrays and supports arbitrary window >= 0.
+// Interface matches encp_attention_f32 (push_constant 24 B, 6 bindings).
+// Supports subgroup sizes 32 (zero inner barriers), 16 and 8 (1 ping-pong barrier/key);
+// VulkanEncpOps falls back to portable encp_attention_f32 otherwise.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) buffer Out { float outData[]; };
+layout(set = 0, binding = 4) readonly buffer RelK { float relK[]; };
+layout(set = 0, binding = 5) readonly buffer RelV { float relV[]; };
+layout(push_constant) uniform PC {
+    uint Tq; uint Tk; uint headDim; uint totalDim; uint window; float scale;
+} pc;
+
+shared float sK[16][96];
+shared float sV[16][96];
+shared float sRed[2][8][4];
+
+void main() {
+    if (pc.Tq == 0u || pc.Tk == 0u) return;
+    const float LOG2E = 1.4426950408889634;
+    uint head = gl_WorkGroupID.y;
+    uint hoff = head * pc.headDim;
+    uint relCount = 2u * pc.window + 1u;
+    float qScale = pc.scale * LOG2E;
+
+    if (gl_SubgroupSize == 32u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint qiG = gl_WorkGroupID.x * 8u + sg;
+        uint qBase = qiG * pc.totalDim + hoff;
+        bool v0 = lane < pc.headDim;
+        bool v1 = lane + 32u < pc.headDim;
+        bool v2 = lane + 64u < pc.headDim;
+        float q0 = (qiG < pc.Tq && v0) ? q[qBase + lane] * qScale : 0.0;
+        float q1 = (qiG < pc.Tq && v1) ? q[qBase + lane + 32u] * qScale : 0.0;
+        float q2 = (qiG < pc.Tq && v2) ? q[qBase + lane + 64u] * qScale : 0.0;
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+        float m = -3.4e38, s = 0.0;
+        for (uint j0 = 0u; j0 < pc.Tk; j0 += 16u) {
+            {
+                uint j = j0 + sg;
+                if (j < pc.Tk) {
+                    uint base = j * pc.totalDim + hoff;
+                    sK[sg][lane]       = v0 ? k[base + lane]       : 0.0;
+                    sV[sg][lane]       = v0 ? v[base + lane]       : 0.0;
+                    sK[sg][lane + 32u] = v1 ? k[base + lane + 32u] : 0.0;
+                    sV[sg][lane + 32u] = v1 ? v[base + lane + 32u] : 0.0;
+                    sK[sg][lane + 64u] = v2 ? k[base + lane + 64u] : 0.0;
+                    sV[sg][lane + 64u] = v2 ? v[base + lane + 64u] : 0.0;
+                }
+            }
+            {
+                uint rr = sg + 8u;
+                uint j = j0 + rr;
+                if (j < pc.Tk) {
+                    uint base = j * pc.totalDim + hoff;
+                    sK[rr][lane]       = v0 ? k[base + lane]       : 0.0;
+                    sV[rr][lane]       = v0 ? v[base + lane]       : 0.0;
+                    sK[rr][lane + 32u] = v1 ? k[base + lane + 32u] : 0.0;
+                    sV[rr][lane + 32u] = v1 ? v[base + lane + 32u] : 0.0;
+                    sK[rr][lane + 64u] = v2 ? k[base + lane + 64u] : 0.0;
+                    sV[rr][lane + 64u] = v2 ? v[base + lane + 64u] : 0.0;
+                }
+            }
+            barrier();
+            uint tileLen = min(16u, pc.Tk - j0);
+            if (qiG < pc.Tq) {
+                for (uint r = 0u; r < tileLen; r++) {
+                    uint jCur = j0 + r;
+                    float kv0 = sK[r][lane];
+                    float vv0 = sV[r][lane];
+                    float kv1 = sK[r][lane + 32u];
+                    float vv1 = sV[r][lane + 32u];
+                    float kv2 = sK[r][lane + 64u];
+                    float vv2 = sV[r][lane + 64u];
+                    float dp = fma(q2, kv2, fma(q1, kv1, q0 * kv0));
+                    int rel = int(jCur) - int(qiG) + int(pc.window);
+                    bool rv = (pc.window > 0u && rel >= 0 && rel < int(relCount));
+                    if (rv) {
+                        uint rOff = uint(rel) * pc.headDim;
+                        float rk0 = v0 ? relK[rOff + lane] : 0.0;
+                        float rk1 = v1 ? relK[rOff + lane + 32u] : 0.0;
+                        float rk2 = v2 ? relK[rOff + lane + 64u] : 0.0;
+                        dp = fma(q2, rk2, fma(q1, rk1, fma(q0, rk0, dp)));
+                    }
+                    float d = subgroupAdd(dp);
+                    float nm = max(m, d);
+                    float e = (jCur == 0u) ? 1.0 : exp2(d - nm);
+                    float a = (jCur == 0u) ? 0.0 : exp2(m - nm);
+                    s = s * a + e;
+                    m = nm;
+                    if (rv) {
+                        uint rvOff = uint(rel) * pc.headDim;
+                        float vr0 = vv0 + (v0 ? relV[rvOff + lane] : 0.0);
+                        float vr1 = vv1 + (v1 ? relV[rvOff + lane + 32u] : 0.0);
+                        float vr2 = vv2 + (v2 ? relV[rvOff + lane + 64u] : 0.0);
+                        acc0 = fma(acc0, a, e * vr0);
+                        acc1 = fma(acc1, a, e * vr1);
+                        acc2 = fma(acc2, a, e * vr2);
+                    } else {
+                        acc0 = fma(acc0, a, e * vv0);
+                        acc1 = fma(acc1, a, e * vv1);
+                        acc2 = fma(acc2, a, e * vv2);
+                    }
+                }
+            }
+            barrier();
+        }
+        if (qiG < pc.Tq) {
+            float invS = 1.0 / s;
+            if (v0) outData[qBase + lane]       = acc0 * invS;
+            if (v1) outData[qBase + lane + 32u] = acc1 * invS;
+            if (v2) outData[qBase + lane + 64u] = acc2 * invS;
+        }
+    } else if (gl_SubgroupSize == 16u || gl_SubgroupSize == 8u) {
+        uint tid = gl_LocalInvocationID.x;
+        uint gLocal = tid >> 5u;
+        uint d32 = tid & 31u;
+        uint qiG = gl_WorkGroupID.x * 8u + gLocal;
+        uint qBase = qiG * pc.totalDim + hoff;
+        uint sgSize = gl_SubgroupSize;
+        uint subPerQuery = 32u / sgSize;
+        uint subIdx = d32 / sgSize;
+        bool isLeader = (d32 & (sgSize - 1u)) == 0u;
+        bool v0 = d32 < pc.headDim;
+        bool v1 = d32 + 32u < pc.headDim;
+        bool v2 = d32 + 64u < pc.headDim;
+        float q0 = (qiG < pc.Tq && v0) ? q[qBase + d32] * qScale : 0.0;
+        float q1 = (qiG < pc.Tq && v1) ? q[qBase + d32 + 32u] * qScale : 0.0;
+        float q2 = (qiG < pc.Tq && v2) ? q[qBase + d32 + 64u] * qScale : 0.0;
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+        float m = -3.4e38, s = 0.0;
+        for (uint j0 = 0u; j0 < pc.Tk; j0 += 16u) {
+            {
+                uint j = j0 + gLocal;
+                if (j < pc.Tk) {
+                    uint base = j * pc.totalDim + hoff;
+                    sK[gLocal][d32]       = v0 ? k[base + d32]       : 0.0;
+                    sV[gLocal][d32]       = v0 ? v[base + d32]       : 0.0;
+                    sK[gLocal][d32 + 32u] = v1 ? k[base + d32 + 32u] : 0.0;
+                    sV[gLocal][d32 + 32u] = v1 ? v[base + d32 + 32u] : 0.0;
+                    sK[gLocal][d32 + 64u] = v2 ? k[base + d32 + 64u] : 0.0;
+                    sV[gLocal][d32 + 64u] = v2 ? v[base + d32 + 64u] : 0.0;
+                }
+            }
+            {
+                uint rr = gLocal + 8u;
+                uint j = j0 + rr;
+                if (j < pc.Tk) {
+                    uint base = j * pc.totalDim + hoff;
+                    sK[rr][d32]       = v0 ? k[base + d32]       : 0.0;
+                    sV[rr][d32]       = v0 ? v[base + d32]       : 0.0;
+                    sK[rr][d32 + 32u] = v1 ? k[base + d32 + 32u] : 0.0;
+                    sV[rr][d32 + 32u] = v1 ? v[base + d32 + 32u] : 0.0;
+                    sK[rr][d32 + 64u] = v2 ? k[base + d32 + 64u] : 0.0;
+                    sV[rr][d32 + 64u] = v2 ? v[base + d32 + 64u] : 0.0;
+                }
+            }
+            barrier();
+            uint tileLen = min(16u, pc.Tk - j0);
+            for (uint r = 0u; r < tileLen; r++) {
+                uint jCur = j0 + r;
+                uint slot = r & 1u;
+                float kv0 = sK[r][d32];
+                float vv0 = sV[r][d32];
+                float kv1 = sK[r][d32 + 32u];
+                float vv1 = sV[r][d32 + 32u];
+                float kv2 = sK[r][d32 + 64u];
+                float vv2 = sV[r][d32 + 64u];
+                float dp = fma(q2, kv2, fma(q1, kv1, q0 * kv0));
+                int rel = int(jCur) - int(qiG) + int(pc.window);
+                bool rv = (pc.window > 0u && rel >= 0 && rel < int(relCount));
+                if (rv) {
+                    uint rOff = uint(rel) * pc.headDim;
+                    float rk0 = v0 ? relK[rOff + d32] : 0.0;
+                    float rk1 = v1 ? relK[rOff + d32 + 32u] : 0.0;
+                    float rk2 = v2 ? relK[rOff + d32 + 64u] : 0.0;
+                    dp = fma(q2, rk2, fma(q1, rk1, fma(q0, rk0, dp)));
+                }
+                float part = subgroupAdd(dp);
+                if (isLeader) sRed[slot][gLocal][subIdx] = part;
+                barrier();
+                float d = sRed[slot][gLocal][0] + sRed[slot][gLocal][1];
+                if (subPerQuery == 4u) d += sRed[slot][gLocal][2] + sRed[slot][gLocal][3];
+                float nm = max(m, d);
+                float e = (jCur == 0u) ? 1.0 : exp2(d - nm);
+                float a = (jCur == 0u) ? 0.0 : exp2(m - nm);
+                s = s * a + e;
+                m = nm;
+                if (rv) {
+                    uint rvOff = uint(rel) * pc.headDim;
+                    float vr0 = vv0 + (v0 ? relV[rvOff + d32] : 0.0);
+                    float vr1 = vv1 + (v1 ? relV[rvOff + d32 + 32u] : 0.0);
+                    float vr2 = vv2 + (v2 ? relV[rvOff + d32 + 64u] : 0.0);
+                    acc0 = fma(acc0, a, e * vr0);
+                    acc1 = fma(acc1, a, e * vr1);
+                    acc2 = fma(acc2, a, e * vr2);
+                } else {
+                    acc0 = fma(acc0, a, e * vv0);
+                    acc1 = fma(acc1, a, e * vv1);
+                    acc2 = fma(acc2, a, e * vv2);
+                }
+            }
+            barrier();
+        }
+        if (qiG < pc.Tq) {
+            float invS = 1.0 / s;
+            if (v0) outData[qBase + d32]       = acc0 * invS;
+            if (v1) outData[qBase + d32 + 32u] = acc1 * invS;
+            if (v2) outData[qBase + d32 + 64u] = acc2 * invS;
+        }
+    }
+}

@@ -1253,3 +1253,13 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
   - V2 SoVITS Vulkan：短句 4.40 s 总 **2002 ms / RTF 0.455**（首块 1070 ms，SoVITS 438 ms/5），CER 0.000；长句 9.64 s 总 **3227 ms / RTF 0.335**（首块 1034 ms，SoVITS 1127 ms/11），CER 0.000（M6 长句 3527 ms / RTF 0.340）。
 - **验收**：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` 19/19 Vulkan 测试通过、0 Validation Error。
 - **后续**：`encp_attention_f32` 通用重构（subgroupAdd + SLM 分块 K/V，V5 encp/SoVITS 共用，预期 2.5–4×）；SoVITS 单 command buffer / 常驻 staging（合并 EncodeZ/噪声/Flow/Decode 3 次 submit）；`vocoder_convt_f32` tiled 重构；`fullTile` 专用 GEMM 变体；逐步加长端到端用例。
+
+## 38. Vulkan M8：通用 F32 注意力、融合 Conv1d/ConvT 与单 submit staging
+
+- **通用 F32 注意力（与 agy）**：新增 `encp_attention_d64/d128/rel_f32`（SIMD32/16/8 自适应，保留原 `encp_attention_f32` fallback）；隔离基准 Conformer 7.5–7.9×、Ref500 23.73×、MRTE 11.3–11.5×；21 项边界校验 rel≤2.6e-7、cos 1.0；VulkanV5EncpTests 误差降 >2×。
+- **融合 Conv1d/ConvT**：`conv1d_gemm_f32`（K=kernel*inC 隐式 GEMM，单 dispatch 融合 pad+LeakyReLU+多 tap+bias+residual，接入 Vocoder/Encp/SoVITS）、`conv1d_out1_f32`（outC=1 post conv 融合 tanh）、`convt_gemm_f32`（phase/tap tiled GEMM + 融合 LeakyReLU/bias）。
+- **单 submit staging**：新增 `VulkanStaging` 接入 Vocoder/CfmCondition/Encp/SoVITS；修复录制期扩容 UAF（延迟回收 + 每 download 指针跟踪 + 预留容量），validation detailed 日志曾抓到 `VkBuffer was destroyed`，修复后 3/3 长句稳定、强制扩容 exact bit match + 0 Validation Error。
+- **性能**：Vocoder T=440 `142.9(M6)→107.5(M7)→72.1 ms(M8)`（2.0× vs M6）、T=832 `259.7→193.8→127.4 ms`（2.04× vs M6）；encp cold `52.1→39.2–39.9 ms`、warm `26.1→18.4–18.8 ms`；SoVITS 非流式 codes=256 `349.0→222.5 ms`（1.57×）、流式 codes=256 `771.5→562.7 ms`（1.37×），codes=32/64/128 `59.1/100.4/182.2→45.9/69.9/118.1 ms`。
+- **端到端**：V5 F32 短句 4.28 s 总 1160 ms / RTF 0.271 / CER 0.000；长句 3 次 8.92–10.48 s 总 1921–2121 ms / RTF 0.190–0.220 / CER 0.000；44 字 10.88 s 总 2097 ms / RTF 0.193 / CER 0.000。V2 Vulkan 短句首块 1009 ms / 总 2449 ms / SoVITS 306 ms/5 / CER 0.000；长句 9.72 s 首块 1150 ms / 总 3222 ms / RTF 0.331 / SoVITS 575 ms/11 / CER 0.000。
+- **长文本限制**：约 52 字触发既有 GPT KV cache 512 上限（`cache write position 512 out of range`），需后续扩展 cache 或修正 `GetMaxArSteps` 预算。
+- **验收**：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` 19/19 Vulkan 测试通过、0 Validation Error。

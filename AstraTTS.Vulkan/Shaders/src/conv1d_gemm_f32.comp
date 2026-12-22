@@ -1,0 +1,155 @@
+#version 460
+
+// Fused F32 Conv1d as implicit GEMM over K = kernel * inC, single dispatch.
+// Requires inC % 16 == 0 so each BK=16 chunk lies inside one tap (no chunk crosses a tap).
+// Fuses: raw input bounds padding + leaky ReLU, multi-tap accumulation, bias, optional residual.
+// Weight layout matches UploadConv: [kernel][tapStrideFloats], per-tap [inC, outC] row-major.
+//   push_constant: uint M(T), N(outC), K(kernel*inC), inC, kernel, dilation, pad,
+//                  tapStrideFloats, addResidual; float slope
+//   binding 0: X [T, inC] raw (bounds + leaky applied on load)
+//   binding 1: W packed [kernel][tapStrideFloats]
+//   binding 2: Bias [outC]
+//   binding 3: Residual [T, outC] (read only when addResidual != 0)
+//   binding 4: Y [T, outC]
+//   dispatch: (ceil(N / 64), ceil(M / 64), 1)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float bData[]; };
+layout(set = 0, binding = 3) readonly buffer Res { float rData[]; };
+layout(set = 0, binding = 4) buffer Y { float yData[]; };
+layout(push_constant) uniform PC {
+    uint M; uint N; uint K; uint inC; uint kernel; uint dilation; uint pad;
+    uint tapStrideFloats; uint addResidual; float slope;
+} pc;
+
+shared float sA[16][65];
+shared vec4 sB[16][16];
+
+float leaky(float v) { return v < 0.0 ? v * pc.slope : v; }
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint blockRow = gl_WorkGroupID.y * 64u;
+    uint blockCol = gl_WorkGroupID.x * 64u;
+    bool fullRows = blockRow + 64u <= pc.M;
+    bool fullCols = blockCol + 64u <= pc.N;
+    bool fullTile = fullRows && fullCols;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    uint rb = ty * 4u;
+    uint cb = tx * 4u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        uint tap = k0 / pc.inC;
+        uint cStart = k0 - tap * pc.inC;
+        int rowOffset = int(tap) * int(pc.dilation) - int(pc.pad);
+        bool rowFast = (int(blockRow) + rowOffset >= 0) &&
+                       (int(blockRow + 63u) + rowOffset < int(pc.M));
+        if (fullRows && rowFast) {
+            {
+                uint r = tid >> 2u;
+                uint c = (tid & 3u) << 2u;
+                int rawRow = int(blockRow + r) + rowOffset;
+                uint base = uint(rawRow) * pc.inC + cStart + c;
+                sA[c][r]      = leaky(xData[base]);
+                sA[c + 1u][r] = leaky(xData[base + 1u]);
+                sA[c + 2u][r] = leaky(xData[base + 2u]);
+                sA[c + 3u][r] = leaky(xData[base + 3u]);
+            }
+        } else {
+            for (uint i = 0u; i < 4u; i++) {
+                uint idx = tid + i * 256u;
+                uint r = idx >> 4u;
+                uint c = idx & 15u;
+                uint gr = blockRow + r;
+                int rawRow = int(gr) + rowOffset;
+                float v = 0.0;
+                if (gr < pc.M && rawRow >= 0 && rawRow < int(pc.M))
+                    v = leaky(xData[uint(rawRow) * pc.inC + cStart + c]);
+                sA[c][r] = v;
+            }
+        }
+        if (fullCols) {
+            uint r = tid >> 4u;
+            uint c4 = tid & 15u;
+            uint base = tap * pc.tapStrideFloats + (cStart + r) * pc.N + blockCol + (c4 << 2u);
+            sB[r][c4] = vec4(wData[base], wData[base + 1u], wData[base + 2u], wData[base + 3u]);
+        } else {
+            uint r = tid >> 4u;
+            uint c4 = tid & 15u;
+            uint c = cStart + r;
+            uint gc = blockCol + (c4 << 2u);
+            if (gc + 3u < pc.N) {
+                uint base = tap * pc.tapStrideFloats + c * pc.N + gc;
+                sB[r][c4] = vec4(wData[base], wData[base + 1u], wData[base + 2u], wData[base + 3u]);
+            } else if (gc < pc.N) {
+                uint base = tap * pc.tapStrideFloats + c * pc.N + gc;
+                float v0 = wData[base];
+                float v1 = (gc + 1u < pc.N) ? wData[base + 1u] : 0.0;
+                float v2 = (gc + 2u < pc.N) ? wData[base + 2u] : 0.0;
+                float v3 = (gc + 3u < pc.N) ? wData[base + 3u] : 0.0;
+                sB[r][c4] = vec4(v0, v1, v2, v3);
+            } else {
+                sB[r][c4] = vec4(0.0);
+            }
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 16u; kk++) {
+            vec4 bv = sB[kk][tx];
+            acc0 = fma(vec4(sA[kk][rb]),      bv, acc0);
+            acc1 = fma(vec4(sA[kk][rb + 1u]), bv, acc1);
+            acc2 = fma(vec4(sA[kk][rb + 2u]), bv, acc2);
+            acc3 = fma(vec4(sA[kk][rb + 3u]), bv, acc3);
+        }
+        barrier();
+    }
+
+    uint rowBase = blockRow + rb;
+    uint colBase = blockCol + cb;
+    bool addRes = pc.addResidual != 0u;
+    if (fullTile) {
+        vec4 b = vec4(bData[colBase], bData[colBase + 1u], bData[colBase + 2u], bData[colBase + 3u]);
+        vec4 r0 = acc0 + b, r1 = acc1 + b, r2 = acc2 + b, r3 = acc3 + b;
+        if (addRes) {
+            uint base0 = rowBase * pc.N + colBase;
+            r0 += vec4(rData[base0], rData[base0 + 1u], rData[base0 + 2u], rData[base0 + 3u]);
+            uint base1 = base0 + pc.N;
+            r1 += vec4(rData[base1], rData[base1 + 1u], rData[base1 + 2u], rData[base1 + 3u]);
+            uint base2 = base1 + pc.N;
+            r2 += vec4(rData[base2], rData[base2 + 1u], rData[base2 + 2u], rData[base2 + 3u]);
+            uint base3 = base2 + pc.N;
+            r3 += vec4(rData[base3], rData[base3 + 1u], rData[base3 + 2u], rData[base3 + 3u]);
+        }
+        uint o0 = rowBase * pc.N + colBase;
+        yData[o0] = r0.x; yData[o0 + 1u] = r0.y; yData[o0 + 2u] = r0.z; yData[o0 + 3u] = r0.w;
+        uint o1 = o0 + pc.N;
+        yData[o1] = r1.x; yData[o1 + 1u] = r1.y; yData[o1 + 2u] = r1.z; yData[o1 + 3u] = r1.w;
+        uint o2 = o1 + pc.N;
+        yData[o2] = r2.x; yData[o2 + 1u] = r2.y; yData[o2 + 2u] = r2.z; yData[o2 + 3u] = r2.w;
+        uint o3 = o2 + pc.N;
+        yData[o3] = r3.x; yData[o3 + 1u] = r3.y; yData[o3 + 2u] = r3.z; yData[o3 + 3u] = r3.w;
+    } else {
+        vec4 rows[4] = vec4[4](acc0, acc1, acc2, acc3);
+        for (uint r = 0u; r < 4u; r++) {
+            uint gr = rowBase + r;
+            if (gr >= pc.M) continue;
+            vec4 rv = rows[r];
+            for (uint c = 0u; c < 4u; c++) {
+                uint gc = colBase + c;
+                if (gc >= pc.N) continue;
+                uint idx = gr * pc.N + gc;
+                float v = rv[c] + bData[gc];
+                if (addRes) v += rData[idx];
+                yData[idx] = v;
+            }
+        }
+    }
+}

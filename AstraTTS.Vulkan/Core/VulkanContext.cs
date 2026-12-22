@@ -352,7 +352,7 @@ public sealed unsafe class VulkanContext : IDisposable
         return fallback;
     }
 
-    public VulkanBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties)
+    public VulkanBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
     {
         var bci = new VkBufferCreateInfo
         {
@@ -367,7 +367,7 @@ public sealed unsafe class VulkanContext : IDisposable
         {
             VkMemoryRequirements req;
             DeviceApi.vkGetBufferMemoryRequirements(buffer, &req);
-            uint memType = FindMemoryType(req.memoryTypeBits, properties);
+            uint memType = FindMemoryType(req.memoryTypeBits, properties, preferred);
             var mai = new VkMemoryAllocateInfo
             {
                 sType = VkStructureType.MemoryAllocateInfo,
