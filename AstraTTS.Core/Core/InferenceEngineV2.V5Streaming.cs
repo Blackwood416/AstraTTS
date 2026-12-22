@@ -50,6 +50,7 @@ namespace AstraTTS.Core.Core
     public sealed class V5StreamingSynthesizer
     {
         private readonly InferenceEngineV2 _engine;
+        private readonly V5PromptState _prompt;
         private readonly int _steps;
         private readonly float _cfg;
 
@@ -84,10 +85,11 @@ namespace AstraTTS.Core.Core
         private int _cursor;
         private int _previousTokens;
 
-        internal V5StreamingSynthesizer(InferenceEngineV2 engine, long[] targetPhones, V5StreamOptions options)
+        internal V5StreamingSynthesizer(InferenceEngineV2 engine, long[] targetPhones, V5StreamOptions options, V5PromptState prompt)
         {
             _engine = engine;
             _targetPhones = targetPhones;
+            _prompt = prompt ?? throw new ArgumentNullException(nameof(prompt));
 
             var v5 = engine.V5Config;
             _melCh = v5.MelChannels;
@@ -111,17 +113,13 @@ namespace AstraTTS.Core.Core
                     _alpha[i] = _fadeSamples == 1 ? 1f : i / (float)(_fadeSamples - 1);
             }
 
-            if (engine.V5PromptSemantic == null || engine.V5PromptPhones == null ||
-                engine.V5ReferSpec == null || engine.V5ReferMel == null)
-                throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
-
             // count = min(500, fea_ref, refer_mel)，取尾部帧
             var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
-                engine.V5PromptSemantic, engine.V5PromptPhones,
-                engine.V5PromptSemantic, engine.V5PromptPhones,
-                engine.V5ReferSpec, engine.V5ReferSpecLen);
+                _prompt.PromptSemantic, _prompt.PromptPhones,
+                _prompt.PromptSemantic, _prompt.PromptPhones,
+                _prompt.ReferSpec, _prompt.ReferSpecLen);
 
-            int referMelFrames = engine.V5ReferMelFrames;
+            int referMelFrames = _prompt.ReferMelFrames;
             int refFrames = Math.Min(feaRefFrames, referMelFrames);
             if (refFrames <= 0)
                 throw new InvalidOperationException(
@@ -130,7 +128,7 @@ namespace AstraTTS.Core.Core
             _refCount = Math.Min(v5.ReferenceFrames, refFrames);
             int start = refFrames - _refCount;
             _refFeatures = InferenceEngineV2.TakeFrames(feaRef, feaRefFrames, start, _refCount);
-            _refMel = InferenceEngineV2.TakeFrames(engine.V5ReferMel!, referMelFrames, start, _refCount);
+            _refMel = InferenceEngineV2.TakeFrames(_prompt.ReferMel, referMelFrames, start, _refCount);
 
             if (_refCount + _coreFrames + _futureFrames > v5.TotalChunkFrames)
                 throw new InvalidOperationException(
@@ -207,9 +205,9 @@ namespace AstraTTS.Core.Core
             for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
 
             var (_, _, feaTodo, feaTodoFrames, _) = _engine.RunV5Encp(
-                _engine.V5PromptSemantic!, _engine.V5PromptPhones!,
+                _prompt.PromptSemantic, _prompt.PromptPhones,
                 targetTokens, _targetPhones,
-                _engine.V5ReferSpec!, _engine.V5ReferSpecLen);
+                _prompt.ReferSpec, _prompt.ReferSpecLen);
 
             int total = feaTodoFrames;
             int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
@@ -381,15 +379,8 @@ namespace AstraTTS.Core.Core
 
     public partial class InferenceEngineV2
     {
-        internal long[]? V5PromptSemantic => _v5PromptSemantic;
-        internal long[]? V5PromptPhones => _v5PromptPhones;
-        internal float[]? V5ReferSpec => _v5ReferSpec;
-        internal int V5ReferSpecLen => _v5ReferSpecLen;
-        internal float[]? V5ReferMel => _v5ReferMel;
-        internal int V5ReferMelFrames => _v5ReferMelLen;
-
         /// <summary>创建 V5 流式合成器（对应上游 stream_v5_windows）。</summary>
-        public V5StreamingSynthesizer CreateV5Streaming(long[] targetPhones, V5StreamOptions? options = null)
+        public V5StreamingSynthesizer CreateV5Streaming(long[] targetPhones, V5StreamOptions? options = null, V5PromptState? promptState = null)
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 v5，无法使用 V5 流式合成");
@@ -405,7 +396,9 @@ namespace AstraTTS.Core.Core
             opts.SampleSteps = steps;
             opts.CfgRate = cfg;
 
-            return new V5StreamingSynthesizer(this, targetPhones, opts);
+            var prompt = promptState ?? _v5PromptState
+                ?? throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt 或传入 V5PromptState");
+            return new V5StreamingSynthesizer(this, targetPhones, opts, prompt);
         }
     }
 }

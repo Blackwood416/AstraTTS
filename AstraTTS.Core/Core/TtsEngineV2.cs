@@ -29,17 +29,10 @@ namespace AstraTTS.Core.Core
         private JapaneseG2P? _japaneseG2p;
         private MixedLanguageG2P? _mixedG2p;
 
-        private long[] _refPhoneIds = Array.Empty<long>();
-        private float[,] _refBert = new float[0, 0];
-        private long[] _promptCodes = Array.Empty<long>();
-        private float[,] _referSpec = new float[0, 0];
-        private float[]? _svEmb;
-
-        // V5 参考状态（32 kHz 线性谱 + 100 通道归一化 log-mel）
-        private float[]? _v5ReferSpec;
-        private int _v5ReferSpecLen;
-        private float[]? _v5ReferMel;
-        private int _v5ReferMelLen;
+        // 参考状态按请求准备成不可变快照并缓存；共享后端（SSL/VQ/Frontend）的准备过程
+        // 由 _referenceLock 串行化，ShareResourcesFrom 时池内实例共享同一个锁对象。
+        private object _referenceLock = new();
+        private readonly ReferenceCache _referenceCache = new(ReferenceCache.DefaultCapacity);
 
         private TTSConfig? _config;
         private V2ModelConfig? _modelConfig;
@@ -119,8 +112,8 @@ namespace AstraTTS.Core.Core
             _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
             _mixedG2p.DebugMode = config.DebugMode;
 
-            // 预处理参考音频
-            await Task.Run(PrepareReference);
+            // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
+            await Task.Run(PrepareDefaultReference);
         }
 
         /// <summary>
@@ -137,62 +130,106 @@ namespace AstraTTS.Core.Core
             _modelConfig = other._modelConfig;
             _config = other._config;
 
-            // 参考特征/音素必须一起共享：复用模式下池内实例不会重新执行 PrepareReference，
-            // 否则 _refPhoneIds / _promptCodes / _referSpec 为空，GPT 与 SoVITS 都会拿到空参考。
-            _refPhoneIds = other._refPhoneIds;
-            _refBert = other._refBert;
-            _promptCodes = other._promptCodes;
-            _referSpec = other._referSpec;
-            _svEmb = other._svEmb;
-            _v5ReferSpec = other._v5ReferSpec;
-            _v5ReferSpecLen = other._v5ReferSpecLen;
-            _v5ReferMel = other._v5ReferMel;
-            _v5ReferMelLen = other._v5ReferMelLen;
+            // 池内实例共享 SSL/VQ/Frontend 后端，准备新参考必须用同一把锁串行化。
+            // 参考缓存仍按实例保存，这里把模板已准备的快照（默认参考）复制过来，
+            // 避免复用模式下实例的缓存为空而重复推理。
+            _referenceLock = other._referenceLock;
+            lock (_referenceLock)
+            {
+                _referenceCache.CopyFrom(other._referenceCache);
+            }
         }
 
-
-        private void PrepareReference()
+        private void PrepareDefaultReference()
         {
             if (_config == null) return;
-
-            // 优先使用 Avatar 系统
-            string refPath;
-            string refText;
-            string? refLanguage = null;
-
-            var avatar = _config.GetDefaultAvatar();
-            if (avatar != null)
+            try
             {
-                var reference = avatar.GetDefaultReference();
-                if (reference != null)
-                {
-                    refPath = reference.GetFullAudioPath(_config.AvatarsDir, avatar.Id);
-                    refText = reference.Text;
-                    refLanguage = reference.Language;
-                }
-                else
-                {
-                    Console.WriteLine("警告: 未配置参考音频，请在 Avatars 中添加配置。");
-                    return;
-                }
+                EnsureReference(null, null);
+            }
+            catch (TtsValidationException ex)
+            {
+                Console.WriteLine($"警告: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 解析并准备（或命中缓存）指定音色/参考音频的不可变参考快照。
+        /// </summary>
+        internal ReferenceState EnsureReference(string? avatarId, string? referenceId)
+        {
+            if (_config == null)
+                throw new InvalidOperationException("引擎尚未加载配置，无法准备参考音频。");
+
+            var (avatar, reference) = ResolveReference(_config, avatarId, referenceId);
+
+            lock (_referenceLock)
+            {
+                if (_referenceCache.TryGet(avatar.Id, reference.Id, out var cached))
+                    return cached;
+
+                var state = PrepareReferenceState(avatar, reference);
+                _referenceCache.Add(avatar.Id, reference.Id, state);
+                return state;
+            }
+        }
+
+        internal static (Avatar Avatar, ReferenceAudio Reference) ResolveReference(
+            TTSConfig config, string? avatarId, string? referenceId)
+        {
+            string effectiveAvatarId = string.IsNullOrWhiteSpace(avatarId) ? config.DefaultAvatarId : avatarId!;
+            var avatar = config.Avatars?.FirstOrDefault(a => a.Id == effectiveAvatarId);
+            // 兼容旧配置：DefaultAvatarId=default 但 Avatars 只有 chenxing 等条目时回退到默认音色。
+            if (avatar == null && effectiveAvatarId == config.DefaultAvatarId)
+                avatar = config.GetDefaultAvatar();
+            if (avatar == null)
+                throw new TtsValidationException(
+                    $"未找到音色 '{effectiveAvatarId}'（DefaultAvatarId='{config.DefaultAvatarId}'）。请检查配置中的 Avatars。");
+
+            ReferenceAudio? reference;
+            if (string.IsNullOrWhiteSpace(referenceId))
+            {
+                reference = avatar.GetDefaultReference();
+                if (reference == null)
+                    throw new TtsValidationException($"音色 '{avatar.Id}' 未配置任何参考音频。");
             }
             else
             {
-                Console.WriteLine("警告: 未配置参考音频，请在 Avatars 中添加配置。");
-                return;
+                reference = avatar.References?.FirstOrDefault(r => r.Id == referenceId);
+                if (reference == null)
+                    throw new TtsValidationException($"音色 '{avatar.Id}' 下不存在参考音频 '{referenceId}'。");
             }
 
-            if (!File.Exists(refPath))
-            {
-                Console.WriteLine($"警告: 参考音频文件不存在: {refPath}");
-                return;
-            }
+            return (avatar, reference);
+        }
+
+        internal static string ResolveReferenceAudioPath(TTSConfig config, Avatar avatar, ReferenceAudio reference)
+        {
+            string refPath = reference.GetFullAudioPath(config.AvatarsDir, avatar.Id);
+            if (string.IsNullOrWhiteSpace(refPath) || !File.Exists(refPath))
+                throw new TtsValidationException(
+                    $"参考音频文件不存在: '{refPath}'（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。");
+            return refPath;
+        }
+
+        private ReferenceState PrepareReferenceState(Avatar avatar, ReferenceAudio reference)
+        {
+            var config = _config!;
+            string refPath = ResolveReferenceAudioPath(config, avatar, reference);
+            string refText = reference.Text ?? "";
+            string? refLanguage = reference.Language;
 
             float[] audio16k = AudioHelper.ReadWav(refPath, 16000);
 
             // 提取特征
             var sslContent = _engine.ExtractSSL(audio16k);
-            _promptCodes = _engine.EncodeVQ(sslContent);
+            long[] promptCodes = _engine.EncodeVQ(sslContent);
+
+            float[,] referSpec = new float[0, 0];
+            float[]? v5ReferSpec = null;
+            int v5ReferSpecLen = 0;
+            float[]? v5ReferMel = null;
+            int v5ReferMelLen = 0;
 
             if (_engine.IsV5)
             {
@@ -202,47 +239,49 @@ namespace AstraTTS.Core.Core
                 int referSr = _engine.V5Config.ReferSamplingRate;
                 float[] audioRef = AudioHelper.ReadWav(refPath, referSr);
                 var (spec, specLen, mel, melLen) = _engine.RunV5Frontend(audioRef);
-                _v5ReferSpec = spec;
-                _v5ReferSpecLen = specLen;
-                _v5ReferMel = mel;
-                _v5ReferMelLen = melLen;
-                _referSpec = new float[0, 0];
+                v5ReferSpec = spec;
+                v5ReferSpecLen = specLen;
+                v5ReferMel = mel;
+                v5ReferMelLen = melLen;
                 Console.WriteLine($"[V5] 参考音频前端完成: {audioRef.Length} 采样 @ {referSr}Hz, " +
                                   $"spec={specLen} 帧, mel={melLen} 帧");
             }
             else
             {
                 float[] audioRef = AudioHelper.ReadWav(refPath, _engine.SamplingRate);
-                _referSpec = ComputeSpectrogram(audioRef, _engine.SamplingRate,
+                referSpec = ComputeSpectrogram(audioRef, _engine.SamplingRate,
                     fftSize: _modelConfig?.Data?.FilterLength ?? 2048,
                     hopLength: _modelConfig?.Data?.HopLength ?? (_engine.SamplingRate == 48000 ? 512 : 640),
                     winLength: _modelConfig?.Data?.WinLength ?? 2048);
             }
 
             // Pro 版本处理说话人嵌入 (仅 v2Pro/v2ProPlus；V5 不使用 sv_emb)
+            float[]? svEmb = null;
             if (!_engine.IsV5 && _engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
             {
                 // V2 引擎已移除 ONNX Runtime 路径（sv.onnx 推理），说话人嵌入必须由模型目录下的 sv_emb.npy 提供。
-                string npyPath = Path.Combine(_config.ModelsV2Dir, "sv_emb.npy");
+                string npyPath = Path.Combine(config.ModelsV2Dir, "sv_emb.npy");
                 if (!File.Exists(npyPath))
                     throw new FileNotFoundException(
                         $"V2ProPlus 需要说话人嵌入文件 sv_emb.npy（sv.onnx 推理路径已移除）: {npyPath}");
-                _svEmb = LoadNpyFloat32(npyPath);
-                if (_svEmb == null || _svEmb.Length != 20480)
+                svEmb = LoadNpyFloat32(npyPath);
+                if (svEmb == null || svEmb.Length != 20480)
                     throw new InvalidDataException($"sv_emb.npy 格式无效（期望 20480 个 float32）: {npyPath}");
             }
 
             // 为参考音频构建合适的 G2P（如果语种不在全局允许列表，临时扩展）
-            MixedLanguageG2P refG2p = _mixedG2p!;
+            if (_mixedG2p == null || _chineseG2p == null || _englishG2p == null)
+                throw new InvalidOperationException("G2P 核心未初始化，无法准备参考音频。");
+            MixedLanguageG2P refG2p = _mixedG2p;
             if (!string.IsNullOrEmpty(refLanguage))
             {
-                var refLangs = new List<string>(_config.G2P.Languages ?? new List<string> { "zh", "en" });
+                var refLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
                 var lower = refLanguage.ToLowerInvariant();
                 if (!refLangs.Contains(lower))
                 {
                     refLangs.Add(lower == "jp" ? "ja" : lower);
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config.DebugMode;
+                    refG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, refLangs);
+                    refG2p.DebugMode = config.DebugMode;
                 }
             }
             else
@@ -252,28 +291,33 @@ namespace AstraTTS.Core.Core
                 if (hasJaHints)
                 {
                     refLanguage = "ja";
-                    var refLangs = new List<string>(_config.G2P.Languages ?? new List<string> { "zh", "en" });
+                    var refLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
                     if (!refLangs.Contains("ja")) refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config.DebugMode;
+                    refG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, refLangs);
+                    refG2p.DebugMode = config.DebugMode;
                 }
             }
 
             var res = refG2p.Process(refText, refLanguage);
-            _refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
-            _refBert = ExtractMixedBertFeature(_bert, res);
+            long[] refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+            float[,] refBert = ExtractMixedBertFeature(_bert, res);
 
+            V5PromptState? v5Prompt = null;
             if (_engine.IsV5)
             {
-                if (_v5ReferSpec == null || _v5ReferMel == null)
+                if (v5ReferSpec == null || v5ReferMel == null)
                     throw new InvalidOperationException("V5 参考音频前端未执行");
-                _engine.SetV5Prompt(_promptCodes, _refPhoneIds, _v5ReferSpec, _v5ReferSpecLen, _v5ReferMel, _v5ReferMelLen);
-                Console.WriteLine($"[V5] 参考状态已设置: prompt_semantic={_promptCodes.Length}, prompt_phones={_refPhoneIds.Length}");
+                v5Prompt = new V5PromptState(promptCodes, refPhoneIds, v5ReferSpec, v5ReferSpecLen, v5ReferMel, v5ReferMelLen);
+                Console.WriteLine($"[V5] 参考状态已准备: prompt_semantic={promptCodes.Length}, prompt_phones={refPhoneIds.Length}");
             }
+
+            return new ReferenceState(avatar.Id, reference.Id, refPhoneIds, refBert, promptCodes, referSpec, svEmb, v5Prompt);
         }
 
         public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
         {
+            var reference = EnsureReference(options.AvatarId, options.ReferenceId);
+
             // 识别全文语言倾向
             var overallMode = LanguageDetector.DetectMode(text);
             string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
@@ -287,9 +331,9 @@ namespace AstraTTS.Core.Core
                 _engine.Stats.FrontendMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
                 var semanticTokens = _engine.InferTokens(
-                    _refPhoneIds, ConvertTo2D(_refBert),
+                    reference.RefPhoneIds, ConvertTo2D(reference.RefBert),
                     phoneIds, ConvertTo2D(bertFeat),
-                    _promptCodes,
+                    reference.PromptCodes,
                     res.LanguageTags,
                     options,
                     topK: options.TopK,
@@ -299,12 +343,13 @@ namespace AstraTTS.Core.Core
                 var audio = _engine.RunSoVITS(
                     semanticTokens,
                     phoneIds,
-                    _referSpec,
-                    _svEmb,
+                    reference.ReferSpec,
+                    reference.SvEmb,
                     options.NoiseScale,
                     options.Speed,
                     options.SampleSteps,
-                    options.CfgRate
+                    options.CfgRate,
+                    v5Prompt: reference.V5Prompt
                 );
 
                 _engine.Stats.AudioSamples = audio.Length;
@@ -323,6 +368,8 @@ namespace AstraTTS.Core.Core
 
         public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            var reference = EnsureReference(options.AvatarId, options.ReferenceId);
+
             _engine.Stats.Reset();
             // 识别全文语言倾向
             var overallMode = LanguageDetector.DetectMode(text);
@@ -333,16 +380,17 @@ namespace AstraTTS.Core.Core
             // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
             // 这里不再单独退化为整句合成。
             await foreach (var chunk in _engine.InferStream(
-                _refPhoneIds, ConvertTo2D(_refBert),
+                reference.RefPhoneIds, ConvertTo2D(reference.RefBert),
                 phoneIds, ConvertTo2D(bertFeat),
-                _promptCodes, _referSpec, _svEmb,
+                reference.PromptCodes, reference.ReferSpec, reference.SvEmb,
                 res.LanguageTags, options,
                 topK: options.TopK,
                 temperature: options.Temperature,
                 noiseScale: options.NoiseScale,
                 speed: options.Speed,
                 chunkSize: options.StreamingChunkSize,
-                cancellationToken: cancellationToken).WithCancellation(cancellationToken))
+                cancellationToken: cancellationToken,
+                v5Prompt: reference.V5Prompt).WithCancellation(cancellationToken))
             {
                 if (chunk.Length > 0)
                 {
@@ -489,6 +537,94 @@ namespace AstraTTS.Core.Core
         {
             _engine.Dispose();
             _bert?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 单次请求的参考音频/参考文本不可变快照。
+    /// 推理期间只读取该快照，不再读写 TtsEngineV2 上的可变参考字段。
+    /// </summary>
+    internal sealed class ReferenceState
+    {
+        public ReferenceState(string avatarId, string referenceId,
+            long[] refPhoneIds, float[,] refBert, long[] promptCodes,
+            float[,] referSpec, float[]? svEmb, V5PromptState? v5Prompt)
+        {
+            AvatarId = avatarId;
+            ReferenceId = referenceId;
+            RefPhoneIds = refPhoneIds;
+            RefBert = refBert;
+            PromptCodes = promptCodes;
+            ReferSpec = referSpec;
+            SvEmb = svEmb;
+            V5Prompt = v5Prompt;
+        }
+
+        public string AvatarId { get; }
+        public string ReferenceId { get; }
+        public long[] RefPhoneIds { get; }
+        public float[,] RefBert { get; }
+        public long[] PromptCodes { get; }
+        public float[,] ReferSpec { get; }
+        public float[]? SvEmb { get; }
+        public V5PromptState? V5Prompt { get; }
+    }
+
+    /// <summary>
+    /// 实例级参考快照缓存（FIFO 淘汰，最多 <see cref="DefaultCapacity"/> 项）。
+    /// 调用方必须持有共享的参考锁后再访问。
+    /// </summary>
+    internal sealed class ReferenceCache
+    {
+        public const int DefaultCapacity = 4;
+
+        private readonly int _capacity;
+        private readonly Dictionary<(string AvatarId, string ReferenceId), ReferenceState> _entries = new();
+        private readonly List<(string AvatarId, string ReferenceId)> _order = new();
+
+        public ReferenceCache(int capacity = DefaultCapacity)
+        {
+            if (capacity < 1) throw new ArgumentOutOfRangeException(nameof(capacity));
+            _capacity = capacity;
+        }
+
+        public int Count => _entries.Count;
+
+        public bool TryGet(string avatarId, string referenceId, out ReferenceState state)
+            => _entries.TryGetValue((avatarId, referenceId), out state!);
+
+        public void Add(string avatarId, string referenceId, ReferenceState state)
+        {
+            var key = (avatarId, referenceId);
+            if (_entries.ContainsKey(key))
+            {
+                _entries[key] = state;
+                return;
+            }
+
+            while (_entries.Count >= _capacity && _order.Count > 0)
+            {
+                var oldest = _order[0];
+                _order.RemoveAt(0);
+                _entries.Remove(oldest);
+            }
+
+            _entries[key] = state;
+            _order.Add(key);
+        }
+
+        public void CopyFrom(ReferenceCache other)
+        {
+            _entries.Clear();
+            _order.Clear();
+            foreach (var key in other._order)
+            {
+                if (other._entries.TryGetValue(key, out var state))
+                {
+                    _entries[key] = state;
+                    _order.Add(key);
+                }
+            }
         }
     }
 }

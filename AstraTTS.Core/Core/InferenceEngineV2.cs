@@ -7,6 +7,32 @@ using AstraTTS.Vulkan;
 namespace AstraTTS.Core.Core
 {
     /// <summary>
+    /// 不可变的 V5 参考（prompt）快照：参考语义码、参考音素、32 kHz 线性谱与归一化 log-mel。
+    /// 创建后数组不得再被修改，保证共享引擎上的并发请求各自使用自己的参考状态。
+    /// </summary>
+    public sealed class V5PromptState
+    {
+        public V5PromptState(long[] promptSemantic, long[] promptPhones,
+                             float[] referSpec, int referSpecLen,
+                             float[] referMel, int referMelFrames)
+        {
+            PromptSemantic = promptSemantic ?? throw new ArgumentNullException(nameof(promptSemantic));
+            PromptPhones = promptPhones ?? throw new ArgumentNullException(nameof(promptPhones));
+            ReferSpec = referSpec ?? throw new ArgumentNullException(nameof(referSpec));
+            ReferSpecLen = referSpecLen;
+            ReferMel = referMel ?? throw new ArgumentNullException(nameof(referMel));
+            ReferMelFrames = referMelFrames;
+        }
+
+        public long[] PromptSemantic { get; }
+        public long[] PromptPhones { get; }
+        public float[] ReferSpec { get; }
+        public int ReferSpecLen { get; }
+        public float[] ReferMel { get; }
+        public int ReferMelFrames { get; }
+    }
+
+    /// <summary>
     /// 新版推理引擎 (基于 GPT-SoVITS_minimal_inference 架构)
     /// 支持:
     /// - 新的模型结构 (gpt_encoder + gpt_step + sovits)
@@ -57,14 +83,9 @@ namespace AstraTTS.Core.Core
         private bool _isV5 = false;
 
         // ============================================================
-        // V5 参考（prompt）状态：由 TtsEngineV2.SetV5Prompt 一次性写入
+        // V5 参考（prompt）状态：SetV5Prompt 为兼容入口；并发请求直接传 V5PromptState 快照
         // ============================================================
-        private long[]? _v5PromptSemantic;
-        private long[]? _v5PromptPhones;
-        private float[]? _v5ReferSpec;
-        private int _v5ReferSpecLen;
-        private float[]? _v5ReferMel;
-        private int _v5ReferMelLen;
+        private volatile V5PromptState? _v5PromptState;
         private Config.V5Config _v5Config = new();
 
         /// <summary>
@@ -468,12 +489,7 @@ namespace AstraTTS.Core.Core
             _isProVersion = other._isProVersion;
             _isV5 = other._isV5;
             _v5Config = other._v5Config;
-            _v5PromptSemantic = other._v5PromptSemantic;
-            _v5PromptPhones = other._v5PromptPhones;
-            _v5ReferSpec = other._v5ReferSpec;
-            _v5ReferSpecLen = other._v5ReferSpecLen;
-            _v5ReferMel = other._v5ReferMel;
-            _v5ReferMelLen = other._v5ReferMelLen;
+            _v5PromptState = other._v5PromptState;
             _config = other._config;
             IsShared = true;
         }
@@ -742,10 +758,12 @@ namespace AstraTTS.Core.Core
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
             int topK = 15, float temperature = 1.0f, float noiseScale = 0.35f,
             float speed = 1.0f, int chunkSize = 24,
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default,
+            V5PromptState? v5Prompt = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
+            var v5PromptState = v5Prompt ?? _v5PromptState;
             if (_gptEncoderBackend == null || _gptStepBackend == null || (!_isV5 && _sovitsBackend == null))
                 throw new InvalidOperationException("模型未加载");
             if (_isV5 && (_v5CfmStepBackend == null || _v5VocoderBackend == null ||
@@ -826,7 +844,7 @@ namespace AstraTTS.Core.Core
                 {
                     SampleSteps = options.SampleSteps,
                     CfgRate = options.CfgRate
-                });
+                }, v5PromptState);
                 DebugLog($"[V5] 窗口流式: core={_v5Config.StreamCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                          $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
                          $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
@@ -1014,7 +1032,7 @@ namespace AstraTTS.Core.Core
                             }
                             else if (tokensForVocoder.Length > 0)
                             {
-                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate);
+                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
                                 {
@@ -1283,7 +1301,7 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // SoVITS 音频合成
         // ============================================================
-        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null)
+        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null)
         {
             if (Math.Abs(speed - 1.0f) > 0.01f)
             {
@@ -1294,7 +1312,7 @@ namespace AstraTTS.Core.Core
             // V5: 使用真实的 decode_encp + 条件流匹配 + 48kHz 声码器链路
             if (_isV5)
             {
-                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate);
+                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate, v5Prompt);
             }
 
             if (_sovitsBackend == null)
@@ -1323,12 +1341,7 @@ namespace AstraTTS.Core.Core
                                 float[] referSpec, int referSpecLen,
                                 float[] referMel, int referMelLen)
         {
-            _v5PromptSemantic = promptSemantic;
-            _v5PromptPhones = promptPhones;
-            _v5ReferSpec = referSpec;
-            _v5ReferSpecLen = referSpecLen;
-            _v5ReferMel = referMel;
-            _v5ReferMelLen = referMelLen;
+            _v5PromptState = new V5PromptState(promptSemantic, promptPhones, referSpec, referSpecLen, referMel, referMelLen);
             DebugLog($"[V5] 参考状态: semantic={promptSemantic.Length}, phones={promptPhones.Length}, " +
                      $"spec_len={referSpecLen}, mel_len={referMelLen}");
         }
@@ -1371,13 +1384,15 @@ namespace AstraTTS.Core.Core
         /// 分块策略与上游 synthesize_v5_mel() 完全一致：500 帧参考上下文、640 帧目标块、1000 帧总上下文、32 帧滚动尾部。
         /// </summary>
         public float[] RunV5Synthesis(long[] targetSemantic, long[] targetPhones,
-                                      int? sampleSteps = null, float? cfgRate = null)
+                                      int? sampleSteps = null, float? cfgRate = null,
+                                      V5PromptState? promptState = null)
         {
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 V5 版本");
             if (_v5EncpBackend == null || _v5CfmStepBackend == null || _v5VocoderBackend == null || _cfmCondBackend == null)
                 throw new InvalidOperationException("V5 子图未完整加载 (v5_encp / cfm_step / cfm_cond / vocoder)");
-            if (_v5PromptSemantic == null || _v5PromptPhones == null || _v5ReferSpec == null || _v5ReferMel == null)
+            var v5PromptState = promptState ?? _v5PromptState;
+            if (v5PromptState == null)
                 throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
 
             var v5 = _v5Config;
@@ -1396,19 +1411,19 @@ namespace AstraTTS.Core.Core
 
             // ---------- 1. 条件编码 (decode_encp) ----------
             var (feaRef, feaRefFrames, feaTodo, feaTodoFrames, _) =
-                RunV5Encp(_v5PromptSemantic, _v5PromptPhones, targetSemantic, targetPhones,
-                          _v5ReferSpec, _v5ReferSpecLen);
+                RunV5Encp(v5PromptState.PromptSemantic, v5PromptState.PromptPhones, targetSemantic, targetPhones,
+                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen);
 
             // ---------- 2. 参考 mel / 参考特征对齐并裁剪到 500 帧 ----------
-            int refFrames = Math.Min(feaRefFrames, _v5ReferMelLen);
+            int refFrames = Math.Min(feaRefFrames, v5PromptState.ReferMelFrames);
             if (refFrames < 1)
                 throw new InvalidOperationException(
-                    $"V5 参考特征为空 (fea_ref={feaRefFrames}, refer_mel={_v5ReferMelLen})");
+                    $"V5 参考特征为空 (fea_ref={feaRefFrames}, refer_mel={v5PromptState.ReferMelFrames})");
 
             int keptFrames = Math.Min(refFrames, v5.ReferenceFrames);
             int keptStart = refFrames - keptFrames;
 
-            var originalMel = TakeFrames(_v5ReferMel, _v5ReferMelLen, keptStart, keptFrames);
+            var originalMel = TakeFrames(v5PromptState.ReferMel, v5PromptState.ReferMelFrames, keptStart, keptFrames);
             var originalFeatures = TakeFrames(feaRef, feaRefFrames, keptStart, keptFrames);
 
             if (keptFrames >= v5.TotalChunkFrames)
