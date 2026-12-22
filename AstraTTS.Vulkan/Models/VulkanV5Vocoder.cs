@@ -1,0 +1,361 @@
+using System.Runtime.InteropServices;
+using AstraTTS.Inference;
+
+namespace AstraTTS.Vulkan;
+
+/// <summary>
+/// Vulkan (F32) implementation of the V5 48 kHz Generator vocoder.
+/// Keeps all activations time-major [frames, channels] on GPU; Conv1d is executed as
+/// per-tap F32 GEMMs on a zero-padded, leaky-ReLU-prefused input buffer, and ConvTranspose1d
+/// uses a dedicated two-tap-per-phase shader. The whole synthesis pass is recorded into one
+/// command buffer and submitted once.
+/// </summary>
+public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
+{
+    private static readonly int[] Rates = [10, 6, 2, 2, 2];
+    private static readonly int[] UpKernels = [20, 12, 4, 4, 4];
+    private static readonly int[] Dilations = [1, 3, 5];
+
+    private sealed class ConvW
+    {
+        public required VulkanBufferSlice Weight;
+        public required VulkanBufferSlice Bias;
+        public int InC, OutC, Kernel, Dilation, Pad, TapStrideBytes;
+
+        public VulkanBufferSlice Tap(int k)
+            => new(Weight.Buffer, Weight.Offset + (ulong)k * (ulong)TapStrideBytes, (ulong)InC * (ulong)OutC * 4UL);
+    }
+
+    private sealed class ResBlockW
+    {
+        public required ConvW[] Conv1;
+        public required ConvW[] Conv2;
+    }
+
+    private sealed class UpW
+    {
+        public required VulkanBufferSlice Weight;
+        public required VulkanBufferSlice Bias;
+        public int InC, OutC, Rate, Kernel, Pad, Taps;
+    }
+
+    private readonly VulkanRuntime _runtime;
+    private readonly bool _ownsRuntime;
+    private readonly VulkanArena _weights;
+    private readonly VulkanArena _workspace;
+    private readonly VulkanGraphRecorder _recorder;
+    private readonly ConvW _pre;
+    private readonly ConvW _post;
+    private readonly UpW[] _ups = new UpW[5];
+    private readonly ResBlockW[] _resblocks = new ResBlockW[15];
+
+    private VulkanBufferSlice _melTM, _a, _u, _b1, _temp, _convTmp, _resAlt, _padded, _postOut;
+    private int _wsFrames;
+    private bool _disposed;
+
+    public string ComputeBackend => "Vulkan F32";
+
+    public static VulkanV5Vocoder Load(string weightsPath, VulkanRuntime runtime)
+    {
+        var tensors = SafeTensorFile.LoadV5Vocoder(weightsPath);
+        return new VulkanV5Vocoder(tensors, runtime, ownsRuntime: false);
+    }
+
+    public static VulkanV5Vocoder Load(string weightsPath)
+    {
+        var runtime = VulkanRuntime.Create();
+        try
+        {
+            var tensors = SafeTensorFile.LoadV5Vocoder(weightsPath);
+            return new VulkanV5Vocoder(tensors, runtime, ownsRuntime: true);
+        }
+        catch
+        {
+            runtime.Dispose();
+            throw;
+        }
+    }
+
+    private VulkanBufferSlice Upload(float[] data)
+    {
+        var slice = _weights.Allocate((ulong)data.Length * 4UL);
+        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        return slice;
+    }
+
+    private static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+
+    private ConvW UploadConv(Dictionary<string, SafeTensor> tensors, string prefix, int dilation)
+    {
+        if (!tensors.TryGetValue(prefix + ".weight", out var w) || !tensors.TryGetValue(prefix + ".bias", out var b))
+            throw new InvalidDataException($"Missing vocoder tensor: {prefix}");
+        if (w.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        int outC = w.Shape[0], inC = w.Shape[1], kernel = w.Shape[2];
+        if (b.Shape.Length != 1 || b.Shape[0] != outC)
+            throw new InvalidDataException($"{prefix}.bias shape mismatch");
+        ulong tapBytes = (ulong)inC * (ulong)outC * 4UL;
+        int strideBytes = checked((int)Align256(tapBytes));
+        int strideFloats = strideBytes / 4;
+        var packed = new float[checked(kernel * strideFloats)];
+        for (int k = 0; k < kernel; k++)
+            for (int c = 0; c < inC; c++)
+                for (int o = 0; o < outC; o++)
+                    packed[k * strideFloats + c * outC + o] = w.Data[(o * inC + c) * kernel + k];
+        return new ConvW
+        {
+            Weight = Upload(packed),
+            Bias = Upload(b.Data),
+            InC = inC,
+            OutC = outC,
+            Kernel = kernel,
+            Dilation = dilation,
+            Pad = (kernel - 1) * dilation / 2,
+            TapStrideBytes = strideBytes,
+        };
+    }
+
+    private UpW UploadUp(Dictionary<string, SafeTensor> tensors, int stage)
+    {
+        string prefix = $"ups.{stage}";
+        if (!tensors.TryGetValue(prefix + ".weight", out var w) || !tensors.TryGetValue(prefix + ".bias", out var b))
+            throw new InvalidDataException($"Missing vocoder tensor: {prefix}");
+        if (w.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        int inC = w.Shape[0], outC = w.Shape[1], kernel = w.Shape[2];
+        int rate = Rates[stage];
+        int padding = (kernel - rate) / 2;
+        if (kernel % rate != 0) throw new InvalidDataException($"{prefix}: kernel {kernel} not divisible by rate {rate}");
+        int taps = kernel / rate;
+        var packed = new float[checked(rate * taps * inC * outC)];
+        for (int phase = 0; phase < rate; phase++)
+        {
+            int k0 = ((phase + padding) % rate + rate) % rate;
+            for (int j = 0; j < taps; j++)
+            {
+                int k = k0 + j * rate;
+                int dstBase = (phase * taps + j) * inC * outC;
+                for (int c = 0; c < inC; c++)
+                    for (int o = 0; o < outC; o++)
+                        packed[dstBase + c * outC + o] = w.Data[(c * outC + o) * kernel + k];
+            }
+        }
+        return new UpW
+        {
+            Weight = Upload(packed),
+            Bias = Upload(b.Data),
+            InC = inC,
+            OutC = outC,
+            Rate = rate,
+            Kernel = kernel,
+            Pad = padding,
+            Taps = taps,
+        };
+    }
+
+    private VulkanV5Vocoder(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime)
+    {
+        _runtime = runtime;
+        _ownsRuntime = ownsRuntime;
+        if (tensors.Count != 194)
+            throw new InvalidDataException($"Expected 194 V5 vocoder tensors, found {tensors.Count}");
+        _weights = new VulkanArena(runtime.Context, "vocoder_weights", preserveOnGrow: true, initialCapacity: 96UL << 20);
+        _workspace = new VulkanArena(runtime.Context, "vocoder_workspace", preserveOnGrow: false);
+        _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
+        try
+        {
+            _pre = UploadConv(tensors, "conv_pre", 1);
+            if (_pre.InC != 100 || _pre.OutC != 512 || _pre.Kernel != 7)
+                throw new InvalidDataException("V5 vocoder conv_pre contract mismatch");
+            for (int stage = 0; stage < Rates.Length; stage++)
+            {
+                _ups[stage] = UploadUp(tensors, stage);
+                int expectedIn = 512 >> stage, expectedOut = 512 >> (stage + 1);
+                if (_ups[stage].InC != expectedIn || _ups[stage].OutC != expectedOut)
+                    throw new InvalidDataException($"ups.{stage} channel mismatch");
+                for (int branch = 0; branch < 3; branch++)
+                {
+                    int blockIdx = stage * 3 + branch;
+                    var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
+                    for (int i = 0; i < 3; i++)
+                    {
+                        rb.Conv1[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs1.{i}", Dilations[i]);
+                        rb.Conv2[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs2.{i}", 1);
+                        if (rb.Conv1[i].InC != expectedOut || rb.Conv1[i].OutC != expectedOut ||
+                            rb.Conv2[i].InC != expectedOut || rb.Conv2[i].OutC != expectedOut)
+                            throw new InvalidDataException($"resblocks.{blockIdx} channel mismatch");
+                    }
+                    _resblocks[blockIdx] = rb;
+                }
+            }
+            _post = UploadConv(tensors, "conv_post", 1);
+            if (_post.InC != 16 || _post.OutC != 1 || _post.Kernel != 7)
+                throw new InvalidDataException("V5 vocoder conv_post contract mismatch");
+        }
+        catch
+        {
+            _workspace.Dispose();
+            _weights.Dispose();
+            throw;
+        }
+    }
+
+    private void EnsureWorkspace(int frames)
+    {
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        if (frames == _wsFrames && _workspace.Used > 0) return;
+        int maxLen = checked(frames * 480 * 16);
+        int paddedLen = checked(maxLen + 12800);
+        int melLen = checked(frames * 100);
+        int postLen = checked(frames * 480);
+        ulong[] elems =
+        {
+            (ulong)melLen,
+            (ulong)maxLen,   // A
+            (ulong)maxLen,   // U
+            (ulong)maxLen,   // B1
+            (ulong)maxLen,   // temp
+            (ulong)maxLen,   // convTmp
+            (ulong)maxLen,   // resAlt
+            (ulong)paddedLen,// padded
+            (ulong)postLen,  // postOut
+        };
+        ulong total = 0;
+        foreach (var e in elems) total += Align256(e * 4UL);
+        _workspace.EnsureCapacity(total);
+        _workspace.Reset();
+        _melTM = _workspace.Allocate(elems[0] * 4UL);
+        _a = _workspace.Allocate(elems[1] * 4UL);
+        _u = _workspace.Allocate(elems[2] * 4UL);
+        _b1 = _workspace.Allocate(elems[3] * 4UL);
+        _temp = _workspace.Allocate(elems[4] * 4UL);
+        _convTmp = _workspace.Allocate(elems[5] * 4UL);
+        _resAlt = _workspace.Allocate(elems[6] * 4UL);
+        _padded = _workspace.Allocate(elems[7] * 4UL);
+        _postOut = _workspace.Allocate(elems[8] * 4UL);
+        _wsFrames = frames;
+    }
+
+    public void Warmup(int frames)
+    {
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        lock (_runtime.Context.SyncRoot) EnsureWorkspace(frames);
+    }
+
+    private static void RecordConv(VulkanGraphRecorder rec, ConvW conv, VulkanBufferSlice input, VulkanBufferSlice output,
+        VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope, VulkanActivation activation)
+    {
+        VulkanVocoderOps.PadTime(rec, input, padded, frames, (uint)conv.InC, (uint)conv.Pad, leakySlope);
+        for (int k = 0; k < conv.Kernel; k++)
+        {
+            VulkanVocoderOps.GemmOffsetAcc(rec, padded, conv.Tap(k), convTmp,
+                frames, (uint)conv.OutC, (uint)conv.InC, (uint)(k * conv.Dilation), k > 0);
+        }
+        VulkanCfmOps.BiasAct(rec, convTmp, conv.Bias, output, frames, (uint)conv.OutC, activation);
+    }
+
+    private static void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice x,
+        VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
+        uint frames, uint channels)
+    {
+        var cur = x;
+        var alt = resAlt;
+        uint count = checked(frames * channels);
+        for (int i = 0; i < 3; i++)
+        {
+            // conv1: cur (leaky 0.1) -> temp
+            var c1 = block.Conv1[i];
+            VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
+            for (int k = 0; k < c1.Kernel; k++)
+                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
+                    frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
+            VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
+
+            // conv2: temp (leaky 0.1) -> convTmp, then cur + convTmp + bias -> alt
+            var c2 = block.Conv2[i];
+            VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
+            for (int k = 0; k < c2.Kernel; k++)
+                VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
+                    frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
+            VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+            (cur, alt) = (alt, cur);
+        }
+        // 3 layers => result is in resAlt; copy back to x.
+        VulkanVocoderOps.Copy(rec, cur, x, count);
+    }
+
+    public float[] Synthesize(float[] deNormalizedMel, int frames)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Vocoder));
+        if (frames <= 0 || deNormalizedMel.Length != 100 * frames)
+            throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");
+        var melTM = new float[frames * 100];
+        for (int c = 0; c < 100; c++)
+        {
+            int src = c * frames;
+            for (int i = 0; i < frames; i++) melTM[i * 100 + c] = deNormalizedMel[src + i];
+        }
+
+        var ctx = _runtime.Context;
+        float[] output;
+        lock (ctx.SyncRoot)
+        {
+            EnsureWorkspace(frames);
+            _workspace.Upload(_melTM, MemoryMarshal.AsBytes(melTM.AsSpan()));
+            var rec = _recorder;
+            rec.Begin();
+
+            // conv_pre: [frames,100] -> [frames,512]
+            RecordConv(rec, _pre, _melTM, _a, _convTmp, _padded, (uint)frames, 1f, VulkanActivation.None);
+
+            int curFrames = frames;
+            int curCh = 512;
+            for (int stage = 0; stage < Rates.Length; stage++)
+            {
+                var up = _ups[stage];
+                int outFrames = checked(curFrames * up.Rate);
+                int outCh = up.OutC;
+                uint outCount = checked((uint)outFrames * (uint)outCh);
+                // LeakyReLU(0.1) is fused into the ConvTranspose input read.
+                VulkanVocoderOps.ConvT(rec, _a, up.Weight, up.Bias, _u,
+                    (uint)curFrames, (uint)outFrames, (uint)curCh, (uint)outCh,
+                    (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+
+                // branch0 -> A (overwrites previous active A after ups consumed it)
+                VulkanVocoderOps.Copy(rec, _u, _a, outCount);
+                RecordResBlock(rec, _resblocks[stage * 3], _a, _temp, _convTmp, _resAlt, _padded,
+                    (uint)outFrames, (uint)outCh);
+                // branch1 -> B1
+                VulkanVocoderOps.Copy(rec, _u, _b1, outCount);
+                RecordResBlock(rec, _resblocks[stage * 3 + 1], _b1, _temp, _convTmp, _resAlt, _padded,
+                    (uint)outFrames, (uint)outCh);
+                VulkanVocoderOps.AddInPlace(rec, _a, _b1, outCount);
+                // branch2 in-place on U
+                RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _temp, _convTmp, _resAlt, _padded,
+                    (uint)outFrames, (uint)outCh);
+                VulkanVocoderOps.AddScaleInPlace(rec, _a, _u, outCount, 1f / 3f);
+
+                curFrames = outFrames;
+                curCh = outCh;
+            }
+
+            int outLen = checked(frames * 480);
+            if (curFrames != outLen || curCh != 16)
+                throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
+            // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
+            RecordConv(rec, _post, _a, _postOut, _convTmp, _padded, (uint)outLen, 0.01f, VulkanActivation.Tanh);
+            rec.EndAndWait();
+
+            output = new float[outLen];
+            _postOut.Buffer.Download(MemoryMarshal.AsBytes(output.AsSpan()), _postOut.Offset);
+        }
+        return output;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _workspace.Dispose(); } catch { }
+        try { _weights.Dispose(); } catch { }
+        if (_ownsRuntime) _runtime.Dispose();
+    }
+}

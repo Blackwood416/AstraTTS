@@ -158,6 +158,7 @@ namespace AstraTTS.Core.Core
             }
             bool vkCfm = _isV5 && useVulkan && (vulkanModules.Contains("cfm") || vulkanModules.Contains("cfm_step"));
             bool vkCfmCond = _isV5 && useVulkan && vulkanModules.Contains("cfm_cond");
+            bool vkVocoder = _isV5 && useVulkan && vulkanModules.Contains("vocoder");
             if (_isV5 && useVulkan)
             {
                 string precision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
@@ -165,13 +166,13 @@ namespace AstraTTS.Core.Core
                 {
                     if (config.VulkanFallbackToCpu)
                     {
-                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M2 尚不支持，回退 CPU native");
-                        vkCfm = false; vkCfmCond = false;
+                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M3 尚不支持，回退 CPU native");
+                        vkCfm = false; vkCfmCond = false; vkVocoder = false;
                     }
-                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M2 尚不支持，仅支持 f32");
+                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M3 尚不支持，仅支持 f32");
                 }
             }
-            if (vkCfm || vkCfmCond)
+            if (vkCfm || vkCfmCond || vkVocoder)
             {
                 try
                 {
@@ -183,9 +184,9 @@ namespace AstraTTS.Core.Core
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
                     _vulkanRuntime = null;
-                    vkCfm = false; vkCfmCond = false;
+                    vkCfm = false; vkCfmCond = false; vkVocoder = false;
                 }
-                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; }
+                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; }
             }
 
             static string RequireFile(string path, string what)
@@ -279,8 +280,25 @@ namespace AstraTTS.Core.Core
                 int blasThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
                 tasks.Add(() =>
                 {
-                    _v5VocoderBackend = SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
-                    Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
+                    if (vkVocoder && _vulkanRuntime != null)
+                    {
+                        try
+                        {
+                            _v5VocoderBackend = VulkanV5Vocoder.Load(vocoderPath, _vulkanRuntime);
+                            Console.WriteLine($"[V5] Vulkan 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
+                        }
+                        catch (Exception ex) when (config.VulkanFallbackToCpu)
+                        {
+                            Console.WriteLine($"[V5] ⚠️ Vulkan 声码器加载失败，回退 CPU：{ex.Message}");
+                            _v5VocoderBackend = SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
+                            Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
+                        }
+                    }
+                    else
+                    {
+                        _v5VocoderBackend = SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
+                        Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
+                    }
                 });
 
                 string frontendPath = RequireFile(Path.Combine(modelDir, "v5_frontend.safetensors"), "V5 Frontend");
@@ -1464,6 +1482,11 @@ namespace AstraTTS.Core.Core
                 TryWarm("v5_frontend", () => frontend.Run(new float[32000]));
             if (_v5VocoderBackend is SafetensorsV5Vocoder vocoder)
                 TryWarm("vocoder", () => vocoder.Synthesize(new float[100 * 16], 16));
+            else if (_v5VocoderBackend is VulkanV5Vocoder vkVocoder)
+            {
+                TryWarm("vocoder_prepare", () => vkVocoder.Warmup(1000));
+                TryWarm("vocoder", () => vkVocoder.Synthesize(new float[100 * 16], 16));
+            }
             if (!sharedBert && _bertBackend is SafetensorsBertEncoder bert)
                 TryWarm("bert", () => bert.Encode(new long[] { 101, 100, 100, 102 }, new long[] { 1, 1, 1, 1 }, new long[] { 0, 0, 0, 0 }));
 

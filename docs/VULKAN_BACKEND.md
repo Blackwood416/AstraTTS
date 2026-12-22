@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M2（V5 cfm_step + cfm_cond 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
+> 状态：**M3（V5 cfm_step + cfm_cond + vocoder 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -194,8 +194,51 @@
 - GEMM 目前走 F32（A770 ~6.6 TFLOPS），后续可按精度门禁评估 BF16/FP16 CoopMat（M1 实测 ~24.6–24.9 TFLOPS）；
 - 下一步按确认顺序迁移 `vocoder` → `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`；M2 中 `vocoder` / `encp` / `gpt_encoder` 仍为 CPU。
 
-## 8. 下一步（M3）
+## 8. M3：V5 48 kHz vocoder 迁移
 
-- 将 `vocoder`（V5 48 kHz Generator）迁移到 Vulkan，复用 M2 的 Arena/GraphRecorder/GEMM/Conv 基础设施；
-- 与 agy 协作优化 M2 已落地的 attention / grouped conv / F32 GEMM，并评估 BF16/FP16 数值门禁；
-- 完成 M3 后按顺序迁移 `v5_encp`、`gpt_encoder`、v2ProPlus `sovits`。
+### 8.1 实现范围
+
+- 新增 `AstraTTS.Vulkan/Kernels/VulkanVocoderOps.cs` 与 5 个 F32 shader（SPIR-V 共 31 个）：
+  - `gemm_f32_offset_acc`：在优化 F32 tiled GEMM 基础上增加 `aRowOffset`（从 padding 后输入的偏移行读取 A）和 `accumulate` 标志，用于 Conv1d 的逐 tap GEMM；
+  - `pad_time_f32`：time-major 输入零填充 + 融合输入前 LeakyReLU（`slope` 参数；1.0 表示不激活）；
+  - `vocoder_convt_f32`：V5 专用 ConvTranspose1d（kernel = tapsPerPhase × stride，V5 全部为 2 taps/phase），权重预打包为 `[stride][taps][C_in][C_out]`，按输出相位直接计算，输入侧融合 LeakyReLU(0.1)；
+  - `add_inplace_f32` / `add_scale_inplace_f32`：三分支残差平均融合。
+- 新增 `VulkanV5Vocoder`（`IV5Vocoder`）：
+  - 权重 194 个张量预打包后常驻 WeightArena（~50 MB）；Conv1d 权重按 tap 打包为 `[tap][in][out]` 并对齐 256 B 方便 descriptor offset；
+  - 激活全部采用 **time-major `[frames, channels]`** 布局：conv_pre 输入在 CPU 从 `[100, frames]` 转置上传；Conv1d 通过 `pad_time_f32` + 逐 tap `gemm_f32_offset_acc` 完成（每层 kernel 3/7/11 → 3/7/11 次 GEMM）；ResBlock1 6 层卷积用 `cur/alt` ping-pong 做 residual 累加，三分支结果 `(A+B1+U)/3`；
+  - 每个 stage：`ConvT`（融合 LeakyReLU 0.1）→ branch0/branch1/branch2（branch2 原地复用 ups 输出）→ 平均；最后 `LeakyReLU(0.01)` 融合进 pad + `conv_post` 7 taps GEMM + bias + tanh；
+  - 整个 `Synthesize` 录制约 ~1000 个 dispatch 到**一个 command buffer 一次提交**；workspace 按 frames 复用（~110 MB @ 440 帧，~246 MB @ 1000 帧）。
+- 引擎接线：`VulkanModules` 中的 `vocoder` 在 V5 下加载 `VulkanV5Vocoder`；加载/初始化失败按 `VulkanFallbackToCpu` 回退 CPU native；`WarmUpNativeV5` 增加 Vulkan vocoder 预热（Warmup(1000) + 16 帧合成编译管线）。M3 仍仅支持 `VulkanPrecision: f32`。
+
+### 8.2 数值对齐（T=8，CPU vs Vulkan F32）
+
+| 模块 | max abs | rel L2 | cos |
+|---|---:|---:|---:|
+| `vocoder` | `1.621e-5` | `6.821e-6` | `1.00000000` |
+
+T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALIDATION=1` 下 `VulkanVocoderTests` 通过，**Validation Error = 0**。
+
+### 8.3 性能（A770，F32，中位数）
+
+| 模块 | T | CPU native（18 线程） | Vulkan F32 | 提速 |
+|---|---:|---:|---:|---:|
+| `vocoder` | 440 | 513.8 ms | **142.9 ms** | **3.59×** |
+| `vocoder` | 832 | 1112.0 ms | **259.7 ms** | **4.28×** |
+
+端到端 V5（`V2Accelerator: vulkan`，`VulkanModules: [cfm, cfm_cond, vocoder]`，其余模块 CPU native）：
+
+- **流式短句**（4.60 s 音频）：总 **1822 ms，RTF 0.396**，首块 1820 ms；gpt_step 505 ms/115 步、encp 276 ms/2、cfm 434 ms/4、cond 10 ms/1、vocoder **177 ms/1**（M2 时 CPU vocoder 566 ms）；ASR CER **0.000**。
+- **流式长句**（10.88 s 音频）：总 **3314 ms，RTF 0.305**，首块 2467 ms；gpt_step 1381 ms/272 步、encp 588 ms/3、cfm 925 ms/8、cond 20 ms/2、vocoder **386 ms/2**；ASR CER **0.000**。
+
+### 8.4 M3 已知优化空间（M4 起）
+
+- Conv1d 当前逐 tap GEMM（每合成约 644 个 GEMM dispatch + ~300 个辅助 dispatch），可考虑融合多 tap（类似 CPU `SgemmPackedBTaps`）减少 dispatch 与重复读 A；
+- `vocoder_convt_f32` 是每输出线程的直算卷积（权重在 L2 复用），可改为分块 GEMM/共享内存 tile；
+- 与 agy 协作优化 vocoder/attention/grouped conv，并评估 BF16/FP16 数值门禁；
+- 下一步按顺序迁移 `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`。
+
+## 9. 下一步（M4）
+
+- 迁移 V5 `v5_encp`（MelStyleEncoder + Conformer encoder_ssl/encoder_text/encoder2 + MRTE + quantizer.decode + WaveNet wns1）到 Vulkan；
+- 与 agy 协作优化已迁移的 vocoder/CFM 内核（多 tap 融合、ConvT tile、F32/BF16/FP16 门禁）；
+- 之后迁移 `gpt_encoder` 与 v2ProPlus `sovits`。

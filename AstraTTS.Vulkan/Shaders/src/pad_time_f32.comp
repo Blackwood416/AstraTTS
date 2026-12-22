@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float srcData[]; };
+layout(set = 0, binding = 1) buffer Dst { float dstData[]; };
+layout(push_constant) uniform PC { uint T; uint C; uint pad; float slope; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint rows = pc.T + 2u * pc.pad;
+    uint total = rows * pc.C;
+    if (i >= total) return;
+    uint row = i / pc.C;
+    uint c = i % pc.C;
+    if (row < pc.pad || row >= pc.pad + pc.T) {
+        dstData[i] = 0.0;
+        return;
+    }
+    float v = srcData[(row - pc.pad) * pc.C + c];
+    if (v < 0.0) v *= pc.slope;
+    dstData[i] = v;
+}

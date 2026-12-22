@@ -1,0 +1,36 @@
+#version 460
+// Time-major ConvTranspose1d for kernel == tapsPerPhase * stride (all V5 upsample layers).
+// Input [T_in, C_in] time-major, output [T_out, C_out] time-major.
+// Weight layout: [stride][taps][C_in][C_out] row-major.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 3) buffer Y { float yData[]; };
+layout(push_constant) uniform PC {
+    uint T_in; uint T_out; uint C_in; uint C_out;
+    uint stride; uint padding; uint taps; float slope;
+} pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T_out * pc.C_out) return;
+    uint t = i / pc.C_out;
+    uint o = i % pc.C_out;
+    uint phase = t % pc.stride;
+    uint n = t / pc.stride;
+    uint k0 = (phase + pc.padding) % pc.stride;
+    uint inOff = (phase + pc.padding - k0) / pc.stride;
+    float acc = biasData[o];
+    for (uint j = 0u; j < pc.taps; j++) {
+        int ii = int(n) + int(inOff) - int(j);
+        if (ii < 0 || ii >= int(pc.T_in)) continue;
+        uint inBase = uint(ii) * pc.C_in;
+        uint wBase = (phase * pc.taps + j) * pc.C_in * pc.C_out;
+        for (uint c = 0u; c < pc.C_in; c++) {
+            float v = xData[inBase + c];
+            if (v < 0.0) v *= pc.slope;
+            acc = fma(v, wData[wBase + c * pc.C_out + o], acc);
+        }
+    }
+    yData[i] = acc;
+}

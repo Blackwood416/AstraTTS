@@ -1173,3 +1173,19 @@ M2 完成：V5 的 `cfm_cond` 和 `cfm_step` 已由 Vulkan F32 后端实现，�
   - 非流式短句：V5 合成 1206 ms / 4.32 s（RTF 0.279），ODE 628 ms，ASR CER **0.000**。
 - **测试**：新增 `VulkanCfmTests` 2 个 SkippableFact（T=173，CPU 对齐）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**98/98 通过**；Release 构建 0 错误。
 - **下一步 M3**：迁移 V5 `vocoder`（复用 Arena/GraphRecorder/GEMM/Conv），并与 agy 优化 attention/grouped conv/F32 GEMM、评估 BF16/FP16 精度门禁；之后按顺序 `v5_encp`、`gpt_encoder`、v2ProPlus `sovits`。
+
+## 32. Vulkan M3：V5 vocoder 迁移与引擎接线
+
+M3 完成：V5 48 kHz vocoder 已由 Vulkan F32 后端实现，并接入 `V2Accelerator` / `VulkanModules: vocoder`。
+
+- **新增 5 个 shader**（SPIR-V 共 31 个嵌入 DLL）：`gemm_f32_offset_acc`（A 行偏移 + accumulate 的 F32 tiled GEMM）、`pad_time_f32`（零填充 + 融合 LeakyReLU）、`vocoder_convt_f32`（V5 ConvTranspose1d，kernel=2×stride 预打包 + 融合 LeakyReLU(0.1)）、`add_inplace_f32`、`add_scale_inplace_f32`。
+- **`VulkanV5Vocoder`**：全部激活 time-major `[frames, channels]`；Conv1d 逐 tap GEMM（pre 7 taps、90 层 ResBlock 共 630 taps、post 7 taps）；ResBlock1 6 层卷积 ping-pong residual，三分支平均 `(A+B1+U)/3`；整个 `Synthesize` 约 ~1000 dispatch 录进单个 command buffer 一次提交；权重 ~50 MB 常驻显存；workspace 按 frames 复用（~110 MB @ 440 帧）。
+- **数值（T=8，CPU vs Vulkan F32）**：max `1.621e-5`，rel `6.821e-6`，cos `1.00000000`；T=440 max `4.447e-5`；T=832 max `6.233e-5`；`ASTRATTS_VK_VALIDATION=1` 下 `VulkanVocoderTests` 通过，Validation Error = 0。
+- **性能（A770，F32，中位数）**：
+  - `vocoder` T=440：CPU 513.8 ms → **Vulkan 142.9 ms（3.59×）**；
+  - `vocoder` T=832：CPU 1112.0 ms → **Vulkan 259.7 ms（4.28×）**。
+- **端到端 V5（`VulkanModules: [cfm, cfm_cond, vocoder]`）**：
+  - 流式短句 4.60 s：总 **1822 ms / RTF 0.396**，首块 1820 ms（gpt_step 505、encp 276、cfm 434/4、cond 10、voc **177**），ASR CER **0.000**；
+  - 流式长句 10.88 s：总 **3314 ms / RTF 0.305**，首块 2467 ms（gpt_step 1381、encp 588、cfm 925/8、cond 20/2、voc 386/2），ASR CER **0.000**。
+- **测试**：新增 `VulkanVocoderTests` 1 个 SkippableFact；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**99/99 通过**；Release 构建 0 错误。
+- **下一步 M4**：迁移 V5 `v5_encp`；与 agy 优化 vocoder 多 tap 融合/ConvT tile 与 CFM attention/grouped conv，评估 BF16/FP16 门禁；之后 `gpt_encoder`、v2ProPlus `sovits`。

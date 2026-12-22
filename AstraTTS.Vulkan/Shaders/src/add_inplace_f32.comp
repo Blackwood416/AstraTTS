@@ -1,0 +1,9 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer A { float aData[]; };
+layout(set = 0, binding = 1) readonly buffer B { float bData[]; };
+layout(push_constant) uniform PC { uint count; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.count) aData[i] += bData[i];
+}

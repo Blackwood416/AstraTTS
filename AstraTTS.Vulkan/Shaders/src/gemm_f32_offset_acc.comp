@@ -1,0 +1,141 @@
+#version 460
+
+// F32 tiled GEMM with row offset and optional accumulate (used for multi-tap Conv1d).
+//   push_constant: uint M, N, K, aRowOffset, accumulate
+//   binding 0: A [M + padRows, K] row-major; rows read from (row + aRowOffset)
+//   binding 1: B [K, N] row-major
+//   binding 2: C [M, N] row-major; if accumulate != 0: C += A*B, else C = A*B
+//   dispatch: (ceil(N / 64), ceil(M / 64), 1)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float cbuf[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint aRowOffset; uint accumulate; } pc;
+
+shared float sA[16][65];
+shared float sB[16][65];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint blockRow = gl_WorkGroupID.y * 64u;
+    uint blockCol = gl_WorkGroupID.x * 64u;
+    bool fullTile = (blockRow + 64u <= pc.M) && (blockCol + 64u <= pc.N);
+
+    float acc[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) acc[r][c] = 0.0;
+
+    uint rb = ty * 4u;
+    uint cb = tx * 4u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        if (fullTile && k0 + 16u <= pc.K) {
+            {
+                uint r = tid >> 2u;
+                uint c = (tid & 3u) * 4u;
+                uint base = (blockRow + r + pc.aRowOffset) * pc.K + k0 + c;
+                float v0 = a[base];
+                float v1 = a[base + 1u];
+                float v2 = a[base + 2u];
+                float v3 = a[base + 3u];
+                sA[c][r] = v0;
+                sA[c + 1u][r] = v1;
+                sA[c + 2u][r] = v2;
+                sA[c + 3u][r] = v3;
+            }
+            {
+                uint r = tid >> 4u;
+                uint c = (tid & 15u) * 4u;
+                uint base = (k0 + r) * pc.N + blockCol + c;
+                float v0 = b[base];
+                float v1 = b[base + 1u];
+                float v2 = b[base + 2u];
+                float v3 = b[base + 3u];
+                sB[r][c] = v0;
+                sB[r][c + 1u] = v1;
+                sB[r][c + 2u] = v2;
+                sB[r][c + 3u] = v3;
+            }
+        } else {
+            for (uint i = 0u; i < 4u; i++) {
+                uint idx = tid + i * 256u;
+                uint r = idx / 16u;
+                uint c = idx % 16u;
+                uint gr = blockRow + r;
+                uint gk = k0 + c;
+                sA[c][r] = (gr < pc.M && gk < pc.K) ? a[(gr + pc.aRowOffset) * pc.K + gk] : 0.0;
+            }
+            for (uint i = 0u; i < 4u; i++) {
+                uint idx = tid + i * 256u;
+                uint r = idx / 64u;
+                uint c = idx % 64u;
+                uint gk = k0 + r;
+                uint gc = blockCol + c;
+                sB[r][c] = (gk < pc.K && gc < pc.N) ? b[gk * pc.N + gc] : 0.0;
+            }
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 16u; kk++) {
+            float av0 = sA[kk][rb];
+            float av1 = sA[kk][rb + 1u];
+            float av2 = sA[kk][rb + 2u];
+            float av3 = sA[kk][rb + 3u];
+            float bv0 = sB[kk][cb];
+            float bv1 = sB[kk][cb + 1u];
+            float bv2 = sB[kk][cb + 2u];
+            float bv3 = sB[kk][cb + 3u];
+            acc[0][0] = fma(av0, bv0, acc[0][0]);
+            acc[0][1] = fma(av0, bv1, acc[0][1]);
+            acc[0][2] = fma(av0, bv2, acc[0][2]);
+            acc[0][3] = fma(av0, bv3, acc[0][3]);
+            acc[1][0] = fma(av1, bv0, acc[1][0]);
+            acc[1][1] = fma(av1, bv1, acc[1][1]);
+            acc[1][2] = fma(av1, bv2, acc[1][2]);
+            acc[1][3] = fma(av1, bv3, acc[1][3]);
+            acc[2][0] = fma(av2, bv0, acc[2][0]);
+            acc[2][1] = fma(av2, bv1, acc[2][1]);
+            acc[2][2] = fma(av2, bv2, acc[2][2]);
+            acc[2][3] = fma(av2, bv3, acc[2][3]);
+            acc[3][0] = fma(av3, bv0, acc[3][0]);
+            acc[3][1] = fma(av3, bv1, acc[3][1]);
+            acc[3][2] = fma(av3, bv2, acc[3][2]);
+            acc[3][3] = fma(av3, bv3, acc[3][3]);
+        }
+        barrier();
+    }
+
+    uint rowBase = blockRow + rb;
+    uint colBase = blockCol + cb;
+    bool add = pc.accumulate != 0u;
+    if (fullTile) {
+        for (uint r = 0u; r < 4u; r++) {
+            uint base = (rowBase + r) * pc.N + colBase;
+            if (add) {
+                cbuf[base]      += acc[r][0];
+                cbuf[base + 1u] += acc[r][1];
+                cbuf[base + 2u] += acc[r][2];
+                cbuf[base + 3u] += acc[r][3];
+            } else {
+                cbuf[base]      = acc[r][0];
+                cbuf[base + 1u] = acc[r][1];
+                cbuf[base + 2u] = acc[r][2];
+                cbuf[base + 3u] = acc[r][3];
+            }
+        }
+    } else {
+        for (uint r = 0u; r < 4u; r++) {
+            uint gr = rowBase + r;
+            if (gr >= pc.M) continue;
+            for (uint c = 0u; c < 4u; c++) {
+                uint gc = colBase + c;
+                if (gc >= pc.N) continue;
+                uint idx = gr * pc.N + gc;
+                if (add) cbuf[idx] += acc[r][c];
+                else cbuf[idx] = acc[r][c];
+            }
+        }
+    }
+}
