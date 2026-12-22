@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M4（V5 cfm_step + cfm_cond + vocoder + v5_encp 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
+> 状态：**M5（V5 gpt_encoder 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成；性能优化与小首窗复测进行中）**
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -281,8 +281,56 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - `encp_attention_f32` 的 7 步共享归约可换 subgroup shuffle / tiled K/V；
 - 评估 BF16/FP16 数值门禁；下一步迁移 `gpt_encoder`，再 v2ProPlus `sovits`；按用户确认在 M5 重新评估 V5 小首窗（`stream_core_frames=160..200`）。
 
-## 10. 下一步（M5）
+## 10. M5：V5 gpt_encoder 迁移
 
-- 迁移 V5 `gpt_encoder`（24 层 GPT 文本编码器）到 Vulkan；
-- 与 agy 协作优化已迁移内核，并评估 BF16/FP16 精度门禁；
-- 重新测试 V5 小首窗以降低首块延迟；之后迁移 v2ProPlus `sovits`。
+### 10.1 实现范围
+
+- 新增 `AstraTTS.Vulkan/Kernels/VulkanGptOps.cs`、`Models/VulkanGptEncoder.cs` 与 3 个 F32 shader（SPIR-V 共 40 个）：
+  - `gpt_attention_f32`：GPT 16 头×32 专用注意力（text 查询双向 attend text，audio 查询因果 attend [0, qi]，在线 softmax）；
+  - `gpt_cache_kv_f32`：把 packed QKV [L,1536] 的 K/V 原始行拷入每层 cache slice；
+  - `gpt_embed_f32`：融合 text/audio embedding gather + BERT 投影输出 + bias + alpha×位置表；
+  - 复用已有 `transpose2d_f32`（BERT [1024,T] → [T,1024]）、`gemm_f32`、`bias_act_f32`（ReLU 用 LeakyRelu param=0）、`cfm_residual_bias_f32`、`layernorm_f32`、`fill_f32`。
+- `VulkanGptEncoder`（`IGptEncoder`）：
+  - 296 个权重张量（~300 MB；safetensors 318.6 MB）常驻 WeightArena；全部激活 time-major `[L, C]`；
+  - 24 层 GPT：in_proj 512→1536 + bias、attention、out_proj + bias + residual + LayerNorm1、FFN 512→2048 ReLU→512 + bias + residual + LayerNorm2（eps 1e-5）；
+  - 输入 embedding：text = textEmb[id] + bertProj(bert) + bertBias + textAlpha×posTable[t]；audio = audioEmb[id] + audioAlpha×posTable[p]；
+  - 最终从最后一个 hidden row 用 `gemm_f32` 算 [1,1025] logits，CPU 端与 CPU 后端同逻辑选 top-50；
+  - K/V cache 输出布局 `[24, 1, rows, 512]`，`rows = max(512, T+P)`（CPU 为 2000；引擎 `TrimCache` 已支持任意 `rows >= 512`），padding 行由 GPU 清零后一次性下载；
+  - 全部 24 层 + embedding + predict 录进单个 command buffer 一次提交。
+- 引擎接线：`VulkanModules: gpt_encoder`（兼容 `gpt_enc`）支持 V5 与 v2ProPlus；`VulkanPrecision` 非 f32 时统一回退；加载失败按 `VulkanFallbackToCpu` 回退；`WarmUpNativeV2/V5` 预热。
+
+### 10.2 数值对齐（`ASTRATTS_VK_VALIDATION=1`，Validation Error = 0）
+
+| T/P | topk indices | topk max abs / rel | KCache max / rel / cos | VCache max / rel / cos |
+|---|---:|---|---|---|
+| 12 / 20 | **50/50** | `1.097e-5` / `5.916e-7` | `6.676e-6` / `5.360e-7` / `1.0` | `5.960e-6` / `6.427e-7` / `1.0` |
+| 105 / 36 | **50/50** | `1.121e-5` / `1.752e-6` | `3.386e-5` / `6.256e-7` / `1.0` | `3.505e-5` / `8.386e-7` / `1.0` |
+
+### 10.3 性能（A770，F32，中位数，含 cache 分配/下载）
+
+| T / P | CPU native（18 线程） | Vulkan F32 | 提速 |
+|---|---:|---:|---:|
+| 12 / 20（L=32） | 28.8 ms | 32.6 ms | 0.88× |
+| 105 / 36（L=141） | 115.9 ms | **32.7 ms** | **3.54×** |
+| 160 / 60（L=220） | 154.7 ms | **37.2 ms** | **4.16×** |
+
+小 L 时固定开销（50 MB cache 下载 + 293 次 dispatch 录制/提交）占主导；引擎常用 L≈140–400 时提速 3.5–4.2×。
+
+### 10.4 端到端 V5（`VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder]`）
+
+- **流式短句**（4.44 s）：总 **1495 ms，RTF 0.337**，首块 1493 ms；gpt_enc **45 ms**、gpt_step 534 ms/111、encp 82 ms/2、cfm 446 ms/4、cond 8 ms/1、voc 173 ms/1；ASR CER **0.000**。
+- **流式长句**（9.64 s）：总 **2628 ms，RTF 0.273**，首块 2030 ms；gpt_enc **64 ms**、gpt_step 1163 ms/241、encp 147 ms/3、cfm 877 ms/8、cond 19 ms/2、voc 348 ms/2；ASR CER **0.000**。
+- **非流式短句**（4.04 s）：总 1542 ms，ASR CER **0.000**。
+- 全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）：**101/101 通过**；Release 构建 0 错误。
+
+### 10.5 M5 剩余项
+
+- 与 agy 协作优化已迁移内核（gpt_encoder 小 L 固定开销 / GEMM tile、cache 下载裁剪；attention/Conv1d/ConvT tile）；
+- 评估 BF16/FP16 数值门禁；
+- 重新测试 V5 小首窗（`stream_core_frames=160..200`）以降低首块延迟；之后迁移 v2ProPlus `sovits`。
+
+## 11. 下一步（M5 续 / M6）
+
+- 与 agy 优化 Vulkan 内核并评估 BF16/FP16；
+- 复测 V5 小首窗；
+- 迁移 v2ProPlus `sovits` 到 Vulkan。

@@ -1203,3 +1203,18 @@ M4 完成：V5 `v5_encp`（RefEncode + DecodeEncp）已由 Vulkan F32 后端实�
   - 流式长句 11.56 s：总 **4642 ms / RTF 0.402**，首块 3233 ms（gpt_step 2519、encp 130/3、cfm 1302/12、cond 32/3、voc 453/3），ASR CER **0.000**。
 - **测试**：新增 `VulkanEncpTests` 1 个 SkippableFact（含 engine-like 尺寸、两次调用缓存热路径）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**100/100 通过**；Release 构建 0 错误。
 - **下一步 M5**：迁移 V5 `gpt_encoder`；与 agy 优化已迁移内核并评估 BF16/FP16 门禁；重新评估 V5 小首窗；之后迁移 v2ProPlus `sovits`。
+
+## 34. Vulkan M5：V5 gpt_encoder 迁移与引擎接线
+
+M5 第一步完成：V5 `gpt_encoder`（24 层 GPT 文本编码器）已由 Vulkan F32 后端实现并接入 `V2Accelerator` / `VulkanModules: gpt_encoder`。
+
+- **新增 3 个 shader**（SPIR-V 共 40 个）：`gpt_attention_f32`（16 头×32，text 双向 + audio 因果在线 softmax）、`gpt_cache_kv_f32`、`gpt_embed_f32`（embedding gather + BERT 投影 + bias + 位置 alpha）；复用 `transpose2d_f32` / `gemm_f32` / `bias_act_f32` / `cfm_residual_bias_f32` / `layernorm_f32` / `fill_f32`。
+- **`VulkanGptEncoder`**：296 个权重张量 ~300 MB 常驻显存；24 层（in_proj 512→1536、out_proj、FFN 512→2048 ReLU→512、residual+LayerNorm eps 1e-5）、text/audio 位置嵌入、最终 `[1,1025]` logits + CPU top-50；K/V cache 输出 `[24,1,rows,512]`，`rows=max(512,T+P)`（引擎 `TrimCache` 兼容；CPU 为 2000），padding 行 GPU 清零；整图（~293 dispatch）录进单个 command buffer。
+- **数值（Validation Error=0）**：T=12/P=20 topk indices **50/50**，topk max `1.097e-5` / rel `5.916e-7`，KCache rel `5.360e-7`、VCache rel `6.427e-7`（cos 1.0）；T=105/P=36 topk **50/50**，max `1.121e-5` / rel `1.752e-6`，KCache rel `6.256e-7`、VCache rel `8.386e-7`。
+- **性能（A770，F32，含 cache 分配/下载）**：T=12/P=20 CPU 28.8 → Vulkan 32.6 ms（0.88×，小 L 固定开销主导）；T=105/P=36 **115.9 → 32.7 ms（3.54×）**；T=160/P=60 **154.7 → 37.2 ms（4.16×）**。
+- **端到端 V5（`VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder]`）**：
+  - 流式短句 4.44 s：总 **1495 ms / RTF 0.337**，首块 1493 ms（gpt_enc 45、gpt_step 534/111、encp 82/2、cfm 446/4、cond 8、voc 173），ASR CER **0.000**；
+  - 流式长句 9.64 s：总 **2628 ms / RTF 0.273**，首块 2030 ms（gpt_enc 64、gpt_step 1163/241、encp 147/3、cfm 877/8、cond 19、voc 348/2），ASR CER **0.000**；
+  - 非流式短句 4.04 s：总 1542 ms，ASR CER **0.000**。
+- **测试**：新增 `VulkanGptEncoderTests`（T=12/P=20 与 T=105/P=36，校验 topk indices/values、K/V cache 有效行与 padding 零值、x_len/y_len）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**101/101 通过**；Release 构建 0 错误。
+- **M5 剩余**：与 agy 优化已迁移内核、评估 BF16/FP16、复测小首窗；之后迁移 v2ProPlus `sovits`。

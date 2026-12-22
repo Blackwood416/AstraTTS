@@ -1,0 +1,44 @@
+#version 460
+// GPT encoder attention (16 heads x 32, hidden 512, packed QKV stride 1536).
+// Text queries [0, T) attend bidirectionally to text keys [0, T); audio queries [T, L)
+// attend causally to [0, qi]. One invocation computes one (head, query) row with online softmax.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) buffer Out { float outData[]; };
+layout(push_constant) uniform PC {
+    uint T; uint L; uint heads; uint headDim; uint stride; uint hidden; float scale;
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.heads * pc.L;
+    if (idx >= total) return;
+    uint head = idx / pc.L;
+    uint qi = idx - head * pc.L;
+    uint hoff = head * pc.headDim;
+    uint qBase = qi * pc.stride + hoff;
+    float q[32];
+    for (int d = 0; d < 32; d++) q[d] = qkv[qBase + uint(d)];
+    uint keyLimit = (qi < pc.T) ? pc.T : qi + 1u;
+    uint kOff = pc.headDim * pc.heads;
+    uint vOff = 2u * kOff;
+    float m = -1e30;
+    float s = 0.0;
+    float acc[32];
+    for (int d = 0; d < 32; d++) acc[d] = 0.0;
+    for (uint j = 0u; j < keyLimit; j++) {
+        uint kBase = j * pc.stride + kOff + hoff;
+        float dot = 0.0;
+        for (int d = 0; d < 32; d++) dot = fma(q[d], qkv[kBase + uint(d)], dot);
+        float score = dot * pc.scale;
+        float nm = max(m, score);
+        float e = exp(score - nm);
+        float alpha = exp(m - nm);
+        s = s * alpha + e;
+        uint vBase = j * pc.stride + vOff + hoff;
+        for (int d = 0; d < 32; d++) acc[d] = fma(acc[d], alpha, e * qkv[vBase + uint(d)]);
+        m = nm;
+    }
+    float inv = 1.0 / s;
+    uint oBase = qi * pc.hidden + hoff;
+    for (int d = 0; d < 32; d++) outData[oBase + uint(d)] = acc[d] * inv;
+}

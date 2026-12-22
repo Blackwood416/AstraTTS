@@ -1,0 +1,17 @@
+#version 460
+// Copy raw K/V rows from packed QKV [rows, stride] into per-layer cache slices [rows, hidden].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) buffer KOut { float kOut[]; };
+layout(set = 0, binding = 2) buffer VOut { float vOut[]; };
+layout(push_constant) uniform PC { uint rows; uint hidden; uint stride; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.rows * pc.hidden;
+    if (i >= total) return;
+    uint row = i / pc.hidden;
+    uint c = i - row * pc.hidden;
+    uint base = row * pc.stride + c;
+    kOut[i] = qkv[base + pc.hidden];
+    vOut[i] = qkv[base + 2u * pc.hidden];
+}

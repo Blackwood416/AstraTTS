@@ -160,20 +160,21 @@ namespace AstraTTS.Core.Core
             bool vkCfmCond = _isV5 && useVulkan && vulkanModules.Contains("cfm_cond");
             bool vkVocoder = _isV5 && useVulkan && vulkanModules.Contains("vocoder");
             bool vkEncp = _isV5 && useVulkan && (vulkanModules.Contains("encp") || vulkanModules.Contains("v5_encp"));
-            if (_isV5 && useVulkan)
+            bool vkGptEncoder = useVulkan && (vulkanModules.Contains("gpt_encoder") || vulkanModules.Contains("gpt_enc"));
+            if (useVulkan)
             {
                 string precision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
                 if (precision != "f32")
                 {
                     if (config.VulkanFallbackToCpu)
                     {
-                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M4 尚不支持，回退 CPU native");
-                        vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false;
+                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M5 尚不支持，回退 CPU native");
+                        vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false;
                     }
-                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M4 尚不支持，仅支持 f32");
+                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M5 尚不支持，仅支持 f32");
                 }
             }
-            if (vkCfm || vkCfmCond || vkVocoder || vkEncp)
+            if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder)
             {
                 try
                 {
@@ -185,9 +186,9 @@ namespace AstraTTS.Core.Core
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
                     _vulkanRuntime = null;
-                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false;
+                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false;
                 }
-                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; }
+                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; }
             }
 
             static string RequireFile(string path, string what)
@@ -209,8 +210,25 @@ namespace AstraTTS.Core.Core
             string gptEncoderPath = RequireFile(Path.Combine(modelDir, "gpt_encoder.safetensors"), "GPT Encoder");
             tasks.Add(() =>
             {
-                _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderPath);
-                Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
+                if (vkGptEncoder && _vulkanRuntime != null)
+                {
+                    try
+                    {
+                        _gptEncoderBackend = VulkanGptEncoder.Load(gptEncoderPath, _vulkanRuntime);
+                        Console.WriteLine($"[V2] Vulkan GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
+                    }
+                    catch (Exception ex) when (config.VulkanFallbackToCpu)
+                    {
+                        Console.WriteLine($"[V2] ⚠️ Vulkan GPT Encoder 加载失败，回退 CPU：{ex.Message}");
+                        _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderPath);
+                        Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
+                    }
+                }
+                else
+                {
+                    _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderPath);
+                    Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
+                }
             });
 
             if (sharedBertBackend != null)
@@ -1427,6 +1445,8 @@ namespace AstraTTS.Core.Core
 
             if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
                 TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
+            else if (_gptEncoderBackend is VulkanGptEncoder vkGptEnc)
+                TryWarm("gpt_encoder", () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
             if (_gptStepBackend != null)
             {
                 var kCache = new float[24 * 512 * 512];
@@ -1466,6 +1486,8 @@ namespace AstraTTS.Core.Core
 
             if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
                 TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
+            else if (_gptEncoderBackend is VulkanGptEncoder vkGptEnc)
+                TryWarm("gpt_encoder", () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
             if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
             {
                 TryWarm("cfm_cond_prepare", () => cfmCond.Warmup(1000));

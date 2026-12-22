@@ -10,8 +10,8 @@ public sealed class GptEncoderOutput
 {
     public required float[] TopkValues { get; init; }   // [50]
     public required long[] TopkIndices { get; init; }   // [50]
-    public required float[] KCache { get; init; }       // [24, 1, 2000, 512]
-    public required float[] VCache { get; init; }       // [24, 1, 2000, 512]
+    public required float[] KCache { get; init; }       // [24, 1, rows, 512], rows >= 512 (CPU 2000, Vulkan max(512, T+P))
+    public required float[] VCache { get; init; }       // [24, 1, rows, 512], rows >= 512
     public required long[] XLen { get; init; }          // [1]
     public required long[] YLen { get; init; }          // [1]
 }

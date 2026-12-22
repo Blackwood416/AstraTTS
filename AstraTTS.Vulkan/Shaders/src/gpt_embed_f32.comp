@@ -1,0 +1,31 @@
+#version 460
+// GPT encoder input embedding:
+//   text  row t: textEmb[id] + bertOut[t] + bertBias + textAlpha  * posTable[t]
+//   audio row T+p: audioEmb[id] + audioAlpha * posTable[p]
+// ids = [phonemeIds (T), promptIds (P)] as uint32.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 1) readonly buffer TextEmb { float textEmb[]; };
+layout(set = 0, binding = 2) readonly buffer AudioEmb { float audioEmb[]; };
+layout(set = 0, binding = 3) readonly buffer PosTable { float posTable[]; };
+layout(set = 0, binding = 4) readonly buffer BertOut { float bertOut[]; };
+layout(set = 0, binding = 5) readonly buffer BertBias { float bertBias[]; };
+layout(set = 0, binding = 6) buffer Out { float outData[]; };
+layout(push_constant) uniform PC { uint T; uint P; float textAlpha; float audioAlpha; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint L = pc.T + pc.P;
+    if (i >= L * 512u) return;
+    uint row = i / 512u;
+    uint c = i - row * 512u;
+    uint id = ids[row];
+    float v;
+    if (row < pc.T) {
+        v = textEmb[id * 512u + c] + bertOut[row * 512u + c] + bertBias[c]
+            + pc.textAlpha * posTable[row * 512u + c];
+    } else {
+        uint p = row - pc.T;
+        v = audioEmb[id * 512u + c] + pc.audioAlpha * posTable[p * 512u + c];
+    }
+    outData[i] = v;
+}
