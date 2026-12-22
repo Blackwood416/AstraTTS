@@ -34,6 +34,12 @@ namespace AstraTTS.Core.Core
         private object _referenceLock = new();
         private readonly ReferenceCache _referenceCache = new(ReferenceCache.DefaultCapacity);
 
+        // 共享前端组件（Chinese/English/Japanese G2P、jieba PosSegmenter、Roberta tokenizer/BERT 提取器）
+        // 不是线程安全的：G2P Process 与 BERT 特征提取用共享锁串行化；
+        // 该锁不跨越 GPT/SoVITS/CFM 等重模型推理，避免池化并行时互相阻塞。
+        // ShareResourcesFrom 时池内实例共享同一个锁对象。
+        private object _frontendProcessLock = new();
+
         private TTSConfig? _config;
         private V2ModelConfig? _modelConfig;
 
@@ -187,6 +193,7 @@ namespace AstraTTS.Core.Core
             V2ModelConfig? modelConfig;
             TTSConfig? config;
             object referenceLock;
+            object frontendProcessLock;
             lock (other._resourceLock)
             {
                 if (other._disposed != 0)
@@ -201,6 +208,7 @@ namespace AstraTTS.Core.Core
                 modelConfig = other._modelConfig;
                 config = other._config;
                 referenceLock = other._referenceLock;
+                frontendProcessLock = other._frontendProcessLock;
             }
 
             try
@@ -229,6 +237,7 @@ namespace AstraTTS.Core.Core
             // 参考缓存仍按实例保存，这里把模板已准备的快照（默认参考）复制过来，
             // 避免复用模式下实例的缓存为空而重复推理。
             _referenceLock = referenceLock;
+            _frontendProcessLock = frontendProcessLock;
             lock (_referenceLock)
             {
                 _referenceCache.CopyFrom(other._referenceCache);
@@ -393,9 +402,16 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            var res = refG2p.Process(refText, refLanguage);
-            long[] refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
-            float[,] refBert = ExtractMixedBertFeature(_bert, res);
+            G2PResult res;
+            long[] refPhoneIds;
+            float[,] refBert;
+            // G2P 与 BERT 提取器为共享前端组件，需与 ProcessFrontend 用同一把锁串行化。
+            lock (_frontendProcessLock)
+            {
+                res = refG2p.Process(refText, refLanguage);
+                refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                refBert = ExtractMixedBertFeature(_bert, res);
+            }
 
             V5PromptState? v5Prompt = null;
             if (_engine.IsV5)
@@ -507,16 +523,23 @@ namespace AstraTTS.Core.Core
                 g2p.DebugMode = _config?.DebugMode ?? false;
             }
 
-            var res = g2p.Process(normalized, explicitLanguage, options.G2PPriorityMode);
-
-            var mode = LanguageDetector.DetectMode(res.NormalizedText);
+            G2PResult res;
             float[,] bertFeat;
-            if (mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
-                bertFeat = ExtractMixedBertFeature(_bert, res);
-            else
-                bertFeat = new float[res.PhoneIds.Length, 1024];
+            long[] phoneIds;
+            // 共享 G2P（jieba/词典/日语 OpenJTalk）与 BERT tokenizer/提取器均非线程安全；
+            // 只在纯前端阶段持锁，不覆盖后续 GPT/SoVITS/CFM 推理。
+            lock (_frontendProcessLock)
+            {
+                res = g2p.Process(normalized, explicitLanguage, options.G2PPriorityMode);
 
-            long[] phoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                var mode = LanguageDetector.DetectMode(res.NormalizedText);
+                if (mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
+                    bertFeat = ExtractMixedBertFeature(_bert, res);
+                else
+                    bertFeat = new float[res.PhoneIds.Length, 1024];
+
+                phoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+            }
             return (res, phoneIds, bertFeat);
         }
 

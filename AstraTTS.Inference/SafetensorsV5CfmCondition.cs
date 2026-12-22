@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -55,44 +56,56 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
     private readonly float[] _projWeightText; // packed [Channels, Hidden]
     private readonly float[] _projBias;       // [Hidden]
     private readonly float[] _posEmbed;       // [PosMax, Channels]
-    private int _wsFrames;
-    private float[] _wsX = Array.Empty<float>();
-    private float[] _wsDwOut = Array.Empty<float>();
-    private float[] _wsNormed = Array.Empty<float>();
-    private float[] _wsPw1 = Array.Empty<float>();
-    private float[] _wsGrnOut = Array.Empty<float>();
-    private float[] _wsPw2 = Array.Empty<float>();
-    private float[] _wsMelT = Array.Empty<float>();
-    private readonly double[] _wsNorms = new double[Hidden];
-    private readonly object _sync = new();
-    private double[] _wsPartNorms = Array.Empty<double>();
-    private int _wsPartThreads;
 
-    private void EnsureWorkspace(int frames, int threads)
+    // 共享后端（ReuseMemory=true + PoolCapacity>1）可被多个引擎并发调用；
+    // 每次 Compute 从池中租用独立 workspace，返回后归还，避免实例锁串行化。
+    private readonly ConcurrentBag<ConditionWorkspace> _workspacePool = new();
+
+    private sealed class ConditionWorkspace
     {
-        if (frames > _wsFrames)
+        public int Frames;
+        public float[] X = Array.Empty<float>();
+        public float[] DwOut = Array.Empty<float>();
+        public float[] Normed = Array.Empty<float>();
+        public float[] Pw1 = Array.Empty<float>();
+        public float[] GrnOut = Array.Empty<float>();
+        public float[] Pw2 = Array.Empty<float>();
+        public float[] MelT = Array.Empty<float>();
+        public readonly double[] Norms = new double[Hidden];
+        public double[] PartNorms = Array.Empty<double>();
+        public int PartThreads;
+
+        public void Ensure(int frames, int threads)
         {
-            _wsFrames = frames;
-            _wsX = new float[checked(frames * Channels)];
-            _wsDwOut = new float[checked(frames * Channels)];
-            _wsNormed = new float[checked(frames * Channels)];
-            _wsPw1 = new float[checked(frames * Hidden)];
-            _wsGrnOut = new float[checked(frames * Hidden)];
-            _wsPw2 = new float[checked(frames * Channels)];
-            _wsMelT = new float[checked(frames * MelChannels)];
-        }
-        if (threads > _wsPartThreads)
-        {
-            _wsPartThreads = threads;
-            _wsPartNorms = new double[checked(threads * Hidden)];
+            if (frames > Frames)
+            {
+                Frames = frames;
+                X = new float[checked(frames * Channels)];
+                DwOut = new float[checked(frames * Channels)];
+                Normed = new float[checked(frames * Channels)];
+                Pw1 = new float[checked(frames * Hidden)];
+                GrnOut = new float[checked(frames * Hidden)];
+                Pw2 = new float[checked(frames * Channels)];
+                MelT = new float[checked(frames * MelChannels)];
+            }
+            if (threads > PartThreads)
+            {
+                PartThreads = threads;
+                PartNorms = new double[checked(threads * Hidden)];
+            }
         }
     }
 
-    /// <summary>Preallocates the persistent workspace for a typical frame count.</summary>
+    /// <summary>
+    /// 预热：构造一个按 <paramref name="frames"/> 预分配的 workspace 并放入池中，
+    /// 供后续 Compute 复用；ConcurrentBag 的并发 Add/TryTake 保证与并发 Compute 无竞争。
+    /// </summary>
     public void Warmup(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        EnsureWorkspace(frames, Math.Max(1, NativeBlas.Threads));
+        var ws = new ConditionWorkspace();
+        ws.Ensure(frames, Math.Max(1, NativeBlas.Threads));
+        _workspacePool.Add(ws);
     }
 
     public string ComputeBackend => NativeBlas.BackendName;
@@ -165,29 +178,33 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public unsafe (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
     {
-        // 池化 ReuseMemory 会共享本后端实例；workspace 是实例级可变状态，必须串行化。
-        lock (_sync)
-        {
-            return ComputeLocked(promptX, frames, condition);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private unsafe (float[] Static, float[] NegativeStatic) ComputeLocked(float[] promptX, int frames, float[] condition)
-    {
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)
             throw new ArgumentException($"promptX expects [{MelChannels},{frames}] = {MelChannels * frames} values, got {promptX.Length}");
         if (condition.Length != frames * Channels)
             throw new ArgumentException($"condition expects [{frames},{Channels}] = {frames * Channels} values, got {condition.Length}");
 
+        var ws = _workspacePool.TryTake(out var pooled) ? pooled : new ConditionWorkspace();
+        try
+        {
+            return ComputeWithWorkspace(promptX, frames, condition, ws);
+        }
+        finally
+        {
+            _workspacePool.Add(ws);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private unsafe (float[] Static, float[] NegativeStatic) ComputeWithWorkspace(float[] promptX, int frames, float[] condition, ConditionWorkspace ws)
+    {
         int threads = Math.Max(1, NativeBlas.Threads);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         bool avx = MathOps.HasAvx2Fma;
-        EnsureWorkspace(frames, threads);
+        ws.Ensure(frames, threads);
 
         // text = condition + pos_embed[clamp(t, 0, 4095)]
-        var x = _wsX;
+        var x = ws.X;
         Parallel.For(0, frames, po, t =>
         {
             int pos = Math.Min(t, PosMax - 1) * Channels;
@@ -204,13 +221,13 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
             }
         });
 
-        var dwOut = _wsDwOut;
-        var normed = _wsNormed;
-        var pw1 = _wsPw1;
-        var grnOut = _wsGrnOut;
-        var pw2 = _wsPw2;
-        var norms = _wsNorms;
-        var partNorms = _wsPartNorms;
+        var dwOut = ws.DwOut;
+        var normed = ws.Normed;
+        var pw1 = ws.Pw1;
+        var grnOut = ws.GrnOut;
+        var pw2 = ws.Pw2;
+        var norms = ws.Norms;
+        var partNorms = ws.PartNorms;
         var grnScale = stackalloc float[Hidden];
 
         for (int b = 0; b < Blocks; b++)
@@ -444,7 +461,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         // Split final projection to reuse the shared text matmul:
         //   negative  = x @ W_text + bias
         //   staticOut = promptMel @ W_mel + negative   (45% fewer FLOPs than [mel,x] @ W_proj + x @ W_text!)
-        var melT = _wsMelT;
+        var melT = ws.MelT;
         Parallel.For(0, frames, po, t =>
         {
             int dst = t * MelChannels;

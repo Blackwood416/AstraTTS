@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -68,9 +69,22 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     private readonly float[] _normOutW, _normOutB; // [2048, 1024], [2048]
     private readonly float[] _projOutW, _projOutB; // [1024, 100], [100]
     private readonly Block[] _blocks;
-    private readonly CfmWorkspace _workspace = new();
-    private readonly AttentionWorkspace _attnWorkspace = new();
-    private readonly object _sync = new();
+
+    // 共享后端（ReuseMemory=true + PoolCapacity>1）可被多个引擎并发调用；
+    // 每次 Step 从池中租用独立 workspace，返回后归还，避免实例锁串行化。
+    private readonly ConcurrentBag<StepWorkspace> _workspacePool = new();
+
+    private sealed class StepWorkspace
+    {
+        public readonly CfmWorkspace Cfm = new();
+        public readonly AttentionWorkspace Attn = new();
+
+        public void Ensure(int frames)
+        {
+            Cfm.Ensure(frames);
+            Attn.Ensure(frames);
+        }
+    }
 
     private sealed class CfmWorkspace
     {
@@ -217,16 +231,6 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public float[] Step(float[] x, int frames, float t, float[] staticCond)
     {
-        // 池化 ReuseMemory 会共享本后端实例；workspace 是实例级可变状态，必须串行化。
-        lock (_sync)
-        {
-            return StepLocked(x, frames, t, staticCond);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private float[] StepLocked(float[] x, int frames, float t, float[] staticCond)
-    {
         if (x == null) throw new ArgumentNullException(nameof(x));
         if (staticCond == null) throw new ArgumentNullException(nameof(staticCond));
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
@@ -234,31 +238,45 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
             throw new ArgumentException($"x must have {Mel * frames} values, got {x.Length}", nameof(x));
         if (staticCond.Length != Hidden * frames)
             throw new ArgumentException($"staticCond must have {Hidden * frames} values, got {staticCond.Length}", nameof(staticCond));
+
+        var ws = _workspacePool.TryTake(out var pooled) ? pooled : new StepWorkspace();
+        try
+        {
+            return StepWithWorkspace(x, frames, t, staticCond, ws);
+        }
+        finally
+        {
+            _workspacePool.Add(ws);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private float[] StepWithWorkspace(float[] x, int frames, float t, float[] staticCond, StepWorkspace ws)
+    {
         int threads = Math.Max(1, NativeBlas.Threads);
-        var ws = _workspace;
         ws.Ensure(frames);
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_CFM_TIMING") == "1";
         long tIn0 = timing ? Stopwatch.GetTimestamp() : 0;
 
         // 1. input_embed: x^T @ proj[:, 0:100]^T + static -> [T, 1024].
-        var xT = ws.XT;
+        var xT = ws.Cfm.XT;
         for (int c = 0; c < Mel; c++)
         {
             int src = c * frames;
             for (int i = 0; i < frames; i++) xT[i * Mel + c] = x[src + i];
         }
-        var hidden = ws.Hidden;
+        var hidden = ws.Cfm.Hidden;
         NativeBlas.SgemmPackedB(frames, Hidden, Mel, xT, Mel, _inputProjW, hidden, Hidden, maxThreads: Math.Min(threads, CfmSgemmThreads));
         AddInPlace(hidden, staticCond, frames * Hidden, threads);
         long tIn1 = timing ? Stopwatch.GetTimestamp() : 0;
 
         // 2. conv_pos_embed: parallel 8x8 AVX2 transpose (avoids 4K aliasing on stride 1024*4=4096 B),
         //    two grouped convs (x*tanh(softplus(x))) with residual, then parallel transpose back.
-        var channelMajor = ws.ChannelMajor;
+        var channelMajor = ws.Cfm.ChannelMajor;
         TransposeTToC(hidden, frames, Hidden, channelMajor, threads);
-        var conv1 = ws.Conv1;
+        var conv1 = ws.Cfm.Conv1;
         GroupedConv(channelMajor, frames, _conv0Taps, _conv0Bias, conv1, threads);
-        var conv2 = ws.Conv2;
+        var conv2 = ws.Cfm.Conv2;
         GroupedConv(conv1, frames, _conv2Taps, _conv2Bias, conv2, threads);
         AddInPlace(conv2, channelMajor, frames * Hidden, threads);
         TransposeCToT(conv2, Hidden, frames, hidden, threads);
@@ -268,8 +286,8 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         var timeSiLU = ComputeTimeEmbedding(t);
 
         // Precompute the partial-RoPE cos/sin tables once per step.
-        var ropeCos = ws.RopeCos;
-        var ropeSin = ws.RopeSin;
+        var ropeCos = ws.Cfm.RopeCos;
+        var ropeSin = ws.Cfm.RopeSin;
         for (int i = 0; i < frames; i++)
         {
             int off = i * 32;
@@ -282,20 +300,19 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         }
 
         // Reusable per-step block workspace (avoids ~530 MB of per-block allocations).
-        var norm = ws.Norm;
-        var qkv = ws.Qkv;
-        var attnOut = ws.AttnOut;
-        var proj = ws.Proj;
-        var inter = ws.Inter;
-        var ffOut = ws.FfOut;
-        var mod = ws.Mod;
+        var norm = ws.Cfm.Norm;
+        var qkv = ws.Cfm.Qkv;
+        var attnOut = ws.Cfm.AttnOut;
+        var proj = ws.Cfm.Proj;
+        var inter = ws.Cfm.Inter;
+        var ffOut = ws.Cfm.FfOut;
+        var mod = ws.Cfm.Mod;
 
         // 4. 22 DiT blocks.
         var tm = timing ? new CfmTiming() : null;
         long tTime1 = timing ? Stopwatch.GetTimestamp() : 0;
         long tsBlocks = Stopwatch.GetTimestamp();
-        var attnWs = _attnWorkspace;
-        attnWs.Ensure(frames);
+        var attnWs = ws.Attn;
         for (int n = 0; n < Blocks; n++)
             ForwardBlock(hidden, frames, timeSiLU, _blocks[n], threads,
                 norm, qkv, attnOut, proj, inter, ffOut, mod, ropeCos, ropeSin, attnWs, tm);
@@ -304,10 +321,10 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 $"qkv={tm.Qkv:F1} attn={tm.Attn:F1} out={tm.Out:F1} ff={tm.Ff:F1}");
 
         // 5. norm_out AdaLN + proj_out -> velocity [100, T].
-        var modOut = ws.ModOut;
+        var modOut = ws.Cfm.ModOut;
         MatVec(timeSiLU, _normOutW, 2 * Hidden, Hidden, _normOutB, modOut);
         LayerNormModulate(hidden, hidden, frames, modOut, scaleOffset: 0, shiftOffset: Hidden, threads);
-        var velT = ws.VelT;
+        var velT = ws.Cfm.VelT;
         NativeBlas.SgemmPackedB(frames, Mel, Hidden, hidden, Hidden, _projOutW, velT, Mel, maxThreads: Math.Min(threads, CfmSgemmThreads));
         AddBiasRows(velT, frames, Mel, _projOutB, threads);
         var velocity = new float[Mel * frames];
@@ -316,15 +333,16 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         return velocity;
     }
 
-    /// <summary>Preallocates the persistent workspace and fills the attention ArrayPool for a typical frame count.</summary>
+    /// <summary>
+    /// 预热：构造一个按 <paramref name="frames"/> 预分配的 workspace 并放入池中，
+    /// 供后续 Step 复用；ConcurrentBag 的并发 Add/TryTake 保证与并发 Step 无竞争。
+    /// </summary>
     public void Warmup(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        lock (_sync)
-        {
-            _workspace.Ensure(frames);
-            _attnWorkspace.Ensure(frames);
-        }
+        var ws = new StepWorkspace();
+        ws.Ensure(frames);
+        _workspacePool.Add(ws);
     }
 
     private float[] ComputeTimeEmbedding(float t)
