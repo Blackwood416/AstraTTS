@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using AstraTTS.Core.Core;
 
 namespace AstraTTS.Web.Middleware
 {
@@ -23,11 +24,21 @@ namespace AstraTTS.Web.Middleware
             {
                 await _next(context);
             }
+            catch (TtsValidationException ex)
+            {
+                _logger.LogWarning("[AstraTTS.Web] Validation: {Message}", ex.Message);
+                await HandleExceptionAsync(context, ex, HttpStatusCode.BadRequest);
+            }
+            catch (ArgumentException ex)
+            {
+                _logger.LogWarning("[AstraTTS.Web] Argument: {Message}", ex.Message);
+                await HandleExceptionAsync(context, ex, HttpStatusCode.BadRequest);
+            }
             catch (InvalidOperationException ex)
             {
-                // 核心层 MixedLanguageG2P 抛出的语种限制异常
-                _logger.LogWarning($"[AstraTTS.Web] InvalidOperation: {ex.Message}");
-                await HandleExceptionAsync(context, ex, HttpStatusCode.BadRequest);
+                // 模型未加载 / 引擎状态错误：503，而不是伪装成客户端 400。
+                _logger.LogWarning(ex, "[AstraTTS.Web] Engine state error");
+                await HandleExceptionAsync(context, ex, HttpStatusCode.ServiceUnavailable);
             }
             catch (Exception ex)
             {
@@ -38,6 +49,12 @@ namespace AstraTTS.Web.Middleware
 
         private static async Task HandleExceptionAsync(HttpContext context, Exception exception, HttpStatusCode code)
         {
+            if (context.Response.HasStarted)
+            {
+                // 响应（例如流式 PCM）已经发出，不能再改状态码或写 JSON。
+                return;
+            }
+
             context.Response.ContentType = "application/json";
             context.Response.StatusCode = (int)code;
 

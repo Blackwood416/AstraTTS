@@ -68,7 +68,12 @@ echo ""
 echo "📦 正在复制配置文件..."
 if [ -f "config.template.yaml" ]; then
     cp "config.template.yaml" "$PublishDir/config.template.yaml"
-    cp "config.template.yaml" "$PublishDir/config.yaml"
+    if [ -f "config.template.v1.yaml" ]; then
+        cp "config.template.v1.yaml" "$PublishDir/config.template.v1.yaml"
+        cp "config.template.v1.yaml" "$PublishDir/config.yaml"
+    else
+        cp "config.template.yaml" "$PublishDir/config.yaml"
+    fi
 fi
 
 if [ -d "resources-minimal" ]; then
@@ -79,7 +84,7 @@ fi
 if [ -d "tools" ]; then
     echo "📦 正在复制工具目录 (converter)..."
     mkdir -p "$PublishDir/tools/converter"
-    cp tools/converter/v1_converter.py "$PublishDir/tools/converter/v1_converter.py"
+    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} "$PublishDir/tools/converter/" \;
     if [ -d "tools/converter/templates" ]; then
         cp -r tools/converter/templates "$PublishDir/tools/converter/templates"
     fi

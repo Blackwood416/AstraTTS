@@ -55,9 +55,9 @@ source "$VENV_DIR/bin/activate"
 echo "✅ 已激活虚拟环境"
 
 # 5. 安装 Python 依赖 (mac 默认使用官方源，亦可手动改国内源)
-echo "📦 正在升级 pip 并安装依赖包 (onnx, numpy, onnxsim, onnxruntime)..."
+echo "📦 正在升级 pip 并安装依赖包 (onnx, numpy, safetensors, onnxsim, onnxruntime)..."
 pip install --upgrade pip
-pip install onnx numpy onnxsim onnxruntime
+pip install onnx numpy safetensors onnxsim onnxruntime
 
 echo "📦 正在安装核心依赖 (CPU 版 PyTorch)..."
 pip install torch

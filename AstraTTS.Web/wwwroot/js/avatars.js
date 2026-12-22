@@ -83,7 +83,8 @@ const Avatars = {
         const form = document.getElementById('avatar-form');
         form.elements.Name.value = App.getProp(App.state.currentEditingAvatar, 'name') || '';
         form.elements.Description.value = App.getProp(App.state.currentEditingAvatar, 'description') || '';
-        form.elements.UseEngineV2.value = String(App.getProp(App.state.currentEditingAvatar, 'useEngineV2'));
+        const engineFlag = App.getProp(App.state.currentEditingAvatar, 'useEngineV2');
+        form.elements.UseEngineV2.value = engineFlag === true ? 'true' : (engineFlag === false ? 'false' : 'null');
 
         await this.loadIdOptions(App.getProp(App.state.currentEditingAvatar, 'id'), isNew);
 

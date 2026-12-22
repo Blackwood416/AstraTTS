@@ -17,7 +17,13 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import numpy_helper
-from safetensors.numpy import save_file
+try:
+    from safetensors.numpy import save_file
+except ImportError:  # bundled runtime may not ship safetensors
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    from _safetensors_compat import save_file
 
 SCHEMA = "astratts-v5-encp-inference-v1"
 COMPONENT = "v5_encp"

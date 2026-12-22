@@ -34,10 +34,8 @@ namespace AstraTTS.Web.Controllers
             if (string.IsNullOrWhiteSpace(request.Text))
                 return BadRequest("Text cannot be empty");
 
-            if (request.SampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
-                return BadRequest("sampleSteps must be one of 4, 8, 16, 32");
-            if (request.CfgRate is float cfgRate && (!float.IsFinite(cfgRate) || cfgRate < 0f || cfgRate > 2f))
-                return BadRequest("cfgRate must be a finite value between 0 and 2");
+            if (ValidateRequestOptions(request) is { } validationError)
+                return BadRequest(validationError);
 
             var options = new TtsOptions
             {
@@ -56,8 +54,9 @@ namespace AstraTTS.Web.Controllers
             sw.Stop();
 
             var elapsedMs = sw.Elapsed.TotalMilliseconds;
-            var audioDurationSec = (double)result.Audio.Length / _sdk.SamplingRate;
-            var rtf = elapsedMs / 1000.0 / audioDurationSec;
+            int sampleRate = result.SampleRate > 0 ? result.SampleRate : _sdk.SamplingRate;
+            var audioDurationSec = sampleRate > 0 ? (double)result.Audio.Length / sampleRate : 0;
+            var rtf = audioDurationSec > 0 ? elapsedMs / 1000.0 / audioDurationSec : 0;
 
             Response.Headers.Append("X-Synthesis-Time", elapsedMs.ToString("F2"));
             Response.Headers.Append("X-Audio-Duration", audioDurationSec.ToString("F3"));
@@ -65,7 +64,7 @@ namespace AstraTTS.Web.Controllers
             Response.Headers.Append("X-Token-Count", result.TokenCount.ToString());
 
             using var ms = new MemoryStream();
-            AudioHelper.SaveWav(ms, result.Audio, _sdk.SamplingRate);
+            AudioHelper.SaveWav(ms, result.Audio, sampleRate);
 
             return File(ms.ToArray(), "audio/wav", "output.wav");
         }
@@ -96,7 +95,8 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] int? chunkSize = null,
             [FromQuery] int? sampleSteps = null,
             [FromQuery] float? cfgRate = null,
-            [FromQuery] List<string>? languages = null)
+            [FromQuery] List<string>? languages = null,
+            [FromQuery] int? g2pPriorityMode = null)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -105,16 +105,12 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
-            if (sampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
+            var validationError = ValidateOptionValues(
+                speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode);
+            if (validationError != null)
             {
                 Response.StatusCode = 400;
-                await Response.WriteAsync("sampleSteps must be one of 4, 8, 16, 32");
-                return;
-            }
-            if (cfgRate is float rate && (!float.IsFinite(rate) || rate < 0f || rate > 2f))
-            {
-                Response.StatusCode = 400;
-                await Response.WriteAsync("cfgRate must be a finite value between 0 and 2");
+                await Response.WriteAsync(validationError);
                 return;
             }
 
@@ -125,6 +121,7 @@ namespace AstraTTS.Web.Controllers
                 Temperature = temperature ?? _sdk.Config.Temperature,
                 TopK = topK ?? _sdk.Config.TopK,
                 StreamingChunkSize = chunkSize ?? _sdk.Config.StreamingChunkSize,
+                G2PPriorityMode = g2pPriorityMode,
                 Languages = (languages != null && languages.Count > 0) ? languages : null,
                 SampleSteps = sampleSteps,
                 CfgRate = cfgRate
@@ -136,19 +133,22 @@ namespace AstraTTS.Web.Controllers
             Response.Headers.Append("X-Audio-Channels", "1");
             Response.Headers.Append("X-Audio-Format", "f32le");
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+            var streamToken = linkedCts.Token;
             try
             {
-                await foreach (var chunk in _sdk.PredictStreamAsync(text, options, avatarId, referenceId, HttpContext.RequestAborted))
+                await foreach (var chunk in _sdk.PredictStreamAsync(text, options, avatarId, referenceId, streamToken))
                 {
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);
-                    await Response.Body.WriteAsync(bytes, HttpContext.RequestAborted);
-                    await Response.Body.FlushAsync(HttpContext.RequestAborted);
+                    await Response.Body.WriteAsync(bytes, streamToken);
+                    await Response.Body.FlushAsync(streamToken);
                 }
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
             }
         }
 
@@ -162,10 +162,8 @@ namespace AstraTTS.Web.Controllers
             if (string.IsNullOrWhiteSpace(request.Text))
                 return Task.FromResult<IActionResult>(BadRequest(new { error = "Text cannot be empty" }));
 
-            if (request.SampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
-                return Task.FromResult<IActionResult>(BadRequest(new { error = "sampleSteps must be one of 4, 8, 16, 32" }));
-            if (request.CfgRate is float rate && (!float.IsFinite(rate) || rate < 0f || rate > 2f))
-                return Task.FromResult<IActionResult>(BadRequest(new { error = "cfgRate must be a finite value between 0 and 2" }));
+            if (ValidateRequestOptions(request) is { } validationError)
+                return Task.FromResult<IActionResult>(BadRequest(new { error = validationError }));
 
             var sessionId = _sessionManager.CreateSession(
                     request.Text,
@@ -229,22 +227,28 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = session.CfgRate
             };
 
+            var cancellationToken = session.CancellationTokenSource.Token;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
+            var streamToken = linkedCts.Token;
             try
             {
-                await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, session.CancellationTokenSource.Token))
+                await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, streamToken))
                 {
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);
-                    await Response.Body.WriteAsync(bytes, session.CancellationTokenSource.Token);
-                    await Response.Body.FlushAsync(session.CancellationTokenSource.Token);
+                    await Response.Body.WriteAsync(bytes, streamToken);
+                    await Response.Body.FlushAsync(streamToken);
                 }
 
                 _sessionManager.CompleteSession(sessionId);
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
-                await Response.WriteAsync("Stream cancelled by client");
+                if (!Response.HasStarted)
+                {
+                    Response.StatusCode = 499;
+                    await Response.WriteAsync("Stream cancelled by client");
+                }
             }
             finally
             {
@@ -376,12 +380,18 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("info")]
         public IActionResult GetInfo()
         {
+            var cfg = _sdk.Config;
+            bool vulkanRequested = string.Equals(cfg.V2Accelerator, "vulkan", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cfg.V2Accelerator, "auto", StringComparison.OrdinalIgnoreCase);
             return Ok(new
             {
-                Engine = _sdk.Config.UseEngineV2 ? "V2 (GPT-SoVITS-based)" : "V1 (Genie-TTS)",
+                Engine = cfg.UseEngineV2 ? "V2 (GPT-SoVITS-based)" : "V1 (Genie-TTS)",
                 SamplingRate = _sdk.SamplingRate,
-                Device = "CPU", // 暂时硬编码，后续可从 SDK 获取
-                DefaultAvatarId = _sdk.Config.DefaultAvatarId,
+                Device = cfg.UseEngineV2 ? (vulkanRequested ? "Vulkan/CPU" : "CPU") : "ONNX Runtime",
+                Accelerator = cfg.UseEngineV2 ? cfg.V2Accelerator : "onnx",
+                VulkanModules = cfg.UseEngineV2 ? cfg.VulkanModules : null,
+                VulkanPrecision = cfg.UseEngineV2 ? cfg.VulkanPrecision : null,
+                DefaultAvatarId = cfg.DefaultAvatarId,
                 Avatars = _sdk.Avatars.Select(a => new { a.Id, a.Name })
             });
         }
@@ -392,10 +402,20 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("status")]
         public IActionResult GetStatus()
         {
+            var cfg = _sdk.Config;
             return Ok(new
             {
                 Status = "Online",
-                Timestamp = DateTime.UtcNow
+                Timestamp = DateTime.UtcNow,
+                Initialized = _sdk.IsInitialized,
+                Engine = cfg.UseEngineV2 ? "v2" : "v1",
+                Accelerator = cfg.UseEngineV2 ? cfg.V2Accelerator : "onnx",
+                SamplingRate = _sdk.SamplingRate,
+                PoolCapacity = _sdk.PoolCapacity,
+                ActiveLeases = _sdk.ActiveLeases,
+                AvailableEngines = _sdk.AvailableEngines,
+                DefaultAvatarId = cfg.DefaultAvatarId,
+                ModelVersion = cfg.ModelsV2Dir
             });
         }
 
@@ -703,6 +723,36 @@ namespace AstraTTS.Web.Controllers
             }
         }
 
+        private static string? ValidateRequestOptions(TtsRequest request)
+        {
+            return ValidateOptionValues(
+                request.Speed, request.NoiseScale, request.Temperature, request.TopK,
+                request.StreamingChunkSize, request.SampleSteps, request.CfgRate, request.G2PPriorityMode);
+        }
+
+        private static string? ValidateOptionValues(
+            float? speed, float? noiseScale, float? temperature, int? topK,
+            int? chunkSize, int? sampleSteps, float? cfgRate, int? priorityMode)
+        {
+            if (speed is float sp && (!float.IsFinite(sp) || sp < 0.5f || sp > 2.0f))
+                return "speed must be a finite value between 0.5 and 2.0";
+            if (noiseScale is float ns && (!float.IsFinite(ns) || ns < 0f || ns > 2f))
+                return "noiseScale must be a finite value between 0 and 2";
+            if (temperature is float tp && (!float.IsFinite(tp) || tp <= 0f || tp > 2f))
+                return "temperature must be a finite value in (0, 2]";
+            if (topK is int tk && (tk < 1 || tk > 50))
+                return "topK must be between 1 and 50";
+            if (chunkSize is int cs && (cs < 1 || cs > 256))
+                return "chunkSize must be between 1 and 256";
+            if (sampleSteps is int steps && steps != 4 && steps != 8 && steps != 16 && steps != 32)
+                return "sampleSteps must be one of 4, 8, 16, 32";
+            if (cfgRate is float rate && (!float.IsFinite(rate) || rate < 0f || rate > 2f))
+                return "cfgRate must be a finite value between 0 and 2";
+            if (priorityMode is int pm && (pm < 0 || pm > 2))
+                return "g2pPriorityMode must be 0, 1 or 2";
+            return null;
+        }
+
         // OpenFolder API has been removed as it is unnecessary for headless/remote server usage
         /// <summary>
         /// 获取模型转换器状态
@@ -716,6 +766,7 @@ namespace AstraTTS.Web.Controllers
 
             var v1Script = Path.Combine(converterDir, "v1_converter.py");
             var v2Script = Path.Combine(converterDir, "v2_converter.py");
+            var nativeScript = Path.Combine(converterDir, "native_safetensors.py");
             var shellsDir = Path.Combine(converterDir, "templates");
             var templatesV2 = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
 
@@ -724,7 +775,8 @@ namespace AstraTTS.Web.Controllers
                 : (System.IO.File.Exists(pythonPath) || pythonPath == "python3"); // 如果是系统 python3，我们假设它存在，或者由调用方实际验证
 
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
-            bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script) && Directory.Exists(templatesV2);
+            bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
+                && System.IO.File.Exists(nativeScript) && Directory.Exists(templatesV2);
 
             return Ok(new
             {
@@ -734,8 +786,8 @@ namespace AstraTTS.Web.Controllers
                 shellsDir,
                 converterDir,
                 v1 = new { script = v1Script, templates = shellsDir, available = v1Available },
-                v2 = new { script = v2Script, templates = templatesV2, available = v2Available },
-                v5 = new { script = v2Script, templates = templatesV2, available = v2Available }
+                v2 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available },
+                v5 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available }
             });
         }
 
@@ -759,7 +811,7 @@ namespace AstraTTS.Web.Controllers
 
             const string code =
                 "import importlib.util as u, json;" +
-                "mods=['torch','onnx','onnxruntime','numpy','transformers','librosa','soundfile','x_transformers'];" +
+                "mods=['torch','onnx','onnxruntime','numpy','safetensors','transformers','librosa','soundfile','x_transformers'];" +
                 "print(json.dumps({m: u.find_spec(m) is not None for m in mods}))";
 
             try
@@ -783,10 +835,13 @@ namespace AstraTTS.Web.Controllers
                 if (process == null)
                     return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "无法启动 Python" });
 
-                var stdout = await process.StandardOutput.ReadToEndAsync();
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
                 try { await process.WaitForExitAsync(cts.Token); }
                 catch (OperationCanceledException) { try { process.Kill(true); } catch { /* ignore */ } }
+                var stdout = await stdoutTask;
+                _ = await stderrTask;
 
                 var json = stdout.Trim();
                 int start = json.IndexOf('{');
@@ -1028,8 +1083,8 @@ namespace AstraTTS.Web.Controllers
                 await SendEvent("info", $"转换目标: {format switch
                 {
                     "v1" => "V1 引擎 (vits.onnx)",
-                    "v2" => "V2 引擎 · v2ProPlus (48k 声码器 → sovits.onnx)",
-                    _ => $"V2 引擎 · {(string.IsNullOrWhiteSpace(modelVersion) ? "v5turbo" : modelVersion)} (CFM 48kHz)"
+                    "v2" => "V2 引擎 · v2ProPlus (ONNX + native safetensors, 32 kHz)",
+                    _ => $"V2 引擎 · {(string.IsNullOrWhiteSpace(modelVersion) ? "v5turbo" : modelVersion)} (ONNX + native safetensors, CFM 48 kHz)"
                 }}");
                 await SendEvent("info", $"输出目录: {outDir}");
                 await SendEvent("info", $"命令: {Path.GetFileName(pythonPath)} " +
@@ -1090,9 +1145,25 @@ namespace AstraTTS.Web.Controllers
                     await SendEvent("refs_dir", refsDir);
                     if (format != "v1")
                     {
-                        await SendEvent("info",
-                            "提示: v2/v5 模型需要在音色条目的 UseEngineV2 设为 true" +
-                            "（音色库页面勾选「V2 引擎」），否则仍会走 V1 引擎加载。");
+                        // 转换器默认会继续调用 native_safetensors.py；这里再校验一次，
+                        // 避免只拿到 ONNX 的目录在 no-ORT V2 引擎里加载失败。
+                        var required = format == "v2"
+                            ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
+                            : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
+                        var missing = required.Where(f => !System.IO.File.Exists(Path.Combine(outDir, f))).ToList();
+                        if (missing.Count > 0)
+                        {
+                            await SendEvent("error", "native safetensors 输出不完整，缺少: " + string.Join(", ", missing));
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+                        if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
+                        {
+                            await SendEvent("error", "缺少 sv_emb.npy；请确认共享模板目录包含该文件");
+                            await SendEvent("done", "Process finished with error.");
+                            return;
+                        }
+                        await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
                     }
                 }
                 else

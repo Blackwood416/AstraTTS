@@ -44,6 +44,12 @@ import sys
 from io import BytesIO
 from pathlib import Path
 
+# Embedded Windows Python ignores the script directory (python311._pth), so make
+# sibling converter modules importable when invoked by the Web converter runtime.
+_CONVERTER_DIR = str(Path(__file__).resolve().parent)
+if _CONVERTER_DIR not in sys.path:
+    sys.path.insert(0, _CONVERTER_DIR)
+
 import numpy as np
 import onnx
 from onnx import numpy_helper
@@ -294,6 +300,8 @@ def main():
     parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
+    parser.add_argument("--no_native", action="store_true",
+                        help="只生成 ONNX，不自动调用 native_safetensors.py 生成 V2 引擎所需的 .safetensors")
 
     args = parser.parse_args()
 
@@ -344,11 +352,28 @@ def main():
             ckpt=preloaded,
             precision=args.precision or "fp16-weights",
         )
+        if not args.no_native:
+            from native_safetensors import convert_model as convert_native
+
+            convert_native(
+                model_dir=Path(args.out),
+                templates=Path(templates),
+                fmt="v5",
+                vocoder=Path(args.vocoder),
+            )
         return
 
     if not args.gpt:
         parser.error("v2 模型转换必须提供 --gpt（v5 请用 --vocoder 或 --model_version 声明）")
     convert_v2(args.gpt, args.sovits, args.out, templates, args.ref_audio)
+    if not args.no_native:
+        from native_safetensors import convert_model as convert_native
+
+        convert_native(
+            model_dir=Path(args.out),
+            templates=Path(templates),
+            fmt="v2",
+        )
 
 
 if __name__ == "__main__":

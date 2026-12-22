@@ -23,7 +23,12 @@ rm -f "$PublishDir/config.json"
 echo "📦 正在复制资源文件..."
 if [ -f "config.template.yaml" ]; then
     cp "config.template.yaml" "$PublishDir/config.template.yaml"
-    cp "config.template.yaml" "$PublishDir/config.yaml"
+    if [ -f "config.template.v1.yaml" ]; then
+        cp "config.template.v1.yaml" "$PublishDir/config.template.v1.yaml"
+        cp "config.template.v1.yaml" "$PublishDir/config.yaml"
+    else
+        cp "config.template.yaml" "$PublishDir/config.yaml"
+    fi
 fi
 
 if [ -d "resources-minimal" ]; then
@@ -34,8 +39,11 @@ fi
 if [ -d "tools" ]; then
     echo "📦 正在复制工具目录..."
     mkdir -p "$PublishDir/tools/converter"
-    cp -r tools/converter/v1_converter.py "$PublishDir/tools/converter/v1_converter.py"
-    cp -r tools/converter/templates "$PublishDir/tools/converter/templates"
+    # 复制全部转换脚本（v1 + v2ProPlus/v5 ONNX + native safetensors 编排器）
+    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} "$PublishDir/tools/converter/" \;
+    if [ -d "tools/converter/templates" ]; then
+        cp -r tools/converter/templates "$PublishDir/tools/converter/templates"
+    fi
     # 删除 Windows 专用的 Python 运行时 (为了在 Linux 环境下精简体积)
     if [ -d "$PublishDir/tools/converter/runtime" ]; then
         echo "🧹 正在清理 Windows Python 运行时..."

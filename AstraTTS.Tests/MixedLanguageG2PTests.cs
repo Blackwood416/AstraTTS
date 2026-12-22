@@ -118,11 +118,11 @@ namespace AstraTTS.Tests
             var restrictedMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
 
             // Case 1: 包含不允许的语种 (ja) -> 抛出异常
-            Assert.Throws<InvalidOperationException>(() => restrictedMixed.Process("さくら"));
+            Assert.ThrowsAny<InvalidOperationException>(() => restrictedMixed.Process("さくら"));
 
             // Case 2: 包含超过两种语种 -> 抛出异常
             var triMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
-            Assert.Throws<InvalidOperationException>(() => triMixed.Process("GPT さくら 刚刚发布"));
+            Assert.ThrowsAny<InvalidOperationException>(() => triMixed.Process("GPT さくら 刚刚发布"));
         }
 
         [Fact]

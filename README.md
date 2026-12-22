@@ -121,7 +121,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
    - 在解压后的根目录运行：`./init-env.sh` (此脚本将在 `tools/converter/.venv` 下自动搭建所需的轻量级虚拟环境)。
 3. **启动引擎**:
    - `chmod +x astra-server && ./astra-server` 即可启动 Web 服务。
-   - 本地体验可以同样执行 `./astra-cli --text "测试"`。
+   - 本地体验可以同样执行 `./astra-cli "测试"`（CLI 位置参数即待合成文本）。
 
 #### 对于 macOS 用户 (`-macOS-arm64.dmg` / `-macOS-x64.dmg` 或 `.tar.gz`)：
 
@@ -139,7 +139,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 3. **初始化模型转换环境（可选）**：`./init-env-mac.sh`（自动检测/安装 ffmpeg、搭建 Python 虚拟环境）。
 4. **启动引擎**：
    - Web 服务：`./astra-server`，浏览器访问 `http://localhost:5000`。
-   - CLI 体验：`./astra-cli --text "你好世界"`。
+   - CLI 体验：`./astra-cli "你好世界"`。
 
 > 注意：macOS 版仅启用 **v1 推理引擎**，v2 / v2ProPlus 暂未在 macOS 上启用。
 
@@ -170,7 +170,7 @@ docker run -d --name astratts \
   astratts-server:latest
 ```
 
-容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板。所有的配置热重载、音色库管理以及模型转换功能均可完美在容器中工作。
+容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。配置热重载、音色库管理以及 V1/V2/V5 模型转换脚本均已随镜像提供（V5 上游依赖见下文）。
 
 ### 3. 局域网访问 (跨设备使用)
 
@@ -193,7 +193,7 @@ docker run -d --name astratts \
 
 ## 🔧 引擎与模型支持
 
-AstraTTS 默认使用 **V1 引擎 (推荐)**；V2 引擎面向 GPT-SoVITS 原生模型，已支持 v2ProPlus 与 v5。
+V2 引擎面向 GPT-SoVITS 原生模型，已支持 v2ProPlus 与 v5；默认配置模板 `config.template.yaml` 启用 V2（`DefaultAvatarId: default` → `resources/models_v2/default`）。旧 V1 引擎（ONNX Runtime）保留兼容，`resources-minimal` 发布包使用 `config.template.v1.yaml`。
 
 | 特性 | V1 引擎 (推荐) | V2 引擎 |
 | :--- | :--- | :--- |
@@ -212,14 +212,16 @@ AstraTTS 默认使用 **V1 引擎 (推荐)**；V2 引擎面向 GPT-SoVITS 原生
 
 | 版本 | 输出采样率 | 模型目录必需文件 | 说明 |
 | :--- | ---: | :--- | :--- |
-| `v2ProPlus` | 32 kHz | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `sovits.onnx` `vq_encoder.onnx` `sv_emb.npy` `config.json` | 音色克隆走 `sv.onnx` |
-| `v5turbo` | **48 kHz** | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `vq_encoder.onnx` `v5_frontend.onnx` `v5_encp.onnx` `cfm_step.onnx` `vocoder_48k.onnx` `config.json` | 推荐 4 步 / CFG 0；预训练零样本 |
+| `v2ProPlus` | 32 kHz | `ssl.safetensors` `bert.safetensors`（或 shared BERT）`gpt_encoder.safetensors` `gpt_step.safetensors` `sovits.safetensors` `vq_encoder.safetensors` `sv_emb.npy` `config.json` | V2 引擎为纯托管 safetensors，无 ONNX Runtime |
+| `v5turbo` | **48 kHz** | `ssl/bert/gpt_encoder/gpt_step/vq_encoder.safetensors` + `v5_frontend.safetensors` `cfm_cond.safetensors` `cfm_step.safetensors` `v5_encp.safetensors` `vocoder.safetensors` `config.json` | 推荐 4 步 / CFG 0；预训练零样本 |
 | `v5dev` | **48 kHz** | 同 `v5turbo` | 推荐 32 步 / CFG 1.3（需官方权重） |
 
 v5 复用 v2 的 GPT / BERT / HuBERT 子图（上游 v2→v5 只换 SoVITS + 声码器），但两点必须注意：
 
-1. `vq_encoder.onnx` 必须从 **v5 checkpoint** 重新导出（量化器被重训过）；
-2. v5 不需要也不应该存在 `sovits.onnx`，引擎在 v5 模式下不会尝试加载它。
+1. `vq_encoder` 必须从 **v5 checkpoint** 重新导出（量化器被重训过）；
+2. v5 不需要也不应该存在 `sovits.safetensors`，引擎在 v5 模式下不会尝试加载它。
+
+> V2 引擎当前加载 `DefaultAvatarId` 对应的单个 `resources/models_v2/{DefaultAvatarId}` 模型目录；模型目录内参考音频由默认 Avatar/Reference 提供。V5 多音色参考切换与按请求切换模型目录仍在路线图中。
 
 ---
 
@@ -231,11 +233,12 @@ v5 复用 v2 的 GPT / BERT / HuBERT 子图（上游 v2→v5 只换 SoVITS + 声
 resources/
 ├── models_v1/                   # V1 引擎模型 (扁平化)
 │   └── {avatarId}/              # 核心 vits.onnx 存放处
-├── models_v2/                   # V2 引擎模型
-│   ├── {avatarId}/              # v2ProPlus：sovits.onnx 等
-│   └── v5turbo/                 # v5：v5_encp.onnx / cfm_step.onnx / vocoder_48k.onnx
-│                                #     等共 11 个文件（含复用的 GPT/BERT/HuBERT）
-│                                #     fp16 默认约 0.8 GB，fp32 约 1.5 GB
+├── models_v2/                   # V2 引擎模型（safetensors 原生）
+│   ├── default/                 # v2ProPlus：ssl/bert/gpt_encoder/gpt_step/
+│   │                            #   vq_encoder/sovits.safetensors + sv_emb.npy + config.json
+│   └── v5turbo/ (或 v5opt/)     # v5：上述共享子图 + v5_frontend/cfm_cond/cfm_step/
+│                                #   v5_encp/vocoder.safetensors + config.json
+│                                #   转换器默认同时产出 ONNX（调试/兼容）与 safetensors
 ├── shared/                      # 基础库
 │   ├── g2p/                     # 日语/中/英字典及模型
 │   ├── v1_extra/                # 通用 Bert/Hubert 组件
@@ -249,9 +252,10 @@ resources/
 
 有两种方式：**WebUI 的「模型转换」页**（支持 V1 / v2ProPlus / v5turbo / v5dev），或直接命令行。
 
-> v5 导出需要 `transformers` / `librosa` / `soundfile` / `x_transformers` 等上游依赖，
-> 整合包内置的 Python runtime 只有 torch/onnx；可以在页面的「Python 解释器」里指定一个
-> 完整 Python（页面会自动探测并提示缺哪些包），或直接用命令行。
+> v5 导出需要 `transformers` / `librosa` / `soundfile` / `x_transformers` 等上游依赖；
+> 整合包内置 Python runtime 包含 torch/onnx/numpy 并提供纯 Python safetensors 写入回退，
+> 但 v5 导出仍需在页面的「Python 解释器」里指定完整 Python（页面会自动探测并提示缺哪些包），
+> 或直接用命令行。v2ProPlus 转换可直接使用内置 runtime。
 
 ### WebUI 页面
 
@@ -260,7 +264,8 @@ resources/
 3. 可选填 Python 解释器（v2/v5）与 GPT-SoVITS 上游源码目录；
 4. 点「开始转换」，转换日志实时流式输出；成功后可直接导入参考音频。
 
-> v2 / v5 模型需要在音色条目的 `UseEngineV2` 上开启（音色库页面勾选「V2 引擎」）。
+> V2/V5 模型转换后会自动调用 `tools/converter/native_safetensors.py` 生成全部 `.safetensors` 并校验产物；
+> Web 转换成功后还会检查必需文件是否齐全。引擎选择由全局 `UseEngineV2` 决定（默认 true）。
 
 ### v2ProPlus
 
@@ -268,9 +273,11 @@ resources/
 python tools\converter\v2_converter.py `
   --gpt    <your_gpt.ckpt> `
   --sovits <your_sovits.pth> `
-  --out    resources\models_v2\<avatarId> `
-  --ref_audio <ref.wav>
+  --out    resources\models_v2\<avatarId>
 ```
+
+> `--ref_audio` 参数已保留但当前未自动计算 `sv_emb.npy`；请将对应音色的 `sv_emb.npy` 放入模型目录，或从模板目录复制（`native_safetensors.py` 在缺失时会显式提示/复制模板 `sv_emb.npy`）。
+> 如只需 ONNX（调试），可加 `--no_native`。
 
 ### v5turbo / v5dev
 
@@ -285,8 +292,7 @@ python tools\converter\v2_converter.py `
 
 要点：
 
-- `v2_converter.py` 是**唯一转换入口**。省略 `--model_version` 时会自动探测：v5 checkpoint 会被
-  识别并路由到 v5 导出器，不需手动指定。
+- `v2_converter.py` 是**唯一转换入口**：默认先导出 ONNX，再自动调用 `native_safetensors.py` 生成 V2 引擎所需的全部 `.safetensors`（`--no_native` 可只保留 ONNX）。省略 `--model_version` 时会自动探测 v5 checkpoint 并路由到 v5 导出器。
 - `--templates` 默认自动探测 `resources/models_v2/default`（也支持从仓库根目录或任意目录调用）。
   v2/v5 都依赖其中的 `bert` / `ssl` / `gpt_encoder` / `gpt_step` 等共享子图，目录缺失会直接报错，
   不会静默产出一个无法加载的模型目录。
@@ -334,7 +340,7 @@ IntraOpNumThreads: 0           # 0 为自动线程数
 InterOpNumThreads: 1           # 算子间并行
 
 # 引擎与推理
-UseEngineV2: false             # 默认使用 V1 
+UseEngineV2: true              # V2 引擎（纯托管 safetensors）；V1 请设 false
 Speed: 1.0                     # 默认语速
 StreamingMode: true            # 开启流式
 
@@ -429,6 +435,8 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 转换指南（张量契约、fp16、流式、验收） |
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 真实模型接入报告（含可复现命令） |
 | [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 原生 ONNX 演进预研 |
+| [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU 后端（M0–M8：模块、性能、验证） |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、Web/API、转换器、配置与测试 |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
 ## 📄 许可证

@@ -95,6 +95,12 @@ namespace AstraTTS.Core.Core
             $"voc={VocoderMs:F0}ms/{VocoderCalls}" +
             (SovitsCalls > 0 ? $" sovits={SovitsMs:F0}ms/{SovitsCalls}" : "");
 
+        /// <summary>返回当前统计的快照，避免调用方持有的对象被下一次请求 Reset。</summary>
+        public InferenceStats Clone()
+        {
+            return (InferenceStats)MemberwiseClone();
+        }
+
         public void Reset()
         {
             FrontendMs = 0;

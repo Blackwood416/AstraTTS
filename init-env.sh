@@ -33,9 +33,9 @@ source "$VENV_DIR/bin/activate"
 echo "✅ 已激活虚拟环境"
 
 # 4. 更新 pip 并安装依赖 (使用国内清华源/阿里源加速)
-echo "📦 正在安装依赖包 (onnx, numpy, onnxsim, onnxruntime)..."
+echo "📦 正在安装依赖包 (onnx, numpy, safetensors, onnxsim, onnxruntime)..."
 pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
-pip install onnx numpy onnxsim onnxruntime -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install onnx numpy safetensors onnxsim onnxruntime -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 echo "📦 正在安装核心依赖 (CPU 版 PyTorch) 以减小体积..."
 pip install torch -f https://mirrors.aliyun.com/pytorch-wheels/cpu

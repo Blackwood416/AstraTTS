@@ -29,6 +29,11 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from pathlib import Path
+
+_CONVERTER_DIR = str(Path(__file__).resolve().parent)
+if _CONVERTER_DIR not in sys.path:
+    sys.path.insert(0, _CONVERTER_DIR)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("v5_converter")

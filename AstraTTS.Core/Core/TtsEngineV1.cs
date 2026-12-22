@@ -253,7 +253,7 @@ namespace AstraTTS.Core.Core
             // 2. 切分句子并逐句处理
             string normalized = LanguageDetector.NormalizePunctuation(text);
             var sentences = LanguageDetector.SplitSentences(normalized);
-            if (sentences.Count == 0) return new TtsResult { Audio = Array.Empty<float>() };
+            if (sentences.Count == 0) return new TtsResult { Audio = Array.Empty<float>(), SampleRate = SamplingRate };
 
             var allAudio = new List<float>();
             int totalTokens = 0;
@@ -291,7 +291,8 @@ namespace AstraTTS.Core.Core
             return new TtsResult
             {
                 Audio = allAudio.ToArray(),
-                TokenCount = totalTokens
+                TokenCount = totalTokens,
+                SampleRate = SamplingRate
             };
         }
 

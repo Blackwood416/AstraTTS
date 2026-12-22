@@ -1,0 +1,169 @@
+# AstraTTS V1 最小资源包配置模板（随 resources-minimal 发布；仅使用旧 V1 ONNX 模型）
+# AstraTTS 配置文件模板
+# ============================================================
+# 请根据实际需要修改后保存为 config.yaml
+
+# 资源根目录：存放核心模型(models_v1)、语种词典(dicts)等资源
+ResourcesDir: "./resources"
+
+# 默认使用的 Avatar ID（V2 引擎会加载 resources/models_v2/<DefaultAvatarId>）
+# V2 默认模型目录名为 default；若找不到对应 Avatar 条目，参考音频会回退到列表中的第一个音色。
+# 旧 V1 模型请改为 chenxing 并设置 UseEngineV2: false（或使用 config.template.v1.yaml）。
+DefaultAvatarId: chenxing
+
+# --- 角色列表定义 ---
+Avatars:
+- Id: chenxing                     # 角色唯一标识
+  Name: 晨星                 # 在 WebUI 显示的名称
+  Description: '尘白禁区中晨星的音色' # 角色简介
+  DefaultReferenceId: default    # 默认使用的参考音频 ID
+  References:                    # 参考音频配置（用于克隆音色或控制风格）
+  - Id: default
+    Name: 【正常】良宵方始，不必心急。
+    AudioPath: "【正常】良宵方始，不必心急。.wav"
+    Text: "良宵方始，不必心急。"
+    Language: zh                 # 参考音频的语言 (zh/en/ja)
+
+# 全局引擎设置：true 使用 AstraTTS V2 引擎（纯托管 safetensors，无 ONNX Runtime）；
+# false 仅用于兼容旧 V1 ONNX 模型。
+UseEngineV2: false
+
+# --- ONNX Runtime 性能与并行配置（仅旧 V1 引擎使用；V2 引擎为纯托管 safetensors，无 ORT）---
+# IntraOpNumThreads: 算子内部并行线程数。建议设为物理核心数(如 4, 8, 16)，0 代表自动
+# (macOS 自动模式会智能选择性能核数 P-Core，避免能效核拖累性能)
+IntraOpNumThreads: 0
+# InterOpNumThreads: 算子间并行线程数。TTS 链式结构建议设为 1，0 代表自动
+InterOpNumThreads: 0
+# GraphOptimizationLevel: 图优化级别 (0=禁用, 1=基础, 2=全部)。
+# 留空 = 2（ORT_ENABLE_ALL），实测对声码器/编码器/CFM 都有收益。
+# （上游模板图 gpt_step 在 ORT 1.23 的 ALL 下装不起来，1.31 已修复；引擎仍保留逐会话回退保护。）
+GraphOptimizationLevel: 2
+# IntraOpThreadsByGraph: 按子图单独指定 intra-op 线程数。
+# gpt_step 是 batch=1 的 GEMV + 48 套 ScatterElements，实测 18 线程 28.5ms/step、8 线程 24.6ms/step，
+# 故未显式配置时引擎对 gpt_step 自动用 min(8, 核数)；cfm_step/vocoder 则是核越多越好。
+# IntraOpThreadsByGraph:
+#   gpt_step: 8
+# IntraOpAllowSpinning: 是否允许 intra-op 线程自旋等待。留空时 macOS 开、其余平台关。
+# 实测普通 CPU 上全局开启会变慢（cfm_step 661→766 ms），一般不要改全局值；
+# 只有 gpt_step 这种“百余次微秒级串行调用”适合自旋（slot+int8 下 13.6 → 11.0 ms/step），
+# 用 IntraOpSpinningByGraph 逐图开即可。
+# IntraOpAllowSpinning: false
+# IntraOpSpinningByGraph:
+#   gpt_step: true
+
+# --- 硬件加速（仅旧 V1 引擎使用；V2 引擎无 ORT/DirectML 路径）---
+# UseDirectML: 仅 Windows 有效，启用 GPU 加速 (DirectX 12)。
+# 需要带 DirectML 的构建：dotnet build -c Release -p:OrtDirectML=true（固定 ORT 1.24.4，
+# 上游自 1.24.4 之后已停发 DirectML 包）。
+# 实测（Arc A770）：单图稳态 cfm_step 2410→118 ms、vocoder 1990→118 ms，但 DirectML 按
+# “具体形状”编译着色器，新形状首次要 9~53 秒，所以只在形状会反复出现的长跑服务里划算。
+UseDirectML: false
+# DirectMLSessions: 哪几张子图上 GPU。留空时默认 cfm / vocoder / encp。
+# gpt_step 是百余次序贯小 kernel，上 GPU 反而慢，不要加。
+# DirectMLSessions: [cfm, vocoder, encp]
+# CfmBucketFrames: cfm_step 的定长桶步长（帧）。留空时开 DirectML 默认 64。
+# 需要模型目录里有 cfm_step_masked.onnx（新导出会带），填充帧会被 mask 屏蔽，
+# 与不填充的数值差异 ~3e-7；DirectML 只按形状编译 shader，命中桶后不再重编译。
+# 注意：masked 图在纯 CPU 上比 maskless 慢 ~2.5 倍，不开 DirectML 就别开桶。
+# CfmBucketFrames: 64
+# VocoderBucketFrames: 声码器的定长桶步长（帧）。留空时开 DirectML 默认 64。
+# 声码器是纯卷积，padding 只影响最后 ~100 ms（补零即“后面是静音”），
+# 实测上 GPU 后 620~700ms → 140~200ms。同样建议只在 DirectML 下开。
+# VocoderBucketFrames: 64
+# V2 引擎后端：已移除 ONNX Runtime 路径，全部模型固定为 safetensors（以下配置项保留用于兼容，
+# 默认值均为 safetensors；若显式设为 onnx 会直接报错）。模型目录需包含以下 .safetensors 文件：
+#   V5:      vocoder / v5_frontend / vq_encoder / cfm_cond / ssl / bert / gpt_encoder /
+#            gpt_step / cfm_step / v5_encp
+#   v2ProPlus: ssl / vq_encoder / bert / gpt_encoder / gpt_step / sovits（+ sv_emb.npy）
+# BERT 权重优先从 shared/v1_extra/bert/bert.safetensors 加载，其次模型目录。
+# 转换脚本：tools/converter/v5_vocoder_safetensors.py / v5_frontend_safetensors.py /
+# vq_encoder_safetensors.py / cfm_cond_safetensors.py / ssl_safetensors.py / bert_safetensors.py /
+# gpt_encoder_safetensors.py / gpt_step_safetensors.py / cfm_step_safetensors.py /
+# v5_encp_safetensors.py / sovits_safetensors.py。
+# 以下旧开关仅用于显式声明 safetensors（可全部删除使用默认值）：
+# V5VocoderBackend: safetensors
+# V5FrontendBackend: safetensors
+# VqEncoderBackend: safetensors
+# V5CfmCondBackend: safetensors
+# SslBackend: safetensors
+# BertBackend: safetensors
+# GptEncoderBackend: safetensors
+# GptStepBackend: safetensors
+# SovitsBackend: safetensors
+# V5CfmStepBackend: safetensors
+# V5EncpBackend: safetensors
+# V2 引擎 Vulkan 加速（M6）：cpu（默认）| auto | vulkan。
+# M6 已迁移 V5 cfm_step / cfm_cond / vocoder / v5_encp / gpt_encoder 与 v2ProPlus sovits 到 Vulkan，
+# 其余模块自动回退 CPU。Vulkan 使用独立纯托管项目 AstraTTS.Vulkan（Vortice.Vulkan + 嵌入 SPIR-V），
+# 不依赖 Vulkan SDK；权重常驻显存（A770 上 cfm_step F32 ~1.3 GB / FP16-mixed ~960 MB +
+# vocoder ~50 MB + v5_encp ~180 MB + gpt_encoder ~300 MB + sovits ~190 MB），静态条件在 CFG
+# 多步间缓存，整模块录进单个 command buffer 提交。
+# V2Accelerator: cpu
+# VulkanDeviceIndex: -1          # -1 = 自动选择独显；0 = 第一块
+# VulkanValidation: false        # 开发时可开 Validation Layer
+# VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
+# VulkanFallbackToCpu: true      # Vulkan 初始化/执行失败时回退 CPU native
+# VulkanPrecision: f32           # f32（默认，通用着色器路径，跨平台）| fp16（显式启用 V5 cfm_step cooperative matrix fp16_io_f32，其余模块保持 F32）| auto（设备支持则 cfm_step 用 fp16）
+# StreamPipeline: 流式时把声学窗口放到后台线程，与语义 token 生成重叠（V5 与 v2ProPlus 均支持，
+# 默认 true）。关掉只用于对照实验。
+# StreamPipeline: true
+# DirectMLWarmupFrames: 后台预热这些桶形状（默认空 = 不预热）。
+# 冷缓存下每个桶的编译代价：cfm_step_masked ~2~7 s、vocoder ~19 s，所以只建议
+# 常驻服务启动时预热少数常用桶；D3D 着色器缓存会跨进程保留，二次启动很便宜。
+# DirectMLWarmupFrames: [448, 512, 640, 832, 896, 1024]
+# UseCoreML: 仅 macOS 有效。默认 false：实测对 GPT-SoVITS 模型 CoreML 反而比纯 CPU 慢
+# (因子图切分 + ANE/CPU 数据搬运开销)。仅在你的模型确实受益时再尝试开启。
+UseCoreML: false
+# CoreMLFlags: CoreML 标志位 (按位或)，2=子图回退；4=优先 ANE；16=MLProgram 格式
+CoreMLFlags: 2
+
+# 推理会话池容量：支持的最大并发合成请求数
+PoolCapacity: 1
+# 是否复用内存：开启后不同会话将共享模型实例以节省内存
+ReuseMemory: true
+
+# --- 合成参数默认值 ---
+Speed: 1.0                       # 语速控制 (0.5 - 2.0)
+StreamingMode: true              # CLI是否默认开启流式播放反馈
+StreamingChunkSize: 22           # 流式合成的 Token 分块大小（越小延迟越低，但 CPU 压力越大）
+                                 # 注意：v5 的流式窗口由模型 config.json 的 v5.stream_* 控制，此项只影响 v1/v2
+StreamingPreBufferChunks: 2      # 音频预缓冲块数（减少生成卡顿）
+
+# WASAPI 独占模式（仅影响本地 CLI/Windows 服务直接输出，不影响 Web 流传输）
+WasapiExclusiveMode: false
+# 播放音频环形缓冲区大小 (字节)
+LockFreeBufferSize: 2097152
+
+# 调试模式：开启后控制台会详细输出引擎日志
+DebugMode: false
+
+# --- 推理质量控制 (幻听过滤与自动重试机制) ---
+Inference:
+  MaxRetries: 3                  # 单句推理失败（检测到幻听/截断）后的最大自动重试次数
+  # 各语言的推理长度系数（阈值），越高越容易触发重试
+  MinTokenMultiplierChinese: 2.0
+  MinTokenMultiplierJapanese: 1.7
+  MinTokenMultiplierEnglish: 1.3
+  MinTokenMultiplierOther: 0.5   # 标点和其他符号的重试系数
+  # --- v5 (CFM 条件流匹配) 专用，v1/v2 忽略 ---
+  # Euler 积分步数：合法值 4/8/16/32。v5turbo 建议 4，v5dev 建议 32。
+  # 留空时用模型 config.json 的 export_options.sample_steps。
+  SampleSteps: 4
+  # 无分类器引导系数：合法范围 [0, 2]。v5turbo 建议 0.0，v5dev 建议 1.3。
+  # 大于 1e-5 时每步会额外跑一次负条件（全零 prompt）分支，耗时约翻倍。
+  CfgRate: 0.0
+  # 注：v5 的流式窗口（核心窗口 / 前视 / 交叉淡化 / 提前量）在模型 config.json 的
+  # v5.stream_* 字段里，默认 200/12/4/50 帧，与上游 TTS.py 一致。
+  # 可选 v5.stream_core_frames_max（如 568）使首窗仍为小窗、后窗放大。
+  # A770 Vulkan 实测推荐：v5.stream_core_frames=160 + v5.stream_core_frames_max=568，
+  # 短句首块 ~1.0-1.1 s（原 568 为 ~1.5 s），长句首块 ~1.1 s（原 ~2.0-2.3 s），
+  # 短/长句 RTF 0.32-0.35 / 0.26-0.30，ASR CER 0.000（短 3/3、长 7/7）；需同步模型 config.json。
+
+# --- 语种与 G2P (文本转音素) 配置 ---
+G2P:
+  # 自定义词典：位于 ResourcesDir/dicts 下的文件名
+  CustomDictPath: custom_dict.txt
+  # 英文G2P优先级：0-词典优先，1-仅词典，2-模型优先
+  PriorityMode: 0
+  # 允许检测和放行的语言列表（三选二）：["zh", "en", "ja"]
+  Languages: ["zh", "ja"]

@@ -75,6 +75,7 @@ const App = {
             this.state.status = null;
             if (typeof Dashboard !== 'undefined') Dashboard.updateStatus();
             this.showToast('数据同步失败，请检查控制台获取详情', 'error');
+            throw e;
         }
     },
 

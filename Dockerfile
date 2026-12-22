@@ -21,10 +21,11 @@ RUN dotnet publish "AstraTTS.Web.csproj" -c Release -o /app/publish /p:UseAppHos
 # 准备配置文件和跨平台工具脚本
 WORKDIR "/src"
 RUN cp config.template.yaml /app/publish/config.template.yaml && \
-    cp config.template.yaml /app/publish/config.yaml && \
-    # 拷贝 tools/converter 目录(移除无用的 Windows runtime)
+    cp config.template.v1.yaml /app/publish/config.template.v1.yaml && \
+    cp config.template.v1.yaml /app/publish/config.yaml && \
+    # 拷贝 tools/converter 目录（v1 + v2ProPlus/v5 ONNX + native safetensors；移除 Windows runtime）
     mkdir -p /app/publish/tools/converter && \
-    cp -r tools/converter/v1_converter.py /app/publish/tools/converter/ && \
+    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} /app/publish/tools/converter/ \; && \
     cp -r tools/converter/templates /app/publish/tools/converter/
 
 # ==========================================
@@ -50,7 +51,7 @@ ENV VIRTUAL_ENV=/opt/venv
 RUN python3 -m venv $VIRTUAL_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    onnx numpy onnxsim onnxruntime && \
+    onnx onnxruntime onnxsim numpy safetensors transformers librosa soundfile && \
     pip install --no-cache-dir torch -f https://mirrors.aliyun.com/pytorch-wheels/cpu
 
 # 从构建阶段拷贝编译好的程序

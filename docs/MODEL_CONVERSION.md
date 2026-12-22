@@ -1,6 +1,8 @@
 # AstraTTS 模型转换与资产制作指南
 
-本文档介绍如何将官方 GPT-SoVITS 微调训练产出的模型权重（`.ckpt` 与 `.pth`）转换为 AstraTTS 所需的 ONNX 格式。
+本文档介绍如何将官方 GPT-SoVITS 微调训练产出的模型权重（`.ckpt` 与 `.pth`）转换为 AstraTTS 所需的模型格式。
+
+> **V2 引擎已移除 ONNX Runtime**：`v2_converter.py` 默认会先导出 ONNX，再自动调用 `native_safetensors.py` 生成全部 `.safetensors` 并校验产物；V2 引擎运行时只读取 `.safetensors`。ONNX 仅作为转换中间产物/调试兼容保留。
 
 ---
 
@@ -9,7 +11,7 @@
 推荐使用项目自带的嵌入式环境（`tools/converter/runtime`）或系统已有的 Python 3.10+ 环境：
 
 ```bash
-pip install torch onnx onnxsim numpy soundfile
+pip install torch onnx onnxsim numpy soundfile safetensors
 ```
 
 ---
@@ -32,14 +34,20 @@ python tools/converter/v2_converter.py \
 
 转换完成后，目标目录（如 `resources/models_v2/my_avatar/`）将包含以下完整文件：
 - `config.json`：由 SoVITS 权重与元数据生成的动态超参数配置（含 732 个音素的 `symbol_to_id`）
-- `sovits.onnx`：更新了目标音色权重的 VITS 声学解码声码器
-- `vq_encoder.onnx`：语义离散量化器
-- `gpt_encoder.onnx`：自回归语义前置编码器
-- `gpt_step.onnx`：单步自回归 KV-Cache 步进解码器
-- `ssl.onnx`：HuBERT 基础模型（共享继承）
-- `bert.onnx`：RoBERTa 基础模型（共享继承）
-- `sv.onnx`：ERes2NetV2 说话人识别模型（若模板存在则自动继承）
-- `sv_emb.npy`：预计算说话人嵌入向量（若提供了 `--ref_audio` 参数）
+- `sovits.safetensors`：更新了目标音色权重的 VITS 声学解码声码器（V2 引擎必需）
+- `vq_encoder.safetensors`：语义离散量化器
+- `gpt_encoder.safetensors`：自回归语义前置编码器
+- `gpt_step.safetensors`：单步自回归 KV-Cache 步进解码器（v2ProPlus 为 F32 schema）
+- `ssl.safetensors`：HuBERT 基础模型（共享继承）
+- `bert.safetensors`：RoBERTa 基础模型（共享继承；引擎优先读取 `shared/v1_extra/bert/bert.safetensors`）
+- `sv_emb.npy`：说话人嵌入向量（缺失时 `native_safetensors.py` 会从 `--templates` 复制并提示）
+- 同名 `.onnx` 文件：转换中间产物/调试兼容（V2 引擎不加载）；`--no_native` 可跳过 safetensors 生成
+
+也可对已导出的 ONNX 模型目录单独补跑原生转换：
+
+```bash
+python tools/converter/native_safetensors.py --model-dir resources/models_v2/my_avatar --format v2
+```
 
 ### 3. 在 AstraTTS 中启用新角色
 
@@ -80,18 +88,7 @@ python tools/converter/v1_converter.py \
 
 ## 四、模型优化与量化
 
-1. **图结构简化与常量折叠 (onnxsim)**：
-   ```bash
-   python AstraTTS.Core/scripts/simplify_models.py \
-     --input_dir "resources/models_v2/my_avatar" \
-     --output_dir "resources/models_v2/my_avatar_opt"
-   ```
-2. **CPU 动态 INT8 量化 (需测试音质)**：
-   ```bash
-   python AstraTTS.Core/scripts/quantize_models.py \
-     --input_dir "resources/models_v2/my_avatar" \
-     --output_dir "resources/models_v2/my_avatar_int8"
-   ```
+V2/V5 引擎直接加载 `.safetensors`，不需要再对 ONNX 做 simplify/quantize；V5 `gpt_step` 的 int8 slot 格式由 `gpt_step_safetensors.py` 自动识别。旧的 `AstraTTS.Core/scripts/simplify_models.py` / `quantize_models.py` 仅适用于历史 V1 ONNX 模型。
 
 ---
 

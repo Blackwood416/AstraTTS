@@ -506,7 +506,7 @@ namespace AstraTTS.Core.Frontend.G2P
 
             if (detectedLangs.Count > 2)
             {
-                throw new InvalidOperationException($"Input text contains too many languages ({string.Join(", ", detectedLangs)}). Maximum 2 languages are allowed.");
+                throw new TtsValidationException($"Input text contains too many languages ({string.Join(", ", detectedLangs)}). Maximum 2 languages are allowed.");
             }
 
             bool isExplicitJapanese = preference == Language.Japanese;
@@ -525,7 +525,7 @@ namespace AstraTTS.Core.Frontend.G2P
 
                     if (!isExplicit)
                     {
-                        throw new InvalidOperationException($"Language '{l}' is detected but not allowed in current configuration. Allowed: {string.Join(", ", _allowedLanguages)}");
+                        throw new TtsValidationException($"Language '{l}' is detected but not allowed in current configuration. Allowed: {string.Join(", ", _allowedLanguages)}");
                     }
                 }
             }

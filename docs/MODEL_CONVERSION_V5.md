@@ -66,6 +66,12 @@ python tools\converter\v2_converter.py `
 python tools\converter\v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <dir>
 ```
 
+> **native safetensors 自动生成**：`v2_converter.py` 默认在 ONNX 导出后调用
+> `tools/converter/native_safetensors.py`，为 v2ProPlus / v5 自动生成 V2 引擎所需的全部
+> `.safetensors` 并校验产物（`--no_native` 可只保留 ONNX；也可单独运行
+> `python tools/converter/native_safetensors.py --model-dir <dir> --format v5 --vocoder <vocoder.pth>`）。
+> Web「模型转换」页同样走该流程，并在成功后校验必需 `.safetensors` 与 `sv_emb.npy`。
+
 ### 3.1 版本识别规则
 
 `v5_export.detect_version()` **不靠文件名、不靠文件大小**，只检查结构特征：
@@ -503,7 +509,9 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
     `cfm_step_masked.onnx` 每层的 QK^T/scale/mask/Softmax/NaN 修复/P@V 换成
     一个 `com.microsoft.MultiHeadAttention`（逐比特相等，节点 8360→7698），
     产出 `cfm_step_masked_mha.onnx`；引擎在 cfm 跑 DirectML 时优先加载它（快 ~5%）。
-12. **Safetensors 原生后端（V2 引擎默认且唯一路径）**：`AstraTTS.Inference` 不依赖 ORT，目前覆盖以下模块：
+12. **Safetensors 原生后端（V2 引擎默认且唯一路径）**：`v2_converter.py` 会自动调用
+    `tools/converter/native_safetensors.py` 生成并校验 `.safetensors`（含 v5 的 `vocoder.pth` →
+    `vocoder.safetensors`）；`AstraTTS.Inference` 不依赖 ORT，目前覆盖以下模块：
     - `vocoder.safetensors`：`tools/converter/v5_vocoder_safetensors.py`（从可信 `vocoder.pth` 转换），
       `V5VocoderBackend: safetensors`；
     - `v5_frontend.safetensors`：`tools/converter/v5_frontend_safetensors.py`（从 `v5_frontend.onnx`

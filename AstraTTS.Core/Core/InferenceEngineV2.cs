@@ -741,8 +741,10 @@ namespace AstraTTS.Core.Core
             long[] promptCodes, float[,] referSpec, float[]? svEmb,
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
             int topK = 15, float temperature = 1.0f, float noiseScale = 0.35f,
-            float speed = 1.0f, int chunkSize = 24)
+            float speed = 1.0f, int chunkSize = 24,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
             if (_gptEncoderBackend == null || _gptStepBackend == null || (!_isV5 && _sovitsBackend == null))
                 throw new InvalidOperationException("模型未加载");
@@ -799,6 +801,10 @@ namespace AstraTTS.Core.Core
             int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
             int retryCount = 0;
             bool success = false;
+            bool emittedAnyAudio = false;
+            // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
+            float[]? pristineKCache = maxRetries > 1 ? (float[])kCache.Clone() : null;
+            float[]? pristineVCache = maxRetries > 1 ? (float[])vCache.Clone() : null;
 
             float[]? flatReferSpec = null;
             if (useNativeSovitsStream)
@@ -835,6 +841,7 @@ namespace AstraTTS.Core.Core
                 Task<(float[] Audio, double Ms)>? pendingSovits = null;
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
 
                     if (useNativeSovitsStream)
@@ -857,7 +864,7 @@ namespace AstraTTS.Core.Core
                     if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
                         threadedSovits.MaxThreads = sovitsOverlapThreads;
 
-                    long currentToken = SampleTopK(topkValues, topkIndices, temperature);
+                    long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature);
                     generatedTokens.Add(currentToken);
 
                     int lastEmitPosition = 0;
@@ -865,10 +872,17 @@ namespace AstraTTS.Core.Core
                     int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
                     const long EOS_TOKEN = 1024;
 
-                    gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
+                    float[] attemptK = kCache, attemptV = vCache;
+                    if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
+                    {
+                        attemptK = (float[])pristineKCache.Clone();
+                        attemptV = (float[])pristineVCache.Clone();
+                    }
+                    gptKvCache = new GptStepCache(this, attemptK, attemptV, topkValues.Length);
 
                     for (int step = 0; step < maxSteps; step++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
                         var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
 
@@ -1006,6 +1020,7 @@ namespace AstraTTS.Core.Core
                                 {
                                     float[] chunk = new float[newSamplesCount];
                                     Array.Copy(fullAudio, lastAudioLength, chunk, 0, newSamplesCount);
+                                    emittedAnyAudio = true;
                                     await foreach (var item in AsyncEnumerable.Repeat(chunk, 1))
                                     {
                                         yield return item;
@@ -1106,6 +1121,12 @@ namespace AstraTTS.Core.Core
                         success = true;
                         break;
                     }
+                    if (emittedAnyAudio)
+                    {
+                        // 已经向调用方 yield 过音频，无法回退重试（否则会重复输出已下发的 PCM）。
+                        success = true;
+                        break;
+                    }
                     if (DebugMode) DebugLog($"[InferStream] Insufficient tokens ({generatedTokens.Count} < {minExpectedTokens}), retrying {retryCount}/{maxRetries}...");
                 }
                 finally
@@ -1114,6 +1135,12 @@ namespace AstraTTS.Core.Core
                     {
                         try { pendingSovits.GetAwaiter().GetResult(); } catch { }
                         pendingSovits = null;
+                    }
+                    if (pendingBlocks != null)
+                    {
+                        // 后台声学窗口必须在本租约归还前结束，避免池引擎被下一请求复用时踩到旧状态。
+                        try { pendingBlocks.GetAwaiter().GetResult(); } catch { }
+                        pendingBlocks = null;
                     }
                     sovitsStream?.Dispose();
                     gptKvCache?.Dispose();

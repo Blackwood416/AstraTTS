@@ -100,42 +100,51 @@ const Config = {
     async save() {
         const form = document.getElementById('config-form');
         const cfg = { ...App.state.config };
+        // API JSON 使用 camelCase；保存时删除同名（忽略大小写）旧键，避免 PascalCase/camelCase 双写。
+        const setProp = (obj, key, value) => {
+            for (const k of Object.keys(obj)) {
+                if (k.toLowerCase() === key.toLowerCase()) delete obj[k];
+            }
+            obj[key] = value;
+        };
 
-        cfg.ResourcesDir = form.ResourcesDir.value;
-        cfg.DefaultAvatarId = form.DefaultAvatarId.value;
-        cfg.UseEngineV2 = form.UseEngineV2.checked;
-        cfg.GraphOptimizationLevel = parseInt(form.GraphOptimizationLevel.value);
-        cfg.IntraOpNumThreads = parseInt(form.IntraOpNumThreads.value);
-        cfg.InterOpNumThreads = parseInt(form.InterOpNumThreads.value);
-        
+        setProp(cfg, 'ResourcesDir', form.ResourcesDir.value);
+        setProp(cfg, 'DefaultAvatarId', form.DefaultAvatarId.value);
+        setProp(cfg, 'UseEngineV2', form.UseEngineV2.checked);
+        setProp(cfg, 'GraphOptimizationLevel', parseInt(form.GraphOptimizationLevel.value));
+        setProp(cfg, 'IntraOpNumThreads', parseInt(form.IntraOpNumThreads.value));
+        setProp(cfg, 'InterOpNumThreads', parseInt(form.InterOpNumThreads.value));
+
         // New core params
-        cfg.PoolCapacity = parseInt(form.PoolCapacity?.value || 1);
-        cfg.ReuseMemory = form.ReuseMemory?.checked ?? true;
-        cfg.DebugMode = form.DebugMode?.checked ?? false;
+        setProp(cfg, 'PoolCapacity', parseInt(form.PoolCapacity?.value || 1));
+        setProp(cfg, 'ReuseMemory', form.ReuseMemory?.checked ?? true);
+        setProp(cfg, 'DebugMode', form.DebugMode?.checked ?? false);
 
         // Synthesis defaults
-        cfg.Speed = parseFloat(form.Speed?.value || 1.0);
-        cfg.NoiseScale = parseFloat(form.NoiseScale?.value || 0.35);
-        cfg.TopK = parseInt(form.TopK?.value || 15);
-        cfg.Temperature = parseFloat(form.Temperature?.value || 1.0);
-        cfg.StreamingChunkSize = parseInt(form.StreamingChunkSize?.value || 22);
-        cfg.StreamingPreBufferChunks = parseInt(form.StreamingPreBufferChunks?.value || 2);
+        setProp(cfg, 'Speed', parseFloat(form.Speed?.value || 1.0));
+        setProp(cfg, 'NoiseScale', parseFloat(form.NoiseScale?.value || 0.35));
+        setProp(cfg, 'TopK', parseInt(form.TopK?.value || 15));
+        setProp(cfg, 'Temperature', parseFloat(form.Temperature?.value || 1.0));
+        setProp(cfg, 'StreamingChunkSize', parseInt(form.StreamingChunkSize?.value || 22));
+        setProp(cfg, 'StreamingPreBufferChunks', parseInt(form.StreamingPreBufferChunks?.value || 2));
 
-        // Inference
-        cfg.Inference = {
-            MaxRetries: parseInt(form['Inference.MaxRetries']?.value || 3),
-            MinTokenMultiplierChinese: parseFloat(form['Inference.MinTokenMultiplierChinese']?.value || 2.1),
-            MinTokenMultiplierJapanese: parseFloat(form['Inference.MinTokenMultiplierJapanese']?.value || 2.0),
-            MinTokenMultiplierEnglish: parseFloat(form['Inference.MinTokenMultiplierEnglish']?.value || 1.3),
-            MinTokenMultiplierOther: parseFloat(form['Inference.MinTokenMultiplierOther']?.value || 0.5)
-        };
+        // Inference：保留未在 UI 中暴露的字段（SampleSteps/CfgRate 等）
+        const oldInference = App.state.config.inference ?? App.state.config.Inference ?? {};
+        const inference = { ...oldInference };
+        setProp(inference, 'MaxRetries', parseInt(form['Inference.MaxRetries']?.value || 3));
+        setProp(inference, 'MinTokenMultiplierChinese', parseFloat(form['Inference.MinTokenMultiplierChinese']?.value || 2.1));
+        setProp(inference, 'MinTokenMultiplierJapanese', parseFloat(form['Inference.MinTokenMultiplierJapanese']?.value || 2.0));
+        setProp(inference, 'MinTokenMultiplierEnglish', parseFloat(form['Inference.MinTokenMultiplierEnglish']?.value || 1.3));
+        setProp(inference, 'MinTokenMultiplierOther', parseFloat(form['Inference.MinTokenMultiplierOther']?.value || 0.5));
+        setProp(cfg, 'Inference', inference);
 
+        const oldG2P = App.state.config.g2p ?? App.state.config.G2P ?? {};
+        const g2p = { ...oldG2P };
         const selectedLangs = Array.from(form.querySelectorAll('input[name="G2P.Languages"]:checked')).map(cb => cb.value);
-        cfg.G2P = {
-            Languages: selectedLangs,
-            CustomDictPath: form['G2P.CustomDictPath'].value,
-            PriorityMode: parseInt(form['G2P.PriorityMode']?.value || 0)
-        };
+        setProp(g2p, 'Languages', selectedLangs);
+        setProp(g2p, 'CustomDictPath', form['G2P.CustomDictPath'].value);
+        setProp(g2p, 'PriorityMode', parseInt(form['G2P.PriorityMode']?.value || 0));
+        setProp(cfg, 'G2P', g2p);
 
         App.showLoading('正在保存全局配置并重载引擎...');
         try {

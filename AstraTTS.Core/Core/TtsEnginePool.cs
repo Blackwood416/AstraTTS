@@ -13,16 +13,50 @@ namespace AstraTTS.Core.Core
     public class TtsEnginePool : IDisposable
     {
         private readonly TTSConfig _config;
+        private readonly Func<TTSConfig, ITtsEngine> _engineFactory;
+        private readonly int _capacity;
         private readonly ConcurrentStack<ITtsEngine> _pool = new();
         private readonly SemaphoreSlim _semaphore;
+        private readonly SemaphoreSlim _initLock = new(1, 1);
+        private readonly object _stateLock = new();
+        private readonly List<ITtsEngine> _retired = new();
         private ITtsEngine? _templateEngine;
-        private bool _isInitialized = false;
+        private volatile bool _isInitialized;
+        private volatile bool _disposed;
+        private int _activeLeases;
 
         public TtsEnginePool(TTSConfig config)
+            : this(config, null)
         {
-            _config = config;
-            int capacity = Math.Max(1, config.PoolCapacity);
-            _semaphore = new SemaphoreSlim(capacity, capacity);
+        }
+
+        /// <summary>
+        /// 可注入引擎工厂（供单元测试使用）。
+        /// </summary>
+        public TtsEnginePool(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory)
+        {
+            _config = config ?? throw new ArgumentNullException(nameof(config));
+            _engineFactory = engineFactory ?? CreateEngine;
+            _capacity = Math.Max(1, config.PoolCapacity);
+            _semaphore = new SemaphoreSlim(_capacity, _capacity);
+        }
+
+        /// <summary>池容量。</summary>
+        public int Capacity => _capacity;
+
+        /// <summary>是否已完成初始化。</summary>
+        public bool IsInitialized => _isInitialized;
+
+        /// <summary>当前已租出的引擎数量。</summary>
+        public int ActiveLeases
+        {
+            get { lock (_stateLock) return _activeLeases; }
+        }
+
+        /// <summary>当前空闲引擎数量。</summary>
+        public int Available
+        {
+            get { lock (_stateLock) return _pool.Count; }
         }
 
         /// <summary>
@@ -30,37 +64,67 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public async Task InitializeAsync()
         {
+            ThrowIfDisposed();
             if (_isInitialized) return;
 
-            // 创建并加载第一个引擎（模板）
-            _templateEngine = CreateEngine(_config);
-            await _templateEngine.LoadAsync(_config);
-
-            _pool.Push(_templateEngine);
-
-            // 如果容量 > 1，创建更多实例
-            int extraCount = _config.PoolCapacity - 1;
-            if (extraCount > 0)
+            await _initLock.WaitAsync().ConfigureAwait(false);
+            try
             {
-                for (int i = 0; i < extraCount; i++)
+                ThrowIfDisposed();
+                if (_isInitialized) return;
+
+                var engines = new List<ITtsEngine>(_capacity);
+                try
                 {
-                    var engine = CreateEngine(_config);
-                    if (_config.ReuseMemory)
+                    // 创建并加载第一个引擎（模板）；先加入清理列表，LoadAsync 失败时也能释放。
+                    var template = _engineFactory(_config);
+                    engines.Add(template);
+                    await template.LoadAsync(_config).ConfigureAwait(false);
+
+                    // 如果容量 > 1，创建更多实例
+                    for (int i = 1; i < _capacity; i++)
                     {
-                        // 复用模式：从模板引擎共享资源
-                        ShareResources(engine, _templateEngine);
+                        var engine = _engineFactory(_config);
+                        engines.Add(engine);
+                        if (_config.ReuseMemory)
+                        {
+                            // 复用模式：从模板引擎共享资源
+                            ShareResources(engine, template);
+                        }
+                        else
+                        {
+                            // 独立模式：独立加载（消耗更多内存）
+                            await engine.LoadAsync(_config).ConfigureAwait(false);
+                        }
                     }
-                    else
+
+                    lock (_stateLock)
                     {
-                        // 独立模式：独立加载（消耗更多内存）
-                        await engine.LoadAsync(_config);
+                        if (_disposed)
+                            throw new ObjectDisposedException(nameof(TtsEnginePool));
+
+                        _templateEngine = template;
+                        foreach (var engine in engines)
+                            _pool.Push(engine);
+                        engines.Clear();
+                        _isInitialized = true;
                     }
-                    _pool.Push(engine);
+
+                    Console.WriteLine($"[TtsEnginePool] Initialized with {_capacity} instances (ReuseMemory={_config.ReuseMemory})");
+                }
+                catch
+                {
+                    foreach (var engine in engines)
+                    {
+                        try { engine.Dispose(); } catch { /* best effort */ }
+                    }
+                    throw;
                 }
             }
-
-            _isInitialized = true;
-            Console.WriteLine($"[TtsEnginePool] Initialized with {_config.PoolCapacity} instances (ReuseMemory={_config.ReuseMemory})");
+            finally
+            {
+                _initLock.Release();
+            }
         }
 
         private static ITtsEngine CreateEngine(TTSConfig config)
@@ -85,33 +149,121 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public async Task<EngineLease> LeaseAsync(CancellationToken cancellationToken = default)
         {
-            if (!_isInitialized) await InitializeAsync();
+            ThrowIfDisposed();
+            if (!_isInitialized) await InitializeAsync().ConfigureAwait(false);
+            ThrowIfDisposed();
 
-            await _semaphore.WaitAsync(cancellationToken);
-
-            if (_pool.TryPop(out var engine))
+            await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                return new EngineLease(this, engine);
-            }
+                lock (_stateLock)
+                {
+                    ThrowIfDisposed();
+                    if (_pool.TryPop(out var engine))
+                    {
+                        _activeLeases++;
+                        return new EngineLease(this, engine);
+                    }
+                }
 
-            // 理论上由于信号量控制，这里不应该发生
-            _semaphore.Release();
-            throw new InvalidOperationException("池中无可用引擎且无法创建。");
+                // 理论上由于信号量控制，这里不应该发生
+                throw new InvalidOperationException("池中无可用引擎且无法创建。");
+            }
+            catch
+            {
+                SafeRelease();
+                throw;
+            }
         }
 
         internal void Return(ITtsEngine engine)
         {
-            _pool.Push(engine);
-            _semaphore.Release();
+            bool disposed;
+            List<ITtsEngine>? toDispose = null;
+            lock (_stateLock)
+            {
+                disposed = _disposed;
+                if (_activeLeases > 0) _activeLeases--;
+                if (disposed)
+                {
+                    // 池已销毁：不能立即释放模板（可能被其他共享租约使用），
+                    // 等所有租约归还后一起释放。
+                    _retired.Add(engine);
+                    if (_activeLeases == 0 && _retired.Count > 0)
+                    {
+                        toDispose = new List<ITtsEngine>(_retired);
+                        _retired.Clear();
+                    }
+                }
+                else
+                {
+                    _pool.Push(engine);
+                }
+            }
+
+            if (toDispose != null)
+            {
+                foreach (var item in toDispose)
+                {
+                    try { item.Dispose(); } catch { /* best effort */ }
+                }
+            }
+            else if (!disposed)
+            {
+                SafeRelease();
+            }
+
+            if (disposed && toDispose != null)
+            {
+                // 所有租约已归还：唤醒仍阻塞在 WaitAsync 上的调用方（它们会收到 ObjectDisposedException）。
+                try { _semaphore.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private void SafeRelease()
+        {
+            try { _semaphore.Release(); }
+            catch (ObjectDisposedException) { /* pool disposed */ }
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(TtsEnginePool));
         }
 
         public void Dispose()
         {
-            while (_pool.TryPop(out var engine))
+            List<ITtsEngine>? toDispose = null;
+            lock (_stateLock)
             {
-                engine.Dispose();
+                if (_disposed) return;
+                _disposed = true;
+                _isInitialized = false;
+                _templateEngine = null;
+
+                while (_pool.TryPop(out var engine))
+                    _retired.Add(engine);
+
+                if (_activeLeases == 0 && _retired.Count > 0)
+                {
+                    toDispose = new List<ITtsEngine>(_retired);
+                    _retired.Clear();
+                }
             }
-            _semaphore.Dispose();
+
+            if (toDispose != null)
+            {
+                foreach (var engine in toDispose)
+                {
+                    try { engine.Dispose(); } catch { /* best effort */ }
+                }
+            }
+
+            // 有在途租约时不销毁信号量：等待中的 LeaseAsync 会在获得许可后
+            // 检查 _disposed 并退出；归还路径不再 Release。
+            if (_activeLeases == 0)
+                _semaphore.Dispose();
         }
 
         public int SamplingRate => _templateEngine?.SamplingRate ?? 32000;
@@ -135,11 +287,9 @@ namespace AstraTTS.Core.Core
 
         public void Dispose()
         {
-            if (_engine != null)
-            {
-                _pool.Return(_engine);
-                _engine = null;
-            }
+            var engine = Interlocked.Exchange(ref _engine, null);
+            if (engine != null)
+                _pool.Return(engine);
         }
     }
 }

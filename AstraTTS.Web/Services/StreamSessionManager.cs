@@ -77,7 +77,8 @@ namespace AstraTTS.Web.Services
         {
             if (_sessions.TryGetValue(sessionId, out var session))
             {
-                session.CancellationTokenSource.Cancel();
+                try { session.CancellationTokenSource.Cancel(); }
+                catch (ObjectDisposedException) { /* session already removed */ }
             }
         }
 
@@ -85,6 +86,8 @@ namespace AstraTTS.Web.Services
         {
             if (_sessions.TryRemove(sessionId, out var session))
             {
+                try { session.CancellationTokenSource.Cancel(); }
+                catch (ObjectDisposedException) { /* already disposed */ }
                 session.CancellationTokenSource.Dispose();
             }
         }
@@ -92,10 +95,12 @@ namespace AstraTTS.Web.Services
         public void CleanupOldSessions(TimeSpan maxAge)
         {
             var cutoff = DateTime.UtcNow - maxAge;
-            var expiredSessions = _sessions.Where(s => s.Value.CreatedAt < cutoff && s.Value.IsCompleted).ToList();
+            // 清理所有过期会话（包括客户端异常断开后未完成的会话），先取消再移除。
+            var expiredSessions = _sessions.Where(s => s.Value.CreatedAt < cutoff).ToList();
 
             foreach (var expired in expiredSessions)
             {
+                CancelSession(expired.Key);
                 RemoveSession(expired.Key);
             }
         }

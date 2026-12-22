@@ -5,8 +5,10 @@
 # 资源根目录：存放核心模型(models_v1)、语种词典(dicts)等资源
 ResourcesDir: "./resources"
 
-# 默认使用的 Avatar ID
-DefaultAvatarId: chenxing
+# 默认使用的 Avatar ID（V2 引擎会加载 resources/models_v2/<DefaultAvatarId>）
+# V2 默认模型目录名为 default；若找不到对应 Avatar 条目，参考音频会回退到列表中的第一个音色。
+# 旧 V1 模型请改为 chenxing 并设置 UseEngineV2: false（或使用 config.template.v1.yaml）。
+DefaultAvatarId: default
 
 # --- 角色列表定义 ---
 Avatars:

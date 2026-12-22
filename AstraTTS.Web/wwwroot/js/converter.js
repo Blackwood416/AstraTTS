@@ -68,11 +68,11 @@ const Converter = {
             ? '<span style="color:#22c55e">✓ V1 转换可用</span>'
             : `<span style="color:#ef4444">⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）</span>`);
         lines.push(s.v2?.available
-            ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪</span>'
-            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py 或 ${s.v2?.templates} 缺失）</span>`);
+            ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）</span>'
+            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates} 缺失）</span>`);
 
         if (this.deps && this.deps.modules) {
-            const need = ['torch', 'onnx', 'numpy', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
+            const need = ['torch', 'onnx', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
             const missing = need.filter(m => !this.deps.modules[m]);
             if (missing.length) {
                 lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}` +
@@ -265,13 +265,19 @@ const Converter = {
 };
 
 // Global exports for inline onclick
-window.openConverterOutput = () => {
+window.openConverterOutput = async () => {
     if (!App.state.lastConverterRefsDir) return App.showToast('未找到转换目录', 'error');
-    fetch('/api/tts/fs/open-folder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: App.state.lastConverterRefsDir })
-    }).then(() => App.showToast('已打开目录: ' + App.state.lastConverterRefsDir));
+    const path = App.state.lastConverterRefsDir;
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(path);
+            App.showToast('目录路径已复制: ' + path);
+        } else {
+            App.showToast('转换目录: ' + path);
+        }
+    } catch (e) {
+        App.showToast('转换目录: ' + path);
+    }
 };
 
 window.importReferenceAudio = async () => {

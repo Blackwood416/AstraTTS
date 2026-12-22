@@ -31,7 +31,13 @@ if (Test-Path "$PublishDir/config.json") {
 if (Test-Path "config.template.yaml") {
     Write-Host "📦 正在复制配置文件..." -ForegroundColor Yellow
     Copy-Item "config.template.yaml" -Destination "$PublishDir/config.template.yaml"
-    Copy-Item "config.template.yaml" -Destination "$PublishDir/config.yaml"
+    if (Test-Path "config.template.v1.yaml") {
+        Copy-Item "config.template.v1.yaml" -Destination "$PublishDir/config.template.v1.yaml"
+        # resources-minimal 只包含 V1 模型，默认 config.yaml 使用 V1 配置，避免开箱启动 V2 缺目录。
+        Copy-Item "config.template.v1.yaml" -Destination "$PublishDir/config.yaml"
+    } else {
+        Copy-Item "config.template.yaml" -Destination "$PublishDir/config.yaml"
+    }
 }
 
 # 复制最小化资源目录

@@ -127,7 +127,7 @@ For users in mainland China, it is highly recommended to download the fully inte
    - Run in the extracted root directory: `./init-env.sh` (this script will automatically set up the required lightweight virtual environment under `tools/converter/.venv`).
 3. **Start the Engine**:
    - Web service: `./astra-server` and visit `http://localhost:5000` in your browser.
-   - For local CLI testing, you can similarly execute `./astra-cli --text "Testing"`.
+   - For local CLI testing, run `./astra-cli "Testing"` (positional argument is the text).
 
 #### For macOS Users (`-macOS-arm64.dmg` / `-macOS-x64.dmg` or `.tar.gz`):
 
@@ -145,7 +145,7 @@ Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs, using the V1 inference engi
 3. **Initialize Converter Environment (Optional)**: `./init-env-mac.sh` (automatically detects/installs ffmpeg and sets up a Python virtual environment).
 4. **Start the Engine**:
    - Web Service: `./astra-server`, and visit `http://localhost:5000` in your browser.
-   - CLI Experience: `./astra-cli --text "Hello World"`.
+   - CLI Experience: `./astra-cli "Hello World"`.
 
 > Note: The macOS version only enables the **V1 inference engine**. V2 / V2ProPlus are not supported on macOS yet.
 
@@ -220,8 +220,8 @@ GPT-SoVITS models and already supports v2ProPlus and v5.
 
 | Version | Output rate | Required files in the model directory | Notes |
 | :--- | ---: | :--- | :--- |
-| `v2ProPlus` | 32 kHz | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `sovits.onnx` `vq_encoder.onnx` `sv_emb.npy` `config.json` | Voice cloning uses `sv.onnx` |
-| `v5turbo` | **48 kHz** | `bert.onnx` `ssl.onnx` `gpt_encoder.onnx` `gpt_step.onnx` `vq_encoder.onnx` `v5_frontend.onnx` `v5_encp.onnx` `cfm_step.onnx` `vocoder_48k.onnx` `config.json` | Recommend 4 steps / CFG 0; zero-shot pretrained |
+| `v2ProPlus` | 32 kHz | `ssl/bert/gpt_encoder/gpt_step/vq_encoder/sovits.safetensors` + `sv_emb.npy` + `config.json` | Pure managed safetensors (no ONNX Runtime) |
+| `v5turbo` | **48 kHz** | `ssl/bert/gpt_encoder/gpt_step/vq_encoder.safetensors` + `v5_frontend/cfm_cond/cfm_step/v5_encp/vocoder.safetensors` + `config.json` | Recommend 4 steps / CFG 0; zero-shot pretrained |
 | `v5dev` | **48 kHz** | Same as `v5turbo` | Recommend 32 steps / CFG 1.3 (needs official weights) |
 
 v5 reuses the v2 GPT / BERT / HuBERT subgraphs (upstream v2→v5 only swaps SoVITS + vocoder),
@@ -349,7 +349,7 @@ IntraOpNumThreads: 0           # 0 for automatic thread count
 InterOpNumThreads: 1           # Inter-operator parallelism
 
 # Engine & Inference
-UseEngineV2: false             # Default to V1 
+UseEngineV2: true              # V2 engine (managed safetensors); set false for V1
 Speed: 1.0                     # Default speed
 StreamingMode: true            # Enable streaming
 
@@ -448,6 +448,8 @@ dotnet run --project AstraTTS.CLI -c Debug -- -c config.v5.yaml -o test_outputs\
 | [docs/MODEL_CONVERSION_V5.md](docs/MODEL_CONVERSION_V5.md) | v5 conversion guide (contracts, fp16, streaming, verification) |
 | [docs/V5_REAL_MODEL_INTEGRATION.md](docs/V5_REAL_MODEL_INTEGRATION.md) | v5 real-model integration report with reproducible commands |
 | [docs/GSV_V5_NATIVE_ONNX_RESEARCH.md](docs/GSV_V5_NATIVE_ONNX_RESEARCH.md) | v5 native ONNX research notes |
+| [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU backend (M0-M8) |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, Web/API, converters, config, tests |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 
 ## 📄 License

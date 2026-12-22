@@ -28,30 +28,35 @@ namespace AstraTTS.Core.Config
         /// 共享资源目录 (字典等)
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string SharedDir => Path.Combine(ResourcesDir, "shared");
 
         /// <summary>
         /// 字典目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string DictionariesDir => Path.Combine(SharedDir, "dictionaries");
 
         /// <summary>
         /// V1 引擎共享资源目录 (BERT, HuBERT 等)
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string V1ExtraDir => Path.Combine(SharedDir, "v1_extra");
 
         /// <summary>
         /// V1 引擎音色特定模型目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string ModelsV1BaseDir => Path.Combine(ResourcesDir, "models_v1");
 
         /// <summary>
         /// V2 引擎模型基础目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string ModelsV2BaseDir => Path.Combine(ResourcesDir, "models_v2");
 
         /// <summary>
@@ -68,12 +73,14 @@ namespace AstraTTS.Core.Config
         /// 获取默认 Avatar 的 V1 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string ModelsV1Dir => GetModelsV1Dir(DefaultAvatarId);
 
         /// <summary>
         /// 获取默认 Avatar 的 V2 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string ModelsV2Dir => GetModelsV2Dir(DefaultAvatarId);
 
         // ============================================================
@@ -81,19 +88,24 @@ namespace AstraTTS.Core.Config
         // ============================================================
 
         [JsonIgnore]
+        [YamlIgnore]
         public string HubertPath => Path.Combine(V1ExtraDir, "hubert", "chinese-hubert-base_full.onnx");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string SpeakerEncoderPath => Path.Combine(V1ExtraDir, "speaker_encoder.onnx");
 
         // V1 音色特定的 VITS 模型目录 (核心模型直接放置在音色目录下)
         [JsonIgnore]
+        [YamlIgnore]
         public string V1TtsDir => ModelsV1Dir;
 
         [JsonIgnore]
+        [YamlIgnore]
         public string BertModelPath => Path.Combine(V1ExtraDir, "bert", "roberta.onnx");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string TokenizerJsonPath => Path.Combine(V1ExtraDir, "bert", "tokenizer", "tokenizer.json");
 
         // ============================================================
@@ -111,51 +123,64 @@ namespace AstraTTS.Core.Config
         // ============================================================
 
         [JsonIgnore]
+        [YamlIgnore]
         public string G2PDir => Path.Combine(SharedDir, "g2p");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string G2PDictsDir => Path.Combine(G2PDir, "dicts");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string G2PModelsDir => Path.Combine(G2PDir, "models");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string CmuDict => Path.Combine(G2PDictsDir, "english", "cmudict.dict");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string PinyinDict => Path.Combine(G2PDictsDir, "chinese", "mandarin_pinyin.dict");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string ChineseG2PDict => Path.Combine(G2PDictsDir, "chinese", "opencpop-strict.txt");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string PolyphonicJson => Path.Combine(G2PDictsDir, "chinese", "polyphonic.json");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string NeuralG2PModel => Path.Combine(G2PModelsDir, "checkpoint20.npz");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string EnglishSpecialDict => Path.Combine(G2PDictsDir, "english", "en_special_words.txt");
 
         /// <summary>
         /// 英文词性标注模型目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string EnglishPosTaggerDir => Path.Combine(G2PModelsDir, "english", "taggers", "averaged_perceptron_tagger_eng");
 
         /// <summary>
         /// 英文单词分割数据目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string EnglishWordSegmentDir => Path.Combine(G2PModelsDir, "english", "wordsegment");
 
         /// <summary>
         /// 日语 OpenJTalk 词典目录
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string JapaneseDictDir => Path.Combine(G2PDictsDir, "japanese", "open_jtalk_dic_utf_8-1.11");
 
         [JsonIgnore]
+        [YamlIgnore]
         public string JiebaDictDir => Path.Combine(G2PDictsDir, "chinese", "jieba");
 
         // ============================================================
@@ -171,6 +196,7 @@ namespace AstraTTS.Core.Config
         /// 音色目录。
         /// </summary>
         [JsonIgnore]
+        [YamlIgnore]
         public string AvatarsDir => Path.Combine(ResourcesDir, "avatars");
 
         /// <summary>
@@ -537,6 +563,7 @@ namespace AstraTTS.Core.Config
         // ============================================================
 
         [JsonIgnore]
+        [YamlIgnore]
         public string? CustomDictFullPath =>
             string.IsNullOrEmpty(G2P.CustomDictPath) ? null : Path.Combine(SharedDir, G2P.CustomDictPath);
 
@@ -547,6 +574,7 @@ namespace AstraTTS.Core.Config
         private static string? _loadedPath;
 
         [JsonIgnore]
+        [YamlIgnore]
         public static string? LoadedPath => _loadedPath;
 
         [JsonIgnore]

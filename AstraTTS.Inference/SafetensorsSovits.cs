@@ -76,7 +76,7 @@ public sealed class SafetensorsSovits : ISovits
 
     [ThreadStatic] private static float[]? _threadScores;
 
-    private readonly Dictionary<string, SafeTensor> _t;
+    private Dictionary<string, SafeTensor>? _t;
     private readonly float[] _codebook;          // [1024, 768]
     private readonly float[] _textEmbedding;     // [732, 192]
     private readonly Conv1d _sslProj;            // 768 -> 192
@@ -201,11 +201,13 @@ public sealed class SafetensorsSovits : ISovits
         for (int block = 0; block < 15; block++)
             _resblocks[block] = new VitsResBlock1(tensors, $"dec.resblocks.{block}", Dilations);
         _decPost = new Conv1d(tensors, "dec.conv_post");
+        // 构造完成后释放原始 tensor 字典；打包后的权重与直接引用的数组仍由字段持有。
+        _t = null;
     }
 
     private void Require(string name, params int[] shape)
     {
-        if (!_t.TryGetValue(name, out var st))
+        if (_t == null || !_t.TryGetValue(name, out var st))
             throw new InvalidDataException($"sovits bundle missing tensor {name}");
         if (st.Shape.Length != shape.Length)
             throw new InvalidDataException($"{name}: rank {st.Shape.Length} != {shape.Length}");

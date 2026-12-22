@@ -484,7 +484,7 @@
             <section id="converter-tab" class="tab-content">
                 <div class="section-header">
                     <h2>模型转换</h2>
-                    <p>将 GPT-SoVITS 权重转换为 AstraTTS 所需的 ONNX 模型（支持 V1 引擎与 V2 引擎 v2ProPlus / v5）</p>
+                    <p>将 GPT-SoVITS 权重转换为 AstraTTS 模型（V1 引擎 ONNX；V2 引擎自动生成 ONNX + native safetensors，支持 v2ProPlus / v5）</p>
                 </div>
                 <div id="converter-env-status" class="card" style="margin-bottom:1rem;padding:0.75rem 1rem;font-size:0.9rem;"></div>
                 <div class="card converter-form">
@@ -548,7 +548,7 @@
                             <span>开始转换</span>
                         </button>
                         <div id="converter-post-actions" style="display: none; gap: 0.75rem;">
-                            <button type="button" class="btn btn-secondary" onclick="openConverterOutput()">打开音色目录</button>
+                            <button type="button" class="btn btn-secondary" onclick="openConverterOutput()">复制输出目录路径</button>
                             <button type="button" class="btn btn-primary" onclick="importReferenceAudio()">导入参考音频</button>
                         </div>
                     </div>

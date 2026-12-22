@@ -10,7 +10,13 @@ import hashlib
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
+try:
+    from safetensors.torch import save_file
+except ImportError:  # bundled runtime may not ship safetensors
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    from _safetensors_compat import save_file
 
 UPSAMPLE_RATES = (10, 6, 2, 2, 2)
 UPSAMPLE_KERNELS = (20, 12, 4, 4, 4)

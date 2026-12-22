@@ -315,13 +315,15 @@ namespace AstraTTS.Core.Core
                 {
                     Audio = audio,
                     TokenCount = semanticTokens.Length,
-                    Stats = _engine.Stats
+                    SampleRate = _engine.SamplingRate,
+                    Stats = _engine.Stats.Clone()
                 };
             });
         }
 
         public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            _engine.Stats.Reset();
             // 识别全文语言倾向
             var overallMode = LanguageDetector.DetectMode(text);
             string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
@@ -339,7 +341,8 @@ namespace AstraTTS.Core.Core
                 temperature: options.Temperature,
                 noiseScale: options.NoiseScale,
                 speed: options.Speed,
-                chunkSize: options.StreamingChunkSize).WithCancellation(cancellationToken))
+                chunkSize: options.StreamingChunkSize,
+                cancellationToken: cancellationToken).WithCancellation(cancellationToken))
             {
                 if (chunk.Length > 0)
                 {
