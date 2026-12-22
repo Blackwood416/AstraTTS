@@ -20,7 +20,7 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
     private const int AudioVocab = 1025;
     private const int PredictVocab = 1025;
     private const int MaxPositions = 4000;
-    private const int CacheSeq = 512;
+    private const int CacheSeq = 1024;
     private const int TopK = 50;
     private const float LayerNormEps = 1e-5f;
     private const float QkScale = 0.176776695f; // 1 / sqrt(32)

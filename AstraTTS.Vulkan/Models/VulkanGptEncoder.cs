@@ -30,7 +30,7 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
     private const int PredictVocab = 1025;
     private const int MaxPositions = 4000;
     private const int MaxCache = 2000;
-    private const int MinCacheRows = 512;
+    private const int MinCacheRows = 1024;
     private const int TopK = 50;
     private const float LayerNormEps = 1e-5f;
     private const float QkScale = 0.42044821f;

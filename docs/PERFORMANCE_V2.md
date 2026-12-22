@@ -1066,7 +1066,7 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 28. **V2 引擎去除 ONNX Runtime 路径，safetensors 成为默认且唯一后端**：
    - `InferenceEngineV2` / `InferenceEngineV2.V5Streaming` 删除全部 `InferenceSession`、
      `NamedOnnxValue`、DirectML/CoreML、ONNX 桶、ONNX GPT KV cache 与 `OnnxV5VocoderAdapter`，
-     不再引用 `Microsoft.ML.OnnxRuntime`；仅保留 native 后端与引擎自持的 `[24,1,512,512]` slot KV cache。
+     不再引用 `Microsoft.ML.OnnxRuntime`；仅保留 native 后端与引擎自持的 `[24,1,1024,512]` slot KV cache（§39 起）。
    - 删除 V5 的非条件外提/桶/mask 分支：V5 固定走 `cfm_cond.safetensors` + `cfm_step.safetensors`
      条件外提、`v5_encp` / `v5_frontend` / `vocoder.safetensors`；v2ProPlus 固定走
      `sovits.safetensors` + `sv_emb.npy`（`sv.onnx` 路径移除）。
@@ -1209,7 +1209,7 @@ M4 完成：V5 `v5_encp`（RefEncode + DecodeEncp）已由 Vulkan F32 后端实�
 M5 第一步完成：V5 `gpt_encoder`（24 层 GPT 文本编码器）已由 Vulkan F32 后端实现并接入 `V2Accelerator` / `VulkanModules: gpt_encoder`。
 
 - **新增 3 个 shader**（SPIR-V 共 40 个）：`gpt_attention_f32`（16 头×32，text 双向 + audio 因果在线 softmax）、`gpt_cache_kv_f32`、`gpt_embed_f32`（embedding gather + BERT 投影 + bias + 位置 alpha）；复用 `transpose2d_f32` / `gemm_f32` / `bias_act_f32` / `cfm_residual_bias_f32` / `layernorm_f32` / `fill_f32`。
-- **`VulkanGptEncoder`**：296 个权重张量 ~300 MB 常驻显存；24 层（in_proj 512→1536、out_proj、FFN 512→2048 ReLU→512、residual+LayerNorm eps 1e-5）、text/audio 位置嵌入、最终 `[1,1025]` logits + CPU top-50；K/V cache 输出 `[24,1,rows,512]`，`rows=max(512,T+P)`（引擎 `TrimCache` 兼容；CPU 为 2000），padding 行 GPU 清零；整图（~293 dispatch）录进单个 command buffer。
+- **`VulkanGptEncoder`**：296 个权重张量 ~300 MB 常驻显存；24 层（in_proj 512→1536、out_proj、FFN 512→2048 ReLU→512、residual+LayerNorm eps 1e-5）、text/audio 位置嵌入、最终 `[1,1025]` logits + CPU top-50；K/V cache 输出 `[24,1,rows,512]`，`rows=max(1024,T+P)`（引擎 `TrimCache` 兼容；CPU 为 2000），padding 行 GPU 清零；整图（~293 dispatch）录进单个 command buffer。
 - **数值（Validation Error=0）**：T=12/P=20 topk indices **50/50**，topk max `1.097e-5` / rel `5.916e-7`，KCache rel `5.360e-7`、VCache rel `6.427e-7`（cos 1.0）；T=105/P=36 topk **50/50**，max `1.121e-5` / rel `1.752e-6`，KCache rel `6.256e-7`、VCache rel `8.386e-7`。
 - **性能（A770，F32，含 cache 分配/下载）**：T=12/P=20 CPU 28.8 → Vulkan 32.6 ms（0.88×，小 L 固定开销主导）；T=105/P=36 **115.9 → 32.7 ms（3.54×）**；T=160/P=60 **154.7 → 37.2 ms（4.16×）**。
 - **端到端 V5（`VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder]`）**：
@@ -1261,5 +1261,18 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - **单 submit staging**：新增 `VulkanStaging` 接入 Vocoder/CfmCondition/Encp/SoVITS；修复录制期扩容 UAF（延迟回收 + 每 download 指针跟踪 + 预留容量），validation detailed 日志曾抓到 `VkBuffer was destroyed`，修复后 3/3 长句稳定、强制扩容 exact bit match + 0 Validation Error。
 - **性能**：Vocoder T=440 `142.9(M6)→107.5(M7)→72.1 ms(M8)`（2.0× vs M6）、T=832 `259.7→193.8→127.4 ms`（2.04× vs M6）；encp cold `52.1→39.2–39.9 ms`、warm `26.1→18.4–18.8 ms`；SoVITS 非流式 codes=256 `349.0→222.5 ms`（1.57×）、流式 codes=256 `771.5→562.7 ms`（1.37×），codes=32/64/128 `59.1/100.4/182.2→45.9/69.9/118.1 ms`。
 - **端到端**：V5 F32 短句 4.28 s 总 1160 ms / RTF 0.271 / CER 0.000；长句 3 次 8.92–10.48 s 总 1921–2121 ms / RTF 0.190–0.220 / CER 0.000；44 字 10.88 s 总 2097 ms / RTF 0.193 / CER 0.000。V2 Vulkan 短句首块 1009 ms / 总 2449 ms / SoVITS 306 ms/5 / CER 0.000；长句 9.72 s 首块 1150 ms / 总 3222 ms / RTF 0.331 / SoVITS 575 ms/11 / CER 0.000。
-- **长文本限制**：约 52 字触发既有 GPT KV cache 512 上限（`cache write position 512 out of range`），需后续扩展 cache 或修正 `GetMaxArSteps` 预算。
+- **长文本限制（已在 §39 解决）**：约 52 字曾触发 GPT KV cache 512 上限；现已扩展到 1024 并修正 `GetMaxArSteps` 预算，80 字 20 s+ 用例通过（V5 RTF 0.173 / V2 RTF 0.293，CER 0.000）。
 - **验收**：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` 19/19 Vulkan 测试通过、0 Validation Error。
+
+## 39. 长文本：GPT KV Cache 512 → 1024 与预算修正
+
+- `SafetensorsGptStep`（V5 int8）与 `SafetensorsGptStepF32`（v2ProPlus F32）的 `CacheSeq` 从 512 扩展到 **1024**；引擎 `_kvCacheShape` 改为 `[24,1,1024,512]`，`_maxKvLen=1024`；`VulkanGptEncoder` 的 `MinCacheRows` 同步为 1024（CPU gpt_encoder 仍输出 2000 行，由 `TrimCache` 裁到 1024）。
+- 修复 `GetMaxArSteps` 预算：原实现只扣 `promptLen`（yLen），未扣文本 token `xLen`，长文本时 `gpt_step` 仍会写到 512 越界；现在按 `cap - xLen - yLen - 8` 计算，并在流式/非流式两条路径都传入 `xLen/yLen`。
+- 端到端验证（A770，默认 F32 通用 Vulkan 路径）：
+  - V5 52 字（14.88 s）：总 **2641 ms / RTF 0.177**，首块 1698 ms，gpt_step 1821 ms/372，CER 0.06（passed，尾字随机采样）；
+  - V5 80 字（20.68 s）：总 **3576 ms / RTF 0.173**，首块 1812 ms，gpt_step 2732 ms/517，CER **0.000**；
+  - V2 52 字（14.28 s）：总 **4448 ms / RTF 0.311**，首块 1100 ms，SoVITS 809 ms/15 calls，CER **0.000**；
+  - V2 80 字（21.40 s）：总 **6270 ms / RTF 0.293**，首块 1280 ms，SoVITS 1283 ms/23 calls，CER **0.000**；
+  - 短句回归：V5 3.96 s / 总 1081 ms / RTF 0.273 / CER 0.000；V2 4.12 s / 总 1668 ms / RTF 0.405 / 首块 858 ms / CER 0.000。
+- 验收：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` Vulkan 19/19、0 Validation Error。
+

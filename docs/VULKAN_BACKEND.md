@@ -525,3 +525,9 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - SoVITS/V5 Encoder 进一步单 submit 串联（EncodeZ→Flow→Decode 合并、GPU 噪声）；
 - Vocoder/SoVITS stage0–2 `fullTile` 专用 GEMM 变体、ConvT 多 phase 融合；
 - `VulkanReleaseCpuWeights` 低内存策略与 Linux/多卡验证。
+
+### 14.6 长文本：KV Cache 扩展到 1024
+
+- `SafetensorsGptStep` / `SafetensorsGptStepF32` `CacheSeq=1024`，引擎 `[24,1,1024,512]`；`VulkanGptEncoder` `MinCacheRows=1024`（CPU 2000 行由 `TrimCache` 裁剪）；修复 `GetMaxArSteps` 同时扣除 `xLen+yLen`。
+- 80 字（约 20–21 s）端到端：V5 总 **3576 ms / RTF 0.173**，首块 1812 ms，CER **0.000**；V2 总 **6270 ms / RTF 0.293**，首块 1280 ms，SoVITS 1283 ms/23 calls，CER **0.000**。52 字与短句均回归通过（CER 0.000；V5 52 字 CER 0.06 passed）。
+- 全量 103/103 通过；Vulkan validation 19/19、0 Validation Error。

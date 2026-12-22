@@ -50,8 +50,8 @@ namespace AstraTTS.Core.Core
         // 模型配置
         // ============================================================
         private Config.V2ModelConfig? _modelConfig;
-        private int _maxKvLen = 512;
-        private int[] _kvCacheShape = { 24, 1, 512, 512 };
+        private int _maxKvLen = 1024;
+        private int[] _kvCacheShape = { 24, 1, 1024, 512 };
         private string _modelVersion = "v2";
         private bool _isProVersion = false;
         private bool _isV5 = false;
@@ -132,9 +132,9 @@ namespace AstraTTS.Core.Core
             _isProVersion = _modelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase);
             _isV5 = _modelVersion.Contains("v5", StringComparison.OrdinalIgnoreCase) || (_modelConfig.Data?.SamplingRate == 48000);
             _v5Config = _modelConfig.V5 ?? new Config.V5Config();
-            // Native gpt_step uses a fixed [24,1,512,512] slot KV cache held by the engine.
-            _kvCacheShape = new[] { 24, 1, 512, 512 };
-            _maxKvLen = 512;
+            // Native gpt_step uses a fixed [24,1,1024,512] slot KV cache held by the engine.
+            _kvCacheShape = new[] { 24, 1, 1024, 512 };
+            _maxKvLen = 1024;
 
             Console.WriteLine($"[V2] 模型版本: {_modelVersion} (IsV5: {_isV5}), 采样率: {SamplingRate}Hz, KV-Cache 最大长度: {_maxKvLen}");
 
@@ -862,7 +862,7 @@ namespace AstraTTS.Core.Core
 
                     int lastEmitPosition = 0;
                     int lastAudioLength = 0;
-                    int maxSteps = GetMaxArSteps(promptLen);
+                    int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
                     const long EOS_TOKEN = 1024;
 
                     gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
@@ -1215,7 +1215,7 @@ namespace AstraTTS.Core.Core
 
                 using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
 
-                int maxSteps = GetMaxArSteps(promptLen);
+                int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
                 const long EOS_TOKEN = 1024;
 
                 for (int step = 0; step < maxSteps; step++)
@@ -1492,8 +1492,8 @@ namespace AstraTTS.Core.Core
                 TryWarm("gpt_encoder", () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
             if (_gptStepBackend != null)
             {
-                var kCache = new float[24 * 512 * 512];
-                var vCache = new float[24 * 512 * 512];
+                var kCache = new float[24 * 1024 * 512];
+                var vCache = new float[24 * 1024 * 512];
                 TryWarm("gpt_step", () => _gptStepBackend.Step(0, kCache, vCache, 1, 1, 0));
             }
             if (_sovitsBackend is SafetensorsSovits sovits)
@@ -1741,17 +1741,16 @@ namespace AstraTTS.Core.Core
 
         /// <summary>
         /// 自回归步数上限：受 KV Cache 容量约束。
-        /// gpt_step 的 cache 是一个固定尺寸的环形/线性缓冲（常见 2000，可用
-        /// <c>tools/shrink_gpt_kv.py</c> 缩到 512 以降低每步的内存搬运），
-        /// 写入超出容量会直接越界，所以这里按 “容量 - 参考 token - 余量” 算一个硬上限。
+        /// gpt_step 的 cache 是固定尺寸的线性缓冲（native 为 [24,1,1024,512]），
+        /// gpt_step 写入位置是 xLen + yLen + step，因此预算必须同时扣除文本 token 与参考音频 token。
         /// </summary>
-        private int GetMaxArSteps(int promptLen)
+        private int GetMaxArSteps(int textLen, int promptLen)
         {
-            int cap = _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : 2000;
-            int headroom = cap - promptLen - 8;
+            int cap = _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : 1024;
+            int headroom = cap - textLen - promptLen - 8;
             if (headroom < 16)
                 throw new InvalidOperationException(
-                    $"KV Cache 容量 {cap} 不足以容纳参考 token {promptLen} 个（可用 tools/shrink_gpt_kv.py 调大）");
+                    $"KV Cache 容量 {cap} 不足以容纳 text token {textLen} + prompt token {promptLen}（当前上限 {cap}，可提高 KV Cache 容量）");
             return Math.Min(1500, headroom);
         }
 
@@ -1819,7 +1818,7 @@ namespace AstraTTS.Core.Core
             return options;
         }
 
-        /// <summary>GPT 自回归 KV Cache（native gpt_step slot 版，引擎自持 [24,1,512,512] K/V）。</summary>
+        /// <summary>GPT 自回归 KV Cache（native gpt_step slot 版，引擎自持 [24,1,1024,512] K/V）。</summary>
         private sealed class GptStepCache : IGptStepCache
         {
             private readonly GPT_KV_NativeSlotCache _nativeCache;
@@ -1837,7 +1836,7 @@ namespace AstraTTS.Core.Core
             public void Dispose() => _nativeCache.Dispose();
         }
 
-        /// <summary>Native gpt_step slot cache: keeps the [24,1,512,512] K/V arrays in managed memory.</summary>
+        /// <summary>Native gpt_step slot cache: keeps the [24,1,1024,512] K/V arrays in managed memory.</summary>
         private sealed class GPT_KV_NativeSlotCache : IDisposable
         {
             private readonly InferenceEngineV2 _owner;
@@ -1861,7 +1860,7 @@ namespace AstraTTS.Core.Core
             }
 
             /// <summary>
-            /// encoder 输出整份 cache（常见 max_len=2000），而 gpt_step 容量可缩到 512；
+            /// encoder 输出整份 cache（常见 max_len=2000），而 gpt_step 容量为 1024；
             /// 把多余帧裁掉（[layers, batch, seq, dim] 布局，每段取前 seq 帧）。
             /// </summary>
             internal static float[] TrimCache(float[] data, int[] shape)

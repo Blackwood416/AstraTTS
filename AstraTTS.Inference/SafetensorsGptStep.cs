@@ -23,8 +23,8 @@ public interface IGptStep
     /// Runs one decoding step.
     /// </summary>
     /// <param name="token">Input token id [0, 1025).</param>
-    /// <param name="kCache">K cache [24, 1, 512, 512] (batch 1, max seq 512, hidden 512).</param>
-    /// <param name="vCache">V cache [24, 1, 512, 512].</param>
+    /// <param name="kCache">K cache [24, 1, CacheSeq, 512] (batch 1, max seq 1024, hidden 512).</param>
+    /// <param name="vCache">V cache [24, 1, CacheSeq, 512].</param>
     /// <param name="xLen">Text length T.</param>
     /// <param name="yLen">Prompt token length P.</param>
     /// <param name="idx">Zero-based decoding step.</param>
@@ -47,7 +47,7 @@ public sealed class SafetensorsGptStep : IGptStep, IDisposable
     private const int AudioVocab = 1025;
     private const int PredictVocab = 1025;
     private const int MaxPositions = 4000;
-    private const int CacheSeq = 512;
+    private const int CacheSeq = 1024;
     private const int TopK = 50;
     private const float LayerNormEps = 1e-5f;
     private const float QkScale = 0.176776695f; // 1 / sqrt(32)
@@ -528,7 +528,7 @@ public sealed class SafetensorsGptStep : IGptStep, IDisposable
         if (qkThreads > 1) _pool.Dispatch(tid => QkChunk(tid, threads));
         else QkChunk(0, 1);
 
-        // Softmax across validLen for all 16 heads (exact MathF.Exp + double sum; <= 16*512 = 8192 floats).
+        // Softmax across validLen for all 16 heads (exact MathF.Exp + double sum; <= 16*1024 = 16384 floats).
         fixed (float* sp = _scores, mp = _partialMax)
         {
             for (int h = 0; h < Heads; h++)
