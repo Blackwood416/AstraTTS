@@ -104,6 +104,23 @@ namespace AstraTTS.Tests
             }
         }
 
+        [SkippableFact]
+        public void CfmBackends_CapPooledWorkspaces()
+        {
+            string? modelsDir = ResolveV5ModelsDir();
+            string stepPath = modelsDir == null ? "" : Path.Combine(modelsDir, "cfm_step.safetensors");
+            string condPath = modelsDir == null ? "" : Path.Combine(modelsDir, "cfm_cond.safetensors");
+            Skip.If(modelsDir == null || !File.Exists(stepPath) || !File.Exists(condPath), "cfm weights unavailable");
+
+            var step = SafetensorsV5CfmStep.Load(stepPath);
+            for (int i = 0; i < 20; i++) step.Warmup(2);
+            Assert.InRange(step.PooledWorkspaceCount, 1, SafetensorsV5CfmStep.MaxPooledWorkspaces);
+
+            var cond = SafetensorsV5CfmCondition.Load(condPath);
+            for (int i = 0; i < 20; i++) cond.Warmup(2);
+            Assert.InRange(cond.PooledWorkspaceCount, 1, SafetensorsV5CfmCondition.MaxPooledWorkspaces);
+        }
+
         [Fact]
         public void ShareResourcesFrom_SharesFrontendProcessLock()
         {

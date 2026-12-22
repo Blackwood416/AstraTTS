@@ -33,6 +33,21 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 获取指定音色/模型实际使用的采样率（必要时惰性加载该模型池）。
+        /// 多模型混合（V2 32 kHz / V5 48 kHz）时用于流式元数据与输出文件。
+        /// </summary>
+        public async Task<int> GetSamplingRateAsync(string? avatarId = null, CancellationToken cancellationToken = default)
+        {
+            TtsModelPoolRouter router;
+            lock (_lock)
+            {
+                ThrowIfDisposed();
+                router = _router!;
+            }
+            return await router.GetSamplingRateAsync(avatarId, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
         /// 获取当前生效的配置。
         /// </summary>
         public TTSConfig Config
@@ -225,7 +240,7 @@ namespace AstraTTS.Core.Core
         /// <param name="avatarId">音色 ID (可选)。</param>
         /// <param name="referenceId">参考音频 ID (可选)。</param>
         /// <returns>包含音频数据和元数据的 TtsResult</returns>
-        public async Task<TtsResult> PredictAsync(string text, TtsOptions? options = null, string? avatarId = null, string? referenceId = null)
+        public async Task<TtsResult> PredictAsync(string text, TtsOptions? options = null, string? avatarId = null, string? referenceId = null, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(text))
                 throw new ArgumentException("Text cannot be empty.", nameof(text));
@@ -240,7 +255,8 @@ namespace AstraTTS.Core.Core
             }
 
             var opt = PrepareOptions(options, config, avatarId, referenceId);
-            using var lease = await router.LeaseAsync(opt.AvatarId).ConfigureAwait(false);
+            using var lease = await router.LeaseAsync(opt.AvatarId, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             return await lease.Engine.PredictAsync(text, opt).ConfigureAwait(false);
         }
 

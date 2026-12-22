@@ -28,7 +28,8 @@ namespace AstraTTS.Web.Services
 
         /// <summary>
         /// 判断已解析的路径是否位于根目录之内（含根目录本身）。
-        /// 比较前对两侧执行 Path.GetFullPath，并使用目录分隔符边界避免 "resources_evil" 误判。
+        /// 比较前对两侧执行 Path.GetFullPath，解析已存在路径中的符号链接/目录联接（realpath），
+        /// 并使用目录分隔符边界避免 "resources_evil" 误判。
         /// Windows 下大小写不敏感，其它平台大小写敏感。
         /// </summary>
         public static bool IsPathWithinRoot(string? path, string? root)
@@ -36,26 +37,103 @@ namespace AstraTTS.Web.Services
             if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root)) return false;
             try
             {
-                var comparison = OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-
                 var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
                 var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+                if (!IsLexicallyWithin(fullPath, fullRoot)) return false;
 
-                if (string.Equals(fullPath, fullRoot, comparison)) return true;
-
-                // 根目录（如 "/" 或 "C:\"）保留尾部分隔符；其余补一个分隔符再比较前缀。
-                var rootWithSeparator = fullRoot.EndsWith(Path.DirectorySeparatorChar)
-                    || fullRoot.EndsWith(Path.AltDirectorySeparatorChar)
-                    ? fullRoot
-                    : fullRoot + Path.DirectorySeparatorChar;
-
-                return fullPath.StartsWith(rootWithSeparator, comparison);
+                // 词法检查通过后继续解析符号链接，防止 root 内的链接指向外部目录。
+                var realPath = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullPath, 0));
+                var realRoot = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullRoot, 0));
+                return IsLexicallyWithin(realPath, realRoot);
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                                           or IOException or UnauthorizedAccessException)
             {
                 return false;
+            }
+        }
+
+        private static bool IsLexicallyWithin(string fullPath, string fullRoot)
+        {
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (string.Equals(fullPath, fullRoot, comparison)) return true;
+
+            // 根目录（如 "/" 或 "C:\"）保留尾部分隔符；其余补一个分隔符再比较前缀。
+            var rootWithSeparator = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+                || fullRoot.EndsWith(Path.AltDirectorySeparatorChar)
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
+
+            return fullPath.StartsWith(rootWithSeparator, comparison);
+        }
+
+        /// <summary>
+        /// 逐段解析绝对路径中的符号链接/目录联接（已存在段），不存在的尾部保持词法拼接。
+        /// 最多跟随 32 层链接，超过则抛出 IOException 由调用方拒绝。
+        /// </summary>
+        private static string ResolveRealPath(string fullPath, int depth)
+        {
+            if (depth > 32) throw new IOException("Too many symbolic links in path.");
+
+            string? pathRoot = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(pathRoot)) return fullPath;
+
+            string current = pathRoot;
+            string remainder = fullPath.Substring(pathRoot.Length);
+            var segments = remainder.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            foreach (var segment in segments)
+            {
+                string next = Path.Combine(current, segment);
+                string? linkTarget = TryGetLinkTarget(next);
+                if (linkTarget != null)
+                {
+                    string targetFull = Path.IsPathRooted(linkTarget)
+                        ? linkTarget
+                        : Path.Combine(Path.GetDirectoryName(next) ?? current, linkTarget);
+                    current = ResolveRealPath(Path.GetFullPath(targetFull), depth + 1);
+                }
+                else
+                {
+                    current = next;
+                }
+            }
+
+            return Path.GetFullPath(current);
+        }
+
+        private static string? TryGetLinkTarget(string path)
+        {
+            FileSystemInfo? info = null;
+            try
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.Directory) != 0)
+                    info = new DirectoryInfo(path);
+                else
+                    info = new FileInfo(path);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException
+                                           or IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+
+            if (info.LinkTarget == null) return null;
+            try
+            {
+                var final = info.ResolveLinkTarget(returnFinalTarget: true);
+                return final?.FullName ?? info.LinkTarget;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 损坏/悬空链接：仍返回其字面目标，交给上层按目标路径做包含判断。
+                return info.LinkTarget;
             }
         }
 

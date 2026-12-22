@@ -59,7 +59,11 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
 
     // 共享后端（ReuseMemory=true + PoolCapacity>1）可被多个引擎并发调用；
     // 每次 Compute 从池中租用独立 workspace，返回后归还，避免实例锁串行化。
+    internal const int MaxPooledWorkspaces = 8;
     private readonly ConcurrentBag<ConditionWorkspace> _workspacePool = new();
+    private readonly object _workspacePoolGate = new();
+
+    internal int PooledWorkspaceCount => _workspacePool.Count;
 
     private sealed class ConditionWorkspace
     {
@@ -105,7 +109,16 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
         var ws = new ConditionWorkspace();
         ws.Ensure(frames, Math.Max(1, NativeBlas.Threads));
-        _workspacePool.Add(ws);
+        ReturnWorkspace(ws);
+    }
+
+    private void ReturnWorkspace(ConditionWorkspace ws)
+    {
+        lock (_workspacePoolGate)
+        {
+            if (_workspacePool.Count >= MaxPooledWorkspaces) return;
+            _workspacePool.Add(ws);
+        }
     }
 
     public string ComputeBackend => NativeBlas.BackendName;
@@ -191,7 +204,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         }
         finally
         {
-            _workspacePool.Add(ws);
+            ReturnWorkspace(ws);
         }
     }
 

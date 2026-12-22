@@ -116,7 +116,12 @@ namespace AstraTTS.Web.Controllers
             TtsResult result;
             try
             {
-                result = await _sdk.PredictAsync(request.Input, options, avatarId);
+                result = await _sdk.PredictAsync(request.Input, options, avatarId, null, HttpContext.RequestAborted);
+            }
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            {
+                Response.StatusCode = 499;
+                return new EmptyResult();
             }
             catch (TtsValidationException ex)
             {

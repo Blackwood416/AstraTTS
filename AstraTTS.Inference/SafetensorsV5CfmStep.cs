@@ -72,7 +72,11 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
 
     // 共享后端（ReuseMemory=true + PoolCapacity>1）可被多个引擎并发调用；
     // 每次 Step 从池中租用独立 workspace，返回后归还，避免实例锁串行化。
+    internal const int MaxPooledWorkspaces = 8;
     private readonly ConcurrentBag<StepWorkspace> _workspacePool = new();
+    private readonly object _workspacePoolGate = new();
+
+    internal int PooledWorkspaceCount => _workspacePool.Count;
 
     private sealed class StepWorkspace
     {
@@ -246,6 +250,15 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         }
         finally
         {
+            ReturnWorkspace(ws);
+        }
+    }
+
+    private void ReturnWorkspace(StepWorkspace ws)
+    {
+        lock (_workspacePoolGate)
+        {
+            if (_workspacePool.Count >= MaxPooledWorkspaces) return;
             _workspacePool.Add(ws);
         }
     }
@@ -342,7 +355,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
         var ws = new StepWorkspace();
         ws.Ensure(frames);
-        _workspacePool.Add(ws);
+        ReturnWorkspace(ws);
     }
 
     private float[] ComputeTimeEmbedding(float t)

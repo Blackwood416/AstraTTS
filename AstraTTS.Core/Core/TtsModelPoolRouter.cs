@@ -167,6 +167,20 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 获取指定音色对应模型的实际采样率（必要时惰性初始化该模型池）。
+        /// 用于流式响应头/CLI 输出在混合 V2(32k)/V5(48k) 模型场景下携带正确采样率。
+        /// </summary>
+        public async Task<int> GetSamplingRateAsync(string? avatarId = null, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+            var route = ResolveRoute(avatarId);
+            var slot = GetOrCreateSlot(route);
+            await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+            return slot.Pool.SamplingRate;
+        }
+
+        /// <summary>
         /// 解析音色对应的模型路由（供诊断与测试使用）。
         /// </summary>
         internal (string Key, string ModelId, bool UseEngineV2) ResolveRoute(string? avatarId)

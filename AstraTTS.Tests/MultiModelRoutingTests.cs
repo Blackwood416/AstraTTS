@@ -623,5 +623,59 @@ namespace AstraTTS.Tests
             Assert.Equal("ref", aliceEngine.LastOptions.ReferenceId);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "alice_model"), aliceEngine.Config!.ModelsV2Dir);
         }
+
+        [Fact]
+        public async Task Router_GetSamplingRateAsync_ResolvesPerAvatarRate_AndLazilyInitializesPool()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "v5model");
+            var config = CreateConfig(res);
+            config.Avatars.Add(new Avatar { Id = "v5", ModelId = "v5model" });
+
+            var loaded = new List<FakeEngine>();
+            using var sdk = new AstraTtsSdk(config, cfg =>
+            {
+                var engine = new FakeEngine
+                {
+                    SamplingRate = cfg.DefaultAvatarId == "v5model" ? 48000 : 32000
+                };
+                lock (loaded) loaded.Add(engine);
+                return engine;
+            });
+
+            await sdk.InitializeAsync();
+            Assert.Equal(32000, sdk.SamplingRate);
+            Assert.Single(loaded);
+
+            int v5Rate = await sdk.GetSamplingRateAsync("v5");
+            Assert.Equal(48000, v5Rate);
+            Assert.Equal(2, loaded.Count);
+            Assert.Equal(32000, sdk.SamplingRate);
+
+            int defaultRate = await sdk.GetSamplingRateAsync(null);
+            Assert.Equal(32000, defaultRate);
+            Assert.Equal(2, loaded.Count);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictAsync_ObservesCancellationBeforeLease()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            int factoryCalls = 0;
+            using var sdk = new AstraTtsSdk(config, _ =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                return new FakeEngine();
+            });
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => sdk.PredictAsync("hello", cancellationToken: cts.Token));
+            Assert.Equal(0, factoryCalls);
+        }
     }
 }

@@ -604,11 +604,12 @@ namespace AstraTTS.CLI
         {
             bool json = _jsonOutput;
             var options = BuildOptions();
+            int outputRate = await sdk.GetSamplingRateAsync(_currentAvatarId);
             if (!json)
             {
                 Console.WriteLine($"\n[Bench] text: {text}");
                 Console.WriteLine($"[Bench] runs: 1 warmup + {runs}");
-                Console.WriteLine($"[Bench] threads: intra={Environment.ProcessorCount} config, provider={sdk.SamplingRate}Hz output\n");
+                Console.WriteLine($"[Bench] threads: intra={Environment.ProcessorCount} config, provider={outputRate}Hz output\n");
             }
 
             var totals = new List<InferenceStats>();
@@ -623,7 +624,8 @@ namespace AstraTTS.CLI
                 bool warmup = i == 0;
                 if (!warmup && st != null) totals.Add(st);
 
-                double audioSecs = result.Audio.Length / (double)sdk.SamplingRate;
+                int runRate = result.SampleRate > 0 ? result.SampleRate : outputRate;
+                double audioSecs = result.Audio.Length / (double)runRate;
                 double wallMs = sw.Elapsed.TotalMilliseconds;
                 double runRtf = st != null && st.Rtf > 0
                     ? st.Rtf
@@ -632,7 +634,7 @@ namespace AstraTTS.CLI
                 if (!json)
                 {
                     Console.WriteLine($"[{(warmup ? "warmup" : "run " + i),-7}] wall={sw.ElapsedMilliseconds,6}ms " +
-                                      $"tokens={result.TokenCount,4} audio={result.Audio.Length / (double)sdk.SamplingRate:F2}s" +
+                                      $"tokens={result.TokenCount,4} audio={result.Audio.Length / (double)runRate:F2}s" +
                                       (st != null ? $" RTF={st.Rtf:F3}" : ""));
                     if (!warmup && st != null)
                         Console.WriteLine(st.ToDetailedString());
@@ -702,7 +704,7 @@ namespace AstraTTS.CLI
                 Avatar = _currentAvatarId,
                 Reference = _currentReferenceId,
                 Config = TTSConfig.LoadedPath,
-                SampleRate = sdk.SamplingRate,
+                SampleRate = outputRate,
                 Samples = records,
                 Averages = averages,
                 Breakdown = avgBreakdown
@@ -746,7 +748,8 @@ namespace AstraTTS.CLI
 
                 string fileName = GetEffectiveOutputPath(_outputPath, _currentAvatarId ?? "default");
                 EnsureDirectoryExists(fileName);
-                AudioHelper.SaveWav(fileName, result.Audio, sdk.SamplingRate);
+                int outputRate = result.SampleRate > 0 ? result.SampleRate : sdk.SamplingRate;
+                AudioHelper.SaveWav(fileName, result.Audio, outputRate);
                 if (interactive)
                     Console.WriteLine($"Done in {sw.ElapsedMilliseconds}ms. Saved to {fileName}");
                 else
@@ -799,6 +802,7 @@ namespace AstraTTS.CLI
         {
             Console.WriteLine("🎵 Streaming to file...");
             var options = BuildOptions();
+            int outputRate = await sdk.GetSamplingRateAsync(_currentAvatarId);
             var sw = Stopwatch.StartNew();
             var all = new List<float>();
             double firstChunkMs = -1;
@@ -809,16 +813,16 @@ namespace AstraTTS.CLI
                 chunks++;
                 if (firstChunkMs < 0) firstChunkMs = sw.Elapsed.TotalMilliseconds;
                 if (chunk.Length > 0) all.AddRange(chunk);
-                Console.Write($"\r🔊 Chunk {chunks}: +{chunk.Length / (double)sdk.SamplingRate:F2}s " +
-                              $"(累计 {all.Count / (double)sdk.SamplingRate:F2}s, {sw.ElapsedMilliseconds}ms)   ");
+                Console.Write($"\r🔊 Chunk {chunks}: +{chunk.Length / (double)outputRate:F2}s " +
+                              $"(累计 {all.Count / (double)outputRate:F2}s, {sw.ElapsedMilliseconds}ms)   ");
             }
 
             sw.Stop();
             Console.WriteLine();
             EnsureDirectoryExists(path);
-            AudioHelper.SaveWav(path, all.ToArray(), sdk.SamplingRate);
+            AudioHelper.SaveWav(path, all.ToArray(), outputRate);
 
-            double audioSecs = all.Count / (double)sdk.SamplingRate;
+            double audioSecs = all.Count / (double)outputRate;
             Console.WriteLine($"首块 {firstChunkMs:F0}ms | 总 {sw.ElapsedMilliseconds}ms | " +
                               $"{chunks} chunks | 音频 {audioSecs:F2}s | RTF {sw.ElapsedMilliseconds / 1000.0 / Math.Max(audioSecs, 1e-6):F3}");
             Console.WriteLine($"Saved to {path}");
@@ -828,8 +832,9 @@ namespace AstraTTS.CLI
         {
             Console.WriteLine("🎵 Streaming playback...");
             var sw = Stopwatch.StartNew();
+            int outputRate = await sdk.GetSamplingRateAsync(_currentAvatarId);
 
-            var ttsFormat = new WaveFormat(sdk.SamplingRate, 16, 1);
+            var ttsFormat = new WaveFormat(outputRate, 16, 1);
             var lockFreeProvider = new LockFreeWaveProvider(ttsFormat, sdk.Config.LockFreeBufferSize)
             {
                 ReadFully = true
@@ -861,11 +866,11 @@ namespace AstraTTS.CLI
             else
             {
                 unixPlayer = new UnixAudioPlayer();
-                unixPlayer.Init(sdk.SamplingRate);
+                unixPlayer.Init(outputRate);
                 waveOut = unixPlayer;
             }
 
-            using var pipeline = new AudioPipeline(sdk.SamplingRate, 20, 20);
+            using var pipeline = new AudioPipeline(outputRate, 20, 20);
             var options = BuildOptions();
 
             int chunkCount = 0;
@@ -903,9 +908,9 @@ namespace AstraTTS.CLI
                     playbackStarted = true;
                 }
 
-                double bufSecs = isWindows ? lockFreeProvider.BufferedBytes / (double)(sdk.SamplingRate * 2) : 0;
+                double bufSecs = isWindows ? lockFreeProvider.BufferedBytes / (double)(outputRate * 2) : 0;
                 string bufInfo = isWindows ? $"(buf: {bufSecs:F1}s)" : "";
-                Console.Write($"\r🔊 Chunk {chunkCount}: +{samples / (double)sdk.SamplingRate:F2}s {bufInfo}  ");
+                Console.Write($"\r🔊 Chunk {chunkCount}: +{samples / (double)outputRate:F2}s {bufInfo}  ");
 
                 allAudio.AddRange(chunk);
             }
@@ -957,7 +962,7 @@ namespace AstraTTS.CLI
 
             string savePath = GetEffectiveOutputPath(_outputPath, _currentAvatarId ?? "default");
             EnsureDirectoryExists(savePath);
-            AudioHelper.SaveWav(savePath, allAudio.ToArray(), sdk.SamplingRate);
+            AudioHelper.SaveWav(savePath, allAudio.ToArray(), outputRate);
             Console.WriteLine($"Saved to {savePath}");
         }
 

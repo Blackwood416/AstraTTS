@@ -51,7 +51,16 @@ namespace AstraTTS.Web.Controllers
             };
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId);
+            TtsResult result;
+            try
+            {
+                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, HttpContext.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                Response.StatusCode = 499;
+                return new EmptyResult();
+            }
             sw.Stop();
 
             var elapsedMs = sw.Elapsed.TotalMilliseconds;
@@ -128,14 +137,26 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = cfgRate
             };
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+            var streamToken = linkedCts.Token;
+            int sampleRate;
+            try
+            {
+                sampleRate = await _sdk.GetSamplingRateAsync(avatarId, streamToken);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
+                return;
+            }
+
             Response.ContentType = "audio/pcm";
             Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
-            Response.Headers.Append("X-Audio-Sample-Rate", _sdk.SamplingRate.ToString());
+            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
             Response.Headers.Append("X-Audio-Channels", "1");
             Response.Headers.Append("X-Audio-Format", "f32le");
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
-            var streamToken = linkedCts.Token;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(text, options, avatarId, referenceId, streamToken))
@@ -158,13 +179,24 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
-        public Task<IActionResult> CreateStreamSession([FromBody] TtsRequest request)
+        public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Text))
-                return Task.FromResult<IActionResult>(BadRequest(new { error = "Text cannot be empty" }));
+                return BadRequest(new { error = "Text cannot be empty" });
 
             if (ValidateRequestOptions(request) is { } validationError)
-                return Task.FromResult<IActionResult>(BadRequest(new { error = validationError }));
+                return BadRequest(new { error = validationError });
+
+            int sampleRate;
+            try
+            {
+                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, HttpContext.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                Response.StatusCode = 499;
+                return new EmptyResult();
+            }
 
             var sessionId = _sessionManager.CreateSession(
                     request.Text,
@@ -183,15 +215,15 @@ namespace AstraTTS.Web.Controllers
 
             var streamUrl = Url.Action(nameof(GetStream), new { sessionId = sessionId });
 
-            return Task.FromResult<IActionResult>(Ok(new
+            return Ok(new
             {
                 sessionId,
                 streamUrl,
                 contentType = "audio/pcm",
-                sampleRate = _sdk.SamplingRate,
+                sampleRate,
                 channels = 1,
                 format = "f32le"
-            }));
+            });
         }
 
 
@@ -226,9 +258,28 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
+            var streamToken = linkedCts.Token;
+            int sampleRate;
+            try
+            {
+                sampleRate = await _sdk.GetSamplingRateAsync(session.AvatarId, streamToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _sessionManager.RemoveSession(sessionId);
+                session.DisposeCancellationTokenSource();
+                if (!Response.HasStarted)
+                {
+                    Response.StatusCode = 499;
+                    await Response.WriteAsync("Stream cancelled by client");
+                }
+                return;
+            }
+
             Response.ContentType = "audio/pcm";
             Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
-            Response.Headers.Append("X-Audio-Sample-Rate", _sdk.SamplingRate.ToString());
+            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
             Response.Headers.Append("X-Audio-Channels", "1");
             Response.Headers.Append("X-Audio-Format", "f32le");
 
@@ -245,8 +296,6 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = session.CfgRate
             };
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
-            var streamToken = linkedCts.Token;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, streamToken))
@@ -626,6 +675,7 @@ namespace AstraTTS.Web.Controllers
         /// 如果指定了 useV2 参数，会交叉验证 models_v1/models_v2 和 avatars 目录。
         /// </summary>
         /// <param name="useV2">null=返回所有avatars目录, true=交叉验证models_v2, false=交叉验证models_v1</param>
+        [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("fs/avatars")]
         public IActionResult ListAvatarDirectories([FromQuery] bool? useV2 = null)

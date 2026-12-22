@@ -1,5 +1,7 @@
+using System.Reflection;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
+using AstraTTS.Web.Controllers;
 using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -40,6 +42,14 @@ namespace AstraTTS.Web.Tests
 
             var actionContext = new ActionContext(httpContext, new RouteData(), new ActionDescriptor());
             return new AuthorizationFilterContext(actionContext, new List<IFilterMetadata>());
+        }
+
+        [Fact]
+        public void ListAvatarDirectories_RequiresAdminEndpoint()
+        {
+            var method = typeof(TtsController).GetMethod(nameof(TtsController.ListAvatarDirectories));
+            Assert.NotNull(method);
+            Assert.NotNull(method!.GetCustomAttribute<AdminEndpointAttribute>());
         }
 
         [Fact]
