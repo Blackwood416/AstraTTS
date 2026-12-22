@@ -1899,7 +1899,10 @@ namespace AstraTTS.Core.Core
             if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
                 TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 32], 32, new float[512 * 32]));
             if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
+            {
+                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(632));
                 TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 32], 32, 0.5f, new float[32 * 1024]));
+            }
             if (_v5EncpBackend is SafetensorsV5Encp encp)
                 TryWarm("encp", () => encp.Compute(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 1, 2 }, new float[1025 * 8], 8));
             if (warmVocoder && _v5VocoderBackend is SafetensorsV5Vocoder vocoder)

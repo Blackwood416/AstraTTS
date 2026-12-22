@@ -305,6 +305,14 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         return velocity;
     }
 
+    /// <summary>Preallocates the persistent workspace and fills the attention ArrayPool for a typical frame count.</summary>
+    public void Warmup(int frames)
+    {
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        _workspace.Ensure(frames);
+        using var attn = new AttentionWorkspace(frames);
+    }
+
     private float[] ComputeTimeEmbedding(float t)
     {
         var emb = new float[256];
@@ -624,15 +632,22 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                         float max = HorizontalMax(vmax);
                         for (; j < frames; j++) if (row[j] > max) max = row[j];
                         var vmaxB = Vector256.Create(max);
+                        var dsum = Vector256<double>.Zero;
                         j = 0;
                         for (; j + 8 <= frames; j += 8)
                         {
                             var e = MathOps.Exp256(Avx.LoadVector256(row + j) - vmaxB);
                             Avx.Store(row + j, e);
+                            dsum = Avx.Add(dsum, Avx.ConvertToVector256Double(e.GetLower()));
+                            dsum = Avx.Add(dsum, Avx.ConvertToVector256Double(e.GetUpper()));
                         }
-                        for (; j < frames; j++) row[j] = MathF.Exp(row[j] - max);
-                        double sum = 0;
-                        for (int k = 0; k < frames; k++) sum += row[k];
+                        double sum = HorizontalSumDouble(dsum);
+                        for (; j < frames; j++)
+                        {
+                            float e = MathF.Exp(row[j] - max);
+                            row[j] = e;
+                            sum += e;
+                        }
                         float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
                         var invB = Vector256.Create(inv);
                         j = 0;
@@ -834,6 +849,14 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         return MathF.Max(m1, m2);
     }
 
+    private static double HorizontalSumDouble(Vector256<double> v)
+    {
+        var lo = v.GetLower();
+        var hi = Avx.ExtractVector128(v, 1);
+        var s = Sse2.Add(lo, hi);
+        return s.GetElement(0) + s.GetElement(1);
+    }
+
     private static void AttentionScalar(float[] q, float[] k, float[] v, float[] attnOut, int frames, int threads)
     {
         Parallel.For(0, Heads, new ParallelOptions { MaxDegreeOfParallelism = threads }, head =>
@@ -898,23 +921,36 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         int paddedLen = frames + 2 * ConvPad;
         Parallel.For(0, ConvGroups, new ParallelOptions { MaxDegreeOfParallelism = threads }, g =>
         {
-            var padded = new float[ConvChannels * paddedLen];
-            var outG = new float[ConvChannels * frames];
-            for (int c = 0; c < ConvChannels; c++)
-                Array.Copy(input, (g * ConvChannels + c) * frames, padded, c * paddedLen + ConvPad, frames);
-            for (int tap = 0; tap < ConvKernel; tap++)
-                NativeBlas.Sgemm(ConvChannels, frames, ConvChannels, taps[g][tap], ConvChannels,
-                                 padded, paddedLen, outG, frames, accumulate: tap > 0, bOffset: tap, maxThreads: 1);
-            for (int o = 0; o < ConvChannels; o++)
+            var padded = ArrayPool<float>.Shared.Rent(ConvChannels * paddedLen);
+            var outG = ArrayPool<float>.Shared.Rent(ConvChannels * frames);
+            try
             {
-                float b = bias[g * ConvChannels + o];
-                int row = o * frames;
-                int outRow = (g * ConvChannels + o) * frames;
-                for (int i = 0; i < frames; i++)
+                for (int c = 0; c < ConvChannels; c++)
                 {
-                    float v = outG[row + i] + b;
-                    output[outRow + i] = v * MathF.Tanh(Softplus(v));
+                    int baseOff = c * paddedLen;
+                    Array.Clear(padded, baseOff, ConvPad);
+                    Array.Clear(padded, baseOff + ConvPad + frames, ConvPad);
+                    Array.Copy(input, (g * ConvChannels + c) * frames, padded, baseOff + ConvPad, frames);
                 }
+                for (int tap = 0; tap < ConvKernel; tap++)
+                    NativeBlas.Sgemm(ConvChannels, frames, ConvChannels, taps[g][tap], ConvChannels,
+                                     padded, paddedLen, outG, frames, accumulate: tap > 0, bOffset: tap, maxThreads: 1);
+                for (int o = 0; o < ConvChannels; o++)
+                {
+                    float b = bias[g * ConvChannels + o];
+                    int row = o * frames;
+                    int outRow = (g * ConvChannels + o) * frames;
+                    for (int i = 0; i < frames; i++)
+                    {
+                        float v = outG[row + i] + b;
+                        output[outRow + i] = v * MathF.Tanh(Softplus(v));
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(padded);
+                ArrayPool<float>.Shared.Return(outG);
             }
         });
     }

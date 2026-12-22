@@ -947,6 +947,19 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
    - 短句 adaptive max=568 实测：总 **6.74 s**，RTF **1.547**，首块 **4.39 s**（已快于 ORT 4.485 s），
      ASR CER 0.000；长句 10.28 s 音频总 **12.20 s**，RTF **1.187**，首块 4.93 s，CER 0.000。
    - 数值与 P5 后逐比特一致，`dotnet test` 83/83 通过。
+23. **P7 `gpt_step` 量化 GEMV 重写 + cfm 细节优化**：
+   - `SafetensorsGptStep`（agy 实现）：4-row 预打包 `[out/4][in/32][4][32]` +
+     `Avx2.MultiplyAddAdjacent(pairs, ones16)` 一步完成 int16→int32 归约（保持 vpmaddubsw 饱和语义）；
+     单步作用域 spin-barrier 线程池（默认 4T，步间阻塞在 ManualResetEventSlim，步内零休眠）；
+     单遍顺序注意力（validLen>=65 时按 KV 行切片并行，Dot32Ptr/PV AVX2+FMA）、持久化零分配工作区、
+     向量化激活与 LayerNorm。
+     实测：validLen 33 11.40 → **3.02 ms**（4T，3.77×；6T 2.54 ms）；validLen 483 24.48 → **5.43 ms**（4.51×）；
+     NativeParity avg10 13.1 → **6.7 ms**（含 ~4 ms 参考文件磁盘读，纯计算 ~3 ms）；topk 50/50、
+     k_new/v_new 2.38e-6/2.15e-6 不变。
+   - `SafetensorsV5CfmStep`：attention softmax 用 `Vector256<double>` 向量化求和；GroupedConv 改用
+     ArrayPool 并清零 padding（避免池化脏数据产生 NaN）；新增 `Warmup(632)` 预分配持久化工作区与
+     attention ArrayPool；加载期调用。T=632 419 → **404.8 ms**（attn 84 → 75.7 ms），T=173 ~154–170 ms；
+     velocity maxabs 5.364e-6 不变。`dotnet test` 83/83 通过。
 
 ---
 
