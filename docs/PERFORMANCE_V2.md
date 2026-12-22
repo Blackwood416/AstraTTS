@@ -904,6 +904,12 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      ups 合计 181.7 → 25.2 ms（7.2×），res 847.3 → 563.7 ms（1.50×），post+tanh 5.4 → 2.0 ms。
    - 数值：vocoder.audio440 max_abs 4.238e-5（≤5e-5）、mean 2.790e-6、cos 1.0；P4 encp/其它子图
      无数值变化；`dotnet test` 83/83 通过。
+19. **cfm_step attention 接入 6×16 预打包内核**：
+   - `AttentionSgemm` 不再使用通用 `NativeBlas.Sgemm`，每头把缩放后的 Q 存入连续 `[T,64]`，
+     K^T 直接打包为 `[T/16][64][16]`，V 按 16 列面板打包为 `[4][T][16]`（全部复用
+     ArrayPool 工作区），QK 与 PV 均改走 `SgemmPackedB(maxThreads:1)`，16 头外层并行。
+   - T=632 第二次调用 attn 101 → **79.9 ms**，cfm_step 543 → **524.9 ms**；T=173 277 → **267.4 ms**；
+     velocity maxabs 5.364e-6 不变。
 
 ---
 

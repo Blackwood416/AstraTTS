@@ -448,17 +448,21 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     {
         public readonly float[][] Q = new float[Heads][];
         public readonly float[][] KT = new float[Heads][];
+        public readonly float[][] VPacked = new float[Heads][];
         public readonly float[][] Scores = new float[Heads][];
         public readonly float[][] Out = new float[Heads][];
 
         public AttentionWorkspace(int frames)
         {
             int qSize = checked(frames * HeadDim);
+            int kPackedSize = checked(((frames + 15) / 16) * HeadDim * 16);
+            int vPackedSize = checked(frames * HeadDim);
             int sSize = checked(frames * frames);
             for (int h = 0; h < Heads; h++)
             {
                 Q[h] = ArrayPool<float>.Shared.Rent(qSize);
-                KT[h] = ArrayPool<float>.Shared.Rent(qSize);
+                KT[h] = ArrayPool<float>.Shared.Rent(kPackedSize);
+                VPacked[h] = ArrayPool<float>.Shared.Rent(vPackedSize);
                 Scores[h] = ArrayPool<float>.Shared.Rent(sSize);
                 Out[h] = ArrayPool<float>.Shared.Rent(qSize);
             }
@@ -470,6 +474,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
             {
                 ArrayPool<float>.Shared.Return(Q[h]);
                 ArrayPool<float>.Shared.Return(KT[h]);
+                ArrayPool<float>.Shared.Return(VPacked[h]);
                 ArrayPool<float>.Shared.Return(Scores[h]);
                 ArrayPool<float>.Shared.Return(Out[h]);
             }
@@ -481,23 +486,81 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         Parallel.For(0, Heads, new ParallelOptions { MaxDegreeOfParallelism = threads }, head =>
         {
             var qh = ws.Q[head];
-            var khT = ws.KT[head];
+            var kp = ws.KT[head];
+            var vp = ws.VPacked[head];
             var scores = ws.Scores[head];
             var outH = ws.Out[head];
             int col = head * HeadDim;
             int kCol = Hidden + col;
+            int vCol = 2 * Hidden + col;
             for (int i = 0; i < frames; i++)
             {
                 int srcQ = i * 3 * Hidden + col;
-                int srcK = i * 3 * Hidden + kCol;
                 int dst = i * HeadDim;
-                for (int d = 0; d < HeadDim; d++)
+                if (MathOps.HasAvx2Fma)
                 {
-                    qh[dst + d] = qkv[srcQ + d] * QkScale;
-                    khT[d * frames + i] = qkv[srcK + d] * QkScale;
+                    var scaleV = Vector256.Create(QkScale);
+                    fixed (float* qp = qh)
+                    fixed (float* qkvp = qkv)
+                    {
+                        float* src = qkvp + srcQ;
+                        float* d = qp + dst;
+                        for (int d0 = 0; d0 < HeadDim; d0 += 8)
+                            Avx.Store(d + d0, Avx.Multiply(Avx.LoadVector256(src + d0), scaleV));
+                    }
+                }
+                else
+                {
+                    for (int d = 0; d < HeadDim; d++)
+                        qh[dst + d] = qkv[srcQ + d] * QkScale;
                 }
             }
-            NativeBlas.Sgemm(frames, frames, HeadDim, qh, HeadDim, khT, frames, scores, frames, maxThreads: 1);
+            // Pack K^T [64, frames] and V [frames, 64] for the 6x16 packed SGEMM kernel.
+            int nPanels = (frames + 15) / 16;
+            for (int jp = 0; jp < nPanels; jp++)
+            {
+                long panelBase = (long)jp * HeadDim * 16;
+                int j0 = jp * 16;
+                int cols = Math.Min(16, frames - j0);
+                for (int kk = 0; kk < HeadDim; kk++)
+                {
+                    long dst = panelBase + (long)kk * 16;
+                    int kSrc = kk;
+                    int lane = 0;
+                    for (; lane < cols; lane++)
+                        kp[dst + lane] = qkv[(j0 + lane) * 3 * Hidden + kCol + kSrc] * QkScale;
+                    for (; lane < 16; lane++) kp[dst + lane] = 0f;
+                }
+            }
+            for (int jp = 0; jp < 4; jp++)
+            {
+                long panelBase = (long)jp * frames * 16;
+                int j0 = jp * 16;
+                if (MathOps.HasAvx2Fma)
+                {
+                    fixed (float* vpp = vp)
+                    fixed (float* qkvp = qkv)
+                    {
+                        for (int kk = 0; kk < frames; kk++)
+                        {
+                            float* src = qkvp + kk * 3 * Hidden + vCol + j0;
+                            float* dst = vpp + panelBase + (long)kk * 16;
+                            Avx.Store(dst, Avx.LoadVector256(src));
+                            Avx.Store(dst + 8, Avx.LoadVector256(src + 8));
+                        }
+                    }
+                }
+                else
+                {
+                    for (int kk = 0; kk < frames; kk++)
+                    {
+                        int src = kk * 3 * Hidden + vCol + j0;
+                        long dst = panelBase + (long)kk * 16;
+                        for (int lane = 0; lane < 16; lane++) vp[dst + lane] = qkv[src + lane];
+                    }
+                }
+            }
+            NativeBlas.SgemmPackedB(frames, frames, HeadDim, qh, HeadDim, kp, scores, frames, maxThreads: 1);
             if (MathOps.HasAvx2Fma && frames >= 8)
             {
                 fixed (float* sp = scores)
@@ -548,8 +611,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                     for (int j = 0; j < frames; j++) scores[row + j] *= inv;
                 }
             }
-            NativeBlas.Sgemm(frames, HeadDim, frames, scores, frames, qkv, 3 * Hidden, outH, HeadDim,
-                bOffset: 2 * Hidden + col, maxThreads: 1);
+            NativeBlas.SgemmPackedB(frames, HeadDim, frames, scores, frames, vp, outH, HeadDim, maxThreads: 1);
             for (int i = 0; i < frames; i++)
                 Array.Copy(outH, i * HeadDim, attnOut, i * Hidden + col, HeadDim);
         });
