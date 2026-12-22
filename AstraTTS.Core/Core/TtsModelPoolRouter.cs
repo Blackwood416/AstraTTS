@@ -1,0 +1,438 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AstraTTS.Core.Config;
+
+namespace AstraTTS.Core.Core
+{
+    /// <summary>
+    /// 按音色/请求路由到不同模型目录的引擎池路由器。
+    /// 每个模型（引擎类型 + 模型 ID）拥有一个独立的 <see cref="TtsEnginePool"/>：
+    /// 默认音色的池在 <see cref="InitializeAsync"/> 时初始化，其余模型在首次租借时惰性初始化。
+    /// </summary>
+    public class TtsModelPoolRouter : IDisposable
+    {
+        private readonly TTSConfig _config;
+        private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
+        private readonly object _gate = new();
+        private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
+        private bool _disposed;
+
+        private sealed class PoolSlot
+        {
+            public PoolSlot(string key, TtsEnginePool pool)
+            {
+                Key = key;
+                Pool = pool;
+            }
+
+            public string Key { get; }
+            public TtsEnginePool Pool { get; }
+            public SemaphoreSlim InitGate { get; } = new(1, 1);
+            public volatile bool Initialized;
+            public volatile Exception? InitError;
+        }
+
+        /// <summary>
+        /// 每个模型池的容量（与 config.PoolCapacity 一致，最小为 1）。
+        /// 路由器中所有模型池使用相同容量；总并发容量为 Capacity * PoolCount。
+        /// </summary>
+        public int Capacity => Math.Max(1, _config.PoolCapacity);
+
+        /// <summary>是否已完成默认模型池的初始化。</summary>
+        public bool IsInitialized
+        {
+            get
+            {
+                string defaultKey = ResolveRoute(null).Key;
+                lock (_gate)
+                {
+                    return _pools.TryGetValue(defaultKey, out var slot)
+                           && slot.Initialized
+                           && slot.Pool.IsInitialized;
+                }
+            }
+        }
+
+        /// <summary>当前已创建的模型池数量（包含正在初始化的池）。</summary>
+        public int PoolCount
+        {
+            get { lock (_gate) return _pools.Count; }
+        }
+
+        /// <summary>当前已创建的模型池 key 快照（格式为 "v2:&lt;modelId&gt;" / "v1:&lt;modelId&gt;"）。</summary>
+        public IReadOnlyList<string> ModelKeys
+        {
+            get { lock (_gate) return _pools.Keys.ToList(); }
+        }
+
+        /// <summary>所有模型池当前已租出的引擎数量之和。</summary>
+        public int ActiveLeases
+        {
+            get
+            {
+                List<TtsEnginePool> pools = SnapshotPools();
+                int total = 0;
+                foreach (var pool in pools) total += pool.ActiveLeases;
+                return total;
+            }
+        }
+
+        /// <summary>所有模型池当前空闲引擎数量之和。</summary>
+        public int Available
+        {
+            get
+            {
+                List<TtsEnginePool> pools = SnapshotPools();
+                int total = 0;
+                foreach (var pool in pools) total += pool.Available;
+                return total;
+            }
+        }
+
+        /// <summary>
+        /// 采样率。优先取默认模型池；默认池尚未初始化时取任意已初始化池；都没有时返回 32000。
+        /// </summary>
+        public int SamplingRate
+        {
+            get
+            {
+                string defaultKey = ResolveRoute(null).Key;
+                List<PoolSlot> slots;
+                lock (_gate)
+                {
+                    if (_pools.TryGetValue(defaultKey, out var defaultSlot)
+                        && defaultSlot.Initialized
+                        && defaultSlot.Pool.IsInitialized)
+                    {
+                        return defaultSlot.Pool.SamplingRate;
+                    }
+                    slots = _pools.Values.ToList();
+                }
+
+                foreach (var slot in slots)
+                {
+                    if (slot.Initialized && slot.Pool.IsInitialized)
+                        return slot.Pool.SamplingRate;
+                }
+                return 32000;
+            }
+        }
+
+        public TtsModelPoolRouter(TTSConfig config)
+            : this(config, null)
+        {
+        }
+
+        /// <summary>
+        /// 可注入引擎工厂（供单元测试使用）。
+        /// </summary>
+        public TtsModelPoolRouter(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory)
+        {
+            _config = config ?? throw new ArgumentNullException(nameof(config));
+            _engineFactory = engineFactory;
+        }
+
+        /// <summary>
+        /// 初始化默认音色对应的模型池（保持启动预热语义）。
+        /// 其它模型池在首次 <see cref="LeaseAsync"/> 时惰性初始化。
+        /// </summary>
+        public async Task InitializeAsync()
+        {
+            ThrowIfDisposed();
+            var route = ResolveRoute(null);
+            var slot = GetOrCreateSlot(route);
+            await EnsureInitializedAsync(slot, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 按音色 ID 租借对应模型池的引擎实例。使用完毕后需 Dispose 返回的 Lease。
+        /// </summary>
+        /// <param name="avatarId">
+        /// 音色 ID（可选）。null/空白时使用 config.DefaultAvatarId。
+        /// 未知音色会路由到默认模型池，以便引擎按既有逻辑抛出音色校验错误。
+        /// </param>
+        public async Task<EngineLease> LeaseAsync(string? avatarId = null, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var route = ResolveRoute(avatarId);
+            var slot = GetOrCreateSlot(route);
+            await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+            return await slot.Pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 解析音色对应的模型路由（供诊断与测试使用）。
+        /// </summary>
+        internal (string Key, string ModelId, bool UseEngineV2) ResolveRoute(string? avatarId)
+        {
+            string effectiveAvatarId = string.IsNullOrWhiteSpace(avatarId)
+                ? _config.DefaultAvatarId
+                : avatarId!;
+
+            Avatar? avatar = _config.Avatars?.FirstOrDefault(a => a.Id == effectiveAvatarId);
+            // 兼容旧配置：DefaultAvatarId 找不到条目时回退到 GetDefaultAvatar() 的语义（与 TtsEngineV2 一致）。
+            if (avatar == null && effectiveAvatarId == _config.DefaultAvatarId && _config.Avatars != null)
+                avatar = _config.GetDefaultAvatar();
+
+            bool useV2;
+            string modelId;
+            if (avatar == null)
+            {
+                // 未知音色：路由到默认模型，让引擎在推理时按既有逻辑报告未知音色错误。
+                useV2 = _config.UseEngineV2;
+                modelId = _config.DefaultAvatarId;
+            }
+            else
+            {
+                useV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
+                modelId = ResolveModelId(avatar, useV2);
+            }
+
+            string key = $"{(useV2 ? "v2" : "v1")}:{modelId}";
+            return (key, modelId, useV2);
+        }
+
+        private string ResolveModelId(Avatar avatar, bool useV2)
+        {
+            if (!string.IsNullOrWhiteSpace(avatar.ModelId))
+                return avatar.ModelId!.Trim();
+
+            string baseDir = useV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
+            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(baseDir, avatar.Id)))
+                return avatar.Id;
+
+            return _config.DefaultAvatarId;
+        }
+
+        private PoolSlot GetOrCreateSlot((string Key, string ModelId, bool UseEngineV2) route)
+        {
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                if (_pools.TryGetValue(route.Key, out var existing))
+                    return existing;
+
+                var poolConfig = CreatePoolConfig(_config, route.ModelId, route.UseEngineV2);
+                var pool = new TtsEnginePool(poolConfig, _engineFactory);
+                var slot = new PoolSlot(route.Key, pool);
+                _pools[route.Key] = slot;
+                return slot;
+            }
+        }
+
+        private async Task EnsureInitializedAsync(PoolSlot slot, CancellationToken cancellationToken)
+        {
+            if (slot.Initialized && slot.InitError == null)
+                return;
+
+            await slot.InitGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (slot.InitError != null)
+                    throw slot.InitError;
+                if (slot.Initialized)
+                    return;
+
+                try
+                {
+                    await slot.Pool.InitializeAsync().ConfigureAwait(false);
+                    slot.Initialized = true;
+                }
+                catch (Exception ex)
+                {
+                    // 初始化失败：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
+                    slot.InitError = ex;
+                    RemoveSlot(slot);
+                    slot.Pool.Dispose();
+                    throw;
+                }
+            }
+            finally
+            {
+                slot.InitGate.Release();
+            }
+        }
+
+        private void RemoveSlot(PoolSlot slot)
+        {
+            lock (_gate)
+            {
+                if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
+                    _pools.Remove(slot.Key);
+            }
+        }
+
+        private List<TtsEnginePool> SnapshotPools()
+        {
+            lock (_gate)
+            {
+                return _pools.Values.Select(s => s.Pool).ToList();
+            }
+        }
+
+        private void ThrowIfDisposed()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+            }
+        }
+
+        public void Dispose()
+        {
+            List<TtsEnginePool> pools;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                pools = _pools.Values.Select(s => s.Pool).ToList();
+                _pools.Clear();
+            }
+
+            foreach (var pool in pools)
+            {
+                // 池自身会延迟销毁仍有在途租约的引擎。
+                pool.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 为单个模型池克隆配置：只改 DefaultAvatarId（= modelId）与 UseEngineV2，
+        /// 其余设置与 Avatars 保持不变，且不修改原始配置。
+        /// </summary>
+        internal static TTSConfig CreatePoolConfig(TTSConfig source, string modelId, bool useEngineV2)
+        {
+            return new TTSConfig
+            {
+                ResourcesDir = source.ResourcesDir,
+                DefaultAvatarId = modelId,
+                Avatars = source.Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
+                UseEngineV2 = useEngineV2,
+
+                UseDirectML = source.UseDirectML,
+                CfmBucketFrames = source.CfmBucketFrames,
+                DirectMLWarmupFrames = source.DirectMLWarmupFrames != null
+                    ? new List<int>(source.DirectMLWarmupFrames)
+                    : null,
+                VocoderBucketFrames = source.VocoderBucketFrames,
+                V5VocoderBackend = source.V5VocoderBackend,
+                V5FrontendBackend = source.V5FrontendBackend,
+                VqEncoderBackend = source.VqEncoderBackend,
+                V5CfmCondBackend = source.V5CfmCondBackend,
+                SslBackend = source.SslBackend,
+                BertBackend = source.BertBackend,
+                GptEncoderBackend = source.GptEncoderBackend,
+                GptStepBackend = source.GptStepBackend,
+                SovitsBackend = source.SovitsBackend,
+                V5CfmStepBackend = source.V5CfmStepBackend,
+                V5EncpBackend = source.V5EncpBackend,
+                StreamPipeline = source.StreamPipeline,
+                IntraOpThreadsByGraph = source.IntraOpThreadsByGraph != null
+                    ? new Dictionary<string, int>(source.IntraOpThreadsByGraph)
+                    : null,
+                IntraOpSpinningByGraph = source.IntraOpSpinningByGraph != null
+                    ? new Dictionary<string, bool>(source.IntraOpSpinningByGraph)
+                    : null,
+                DirectMLSessions = source.DirectMLSessions != null
+                    ? new List<string>(source.DirectMLSessions)
+                    : null,
+                V2Accelerator = source.V2Accelerator,
+                VulkanDeviceIndex = source.VulkanDeviceIndex,
+                VulkanValidation = source.VulkanValidation,
+                VulkanModules = source.VulkanModules != null
+                    ? new List<string>(source.VulkanModules)
+                    : null,
+                VulkanFallbackToCpu = source.VulkanFallbackToCpu,
+                VulkanPrecision = source.VulkanPrecision,
+                UseCoreML = source.UseCoreML,
+                CoreMLFlags = source.CoreMLFlags,
+
+                IntraOpNumThreads = source.IntraOpNumThreads,
+                InterOpNumThreads = source.InterOpNumThreads,
+                GraphOptimizationLevel = source.GraphOptimizationLevel,
+                IntraOpAllowSpinning = source.IntraOpAllowSpinning,
+                PoolCapacity = source.PoolCapacity,
+                ReuseMemory = source.ReuseMemory,
+
+                Speed = source.Speed,
+                NoiseScale = source.NoiseScale,
+                TopK = source.TopK,
+                Temperature = source.Temperature,
+
+                StreamingChunkSize = source.StreamingChunkSize,
+                StreamingPreBufferChunks = source.StreamingPreBufferChunks,
+                StreamingMode = source.StreamingMode,
+
+                WasapiExclusiveMode = source.WasapiExclusiveMode,
+                LockFreeBufferSize = source.LockFreeBufferSize,
+
+                DebugMode = source.DebugMode,
+                Inference = CloneInference(source.Inference),
+                G2P = CloneG2P(source.G2P),
+
+                EnableAdminEndpoints = source.EnableAdminEndpoints,
+                AdminApiKey = source.AdminApiKey,
+                AllowedBrowseRoots = source.AllowedBrowseRoots != null
+                    ? new List<string>(source.AllowedBrowseRoots)
+                    : null,
+                ConverterPython = source.ConverterPython,
+            };
+        }
+
+        private static Avatar CloneAvatar(Avatar source)
+        {
+            return new Avatar
+            {
+                Id = source.Id,
+                Name = source.Name,
+                Description = source.Description,
+                UseEngineV2 = source.UseEngineV2,
+                ModelId = source.ModelId,
+                DefaultReferenceId = source.DefaultReferenceId,
+                References = source.References?.Select(r => new ReferenceAudio
+                {
+                    Id = r.Id,
+                    Name = r.Name,
+                    AudioPath = r.AudioPath,
+                    Text = r.Text,
+                    Language = r.Language,
+                }).ToList() ?? new List<ReferenceAudio>(),
+            };
+        }
+
+        private static TTSConfig.InferenceConfig CloneInference(TTSConfig.InferenceConfig? source)
+        {
+            if (source == null) return new TTSConfig.InferenceConfig();
+            return new TTSConfig.InferenceConfig
+            {
+                MaxRetries = source.MaxRetries,
+                MinTokenMultiplierChinese = source.MinTokenMultiplierChinese,
+                MinTokenMultiplierJapanese = source.MinTokenMultiplierJapanese,
+                MinTokenMultiplierEnglish = source.MinTokenMultiplierEnglish,
+                MinTokenMultiplierOther = source.MinTokenMultiplierOther,
+                SampleSteps = source.SampleSteps,
+                CfgRate = source.CfgRate,
+            };
+        }
+
+        private static TTSConfig.G2PConfig CloneG2P(TTSConfig.G2PConfig? source)
+        {
+            if (source == null) return new TTSConfig.G2PConfig();
+            return new TTSConfig.G2PConfig
+            {
+                CustomDictPath = source.CustomDictPath,
+                PriorityMode = source.PriorityMode,
+                Languages = source.Languages != null
+                    ? new List<string>(source.Languages)
+                    : null!,
+            };
+        }
+    }
+}

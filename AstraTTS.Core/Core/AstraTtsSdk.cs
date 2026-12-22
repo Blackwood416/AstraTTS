@@ -11,7 +11,8 @@ namespace AstraTTS.Core.Core
     /// </summary>
     public class AstraTtsSdk : IDisposable
     {
-        private TtsEnginePool? _pool;
+        private TtsModelPoolRouter? _router;
+        private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
         private TTSConfig _config;
         private readonly object _lock = new();
         private bool _disposed;
@@ -26,7 +27,7 @@ namespace AstraTTS.Core.Core
                 lock (_lock)
                 {
                     ThrowIfDisposed();
-                    return _pool!.SamplingRate;
+                    return _router!.SamplingRate;
                 }
             }
         }
@@ -69,7 +70,7 @@ namespace AstraTTS.Core.Core
                 lock (_lock)
                 {
                     ThrowIfDisposed();
-                    return _pool!.IsInitialized;
+                    return _router!.IsInitialized;
                 }
             }
         }
@@ -82,7 +83,7 @@ namespace AstraTTS.Core.Core
                 lock (_lock)
                 {
                     ThrowIfDisposed();
-                    return _pool!.Capacity;
+                    return _router!.Capacity;
                 }
             }
         }
@@ -95,7 +96,7 @@ namespace AstraTTS.Core.Core
                 lock (_lock)
                 {
                     ThrowIfDisposed();
-                    return _pool!.ActiveLeases;
+                    return _router!.ActiveLeases;
                 }
             }
         }
@@ -108,7 +109,7 @@ namespace AstraTTS.Core.Core
                 lock (_lock)
                 {
                     ThrowIfDisposed();
-                    return _pool!.Available;
+                    return _router!.Available;
                 }
             }
         }
@@ -118,9 +119,18 @@ namespace AstraTTS.Core.Core
         /// </summary>
         /// <param name="config">配置对象。如果为 null 则尝试加载默认配置。</param>
         public AstraTtsSdk(TTSConfig? config = null)
+            : this(config, null)
+        {
+        }
+
+        /// <summary>
+        /// 可注入引擎工厂（供单元测试使用）。
+        /// </summary>
+        internal AstraTtsSdk(TTSConfig? config, Func<TTSConfig, ITtsEngine>? engineFactory)
         {
             _config = config ?? TTSConfig.Load();
-            _pool = new TtsEnginePool(_config);
+            _engineFactory = engineFactory;
+            _router = new TtsModelPoolRouter(_config, _engineFactory);
         }
 
         /// <summary>
@@ -128,13 +138,13 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public async Task InitializeAsync()
         {
-            TtsEnginePool pool;
+            TtsModelPoolRouter router;
             lock (_lock)
             {
                 ThrowIfDisposed();
-                pool = _pool!;
+                router = _router!;
             }
-            await pool.InitializeAsync().ConfigureAwait(false);
+            await router.InitializeAsync().ConfigureAwait(false);
         }
 
         /// <summary>
@@ -161,32 +171,32 @@ namespace AstraTTS.Core.Core
                 targetConfig = config ?? _config;
             }
 
-            var newPool = new TtsEnginePool(targetConfig);
+            var newRouter = new TtsModelPoolRouter(targetConfig, _engineFactory);
             try
             {
-                await newPool.InitializeAsync().ConfigureAwait(false);
+                await newRouter.InitializeAsync().ConfigureAwait(false);
             }
             catch
             {
-                newPool.Dispose();
+                newRouter.Dispose();
                 throw;
             }
 
-            TtsEnginePool oldPool;
+            TtsModelPoolRouter oldRouter;
             lock (_lock)
             {
                 if (_disposed)
                 {
-                    newPool.Dispose();
+                    newRouter.Dispose();
                     throw new ObjectDisposedException(nameof(AstraTtsSdk));
                 }
-                oldPool = _pool!;
-                _pool = newPool;
+                oldRouter = _router!;
+                _router = newRouter;
                 _config = targetConfig;
             }
 
-            // 旧池立即标记 disposed；已租出的旧引擎在租约归还时释放，避免打断在途请求。
-            oldPool.Dispose();
+            // 旧路由器立即标记 disposed；已租出的旧引擎在租约归还时释放，避免打断在途请求。
+            oldRouter.Dispose();
         }
 
         /// <summary>
@@ -220,17 +230,17 @@ namespace AstraTTS.Core.Core
             if (string.IsNullOrWhiteSpace(text))
                 throw new ArgumentException("Text cannot be empty.", nameof(text));
 
-            TtsEnginePool pool;
+            TtsModelPoolRouter router;
             TTSConfig config;
             lock (_lock)
             {
                 ThrowIfDisposed();
-                pool = _pool!;
+                router = _router!;
                 config = _config;
             }
 
             var opt = PrepareOptions(options, config, avatarId, referenceId);
-            using var lease = await pool.LeaseAsync().ConfigureAwait(false);
+            using var lease = await router.LeaseAsync(opt.AvatarId).ConfigureAwait(false);
             return await lease.Engine.PredictAsync(text, opt).ConfigureAwait(false);
         }
 
@@ -248,17 +258,17 @@ namespace AstraTTS.Core.Core
             if (string.IsNullOrWhiteSpace(text))
                 throw new ArgumentException("Text cannot be empty.", nameof(text));
 
-            TtsEnginePool pool;
+            TtsModelPoolRouter router;
             TTSConfig config;
             lock (_lock)
             {
                 ThrowIfDisposed();
-                pool = _pool!;
+                router = _router!;
                 config = _config;
             }
 
             var opt = PrepareOptions(options, config, avatarId, referenceId);
-            using var lease = await pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await router.LeaseAsync(opt.AvatarId, cancellationToken).ConfigureAwait(false);
             await foreach (var chunk in lease.Engine.PredictStreamAsync(text, opt, cancellationToken).ConfigureAwait(false))
             {
                 yield return chunk;
@@ -269,8 +279,8 @@ namespace AstraTTS.Core.Core
         {
             // 复制调用方的 options，避免修改其对象（并发复用同一 options 时会产生竞态）。
             var opt = CloneOptions(options) ?? CreateDefaultOptions(config);
-            opt.AvatarId = avatarId ?? config.DefaultAvatarId;
-            opt.ReferenceId = referenceId;
+            opt.AvatarId = avatarId ?? opt.AvatarId ?? config.DefaultAvatarId;
+            opt.ReferenceId = referenceId ?? opt.ReferenceId;
             opt.Languages ??= config.G2P.Languages != null ? new List<string>(config.G2P.Languages) : null;
             return opt;
         }
@@ -321,15 +331,15 @@ namespace AstraTTS.Core.Core
 
         public void Dispose()
         {
-            TtsEnginePool? pool;
+            TtsModelPoolRouter? router;
             lock (_lock)
             {
                 if (_disposed) return;
                 _disposed = true;
-                pool = _pool;
-                _pool = null;
+                router = _router;
+                _router = null;
             }
-            pool?.Dispose();
+            router?.Dispose();
         }
     }
 }

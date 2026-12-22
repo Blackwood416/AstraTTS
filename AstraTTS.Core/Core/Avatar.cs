@@ -27,6 +27,15 @@ namespace AstraTTS.Core.Core
         public bool? UseEngineV2 { get; set; }
 
         /// <summary>
+        /// 此音色显式使用的模型 ID 或模型目录（可选）。
+        /// 非空时直接作为模型目录名/路径（相对模型基础目录 models_v2 / models_v1，
+        /// 或绝对路径），优先级高于按 Avatar.Id 自动探测目录。
+        /// null/空字符串表示自动：若模型基础目录下存在与 Avatar.Id 同名的目录则使用它，
+        /// 否则回退到 DefaultAvatarId 对应的默认模型。
+        /// </summary>
+        public string? ModelId { get; set; }
+
+        /// <summary>
         /// 默认/Fallback 参考音频 ID。如果请求中不指定，则使用此音频。
         /// </summary>
         public string DefaultReferenceId { get; set; } = "default";
