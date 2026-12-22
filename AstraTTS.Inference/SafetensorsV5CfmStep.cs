@@ -67,6 +67,50 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     private readonly float[] _normOutW, _normOutB; // [2048, 1024], [2048]
     private readonly float[] _projOutW, _projOutB; // [1024, 100], [100]
     private readonly Block[] _blocks;
+    private readonly CfmWorkspace _workspace = new();
+
+    private sealed class CfmWorkspace
+    {
+        public int Frames;
+        public float[] XT = Array.Empty<float>();
+        public float[] Hidden = Array.Empty<float>();
+        public float[] ChannelMajor = Array.Empty<float>();
+        public float[] Conv1 = Array.Empty<float>();
+        public float[] Conv2 = Array.Empty<float>();
+        public float[] RopeCos = Array.Empty<float>();
+        public float[] RopeSin = Array.Empty<float>();
+        public float[] Norm = Array.Empty<float>();
+        public float[] Qkv = Array.Empty<float>();
+        public float[] AttnOut = Array.Empty<float>();
+        public float[] Proj = Array.Empty<float>();
+        public float[] Inter = Array.Empty<float>();
+        public float[] FfOut = Array.Empty<float>();
+        public float[] Mod = Array.Empty<float>();
+        public float[] ModOut = Array.Empty<float>();
+        public float[] VelT = Array.Empty<float>();
+
+        public void Ensure(int frames)
+        {
+            if (frames <= Frames) return;
+            Frames = frames;
+            XT = new float[checked(frames * SafetensorsV5CfmStep.Mel)];
+            Hidden = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            ChannelMajor = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Conv1 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Conv2 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            RopeCos = new float[checked(frames * 32)];
+            RopeSin = new float[checked(frames * 32)];
+            Norm = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Qkv = new float[checked(frames * 3 * SafetensorsV5CfmStep.Hidden)];
+            AttnOut = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Proj = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Inter = new float[checked(frames * SafetensorsV5CfmStep.Ffn)];
+            FfOut = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+            Mod = new float[6 * SafetensorsV5CfmStep.Hidden];
+            ModOut = new float[2 * SafetensorsV5CfmStep.Hidden];
+            VelT = new float[checked(frames * SafetensorsV5CfmStep.Mel)];
+        }
+    }
 
     public string ComputeBackend => NativeBlas.BackendName;
 
@@ -177,31 +221,33 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         if (staticCond.Length != Hidden * frames)
             throw new ArgumentException($"staticCond must have {Hidden * frames} values, got {staticCond.Length}", nameof(staticCond));
         int threads = Math.Max(1, NativeBlas.Threads);
+        var ws = _workspace;
+        ws.Ensure(frames);
 
         // 1. input_embed: x^T @ proj[:, 0:100]^T + static -> [T, 1024].
-        var xT = new float[frames * Mel];
+        var xT = ws.XT;
         for (int c = 0; c < Mel; c++)
         {
             int src = c * frames;
             for (int i = 0; i < frames; i++) xT[i * Mel + c] = x[src + i];
         }
-        var hidden = new float[frames * Hidden];
+        var hidden = ws.Hidden;
         NativeBlas.Sgemm(frames, Hidden, Mel, xT, Mel, _inputProjW, Hidden, hidden, Hidden);
-        for (int i = 0; i < hidden.Length; i++) hidden[i] += staticCond[i];
+        for (int i = 0; i < frames * Hidden; i++) hidden[i] += staticCond[i];
 
         // 2. conv_pos_embed: transpose to channel-major, two grouped convs (GELU-like
         //    x*tanh(softplus(x))) with residual, then transpose back.
-        var channelMajor = new float[Hidden * frames];
+        var channelMajor = ws.ChannelMajor;
         for (int i = 0; i < frames; i++)
         {
             int src = i * Hidden;
             for (int c = 0; c < Hidden; c++) channelMajor[c * frames + i] = hidden[src + c];
         }
-        var conv1 = new float[Hidden * frames];
+        var conv1 = ws.Conv1;
         GroupedConv(channelMajor, frames, _conv0Taps, _conv0Bias, conv1, threads);
-        var conv2 = new float[Hidden * frames];
+        var conv2 = ws.Conv2;
         GroupedConv(conv1, frames, _conv2Taps, _conv2Bias, conv2, threads);
-        for (int i = 0; i < conv2.Length; i++) conv2[i] += channelMajor[i];
+        for (int i = 0; i < frames * Hidden; i++) conv2[i] += channelMajor[i];
         for (int i = 0; i < frames; i++)
         {
             int dst = i * Hidden;
@@ -212,8 +258,8 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         var timeSiLU = ComputeTimeEmbedding(t);
 
         // Precompute the partial-RoPE cos/sin tables once per step.
-        var ropeCos = new float[frames * 32];
-        var ropeSin = new float[frames * 32];
+        var ropeCos = ws.RopeCos;
+        var ropeSin = ws.RopeSin;
         for (int i = 0; i < frames; i++)
         {
             int off = i * 32;
@@ -226,13 +272,13 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         }
 
         // Reusable per-step block workspace (avoids ~530 MB of per-block allocations).
-        var norm = new float[frames * Hidden];
-        var qkv = new float[frames * 3 * Hidden];
-        var attnOut = new float[frames * Hidden];
-        var proj = new float[frames * Hidden];
-        var inter = new float[frames * Ffn];
-        var ffOut = new float[frames * Hidden];
-        var mod = new float[6 * Hidden];
+        var norm = ws.Norm;
+        var qkv = ws.Qkv;
+        var attnOut = ws.AttnOut;
+        var proj = ws.Proj;
+        var inter = ws.Inter;
+        var ffOut = ws.FfOut;
+        var mod = ws.Mod;
 
         // 4. 22 DiT blocks.
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_CFM_TIMING") == "1";
@@ -247,10 +293,10 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 $"qkv={tm.Qkv:F1} attn={tm.Attn:F1} out={tm.Out:F1} ff={tm.Ff:F1}");
 
         // 5. norm_out AdaLN + proj_out -> velocity [100, T].
-        var modOut = new float[2 * Hidden];
+        var modOut = ws.ModOut;
         MatVec(timeSiLU, _normOutW, 2 * Hidden, Hidden, _normOutB, modOut);
         LayerNormModulate(hidden, hidden, frames, modOut, scaleOffset: 0, shiftOffset: Hidden, threads);
-        var velT = new float[frames * Mel];
+        var velT = ws.VelT;
         NativeBlas.Sgemm(frames, Mel, Hidden, hidden, Hidden, _projOutW, Mel, velT, Mel);
         AddBiasRows(velT, frames, Mel, _projOutB, threads);
         var velocity = new float[Mel * frames];

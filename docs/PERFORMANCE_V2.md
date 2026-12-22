@@ -912,6 +912,11 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      velocity maxabs 5.364e-6 不变。
    - cfm SGEMM 线程数扫描（10/12/14/15/16/17/18）：16 线程最佳，T=632 524.9 → **459–473 ms**，
      T=173 267.4 → **193.8 ms**（18 线程因 AVX2 全核降频反而 662 ms），默认从 12 改为 16。
+20. **cfm_step 持久化工作区**：
+   - `SafetensorsV5CfmStep` 持有按最大帧数增长的 `CfmWorkspace`（xT/hidden/conv1/2/RoPE/
+     norm/qkv/attnOut/proj/inter/ffOut/mod/velT），跨 Step 复用，不再每次调用 new ~32 MB LOH 数组；
+     仅最终 `velocity` 返回新数组。
+   - T=632 第二次 459–473 → **454.2 ms**；T=173 194 → **184.0 ms**；velocity maxabs 5.364e-6 不变。
 
 ---
 
