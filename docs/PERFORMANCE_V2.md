@@ -1120,3 +1120,20 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
 | GPT Step 动态量化纯托管实现 | topk_values maxabs 1.1e-5、indices 50/50 一致；k/v_new maxabs 2.4e-6；约 12.6 ms/步（快于 ORT）；全 native 短句 ASR CER 0.000（§6.12.9） |
 | V5 CFM DiT 纯托管实现 | velocity maxabs 5.6e-6、cos 1.0；全 native 短句 ASR CER 0.000；性能待优化（§6.12.10） |
 | CPU 无定长桶时自适应流式 core | 单对实验：200→max568，6 窗→3 窗，总 17.79→13.96 s，首块 5.08→5.16 s，CER 0.000；重复实验遇后台 stress 失败，先作为初步结果 |
+
+---
+
+## 29. Vulkan GPU 后端（M0：基础设施 + 能力探针 + GEMM 微基准）
+
+按 roadmap 第 4 步，新增纯托管 `AstraTTS.Vulkan` 项目（`Vortice.Vulkan 3.4.0`，无原生 DLL，动态加载系统 Vulkan loader，不依赖 Vulkan SDK；SPIR-V 离线编译并嵌入 DLL）。完整设计与结果见 `docs/VULKAN_BACKEND.md`。
+
+**M0 实测（Intel Arc A770 16GB，Vulkan 1.4.364 / 驱动 101.9261）：**
+- A770 在 Vulkan 下支持 Cooperative Matrix 组合：`M8 N8 K16 FP16→F32`、`M8 N8 K16 BF16→F32`（另有 int8/uint8 8×8×32）；默认 subgroup=32，SLM 48 KB。
+- 简单 64×64 分块 F32 GEMM 在 1000×3072×3072 达 **~4.0 TFLOPS**（GPU timestamp 中位 4.74 ms）；
+- Cooperative Matrix FP16/BF16 GEMM（8×8×16，4 子组/64×64 workgroup，直接全局 load 的 M0 基线）在 1000×3072×3072 达 **~19.3 TFLOPS 有效吞吐**（0.977 ms），约 F32 的 4.8×；
+- 数值：小形状完整对拍 F32 max_abs 1.6e-7、FP16 vsF32 relL2 2.7e-4（vs量化参考 ~1e-7）、BF16 vsF32 relL2 2.1e-3（vs量化参考 ~1e-7），cos ≥ 0.999998；
+- `ASTRATTS_VK_VALIDATION=1` 完整 benchmark **Validation Error = 0**；
+- 构建 0 错误，`dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**89/89 通过**（新增 5 个 Vulkan M0 SkippableFact 测试）。
+- 说明：M0 的 CM GEMM 是直接全局 `coopMatLoad` 的基线，未做 shared-memory staging/double buffer/tile 优化，19.3 TFLOPS 仍有提升空间；Transfer 队列异步重叠推迟到 M5，当前只用单 Compute 队列。用户已确认 `gpt_encoder` 加入首批 GPU 模块，M5 允许测试 V5 小首窗（core=160..200）。
+
+下一步 M1：生产化 Arena/PipelineCache/同步与 B1–B3 通用算子 + 优化 CoopMat GEMM；随后 M2 迁移 V5 `cfm_step` + `cfm_cond`。

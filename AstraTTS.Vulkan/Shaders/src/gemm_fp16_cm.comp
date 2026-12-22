@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer A { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float16_t b[]; };
+layout(set = 0, binding = 2) buffer C { float cbuf[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid / 32u;
+    uint sgRow = sg / 2u;
+    uint sgCol = sg % 2u;
+    uint blockRow = gl_WorkGroupID.y * 64u;
+    uint blockCol = gl_WorkGroupID.x * 64u;
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> aTiles[4];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> bTiles[4];
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[16];
+    for (int i = 0; i < 16; i++) acc[i] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < pc.K; k += 16u) {
+        for (int mi = 0; mi < 4; mi++) {
+            uint r = blockRow + sgRow * 32u + uint(mi) * 8u;
+            coopMatLoad(aTiles[mi], a, r * pc.K + k, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (int ni = 0; ni < 4; ni++) {
+            uint col = blockCol + sgCol * 32u + uint(ni) * 8u;
+            coopMatLoad(bTiles[ni], b, k * pc.N + col, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (int mi = 0; mi < 4; mi++) {
+            for (int ni = 0; ni < 4; ni++) {
+                acc[mi * 4 + ni] = coopMatMulAdd(aTiles[mi], bTiles[ni], acc[mi * 4 + ni]);
+            }
+        }
+    }
+    for (int mi = 0; mi < 4; mi++) {
+        for (int ni = 0; ni < 4; ni++) {
+            uint r = blockRow + sgRow * 32u + uint(mi) * 8u;
+            uint col = blockCol + sgCol * 32u + uint(ni) * 8u;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> tmp = acc[mi * 4 + ni];
+            coopMatStore(tmp, cbuf, r * pc.N + col, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}
+
+
+

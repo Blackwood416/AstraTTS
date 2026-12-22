@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AssemblyName>AstraTTS.Vulkan</AssemblyName>
+    <RootNamespace>AstraTTS.Vulkan</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Vortice.Vulkan" Version="3.4.0" />
+    <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
+    <EmbeddedResource Include="Shaders\spv\*.spv" LogicalName="AstraTTS.Vulkan.Shaders.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Library</OutputType>
@@ -34,6 +34,7 @@
     <PackageReference Include="Tokenizers.HuggingFace" Version="2.21.4" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
     <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
+    <ProjectReference Include="..\AstraTTS.Vulkan\AstraTTS.Vulkan.csproj" />
   </ItemGroup>
 <!--
   <ItemGroup>
@@ -58,3 +59,4 @@
     </Content>
   </ItemGroup> -->
 </Project>
+

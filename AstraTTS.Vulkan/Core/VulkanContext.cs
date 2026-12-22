@@ -1,0 +1,453 @@
+using System.Runtime.InteropServices;
+using Vortice.Vulkan;
+using VorticeVk = Vortice.Vulkan.Vulkan;
+
+namespace AstraTTS.Vulkan;
+
+public sealed class VulkanException : Exception
+{
+    public VulkanException(string message) : base(message) { }
+    public VulkanException(string message, Exception inner) : base(message, inner) { }
+}
+
+/// <summary>
+/// Minimal Vulkan compute context for M0/M1. It owns one instance, one logical device,
+/// one compute queue, one command pool, one reusable command buffer and one fence.
+/// All optional extensions are queried before enabling; no Vulkan SDK is required at runtime.
+/// </summary>
+public sealed unsafe class VulkanContext : IDisposable
+{
+    public VkInstance Instance { get; private set; }
+    public VkInstanceApi InstanceApi { get; private set; } = null!;
+    public VkPhysicalDevice PhysicalDevice { get; private set; }
+    public VkDevice Device { get; private set; }
+    public VkDeviceApi DeviceApi { get; private set; } = null!;
+    public VkQueue ComputeQueue { get; private set; }
+    public uint ComputeQueueFamily { get; private set; }
+    public VkCommandPool CommandPool { get; private set; }
+    public VkCommandBuffer CommandBuffer { get; private set; }
+    public VkFence Fence { get; private set; }
+    public VulkanDeviceInfo DeviceInfo { get; private set; } = null!;
+    public bool ValidationEnabled { get; private set; }
+
+    private bool _disposed;
+
+    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false)
+    {
+        var ctx = new VulkanContext();
+        try
+        {
+            ctx.Initialize(deviceIndex, enableValidation);
+            return ctx;
+        }
+        catch
+        {
+            ctx.Dispose();
+            throw;
+        }
+    }
+
+    private void Initialize(int deviceIndex, bool enableValidation)
+    {
+        string loader = OperatingSystem.IsWindows() ? "vulkan-1.dll"
+            : OperatingSystem.IsMacOS() ? "libvulkan.1.dylib"
+            : "libvulkan.so.1";
+        VkResult init = VorticeVk.vkInitialize(loader);
+        if (init != VkResult.Success)
+            throw new VulkanException($"Vulkan loader '{loader}' unavailable: {init}");
+
+        // Pick physical device first using probe-like enumeration so device selection is explicit.
+        byte* appName = (byte*)Marshal.StringToCoTaskMemUTF8("AstraTTS.Vulkan");
+        byte* engineName = (byte*)Marshal.StringToCoTaskMemUTF8("AstraTTS");
+        try
+        {
+            var app = new VkApplicationInfo
+            {
+                sType = VkStructureType.ApplicationInfo,
+                pApplicationName = appName,
+                applicationVersion = new VkVersion(1, 0, 0),
+                pEngineName = engineName,
+                engineVersion = new VkVersion(1, 0, 0),
+                apiVersion = new VkVersion(1, 3, 0),
+            };
+
+            var layerName = Marshal.StringToCoTaskMemUTF8("VK_LAYER_KHRONOS_validation");
+            byte* layerPtr = (byte*)layerName;
+            byte** layerPtrs = null;
+            uint layerCount = 0;
+            try
+            {
+                if (enableValidation)
+                {
+                    // Check layer availability first.
+                    uint avail = 0;
+                    VkResult lr = VorticeVk.vkEnumerateInstanceLayerProperties(&avail, null);
+                    bool found = false;
+                    if (lr == VkResult.Success && avail > 0)
+                    {
+                        var layers = new VkLayerProperties[avail];
+                        fixed (VkLayerProperties* lp = layers)
+                            lr = VorticeVk.vkEnumerateInstanceLayerProperties(&avail, lp);
+                        if (lr == VkResult.Success)
+                        {
+                            foreach (var layer in layers)
+                            {
+                                byte* ln = layer.layerName;
+                                string name = Marshal.PtrToStringUTF8((IntPtr)ln) ?? "";
+                                if (name == "VK_LAYER_KHRONOS_validation") { found = true; break; }
+                            }
+                        }
+                    }
+                    if (found)
+                    {
+                        layerPtrs = &layerPtr;
+                        layerCount = 1;
+                        ValidationEnabled = true;
+                    }
+                }
+
+                var create = new VkInstanceCreateInfo
+                {
+                    sType = VkStructureType.InstanceCreateInfo,
+                    pApplicationInfo = &app,
+                    enabledLayerCount = layerCount,
+                    ppEnabledLayerNames = layerPtrs,
+                };
+                VkInstance instance = default;
+                VkResult r = VorticeVk.vkCreateInstance(&create, null, &instance);
+                if (r != VkResult.Success)
+                    throw new VulkanException($"vkCreateInstance failed: {r}");
+                Instance = instance;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(layerName);
+            }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem((IntPtr)appName);
+            Marshal.FreeCoTaskMem((IntPtr)engineName);
+        }
+
+        InstanceApi = VorticeVk.GetApi(Instance);
+
+        uint deviceCount = 0;
+        Check(InstanceApi.vkEnumeratePhysicalDevices(out deviceCount), "vkEnumeratePhysicalDevices(count)");
+        if (deviceCount == 0) throw new VulkanException("No Vulkan physical devices");
+        var physical = new VkPhysicalDevice[deviceCount];
+        Check(InstanceApi.vkEnumeratePhysicalDevices(physical.AsSpan()), "vkEnumeratePhysicalDevices");
+
+        int chosen = SelectDevice(InstanceApi, physical, deviceIndex);
+        PhysicalDevice = physical[chosen];
+        DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen);
+
+        // Choose a compute queue family: prefer pure compute over graphics|compute.
+        uint queueFamily = uint.MaxValue;
+        foreach (var qf in DeviceInfo.QueueFamilies)
+        {
+            if ((qf.Flags & VkQueueFlags.Compute) != 0 && (qf.Flags & VkQueueFlags.Graphics) == 0)
+            {
+                queueFamily = qf.Index;
+                break;
+            }
+        }
+        if (queueFamily == uint.MaxValue)
+        {
+            foreach (var qf in DeviceInfo.QueueFamilies)
+            {
+                if ((qf.Flags & VkQueueFlags.Compute) != 0)
+                {
+                    queueFamily = qf.Index;
+                    break;
+                }
+            }
+        }
+        if (queueFamily == uint.MaxValue) throw new VulkanException("No compute queue family");
+        ComputeQueueFamily = queueFamily;
+
+        // Enable required device extensions.
+        var enabledExts = new List<string>();
+        if (DeviceInfo.Extensions.Contains("VK_KHR_cooperative_matrix"))
+            enabledExts.Add("VK_KHR_cooperative_matrix");
+        if (DeviceInfo.Extensions.Contains("VK_KHR_shader_bfloat16"))
+            enabledExts.Add("VK_KHR_shader_bfloat16");
+        // These are core in 1.2/1.3, but enabling when exposed is harmless and documents intent.
+        // Do not enable promoted extensions that the loader may reject on strict implementations.
+
+        var extPtrs = new IntPtr[enabledExts.Count];
+        for (int i = 0; i < enabledExts.Count; i++)
+            extPtrs[i] = Marshal.StringToCoTaskMemUTF8(enabledExts[i]);
+        try
+        {
+            float priority = 1.0f;
+            var qci = new VkDeviceQueueCreateInfo
+            {
+                sType = VkStructureType.DeviceQueueCreateInfo,
+                queueFamilyIndex = queueFamily,
+                queueCount = 1,
+                pQueuePriorities = &priority,
+            };
+
+            VkPhysicalDeviceVulkan11Features f11 = new()
+            {
+                sType = VkStructureType.PhysicalDeviceVulkan11Features,
+                storageBuffer16BitAccess = true,
+                uniformAndStorageBuffer16BitAccess = true,
+            };
+            VkPhysicalDeviceVulkan12Features f12 = new()
+            {
+                sType = VkStructureType.PhysicalDeviceVulkan12Features,
+                storageBuffer8BitAccess = true,
+                uniformAndStorageBuffer8BitAccess = true,
+                shaderFloat16 = true,
+                vulkanMemoryModel = true,
+                shaderInt8 = true,
+                scalarBlockLayout = true,
+            };
+            VkPhysicalDeviceVulkan13Features f13 = new()
+            {
+                sType = VkStructureType.PhysicalDeviceVulkan13Features,
+                synchronization2 = true,
+                subgroupSizeControl = true,
+            };
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = new()
+            {
+                sType = VkStructureType.PhysicalDeviceCooperativeMatrixFeaturesKHR,
+                cooperativeMatrix = true,
+                cooperativeMatrixRobustBufferAccess = false,
+            };
+            VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf = new()
+            {
+                sType = VkStructureType.PhysicalDeviceShaderBfloat16FeaturesKHR,
+                shaderBFloat16Type = true,
+                shaderBFloat16DotProduct = true,
+                shaderBFloat16CooperativeMatrix = true,
+            };
+            f11.pNext = &f12;
+            f12.pNext = &f13;
+            f13.pNext = &fcm;
+            fcm.pNext = &fbf;
+
+            var deviceCreate = new VkDeviceCreateInfo
+            {
+                sType = VkStructureType.DeviceCreateInfo,
+                pNext = &f11,
+                queueCreateInfoCount = 1,
+                pQueueCreateInfos = &qci,
+                enabledExtensionCount = (uint)enabledExts.Count,
+            };
+            var extNamePtrs = new byte*[enabledExts.Count];
+            for (int i = 0; i < enabledExts.Count; i++)
+                extNamePtrs[i] = (byte*)extPtrs[i];
+            fixed (byte** epp = extNamePtrs)
+                deviceCreate.ppEnabledExtensionNames = epp;
+
+            VkDevice device = default;
+            VkResult dr = InstanceApi.vkCreateDevice(PhysicalDevice, &deviceCreate, null, &device);
+            if (dr != VkResult.Success)
+                throw new VulkanException($"vkCreateDevice failed: {dr} (extensions: {string.Join(",", enabledExts)})");
+            Device = device;
+        }
+        finally
+        {
+            foreach (var p in extPtrs) Marshal.FreeCoTaskMem(p);
+        }
+
+        DeviceApi = VorticeVk.GetApi(Instance, Device);
+        VkQueue queue = default;
+        DeviceApi.vkGetDeviceQueue(queueFamily, 0, &queue);
+        if (queue.IsNull) throw new VulkanException("vkGetDeviceQueue returned null queue");
+        ComputeQueue = queue;
+
+        var cpci = new VkCommandPoolCreateInfo
+        {
+            sType = VkStructureType.CommandPoolCreateInfo,
+            queueFamilyIndex = queueFamily,
+            flags = VkCommandPoolCreateFlags.ResetCommandBuffer,
+        };
+        VkCommandPool pool = default;
+        Check(DeviceApi.vkCreateCommandPool(&cpci, null, &pool), "vkCreateCommandPool");
+        CommandPool = pool;
+
+        var cbai = new VkCommandBufferAllocateInfo
+        {
+            sType = VkStructureType.CommandBufferAllocateInfo,
+            commandPool = CommandPool,
+            level = VkCommandBufferLevel.Primary,
+            commandBufferCount = 1,
+        };
+        VkCommandBuffer cmd = default;
+        Check(DeviceApi.vkAllocateCommandBuffers(&cbai, &cmd), "vkAllocateCommandBuffers");
+        CommandBuffer = cmd;
+
+        var fci = new VkFenceCreateInfo { sType = VkStructureType.FenceCreateInfo };
+        VkFence fence = default;
+        Check(DeviceApi.vkCreateFence(&fci, null, &fence), "vkCreateFence");
+        Fence = fence;
+    }
+
+    private static int SelectDevice(VkInstanceApi api, VkPhysicalDevice[] devices, int requested)
+    {
+        if (requested >= 0)
+        {
+            if (requested >= devices.Length) throw new VulkanException($"VulkanDeviceIndex {requested} out of range (count={devices.Length})");
+            return requested;
+        }
+        int best = -1;
+        int bestScore = int.MinValue;
+        for (int i = 0; i < devices.Length; i++)
+        {
+            var info = VulkanDeviceQuery.Describe(api, devices[i], i);
+            if (!info.QueueFamilies.Any(q => (q.Flags & VkQueueFlags.Compute) != 0)) continue;
+            int score = info.DeviceType switch
+            {
+                VkPhysicalDeviceType.DiscreteGpu => 1000,
+                VkPhysicalDeviceType.IntegratedGpu => 200,
+                VkPhysicalDeviceType.VirtualGpu => 100,
+                VkPhysicalDeviceType.Cpu => -1000,
+                _ => 0,
+            };
+            score += (int)Math.Min(24, info.MemoryHeaps.Where(h => (h.Flags & VkMemoryHeapFlags.DeviceLocal) != 0).Sum(h => (long)h.Size) / (1024L * 1024 * 1024)) * 10;
+            if (info.HasCooperativeMatrix) score += 50;
+            if (info.HasBfloat16CoopMat) score += 100;
+            if (score > bestScore) { bestScore = score; best = i; }
+        }
+        if (best < 0) throw new VulkanException("No suitable Vulkan compute device");
+        return best;
+    }
+
+    public VkPhysicalDeviceMemoryProperties GetMemoryProperties()
+    {
+        VkPhysicalDeviceMemoryProperties mem = default;
+        InstanceApi.vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, out mem);
+        return mem;
+    }
+
+    public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
+    {
+        var mem = GetMemoryProperties();
+        uint fallback = uint.MaxValue;
+        for (int i = 0; i < mem.memoryTypeCount; i++)
+        {
+            if ((typeBits & (1u << i)) == 0) continue;
+            var flags = mem.memoryTypes[i].propertyFlags;
+            if ((flags & required) != required) continue;
+            if (preferred == VkMemoryPropertyFlags.None || (flags & preferred) == preferred)
+                return (uint)i;
+            if (fallback == uint.MaxValue) fallback = (uint)i;
+        }
+        if (fallback == uint.MaxValue)
+            throw new VulkanException($"No memory type for required={required} preferred={preferred} bits=0x{typeBits:x}");
+        return fallback;
+    }
+
+    public VulkanBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties)
+    {
+        var bci = new VkBufferCreateInfo
+        {
+            sType = VkStructureType.BufferCreateInfo,
+            size = size,
+            usage = usage | VkBufferUsageFlags.TransferSrc | VkBufferUsageFlags.TransferDst,
+            sharingMode = VkSharingMode.Exclusive,
+        };
+        VkBuffer buffer = default;
+        Check(DeviceApi.vkCreateBuffer(&bci, null, &buffer), "vkCreateBuffer");
+        try
+        {
+            VkMemoryRequirements req;
+            DeviceApi.vkGetBufferMemoryRequirements(buffer, &req);
+            uint memType = FindMemoryType(req.memoryTypeBits, properties);
+            var mai = new VkMemoryAllocateInfo
+            {
+                sType = VkStructureType.MemoryAllocateInfo,
+                allocationSize = req.size,
+                memoryTypeIndex = memType,
+            };
+            VkDeviceMemory memory = default;
+            Check(DeviceApi.vkAllocateMemory(&mai, null, &memory), "vkAllocateMemory");
+            Check(DeviceApi.vkBindBufferMemory(buffer, memory, 0), "vkBindBufferMemory");
+            return new VulkanBuffer(this, buffer, memory, req.size, properties);
+        }
+        catch
+        {
+            DeviceApi.vkDestroyBuffer(buffer);
+            throw;
+        }
+    }
+
+    public void ResetCommandBuffer()
+    {
+        Check(DeviceApi.vkResetCommandBuffer(CommandBuffer, default), "vkResetCommandBuffer");
+    }
+
+    public void BeginCommandBuffer()
+    {
+        Check(DeviceApi.vkBeginCommandBuffer(CommandBuffer, VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer");
+    }
+
+    public void EndCommandBuffer()
+    {
+        Check(DeviceApi.vkEndCommandBuffer(CommandBuffer), "vkEndCommandBuffer");
+    }
+
+    public void SubmitAndWait(ulong timeoutNs = 30_000_000_000UL)
+    {
+        Check(DeviceApi.vkResetFences(Fence), "vkResetFences");
+        var submit = new VkSubmitInfo
+        {
+            sType = VkStructureType.SubmitInfo,
+            commandBufferCount = 1,
+        };
+        var cmd = CommandBuffer;
+        submit.pCommandBuffers = &cmd;
+        Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
+        Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
+    }
+
+    public void SubmitAndWait(ulong timeoutNs, out double gpuMs, VkQueryPool queryPool)
+    {
+        Check(DeviceApi.vkResetFences(Fence), "vkResetFences");
+        var submit = new VkSubmitInfo
+        {
+            sType = VkStructureType.SubmitInfo,
+            commandBufferCount = 1,
+        };
+        var cmd = CommandBuffer;
+        submit.pCommandBuffers = &cmd;
+        Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
+        Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
+        ulong* data = stackalloc ulong[2];
+        Check(DeviceApi.vkGetQueryPoolResults(queryPool, 0, 2, (nuint)16, data, 8, VkQueryResultFlags.Bit64), "vkGetQueryPoolResults");
+        gpuMs = (data[1] - data[0]) * 1e-6;
+    }
+
+    public void Check(VkResult result, string what)
+    {
+        if (result != VkResult.Success)
+            throw new VulkanException($"{what} failed: {result}");
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            if (Device.IsNotNull)
+            {
+                DeviceApi?.vkDeviceWaitIdle();
+                if (Fence.IsNotNull) DeviceApi?.vkDestroyFence(Fence);
+                if (CommandPool.IsNotNull) DeviceApi?.vkDestroyCommandPool(CommandPool);
+                DeviceApi?.vkDestroyDevice();
+            }
+        }
+        catch { }
+        try
+        {
+            if (Instance.IsNotNull) InstanceApi?.vkDestroyInstance();
+        }
+        catch { }
+    }
+}
+

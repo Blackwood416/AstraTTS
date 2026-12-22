@@ -1,0 +1,65 @@
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float cbuf[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+
+shared float sA[64][17];
+shared float sB[16][65];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint blockRow = gl_WorkGroupID.y * 64u;
+    uint blockCol = gl_WorkGroupID.x * 64u;
+
+    float acc[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) acc[r][c] = 0.0;
+
+    for (uint k0 = 0; k0 < pc.K; k0 += 16u) {
+        for (uint i = 0; i < 4u; i++) {
+            uint idx = tid + i * 256u;
+            uint r = idx / 16u;
+            uint c = idx % 16u;
+            uint gr = blockRow + r;
+            uint gk = k0 + c;
+            sA[r][c] = (gr < pc.M && gk < pc.K) ? a[gr * pc.K + gk] : 0.0;
+        }
+        for (uint i = 0; i < 4u; i++) {
+            uint idx = tid + i * 256u;
+            uint r = idx / 64u;
+            uint c = idx % 64u;
+            uint gk = k0 + r;
+            uint gc = blockCol + c;
+            sB[r][c] = (gk < pc.K && gc < pc.N) ? b[gk * pc.N + gc] : 0.0;
+        }
+        barrier();
+        uint rb = ty * 4u;
+        uint cb = tx * 4u;
+        for (uint kk = 0; kk < 16u; kk++) {
+            float av[4];
+            float bv[4];
+            for (int r = 0; r < 4; r++) av[r] = sA[rb + r][kk];
+            for (int c = 0; c < 4; c++) bv[c] = sB[kk][cb + c];
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                    acc[r][c] += av[r] * bv[c];
+        }
+        barrier();
+    }
+
+    uint rowBase = blockRow + ty * 4u;
+    uint colBase = blockCol + tx * 4u;
+    for (uint r = 0; r < 4u; r++) {
+        uint gr = rowBase + r;
+        if (gr >= pc.M) continue;
+        for (uint c = 0; c < 4u; c++) {
+            uint gc = colBase + c;
+            if (gc < pc.N) cbuf[gr * pc.N + gc] = acc[r][c];
+        }
+    }
+}
+

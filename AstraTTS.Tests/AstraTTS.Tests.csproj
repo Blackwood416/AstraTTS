@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
     <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
+    <ProjectReference Include="..\AstraTTS.Vulkan\AstraTTS.Vulkan.csproj" />
   </ItemGroup>
 
 </Project>
