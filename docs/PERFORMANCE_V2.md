@@ -910,6 +910,8 @@ DirectX 12 后端，AMD/NVIDIA/Intel 都能跑）。OpenVINO 属于 Intel 专用
      ArrayPool 工作区），QK 与 PV 均改走 `SgemmPackedB(maxThreads:1)`，16 头外层并行。
    - T=632 第二次调用 attn 101 → **79.9 ms**，cfm_step 543 → **524.9 ms**；T=173 277 → **267.4 ms**；
      velocity maxabs 5.364e-6 不变。
+   - cfm SGEMM 线程数扫描（10/12/14/15/16/17/18）：16 线程最佳，T=632 524.9 → **459–473 ms**，
+     T=173 267.4 → **193.8 ms**（18 线程因 AVX2 全核降频反而 662 ms），默认从 12 改为 16。
 
 ---
 

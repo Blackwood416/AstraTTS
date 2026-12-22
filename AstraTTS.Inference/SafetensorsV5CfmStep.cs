@@ -45,6 +45,9 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     private const float GeluC = 0.044715f;
     private const float GeluSqrt2OverPi = 0.7978845608f;
 
+    private static readonly int CfmSgemmThreads =
+        int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_CFM_SGEMM_THREADS"), out int cfmSt) && cfmSt > 0 ? cfmSt : 16;
+
     private sealed class Block
     {
         public required float[] AttnNormWeight, AttnNormBias; // [6144, 1024], [6144]
@@ -295,7 +298,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
 
         // Attention path.
         LayerNormModulate(hidden, norm, frames, mod, scaleOffset: Hidden, shiftOffset: 0, threads);
-        int st = Math.Min(threads, 12);
+        int st = Math.Min(threads, CfmSgemmThreads);
         NativeBlas.SgemmPackedB(frames, 3 * Hidden, Hidden, norm, Hidden, block.QKVWeight, qkv, 3 * Hidden, maxThreads: st);
         AddBiasAndRope(qkv, frames, block.QKVBias, ropeCos, ropeSin, threads);
         if (tm != null) tm.Qkv += tm.End();
