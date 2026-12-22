@@ -1189,3 +1189,17 @@ M3 完成：V5 48 kHz vocoder 已由 Vulkan F32 后端实现，并接入 `V2Acce
   - 流式长句 10.88 s：总 **3314 ms / RTF 0.305**，首块 2467 ms（gpt_step 1381、encp 588、cfm 925/8、cond 20/2、voc 386/2），ASR CER **0.000**。
 - **测试**：新增 `VulkanVocoderTests` 1 个 SkippableFact；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**99/99 通过**；Release 构建 0 错误。
 - **下一步 M4**：迁移 V5 `v5_encp`；与 agy 优化 vocoder 多 tap 融合/ConvT tile 与 CFM attention/grouped conv，评估 BF16/FP16 门禁；之后 `gpt_encoder`、v2ProPlus `sovits`。
+
+## 33. Vulkan M4：V5 v5_encp 迁移与引擎接线
+
+M4 完成：V5 `v5_encp`（RefEncode + DecodeEncp）已由 Vulkan F32 后端实现，并接入 `V2Accelerator` / `VulkanModules: encp`。
+
+- **新增 6 个 shader**（SPIR-V 共 37 个嵌入 DLL）：`encp_attention_f32`（通用多头 + Conformer 相对位置窗口 + 交叉注意力）、`bias_mish_f32`、`glu_add_f32`、`wn_gate_f32`、`wn_add_split_f32`、`upsample2_f32`；同时修复 GLSL `tanh` 在 |x|>~44 时产生 NaN 的驱动问题（`bias_mish`/`wn_gate`/`bias_act` 对 tanh 输入 clamp 到 [-20,20]）。
+- **`VulkanV5Encp`**：292 个权重 ~180 MB 常驻显存；全部激活 time-major；RefEncode（704→128 Mish ×2、2×Conv1dGLU k5、2 头自注意力、fc 残差、128→512 平均池化 ge）；DecodeEncp（codebook gather + ×2 → ssl_proj → Conformer encoder_ssl 3 层 / encoder_text 6 层 → MRTE 4 头交叉注意力 + `o+c_pre+ge` → encoder2 3 层 → bridge + LeakyReLU(0.01) → ×2 → WaveNet 8 层 k5 门控 + res/skip + proj）；缓存行为与 CPU 一致（referSpec→ge，prompt→feaRef，流式仅重算 feaTodo）。
+- **数值（Tp=105, Tr=210, Tt=116, Pp=18, Pt=36，含缓存热路径）**：`feaRef` max `5.633e-6` / rel `2.255e-6` / cos `1.0`；`feaTodo` max `5.692e-6` / rel `2.240e-6`；`ge` max `7.153e-5` / rel `6.444e-7`；真实 `normal.wav` 谱 + engine token 序列下 ref max `9.537e-7`、todo max `8.345e-7`、ge max `5.215e-7`；`ASTRATTS_VK_VALIDATION=1` 下 `VulkanEncpTests` 通过，Validation Error = 0。
+- **性能（A770，F32，Tp=105, Tr=500）**：cold 155.7 → **55.3 ms（2.82×）**；warm（仅 feaTodo）75.6 → **26.2 ms（2.89×）**。
+- **端到端 V5（`VulkanModules: [cfm, cfm_cond, vocoder, encp]`）**：
+  - 流式短句 4.08 s：总 **1541 ms / RTF 0.378**，首块 1539 ms（gpt_step 463、encp 81/2、cfm 412/4、cond 9、voc 159），ASR CER **0.000**；
+  - 流式长句 11.56 s：总 **4642 ms / RTF 0.402**，首块 3233 ms（gpt_step 2519、encp 130/3、cfm 1302/12、cond 32/3、voc 453/3），ASR CER **0.000**。
+- **测试**：新增 `VulkanEncpTests` 1 个 SkippableFact（含 engine-like 尺寸、两次调用缓存热路径）；全量 `dotnet test`（`ASTRATTS_V5_MODELS=v5opt`）**100/100 通过**；Release 构建 0 错误。
+- **下一步 M5**：迁移 V5 `gpt_encoder`；与 agy 优化已迁移内核并评估 BF16/FP16 门禁；重新评估 V5 小首窗；之后迁移 v2ProPlus `sovits`。

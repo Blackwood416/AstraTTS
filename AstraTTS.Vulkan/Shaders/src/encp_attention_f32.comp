@@ -1,0 +1,92 @@
+#version 460
+// Generic multi-head attention with optional Conformer-style relative position window.
+// q [Tq, totalDim], k/v [Tk, totalDim], out [Tq, totalDim]; totalDim = heads * headDim.
+// relK/relV [2W+1, headDim] (ignored when window == 0). Online softmax over Tk.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) buffer Out { float outData[]; };
+layout(set = 0, binding = 4) readonly buffer RelK { float relK[]; };
+layout(set = 0, binding = 5) readonly buffer RelV { float relV[]; };
+layout(push_constant) uniform PC {
+    uint Tq; uint Tk; uint headDim; uint totalDim; uint window; float scale;
+} pc;
+shared float sQ[8][128];
+shared float sRed[8][128];
+shared float sRel[8][9];
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+    uint qb = gl_WorkGroupID.x * 8u;
+    uint hoff = head * pc.headDim;
+    for (uint qi = 0u; qi < 8u; qi++) {
+        uint qiG = qb + qi;
+        float val = 0.0;
+        if (qiG < pc.Tq && d < pc.headDim) val = q[qiG * pc.totalDim + hoff + d];
+        sQ[qi][d] = val;
+    }
+    barrier();
+    if (pc.window > 0u) {
+        uint relCount = 2u * pc.window + 1u;
+        for (uint rel = 0u; rel < relCount; rel++) {
+            for (uint qi = 0u; qi < 8u; qi++) {
+                float p = (d < pc.headDim) ? sQ[qi][d] * relK[rel * pc.headDim + d] : 0.0;
+                sRed[qi][d] = p;
+            }
+            barrier();
+            for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+                if (d < stride) {
+                    for (uint qi = 0u; qi < 8u; qi++) sRed[qi][d] += sRed[qi][d + stride];
+                }
+                barrier();
+            }
+            if (d == 0u) {
+                for (uint qi = 0u; qi < 8u; qi++) sRel[qi][rel] = sRed[qi][0] * pc.scale;
+            }
+            barrier();
+        }
+    }
+    float m[8];
+    float s[8];
+    float acc[8];
+    for (uint qi = 0u; qi < 8u; qi++) { m[qi] = -1e30; s[qi] = 0.0; acc[qi] = 0.0; }
+    for (uint j = 0u; j < pc.Tk; j++) {
+        for (uint qi = 0u; qi < 8u; qi++) {
+            float p = (d < pc.headDim) ? sQ[qi][d] * k[j * pc.totalDim + hoff + d] : 0.0;
+            sRed[qi][d] = p;
+        }
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (d < stride) {
+                for (uint qi = 0u; qi < 8u; qi++) sRed[qi][d] += sRed[qi][d + stride];
+            }
+            barrier();
+        }
+        float vv = (d < pc.headDim) ? v[j * pc.totalDim + hoff + d] : 0.0;
+        for (uint qi = 0u; qi < 8u; qi++) {
+            uint qiG = qb + qi;
+            float dot = sRed[qi][0] * pc.scale;
+            int rel = int(j) - int(qiG) + int(pc.window);
+            bool relValid = pc.window > 0u && rel >= 0 && rel < int(2u * pc.window + 1u);
+            if (relValid) dot += sRel[qi][rel];
+            float vrel = vv;
+            if (relValid && d < pc.headDim) vrel += relV[uint(rel) * pc.headDim + d];
+            if (j == 0u) {
+                m[qi] = dot; s[qi] = 1.0; acc[qi] = vrel;
+            } else {
+                float nm = max(m[qi], dot);
+                float e = exp(dot - nm);
+                float alpha = exp(m[qi] - nm);
+                s[qi] = s[qi] * alpha + e;
+                acc[qi] = acc[qi] * alpha + e * vrel;
+                m[qi] = nm;
+            }
+        }
+        barrier();
+    }
+    for (uint qi = 0u; qi < 8u; qi++) {
+        uint qiG = qb + qi;
+        if (qiG < pc.Tq && d < pc.headDim) outData[qiG * pc.totalDim + hoff + d] = acc[qi] / s[qi];
+    }
+}

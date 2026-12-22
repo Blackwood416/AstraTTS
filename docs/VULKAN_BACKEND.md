@@ -1,6 +1,6 @@
 # AstraTTS V2Engine Vulkan 后端
 
-> 状态：**M3（V5 cfm_step + cfm_cond + vocoder 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
+> 状态：**M4（V5 cfm_step + cfm_cond + vocoder + v5_encp 已迁移到 Vulkan F32，引擎 V2Accelerator 接线完成）已完成**  
 > 设计评审稿：`test_outputs/agy_vulkan_plan.md`（本地）  
 > 基线：`b8ef6c9`（V2Engine 已移除 ONNX Runtime，默认 safetensors）  
 > 目标硬件：Intel Xeon E5-2696 v3 18C + Intel Arc A770 16GB（Vulkan 1.4.364 / 驱动 101.9261）
@@ -237,8 +237,52 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - 与 agy 协作优化 vocoder/attention/grouped conv，并评估 BF16/FP16 数值门禁；
 - 下一步按顺序迁移 `v5_encp` → `gpt_encoder`，再 v2ProPlus `sovits`。
 
-## 9. 下一步（M4）
+## 9. M4：V5 v5_encp 迁移
 
-- 迁移 V5 `v5_encp`（MelStyleEncoder + Conformer encoder_ssl/encoder_text/encoder2 + MRTE + quantizer.decode + WaveNet wns1）到 Vulkan；
-- 与 agy 协作优化已迁移的 vocoder/CFM 内核（多 tap 融合、ConvT tile、F32/BF16/FP16 门禁）；
-- 之后迁移 `gpt_encoder` 与 v2ProPlus `sovits`。
+### 9.1 实现范围
+
+- 新增 `AstraTTS.Vulkan/Kernels/VulkanEncpOps.cs` 与 6 个 F32 shader（SPIR-V 共 37 个）：
+  - `encp_attention_f32`：通用多头注意力（支持 Q/K 长度不等与 Conformer 相对位置窗口 W=4；8 query/workgroup、128 线程、shared Q/归约/relBias，在线 softmax；同时用于 Ref 自注意力、Conformer 自注意力和 MRTE 交叉注意力）；
+  - `bias_mish_f32`（bias + Mish）、`glu_add_f32`（Conv1dGLU 残差）、`wn_gate_f32`（WaveNet tanh×sigmoid 门控 + subnormal flush）、`wn_add_split_f32`（WaveNet res/skip 分流累加）、`upsample2_f32`（nearest ×2）。
+- **修复 GLSL tanh 溢出**：A770 驱动的 `tanh(x)` 在 |x| 较大（约 >44）时产生 NaN；`bias_mish_f32`、`wn_gate_f32` 与 `bias_act_f32` 的 Tanh 分支均对输入 clamp 到 [-20,20]（float 下 tanh(20)=1，数值等价）。
+- 新增 `VulkanV5Encp`（`IV5Encp`）：
+  - 292 个权重张量预打包后常驻 WeightArena（~180 MB）；全部激活 time-major `[frames, channels]`；
+  - **RefEncode**：704→128 Mish → 128→128 Mish → 2×Conv1dGLU(k5) → 2 头×64 自注意力（scale 1/√128）→ fc 残差 → 128→512 → 时间平均得 `ge`（在 CPU 以 double 求均值）；
+  - **DecodeEncp**：quantizer codebook gather + nearest ×2 与 text embedding gather 在 CPU 完成并上传；`ssl_proj` k1 → `encoder_ssl`(3 层 Conformer) / `encoder_text`(6 层) → MRTE（c_pre/text_pre、4 头×128 交叉注意力、`o + c_pre + ge`、c_post）→ `encoder2`(3 层) → bridge + LeakyReLU(0.01) → upsample ×2 → WaveNet（`cond_layer(ge)` 得 8192 维门控，8 层 k5 in_layers + 门控 + res/skip + proj）；
+  - Conformer：Q/K/V/O k1 Conv、相对位置注意力（emb_rel_k/v，W=4）、k3 FFN + ReLU、两次 LayerNorm(eps 1e-6)；
+  - 缓存与 CPU 后端一致：referSpec 内容 → ge，prompt tokens → feaRef；流式时仅重算 feaTodo；
+  - 每次 Compute 分配 3 个 command buffer（RefEncode、feaRef、feaTodo），权重/workspace 复用；引擎 `VulkanModules: encp` 加载并在 `WarmUpNativeV5` 预热。
+
+### 9.2 数值对齐（Tp=105, Tr=210, Tt=116, Pp=18, Pt=36，含缓存热路径）
+
+| 输出 | max abs | rel L2 | cos |
+|---|---:|---:|---:|
+| `feaRef` | `5.633e-6` | `2.255e-6` | `1.00000000` |
+| `feaTodo` | `5.692e-6` | `2.240e-6` | `1.00000000` |
+| `ge` | `7.153e-5` | `6.444e-7` | `1.00000000` |
+
+真实 `normal.wav` 前端谱（specLen=210，值域 0.0001–311.84）与 engine token 序列下：ref max `9.537e-7`，todo max `8.345e-7`，ge max `5.215e-7`。`ASTRATTS_VK_VALIDATION=1` 下 `VulkanEncpTests` 通过，**Validation Error = 0**。
+
+### 9.3 性能（A770，F32，中位数；Tp=105, Tr=500）
+
+| 场景 | CPU native（18 线程） | Vulkan F32 | 提速 |
+|---|---:|---:|---:|
+| cold（ref+feaRef+feaTodo） | 155.7 ms | **55.3 ms** | **2.82×** |
+| warm（仅 feaTodo） | 75.6 ms | **26.2 ms** | **2.89×** |
+
+端到端 V5（`V2Accelerator: vulkan`，`VulkanModules: [cfm, cfm_cond, vocoder, encp]`）：
+
+- **流式短句**（4.08 s 音频）：总 **1541 ms，RTF 0.378**，首块 1539 ms；gpt_step 463 ms/102 步、encp **81 ms/2**、cfm 412 ms/4、cond 9 ms/1、vocoder 159 ms/1；ASR CER **0.000**。
+- **流式长句**（11.56 s 音频）：总 **4642 ms，RTF 0.402**，首块 3233 ms；gpt_step 2519 ms/289 步、encp **130 ms/3**、cfm 1302 ms/12、cond 32 ms/3、vocoder 453 ms/3；ASR CER **0.000**。
+
+### 9.4 M4 已知优化空间（M5 起）
+
+- 与 agy 协作优化已迁移的 CFM/vocoder/encp 内核（attention、Conv1d 多 tap 融合、ConvT tile、GEMM 精度）；
+- `encp_attention_f32` 的 7 步共享归约可换 subgroup shuffle / tiled K/V；
+- 评估 BF16/FP16 数值门禁；下一步迁移 `gpt_encoder`，再 v2ProPlus `sovits`；按用户确认在 M5 重新评估 V5 小首窗（`stream_core_frames=160..200`）。
+
+## 10. 下一步（M5）
+
+- 迁移 V5 `gpt_encoder`（24 层 GPT 文本编码器）到 Vulkan；
+- 与 agy 协作优化已迁移内核，并评估 BF16/FP16 精度门禁；
+- 重新测试 V5 小首窗以降低首块延迟；之后迁移 v2ProPlus `sovits`。

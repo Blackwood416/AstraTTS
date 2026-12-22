@@ -1,0 +1,13 @@
+#version 460
+// Nearest-neighbour x2 upsample along time: src [T,C] -> dst [2T,C].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float srcData[]; };
+layout(set = 0, binding = 1) buffer Dst { float dstData[]; };
+layout(push_constant) uniform PC { uint T; uint C; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * 2u * pc.C) return;
+    uint t = i / pc.C;
+    uint c = i % pc.C;
+    dstData[i] = srcData[(t / 2u) * pc.C + c];
+}

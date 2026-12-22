@@ -17,7 +17,7 @@ float applyAct(float v, uint actType, float param) {
     if (actType == 2u) return 0.5 * v * (1.0 + erfApprox(v * 0.7071067811865476));
     if (actType == 3u) return v / (1.0 + exp(-v));
     if (actType == 4u) return v >= 0.0 ? v : v * param;
-    if (actType == 5u) return tanh(v);
+    if (actType == 5u) return tanh(clamp(v, -20.0, 20.0));
     if (actType == 6u) return 1.0 / (1.0 + exp(-v));
     return v;
 }

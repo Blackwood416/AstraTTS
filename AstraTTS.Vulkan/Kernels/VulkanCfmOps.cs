@@ -40,11 +40,11 @@ public static class VulkanCfmOps
     }
 
     public static void BiasAct(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice bias, VulkanBufferSlice output,
-        uint rows, uint cols, VulkanActivation activation = VulkanActivation.None)
+        uint rows, uint cols, VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
         uint total = checked(rows * cols);
         r.Dispatch("bias_act_f32", 16, 3, new[] { x, bias, output },
-            Push(rows, cols, (uint)activation, 0), (total + 255) / 256);
+            Push(rows, cols, (uint)activation, F32Bits(param)), (total + 255) / 256);
     }
 
     public static void Axpy(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice output,

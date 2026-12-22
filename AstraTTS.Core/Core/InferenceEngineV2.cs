@@ -159,6 +159,7 @@ namespace AstraTTS.Core.Core
             bool vkCfm = _isV5 && useVulkan && (vulkanModules.Contains("cfm") || vulkanModules.Contains("cfm_step"));
             bool vkCfmCond = _isV5 && useVulkan && vulkanModules.Contains("cfm_cond");
             bool vkVocoder = _isV5 && useVulkan && vulkanModules.Contains("vocoder");
+            bool vkEncp = _isV5 && useVulkan && (vulkanModules.Contains("encp") || vulkanModules.Contains("v5_encp"));
             if (_isV5 && useVulkan)
             {
                 string precision = (config.VulkanPrecision ?? "f32").Trim().ToLowerInvariant();
@@ -166,13 +167,13 @@ namespace AstraTTS.Core.Core
                 {
                     if (config.VulkanFallbackToCpu)
                     {
-                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M3 尚不支持，回退 CPU native");
-                        vkCfm = false; vkCfmCond = false; vkVocoder = false;
+                        Console.WriteLine($"[V2] ⚠️ VulkanPrecision='{config.VulkanPrecision}' 在 M4 尚不支持，回退 CPU native");
+                        vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false;
                     }
-                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M3 尚不支持，仅支持 f32");
+                    else throw new InvalidDataException($"VulkanPrecision='{config.VulkanPrecision}' 在 M4 尚不支持，仅支持 f32");
                 }
             }
-            if (vkCfm || vkCfmCond || vkVocoder)
+            if (vkCfm || vkCfmCond || vkVocoder || vkEncp)
             {
                 try
                 {
@@ -184,9 +185,9 @@ namespace AstraTTS.Core.Core
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
                     _vulkanRuntime = null;
-                    vkCfm = false; vkCfmCond = false; vkVocoder = false;
+                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false;
                 }
-                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; }
+                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; }
             }
 
             static string RequireFile(string path, string what)
@@ -311,8 +312,25 @@ namespace AstraTTS.Core.Core
                 string encpPath = RequireFile(Path.Combine(modelDir, "v5_encp.safetensors"), "V5 Encoder (encp)");
                 tasks.Add(() =>
                 {
-                    _v5EncpBackend = SafetensorsV5Encp.Load(encpPath);
-                    Console.WriteLine($"[V5] safetensors 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
+                    if (vkEncp && _vulkanRuntime != null)
+                    {
+                        try
+                        {
+                            _v5EncpBackend = VulkanV5Encp.Load(encpPath, _vulkanRuntime);
+                            Console.WriteLine($"[V5] Vulkan 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
+                        }
+                        catch (Exception ex) when (config.VulkanFallbackToCpu)
+                        {
+                            Console.WriteLine($"[V5] ⚠️ Vulkan 条件编码器加载失败，回退 CPU：{ex.Message}");
+                            _v5EncpBackend = SafetensorsV5Encp.Load(encpPath);
+                            Console.WriteLine($"[V5] safetensors 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
+                        }
+                    }
+                    else
+                    {
+                        _v5EncpBackend = SafetensorsV5Encp.Load(encpPath);
+                        Console.WriteLine($"[V5] safetensors 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
+                    }
                 });
 
                 string condPath = RequireFile(Path.Combine(modelDir, "cfm_cond.safetensors"), "CFM Condition");
@@ -1473,6 +1491,12 @@ namespace AstraTTS.Core.Core
                 var warmTokens = new long[105];
                 Array.Fill(warmTokens, 1L);
                 TryWarm("encp", () => encp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500));
+            }
+            else if (_v5EncpBackend is VulkanV5Encp vkEncp)
+            {
+                var warmTokens = new long[105];
+                Array.Fill(warmTokens, 1L);
+                TryWarm("encp", () => vkEncp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500));
             }
             if (_sslBackend is SafetensorsSslEncoder ssl)
                 TryWarm("ssl", () => ssl.Extract(new float[16000]));
