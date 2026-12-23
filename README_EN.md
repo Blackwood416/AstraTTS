@@ -476,7 +476,8 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
   `POST /api/tts/models/{id}/verify` (admin)
 - OpenAI-compatible: `POST /v1/audio/speech`, `GET /v1/models` (supports `OpenAIApiKey`, see `docs/OPENAI_AUDIO_API.md`)
 - Batch synthesis: `POST /api/tts/batch` (up to 32 items / 20000 chars, per-item error isolation, WAV base64 per item;
-  pair with `PoolCapacity: 4` and `GptStepBatchSize`/`CfmStepBatchSize: 4` for higher QPS; `VulkanPrecision: fp16` further improves GPU throughput)
+  pair with `PoolCapacity: 4` and `GptStepBatchSize`/`CfmStepBatchSize` for higher QPS; `VulkanPrecision: fp16` further improves GPU throughput);
+  streaming NDJSON via `POST /api/tts/batch/stream` or `/api/tts/batch?stream=true` (see `docs/BATCH_API.md`)
 - Per-avatar model routing: `Avatar.ModelId` or `models_v2/<avatarId>`; the default model loads at startup, others lazily on first request.
 
 ## 📚 Documentation Index
@@ -493,6 +494,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU backend (M0-M8) |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, resource refcounting, Web/security, CLI, model verifier, converters, tests |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio-compatible endpoints (/v1/audio/speech, /v1/models) |
+| [docs/BATCH_API.md](docs/BATCH_API.md) | Batch synthesis API (JSON batch, NDJSON streaming, SDK and performance notes) |
 | [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch inference design research (request scheduling, CFG B=2, gpt_step continuous batching, phased plan) |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 

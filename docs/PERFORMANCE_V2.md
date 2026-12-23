@@ -1276,7 +1276,9 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
   - 短句回归：V5 3.96 s / 总 1081 ms / RTF 0.273 / CER 0.000；V2 4.12 s / 总 1668 ms / RTF 0.405 / 首块 858 ms / CER 0.000。
 - 验收：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` Vulkan 19/19、0 Validation Error。
 
-## 40. Batch 推理：探针、gpt_step/CFM 批处理与 QPS
+## 40. Batch 推理：探针、gpt_step/CFM 批处理与 QPS（第一轮基线）
+
+> 第二轮优化与流式返回的最新数据见 §41；本节保留第一轮实现与基线对比。
 
 - **M0 gpt_step 探针**（真实 72.5 MB INT8 packed4 权重，单线程）：B=1/2/4/8 总耗时 6.93/7.08/11.30/21.09 ms，每样本吞吐相对 B=1 **1.96×/2.45×/2.63×**，与单步逐位一致。
 - **V5 gpt_step 自动批**：`SafetensorsGptStep.StepBatch` + leader-follower（B≤4，单请求无等待）；`StepBatch` B=4 对 4×串行 Step 约 **1.65–1.75×**，topk/KV 逐位一致；`GptStepBatchSize` 默认 4。
@@ -1294,4 +1296,57 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - 说明：F32 默认路径受 A770 通用 F32 算力墙与 GPU 单队列串行限制，批处理在模块层收益明确（gpt_step ~1.7×、CFM T=173 1.44×），但 >4 并发时同步批会产生锁步波次，需配合 FP16 CFM 可选路径或更高并发调度；`config.template.yaml` 默认 `PoolCapacity: 4` + 批大小 4。
 - 新增 `POST /api/tts/batch`（最多 32 项/20000 字，单项错误隔离，JSON+WAV base64）与 `AstraTtsSdk.PredictBatchAsync`。
 - 验收：Release 0 错误；核心 162/162 + Web 159/159 通过；`VulkanCfmTests`+`VulkanCfmBatchTests` 在 `ASTRATTS_VK_VALIDATION=1` 下 4/4、0 Validation Error；`GptStepBatchTests` 真实权重逐位一致。
+
+## 41. Batch 优化第二轮（agy-opt）与 NDJSON 流式返回
+
+### 41.1 gpt_step B=4
+
+- 24 层 attention 合并为单次 `B*Heads` 派发（spin-barrier 192→24 次/步），按 `h=task/B, b=task%B` 交错负载均衡；每线程私有 L1 scores 消除 `_partialMax/_partialCtx/Array.Clear`；融合 embedding/QuantizeTo、Add+LN+QuantizeTo、Relu+QuantizeTo 与 top-50 提取；复用 BatchWorkspace cache/knew/vnew 数组。
+- 默认 6 线程保持与单核 `Step` **逐位一致**：
+
+| 形状 | 优化前 | 优化后 | 降幅 |
+| :--- | ---: | ---: | ---: |
+| `B=4 v=100×4` | 6.90 ms (max 14.70) | **5.91 ms** (max 6.51) | **-14.3%**（尾部 -55.7%） |
+| `B=4 mixed 33/129/7/64` | 6.14 ms | **4.91 ms** | **-20.0%** |
+| `B=4 v=200×4` | 8.77 ms (max 30.13) | **6.63 ms** (max 7.49) | **-24.4%** |
+| `B=1 v=100` | 5.19 ms | **4.83 ms** | -6.9% |
+
+- 可选 `ASTRATTS_GPT_STEP_THREADS=8/12`：B=4 `v=100×4` 4.39/3.85 ms（topk indices 仍一致，浮点最大差 ~2.9e-6/4.8e-6）；默认仍为 6。
+
+### 41.2 Vulkan F32 cfm_step
+
+- 新增非转置 `shared vec4 sA` 的 `gemm_f32_vec4_full`（64×64×16，零标量转置）与升级 `cfm_gemm_32x64_f32`；新增 8-lane clustered `2×vec4` 分块 online-softmax attention `cfm_attention_c8(_batch)_f32`（仅依赖 `gl_LocalInvocationID.x`，兼容 SIMD8/16/32/64）；`cfm_bias_gelu_f32` 与 vec4 `gate/rope` batch。设备查询新增 `HasSubgroupClustered`，不支持的设备自动回退旧 attention shader。
+- GEMM 实测达 **11.0–11.2 TFLOPS**（旧 ~7.5 TF）。
+
+| 形状 | 优化前 | 优化后 | 降幅 |
+| :--- | ---: | ---: | ---: |
+| `T=173 B=4` | 45.83 ms | **36.27 ms** | **-20.9%** |
+| `T=450 B=4` | 117.14 ms | **95.00 ms** | **-18.9%** |
+| `T=632 B=4` | 166.05 ms | **134.93 ms** | **-18.7%** |
+| `T=450 B=1` | 35.50 ms | **27.63 ms** | **-22.2%** |
+| `T=632 B=1` | 47.44 ms | **38.18 ms** | **-19.5%** |
+
+- Parity：F32 `max_rel≈2.6e-7–5.0e-7`，FP16 `≈3.7e-5–4.6e-5`，跨样本零串扰；`GptStepBatchTests`+`VulkanCfm*` 5/5、validation 0 Error。
+
+### 41.3 端到端 QPS（qps_probe，3 轮均值）
+
+| 配置 | 4 并发 wall / QPS | 8 并发 wall / QPS |
+| :--- | ---: | ---: |
+| `PoolCapacity=4` F32（G4/C4，默认） | **2.25 s / ~1.78 req/s** | **3.74 s / ~2.14 req/s** |
+| `PoolCapacity=4` F32（G4/C2） | 2.31 s / ~1.73 req/s | 3.87 s / ~2.07 req/s |
+| `PoolCapacity=4` F32（G2/C2） | 2.43 s / ~1.65 req/s | 3.97 s / ~2.02 req/s |
+| `PoolCapacity=4` + `VulkanPrecision: fp16`（G4/C4） | **1.98 s / ~2.02 req/s** | **3.11 s / ~2.57 req/s** |
+| `PoolCapacity=4` + fp16（G4/C2） | **1.93 s / ~2.07 req/s** | 3.41 s / ~2.35 req/s |
+
+- 相比 §40 第一轮 F32 4/8 并发 2.7 s / 4.5 s，整体 QPS 提升约 20–30%；默认保持 F32 G4/C4 + `PoolCapacity=4`。
+
+### 41.4 Web Batch 与 NDJSON 流式
+
+- 新增 `AstraTtsSdk.PredictBatchStreamAsync`（Channel 按完成顺序产出，单项错误隔离，取消传播）与 `POST /api/tts/batch/stream`（`application/x-ndjson`，`start`/`item`/`done`/`error` 事件；也支持 `/api/tts/batch?stream=true` 或 `Accept: application/x-ndjson`）。
+- 非流式 `/api/tts/batch` 改为紧凑 UTF-8 JSON 直接序列化，避免全局 `WriteIndented=true` 对数 MB base64 的格式化开销。
+- 实机 Web（4 项长句，F32）：
+  - 流式：总 **2.2–2.3 s**，首项 **~1.4 s**；
+  - 非流式：总 ~2.5–2.8 s；
+  - 8 项 F32：流式 **3.77 s** vs 非流式 4.81 s；8 项 FP16：流式 **3.31 s** vs 非流式 4.23 s。
+- 验收：Release 0 错误；核心 **163/163** + Web **163/163** 通过；单句流式 V5 ASR CER **0.000**、V2 CER 0.125 passed（尾字随机采样）。
 

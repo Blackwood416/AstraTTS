@@ -538,3 +538,11 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - F32 T=173/450/632 B=4 相对 4×顺序 **1.44×/1.24×/1.16×**；FP16-mixed 可选 **2.23×/1.38×/1.23×**；F32 `max_rel≈2.6e-7–2.9e-7`，FP16 `≈3.7e-5–4.4e-5`，跨样本零串扰；VRAM B=4 T=632 增量 F32 ~+119 MiB / FP16 ~+128 MiB。
 - 透明并发批：`VulkanV5CfmStep.Step` 内置 leader-follower（`CfmStepBatchSize` 1..4，默认 4；单请求无等待），与 `VulkanRuntime.ExecutionLock` 配合保证共享模型并发安全。
 - 测试：`AstraTTS.Tests/VulkanCfmBatchTests.cs`（B=2 same-t / B=4 diff-t / B=1 委托 / B=3 跨样本零串扰），`ASTRATTS_VK_VALIDATION=1` 0 Validation Error。
+
+### 14.8 Batch 第二轮 F32 内核优化（agy-opt）
+
+- **GEMM**：新增 `gemm_f32_vec4_full`（`BM=64, BN=64, BK=16`，非转置 `shared vec4 sA[64][5]` + `sB[16][16]`，仅 9.2 KB SLM，workgroup-uniform fullTile 零分支快路径 + M%64 尾块）；升级 `cfm_gemm_32x64_f32` 同步非转置 `vec4 sA`。`cfm_step` 按 `m<=256` / 16B 对齐且 K%16、N%64 路由，其他形状回退 `gemm_f32`。实测 F32 GEMM ~11.0–11.2 TFLOPS（旧 ~7.5 TF）。
+- **Attention**：新增 `cfm_attention_c8(_batch)_f32`（256 线程/WG，32 个 8-lane cluster，每 lane `2×vec4`，`subgroupClusteredAdd(...,8)`，2 Q/cluster、`BK=32`、`sub_k=8` 分块 online softmax）；索引只依赖 `gl_LocalInvocationID.x` 兼容 SIMD8/16/32/64。`VulkanDeviceQuery` 增加 `HasSubgroupClustered`，运行时要求 `SubgroupSize>=8 && SubgroupSize%8==0 && HasSubgroupClustered && MaxComputeWorkGroupInvocations>=256`，否则自动回退旧 attention shader。
+- **小算子**：`cfm_bias_gelu_f32`（cols=2048 专用 vec4 1 WG/行）、`cfm_gate_residual_batch_f32`（vec4 1 WG/行）、`cfm_bias_rope_batch_f32`（vec4、消除 barrier）。
+- **性能（cfm_prof2 wall）**：T=173/450/632 B=4：`45.83→36.27`（-20.9%）/ `117.14→95.00`（-18.9%）/ `166.05→134.93`（-18.7%）；B=1 T=450 `35.50→27.63`（-22.2%）。
+- **验收**：`GptStepBatchTests`+`VulkanCfm*` 5/5、validation 0 Error；F32 max_rel ≤5.0e-7，FP16 ≤4.6e-5，跨样本零串扰。

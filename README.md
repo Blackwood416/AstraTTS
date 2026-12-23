@@ -466,8 +466,9 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
   `POST /api/tts/models/{id}/verify`（管理员）
 - OpenAI 兼容：`POST /v1/audio/speech`、`GET /v1/models`（支持 `OpenAIApiKey`，见 `docs/OPENAI_AUDIO_API.md`）
 - 批量合成：`POST /api/tts/batch`（最多 32 项/20000 字，单项错误隔离，返回每项 WAV base64；
-  配合 `PoolCapacity: 4` 与 `GptStepBatchSize`/`CfmStepBatchSize: 4` 提高 QPS；
-  `VulkanPrecision: fp16` 可进一步提升 GPU 吞吐）
+  配合 `PoolCapacity: 4` 与 `GptStepBatchSize`/`CfmStepBatchSize` 提高 QPS；
+  `VulkanPrecision: fp16` 可进一步提升 GPU 吞吐）；流式 NDJSON 返回使用
+  `POST /api/tts/batch/stream` 或 `/api/tts/batch?stream=true`（详见 `docs/BATCH_API.md`）
 - 同一服务可按音色路由不同模型目录（`Avatar.ModelId` 或 `models_v2/<avatarId>`），默认模型启动加载，其余首次请求惰性加载。
 
 ## 📚 文档索引
@@ -484,6 +485,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU 后端（M0–M8：模块、性能、验证） |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、资源引用计数、Web/安全、CLI、模型校验、转换器与测试 |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio 兼容端点（/v1/audio/speech、/v1/models） |
+| [docs/BATCH_API.md](docs/BATCH_API.md) | Batch 合成 API（JSON 批量、NDJSON 流式返回、SDK 与性能建议） |
 | [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch 推理设计研究（请求级调度、CFG B=2、gpt_step continuous batching、分阶段规划） |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
