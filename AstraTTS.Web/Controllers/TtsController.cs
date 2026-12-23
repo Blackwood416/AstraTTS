@@ -6,6 +6,9 @@ using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Encodings.Web;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace AstraTTS.Web.Controllers
 {
@@ -86,6 +89,9 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("batch")]
         public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
         {
+            if (ControllerContext.HttpContext?.Request != null && IsBatchStreamRequested())
+                return await PredictBatchStream(request);
+
             if (request?.Items == null || request.Items.Count == 0)
                 return BadRequest(new { error = "items cannot be empty" });
             if (request.Items.Count > 32)
@@ -159,7 +165,7 @@ namespace AstraTTS.Web.Controllers
                     succeeded++;
                     int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : _sdk.SamplingRate;
                     double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
-                    using var ms = new MemoryStream();
+                    using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
                     AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
                     responseItems.Add(new
                     {
@@ -198,14 +204,210 @@ namespace AstraTTS.Web.Controllers
             Response.Headers.Append("X-Batch-Succeeded", succeeded.ToString());
             Response.Headers.Append("X-Batch-Failed", (count - succeeded).ToString());
             Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            return Ok(new
+            var payload = new
             {
                 count,
                 succeeded,
                 failed = count - succeeded,
                 totalMs = sw.Elapsed.TotalMilliseconds,
                 items = responseItems
-            });
+            };
+            // Batch 响应包含大量 base64 WAV；使用紧凑 UTF-8 序列化，避免全局 WriteIndented
+            // 输出格式化器在数 MB JSON 上的开销（实测可省 ~0.3–0.5 s）。
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, StreamJsonOptions);
+            return File(bytes, "application/json; charset=utf-8");
+        }
+
+        /// <summary>
+        /// 批量流式语音合成（NDJSON）：每项完成立即写出一个 JSON 行（type=item），
+        /// 最后写出 type=done 汇总。事件顺序为完成顺序，index 保留输入下标。
+        /// </summary>
+        [HttpPost("batch/stream")]
+        public async Task<IActionResult> PredictBatchStream([FromBody] TtsBatchRequest? request)
+        {
+            if (ValidateBatchEnvelope(request) is { } envelopeError)
+                return BadRequest(new { error = envelopeError });
+
+            var sw = Stopwatch.StartNew();
+            int count = request!.Items.Count;
+            var prepared = PrepareBatch(request);
+            var ct = HttpContext.RequestAborted;
+
+            Response.StatusCode = 200;
+            Response.ContentType = "application/x-ndjson; charset=utf-8";
+            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+            Response.Headers.Append("X-Accel-Buffering", "no");
+            Response.Headers.Append("X-Batch-Count", count.ToString());
+            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+
+            async Task WriteEventAsync(object payload)
+            {
+                string json = JsonSerializer.Serialize(payload, StreamJsonOptions);
+                await Response.WriteAsync(json + "\n", ct);
+                await Response.Body.FlushAsync(ct);
+            }
+
+            int succeeded = 0;
+            int failed = 0;
+            try
+            {
+                await WriteEventAsync(new { type = "start", count, totalMs = 0.0 });
+
+                // 先输出校验失败的项，再按完成顺序流式输出有效项。
+                for (int i = 0; i < count; i++)
+                {
+                    var invalid = prepared.Results[i];
+                    if (invalid == null) continue;
+                    if (invalid.Success) succeeded++; else failed++;
+                    await WriteEventAsync(BuildBatchItemPayload(i, request.Items[i]?.Id, invalid,
+                        _sdk.SamplingRate, includeType: true));
+                }
+
+                if (prepared.ValidItems.Count > 0)
+                {
+                    await foreach (var br in _sdk.PredictBatchStreamAsync(prepared.ValidItems, ct).ConfigureAwait(false))
+                    {
+                        int originalIndex = prepared.ValidIndices[br.Index];
+                        var result = br with { Index = originalIndex, Text = request.Items[originalIndex]!.Text };
+                        if (result.Success) succeeded++; else failed++;
+                        await WriteEventAsync(BuildBatchItemPayload(originalIndex, request.Items[originalIndex]?.Id, result,
+                            _sdk.SamplingRate, includeType: true));
+                    }
+                }
+
+                sw.Stop();
+                await WriteEventAsync(new
+                {
+                    type = "done",
+                    count,
+                    succeeded,
+                    failed,
+                    totalMs = sw.Elapsed.TotalMilliseconds
+                });
+                return new EmptyResult();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return new EmptyResult();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    await WriteEventAsync(new
+                    {
+                        type = "error",
+                        error = ex.Message,
+                        totalMs = sw.Elapsed.TotalMilliseconds
+                    });
+                }
+                catch
+                {
+                    // 客户端已断开或响应不可写
+                }
+                return new EmptyResult();
+            }
+        }
+
+        private static readonly JsonSerializerOptions StreamJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        private bool IsBatchStreamRequested()
+        {
+            if (Request.Query.TryGetValue("stream", out var streamValue))
+            {
+                string value = streamValue.ToString();
+                if (value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            string accept = Request.Headers.Accept.ToString();
+            return accept.Contains("application/x-ndjson", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string? ValidateBatchEnvelope(TtsBatchRequest? request)
+        {
+            if (request?.Items == null || request.Items.Count == 0)
+                return "items cannot be empty";
+            if (request.Items.Count > 32)
+                return "too many items (max 32)";
+            int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
+            if (totalChars > 20000)
+                return "total text length too large (max 20000 characters)";
+            return null;
+        }
+
+        private (List<int> ValidIndices, List<TtsBatchRequestItem> ValidItems, TtsBatchItemResult?[] Results) PrepareBatch(TtsBatchRequest request)
+        {
+            int count = request.Items.Count;
+            var results = new TtsBatchItemResult?[count];
+            var validIndices = new List<int>();
+            var validItems = new List<TtsBatchRequestItem>();
+            for (int i = 0; i < count; i++)
+            {
+                var item = request.Items[i];
+                if (item == null || string.IsNullOrWhiteSpace(item.Text))
+                {
+                    results[i] = new TtsBatchItemResult(i, item?.Text ?? "", false, null, "Text cannot be empty");
+                    continue;
+                }
+                if (ValidateRequestOptions(item) is { } validationError)
+                {
+                    results[i] = new TtsBatchItemResult(i, item.Text, false, null, validationError);
+                    continue;
+                }
+                var options = new TtsOptions
+                {
+                    Speed = item.Speed ?? _sdk.Config.Speed,
+                    NoiseScale = item.NoiseScale ?? _sdk.Config.NoiseScale,
+                    Temperature = item.Temperature ?? _sdk.Config.Temperature,
+                    TopK = item.TopK ?? _sdk.Config.TopK,
+                    StreamingChunkSize = item.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
+                    G2PPriorityMode = item.G2PPriorityMode,
+                    Languages = item.Languages,
+                    SampleSteps = item.SampleSteps,
+                    CfgRate = item.CfgRate
+                };
+                validIndices.Add(i);
+                validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
+            }
+            return (validIndices, validItems, results);
+        }
+
+        private static Dictionary<string, object?> BuildBatchItemPayload(int index, string? id, TtsBatchItemResult r, int fallbackSampleRate, bool includeType)
+        {
+            var payload = new Dictionary<string, object?>();
+            if (includeType) payload["type"] = "item";
+            payload["index"] = index;
+            payload["id"] = id;
+            payload["text"] = r.Text;
+            if (r.Success && r.Result != null)
+            {
+                int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : fallbackSampleRate;
+                double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
+                using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
+                AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
+                payload["success"] = true;
+                payload["error"] = null;
+                payload["sampleRate"] = sampleRate;
+                payload["audioDurationSec"] = audioSeconds;
+                payload["synthesisTimeMs"] = r.Result.Stats?.TotalMs;
+                payload["tokenCount"] = r.Result.TokenCount;
+                payload["wavBase64"] = Convert.ToBase64String(ms.ToArray());
+            }
+            else
+            {
+                payload["success"] = false;
+                payload["error"] = r.Error ?? "synthesis failed";
+                payload["sampleRate"] = null;
+                payload["audioDurationSec"] = null;
+                payload["synthesisTimeMs"] = null;
+                payload["tokenCount"] = null;
+                payload["wavBase64"] = null;
+            }
+            return payload;
         }
 
         /// <summary>

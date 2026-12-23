@@ -1,0 +1,28 @@
+#version 460
+// Vectorized F32 bias + tanh-GELU for CFM DiT FFN (cols = 2048, 512 vec4/row).
+// Dispatch: (rows, 1, 1), local_size_x = 256 (each thread handles 2 vec4s).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { vec4 bVec[]; };
+layout(set = 0, binding = 2) buffer Out { vec4 outVec[]; };
+layout(push_constant) uniform PC { uint rows; } pc;
+vec4 geluTanh(vec4 v) {
+    const float C = 0.044715;
+    const float K = 0.7978845608;
+    vec4 u = K * (v + C * v * v * v);
+    vec4 uc = clamp(u, vec4(-20.0), vec4(20.0));
+    vec4 e = exp(uc);
+    vec4 e2 = e * e;
+    vec4 t = (e2 - 1.0) / (e2 + 1.0);
+    return 0.5 * v * (1.0 + t);
+}
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * 512u;
+    uint i0 = tid;
+    uint i1 = tid + 256u;
+    outVec[base + i0] = geluTanh(xVec[base + i0] + bVec[i0]);
+    outVec[base + i1] = geluTanh(xVec[base + i1] + bVec[i1]);
+}

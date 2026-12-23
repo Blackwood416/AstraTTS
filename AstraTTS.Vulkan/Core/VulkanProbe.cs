@@ -59,6 +59,7 @@ public sealed class VulkanDeviceInfo
     public bool HasStorageBuffer8Bit;
     public bool HasSynchronization2;
     public bool HasSubgroupSizeControl;
+    public bool HasSubgroupClustered;
     public uint MinSubgroupSize;
     public uint MaxSubgroupSize;
     public uint SubgroupSize;

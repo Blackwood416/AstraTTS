@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
 
@@ -305,6 +307,76 @@ namespace AstraTTS.Core.Core
                 tasks[index] = RunBatchItemAsync(index, item, cancellationToken);
             }
             return await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 流式执行多项请求：每项完成立即产出（完成顺序，不保证输入顺序），单项失败以结果项隔离，
+        /// 取消令牌会取消排队中的租约等待并终止枚举。
+        /// </summary>
+        public async IAsyncEnumerable<TtsBatchItemResult> PredictBatchStreamAsync(
+            IReadOnlyList<TtsBatchRequestItem> items,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            if (items == null) throw new ArgumentNullException(nameof(items));
+            if (items.Count == 0) yield break;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (items[i] == null)
+                    throw new ArgumentNullException(nameof(items), "batch item is null");
+            }
+
+            var channel = Channel.CreateUnbounded<TtsBatchItemResult>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false
+            });
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var ct = linkedCts.Token;
+            var tasks = new Task[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                int index = i;
+                var item = items[i];
+                tasks[index] = RunBatchItemToChannelAsync(index, item, channel.Writer, ct);
+            }
+
+            _ = Task.WhenAll(tasks).ContinueWith(t =>
+            {
+                if (t.IsCanceled) channel.Writer.TryComplete(new OperationCanceledException(ct));
+                else if (t.IsFaulted) channel.Writer.TryComplete(t.Exception!.GetBaseException());
+                else channel.Writer.TryComplete();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+            try
+            {
+                await foreach (var result in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                    yield return result;
+            }
+            finally
+            {
+                linkedCts.Cancel();
+            }
+        }
+
+        private async Task RunBatchItemToChannelAsync(
+            int index,
+            TtsBatchRequestItem item,
+            ChannelWriter<TtsBatchItemResult> writer,
+            CancellationToken ct)
+        {
+            try
+            {
+                var result = await RunBatchItemAsync(index, item, ct).ConfigureAwait(false);
+                writer.TryWrite(result);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 取消由 Channel 完成状态传播给枚举方。
+            }
+            catch (Exception ex)
+            {
+                writer.TryWrite(new TtsBatchItemResult(index, item.Text, false, null, ex.Message));
+            }
         }
 
         private async Task<TtsBatchItemResult> RunBatchItemAsync(int index, TtsBatchRequestItem item, CancellationToken ct)

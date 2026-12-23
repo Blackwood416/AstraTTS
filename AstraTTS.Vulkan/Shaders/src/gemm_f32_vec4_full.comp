@@ -1,0 +1,131 @@
+#version 460
+// Optimized F32 vec4 GEMM with non-transposed vec4 sA and workgroup-uniform fullTile fast path.
+// BM=64, BN=64, BK=16, 16x16 threads, 4x4 (vec4) outputs per thread.
+// Eliminates scalar transpose stores and cuts sA shared-memory loads by 4x.
+// Requires K % 16 == 0, N % 64 == 0, and 16-byte aligned buffer offsets.
+// Handles arbitrary M >= 1 (including M % 64 != 0 tail rows).
+// Dispatch: (N / 64, ceil(M / 64), 1).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer A { vec4 aVec[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 bVec[]; };
+layout(set = 0, binding = 2) buffer C { vec4 cVec[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+
+shared vec4 sA[64][5];
+shared vec4 sB[16][16];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint blockRow = gl_WorkGroupID.y * 64u;
+    uint col4Base = (gl_WorkGroupID.x * 64u) >> 2u;
+    uint K4 = pc.K >> 2u;
+    uint N4 = pc.N >> 2u;
+    uint rb = ty * 4u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    uint ar = tid >> 2u;
+    uint ac4 = tid & 3u;
+    uint br = tid >> 4u;
+    uint bc4 = tid & 15u;
+
+    if (blockRow + 64u <= pc.M) {
+        uint aRowBase = (blockRow + ar) * K4 + ac4;
+        uint bColBase = col4Base + bc4;
+        for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+            sA[ar][ac4] = aVec[aRowBase + (k0 >> 2u)];
+            sB[br][bc4] = bVec[(k0 + br) * N4 + bColBase];
+            barrier();
+            for (uint kk4 = 0u; kk4 < 4u; kk4++) {
+                vec4 av0 = sA[rb][kk4];
+                vec4 av1 = sA[rb + 1u][kk4];
+                vec4 av2 = sA[rb + 2u][kk4];
+                vec4 av3 = sA[rb + 3u][kk4];
+                uint kb = kk4 << 2u;
+
+                vec4 bv0 = sB[kb][tx];
+                acc0 = fma(vec4(av0.x), bv0, acc0);
+                acc1 = fma(vec4(av1.x), bv0, acc1);
+                acc2 = fma(vec4(av2.x), bv0, acc2);
+                acc3 = fma(vec4(av3.x), bv0, acc3);
+
+                vec4 bv1 = sB[kb + 1u][tx];
+                acc0 = fma(vec4(av0.y), bv1, acc0);
+                acc1 = fma(vec4(av1.y), bv1, acc1);
+                acc2 = fma(vec4(av2.y), bv1, acc2);
+                acc3 = fma(vec4(av3.y), bv1, acc3);
+
+                vec4 bv2 = sB[kb + 2u][tx];
+                acc0 = fma(vec4(av0.z), bv2, acc0);
+                acc1 = fma(vec4(av1.z), bv2, acc1);
+                acc2 = fma(vec4(av2.z), bv2, acc2);
+                acc3 = fma(vec4(av3.z), bv2, acc3);
+
+                vec4 bv3 = sB[kb + 3u][tx];
+                acc0 = fma(vec4(av0.w), bv3, acc0);
+                acc1 = fma(vec4(av1.w), bv3, acc1);
+                acc2 = fma(vec4(av2.w), bv3, acc2);
+                acc3 = fma(vec4(av3.w), bv3, acc3);
+            }
+            barrier();
+        }
+        uint cBase = (blockRow + rb) * N4 + col4Base + tx;
+        cVec[cBase]           = acc0;
+        cVec[cBase + N4]      = acc1;
+        cVec[cBase + 2u * N4] = acc2;
+        cVec[cBase + 3u * N4] = acc3;
+    } else {
+        uint grA = blockRow + ar;
+        bool validA = grA < pc.M;
+        uint aRowBase = grA * K4 + ac4;
+        uint bColBase = col4Base + bc4;
+        for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+            sA[ar][ac4] = validA ? aVec[aRowBase + (k0 >> 2u)] : vec4(0.0);
+            sB[br][bc4] = bVec[(k0 + br) * N4 + bColBase];
+            barrier();
+            for (uint kk4 = 0u; kk4 < 4u; kk4++) {
+                vec4 av0 = sA[rb][kk4];
+                vec4 av1 = sA[rb + 1u][kk4];
+                vec4 av2 = sA[rb + 2u][kk4];
+                vec4 av3 = sA[rb + 3u][kk4];
+                uint kb = kk4 << 2u;
+
+                vec4 bv0 = sB[kb][tx];
+                acc0 = fma(vec4(av0.x), bv0, acc0);
+                acc1 = fma(vec4(av1.x), bv0, acc1);
+                acc2 = fma(vec4(av2.x), bv0, acc2);
+                acc3 = fma(vec4(av3.x), bv0, acc3);
+
+                vec4 bv1 = sB[kb + 1u][tx];
+                acc0 = fma(vec4(av0.y), bv1, acc0);
+                acc1 = fma(vec4(av1.y), bv1, acc1);
+                acc2 = fma(vec4(av2.y), bv1, acc2);
+                acc3 = fma(vec4(av3.y), bv1, acc3);
+
+                vec4 bv2 = sB[kb + 2u][tx];
+                acc0 = fma(vec4(av0.z), bv2, acc0);
+                acc1 = fma(vec4(av1.z), bv2, acc1);
+                acc2 = fma(vec4(av2.z), bv2, acc2);
+                acc3 = fma(vec4(av3.z), bv2, acc3);
+
+                vec4 bv3 = sB[kb + 3u][tx];
+                acc0 = fma(vec4(av0.w), bv3, acc0);
+                acc1 = fma(vec4(av1.w), bv3, acc1);
+                acc2 = fma(vec4(av2.w), bv3, acc2);
+                acc3 = fma(vec4(av3.w), bv3, acc3);
+            }
+            barrier();
+        }
+        uint rowBase = blockRow + rb;
+        uint col4 = col4Base + tx;
+        if (rowBase < pc.M)      cVec[rowBase * N4 + col4]        = acc0;
+        if (rowBase + 1u < pc.M) cVec[(rowBase + 1u) * N4 + col4] = acc1;
+        if (rowBase + 2u < pc.M) cVec[(rowBase + 2u) * N4 + col4] = acc2;
+        if (rowBase + 3u < pc.M) cVec[(rowBase + 3u) * N4 + col4] = acc3;
+    }
+}

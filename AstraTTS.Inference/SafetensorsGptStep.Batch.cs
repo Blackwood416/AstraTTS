@@ -52,23 +52,46 @@ public sealed partial class SafetensorsGptStep
         public float[] QScale = Array.Empty<float>();
         public int[] QZp = Array.Empty<int>();
         public bool[] UsedBuf = Array.Empty<bool>();
+        public float[][] KCaches = Array.Empty<float[]>();
+        public float[][] VCaches = Array.Empty<float[]>();
+        public float[][] KNews = Array.Empty<float[]>();
+        public float[][] VNews = Array.Empty<float[]>();
+        public int[] WritePositions = Array.Empty<int>();
+        public int[] ValidLens = Array.Empty<int>();
+        public int[] Positions = Array.Empty<int>();
+        public float[] ScoresPerThread = Array.Empty<float>();
+        public int ScoresThreads;
 
-        public void Ensure(int batch)
+        public void Ensure(int batch, int threads = 1)
         {
             int cap = Math.Max(4, batch);
-            if (Capacity >= cap) return;
-            Capacity = cap;
-            HiddenBuf = new float[cap * Hidden];
-            QkvBuf = new float[cap * 3 * Hidden];
-            AttnBuf = new float[cap * Hidden];
-            ProjBuf = new float[cap * Hidden];
-            InterBuf = new float[cap * Ffn];
-            FfBuf = new float[cap * Hidden];
-            LogitsBuf = new float[cap * PredictVocab];
-            QBuf = new byte[cap * Ffn];
-            QScale = new float[cap];
-            QZp = new int[cap];
-            UsedBuf = new bool[cap * PredictVocab];
+            if (Capacity < cap)
+            {
+                Capacity = cap;
+                HiddenBuf = new float[cap * Hidden];
+                QkvBuf = new float[cap * 3 * Hidden];
+                AttnBuf = new float[cap * Hidden];
+                ProjBuf = new float[cap * Hidden];
+                InterBuf = new float[cap * Ffn];
+                FfBuf = new float[cap * Hidden];
+                LogitsBuf = new float[cap * PredictVocab];
+                QBuf = new byte[cap * Ffn];
+                QScale = new float[cap];
+                QZp = new int[cap];
+                UsedBuf = new bool[cap * PredictVocab];
+                KCaches = new float[cap][];
+                VCaches = new float[cap][];
+                KNews = new float[cap][];
+                VNews = new float[cap][];
+                WritePositions = new int[cap];
+                ValidLens = new int[cap];
+                Positions = new int[cap];
+            }
+            if (ScoresThreads < threads)
+            {
+                ScoresThreads = threads;
+                ScoresPerThread = new float[threads * CacheSeq];
+            }
         }
     }
 
@@ -287,125 +310,131 @@ public sealed partial class SafetensorsGptStep
     private GptStepOutput[] StepBatchCore(IReadOnlyList<GptStepInput> inputs)
     {
         int B = inputs.Count;
-        BatchWorkspace ws;
-
-        var kCaches = new float[B][];
-        var vCaches = new float[B][];
-        var writePositions = new int[B];
-        var validLens = new int[B];
-        var positions = new int[B];
-        var kNews = new float[B][];
-        var vNews = new float[B][];
         var results = new GptStepOutput[B];
-
-        for (int b = 0; b < B; b++)
-        {
-            var input = inputs[b];
-            ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                out writePositions[b], out validLens[b], out positions[b]);
-            kCaches[b] = input.KCache;
-            vCaches[b] = input.VCache;
-            kNews[b] = new float[Layers * Hidden];
-            vNews[b] = new float[Layers * Hidden];
-        }
 
         lock (_stepLock)
         {
-            ws = _batchWorkspace ??= new BatchWorkspace();
-            ws.Ensure(B);
+            var ws = _batchWorkspace ??= new BatchWorkspace();
+            int threads = _pool.ThreadCount;
+            ws.Ensure(B, threads);
+
             for (int b = 0; b < B; b++)
             {
-                int tokenBase = (int)inputs[b].Token * Hidden;
-                int posBase = positions[b] * Hidden;
-                int hBase = b * Hidden;
-                for (int c = 0; c < Hidden; c++)
-                    ws.HiddenBuf[hBase + c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
+                var input = inputs[b];
+                ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
+                    out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
+                ws.KCaches[b] = input.KCache;
+                ws.VCaches[b] = input.VCache;
+                ws.KNews[b] = new float[Layers * Hidden];
+                ws.VNews[b] = new float[Layers * Hidden];
             }
 
             _pool.BeginSession();
             try
             {
+                // Fuse embedding + initial quantization for layer 0 InProj across B workers.
+                _pool.Dispatch(tid =>
+                {
+                    if (tid >= B) return;
+                    int tokenBase = (int)inputs[tid].Token * Hidden;
+                    int posBase = ws.Positions[tid] * Hidden;
+                    int hBase = tid * Hidden;
+                    for (int c = 0; c < Hidden; c++)
+                        ws.HiddenBuf[hBase + c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
+                    QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                });
+
                 for (int n = 0; n < Layers; n++)
                 {
                     var layer = _layers[n];
                     QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, layer.InProj, layer.InProjBias,
-                        ws.QkvBuf, 3 * Hidden, ws);
+                        ws.QkvBuf, 3 * Hidden, ws, preQuantized: true);
 
+                    // Copy K/V new rows and run all B * Heads attention heads in ONE dispatch (zero partialCtx/reduction barriers).
                     int newBase = n * Hidden;
                     for (int b = 0; b < B; b++)
                     {
                         int qkvBase = b * 3 * Hidden;
-                        Array.Copy(ws.QkvBuf, qkvBase + Hidden, kNews[b], newBase, Hidden);
-                        Array.Copy(ws.QkvBuf, qkvBase + 2 * Hidden, vNews[b], newBase, Hidden);
-                        ForwardAttentionBatchItem(n, ws.QkvBuf, qkvBase, ws.AttnBuf, b * Hidden,
-                            kCaches[b], vCaches[b], writePositions[b], validLens[b], kNews[b], vNews[b], newBase);
+                        Array.Copy(ws.QkvBuf, qkvBase + Hidden, ws.KNews[b], newBase, Hidden);
+                        Array.Copy(ws.QkvBuf, qkvBase + 2 * Hidden, ws.VNews[b], newBase, Hidden);
                     }
+                    ForwardAttentionBatch(n, B, newBase, ws);
 
                     QuantizedMatMulBatch(ws.AttnBuf, Hidden, B, Hidden, layer.OutProj, layer.OutProjBias,
                         ws.ProjBuf, Hidden, ws);
-                    for (int b = 0; b < B; b++)
+                    _pool.Dispatch(tid =>
                     {
-                        int hBase = b * Hidden;
+                        if (tid >= B) return;
+                        int hBase = tid * Hidden;
                         AddInPlaceOffset(ws.HiddenBuf, hBase, ws.ProjBuf, hBase, Hidden);
                         LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm1Weight, layer.Norm1Bias);
-                    }
+                        QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                    });
 
                     QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, layer.Linear1, layer.Linear1Bias,
-                        ws.InterBuf, Ffn, ws);
-                    for (int b = 0; b < B; b++)
-                        ReluInPlaceOffset(ws.InterBuf, b * Ffn, Ffn);
+                        ws.InterBuf, Ffn, ws, preQuantized: true);
+                    _pool.Dispatch(tid =>
+                    {
+                        if (tid >= B) return;
+                        int fBase = tid * Ffn;
+                        ReluInPlaceOffset(ws.InterBuf, fBase, Ffn);
+                        QuantizeTo(ws.InterBuf, fBase, Ffn, ws.QBuf, fBase, out ws.QScale[tid], out ws.QZp[tid]);
+                    });
 
                     QuantizedMatMulBatch(ws.InterBuf, Ffn, B, Ffn, layer.Linear2, layer.Linear2Bias,
-                        ws.FfBuf, Hidden, ws);
-                    for (int b = 0; b < B; b++)
+                        ws.FfBuf, Hidden, ws, preQuantized: true);
+                    _pool.Dispatch(tid =>
                     {
-                        int hBase = b * Hidden;
+                        if (tid >= B) return;
+                        int hBase = tid * Hidden;
                         AddInPlaceOffset(ws.HiddenBuf, hBase, ws.FfBuf, hBase, Hidden);
                         LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm2Weight, layer.Norm2Bias);
-                    }
+                        QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                    });
                 }
 
-                QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, _predict, null, ws.LogitsBuf, PredictVocab, ws);
+                QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, _predict, null, ws.LogitsBuf, PredictVocab, ws, preQuantized: true);
+
+                // Parallel top-50 extraction across B workers before ending the spin session.
+                _pool.Dispatch(tid =>
+                {
+                    if (tid >= B) return;
+                    var topkValues = new float[TopK];
+                    var topkIndices = new long[TopK];
+                    int usedBase = tid * PredictVocab;
+                    int logitBase = tid * PredictVocab;
+                    Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
+                    for (int k = 0; k < TopK; k++)
+                    {
+                        float best = float.NegativeInfinity;
+                        int bestIdx = 0;
+                        for (int j = 0; j < PredictVocab; j++)
+                        {
+                            if (ws.UsedBuf[usedBase + j]) continue;
+                            float v = ws.LogitsBuf[logitBase + j];
+                            if (v > best)
+                            {
+                                best = v;
+                                bestIdx = j;
+                            }
+                        }
+                        ws.UsedBuf[usedBase + bestIdx] = true;
+                        topkValues[k] = best;
+                        topkIndices[k] = bestIdx;
+                    }
+                    results[tid] = new GptStepOutput
+                    {
+                        TopkValues = topkValues,
+                        TopkIndices = topkIndices,
+                        KNew = ws.KNews[tid],
+                        VNew = ws.VNews[tid],
+                        WriteIdx = ws.WritePositions[tid],
+                    };
+                });
             }
             finally
             {
                 _pool.EndSession();
-            }
-
-            for (int b = 0; b < B; b++)
-            {
-                var topkValues = new float[TopK];
-                var topkIndices = new long[TopK];
-                int usedBase = b * PredictVocab;
-                int logitBase = b * PredictVocab;
-                Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
-                for (int k = 0; k < TopK; k++)
-                {
-                    float best = float.NegativeInfinity;
-                    int bestIdx = 0;
-                    for (int j = 0; j < PredictVocab; j++)
-                    {
-                        if (ws.UsedBuf[usedBase + j]) continue;
-                        float v = ws.LogitsBuf[logitBase + j];
-                        if (v > best)
-                        {
-                            best = v;
-                            bestIdx = j;
-                        }
-                    }
-                    ws.UsedBuf[usedBase + bestIdx] = true;
-                    topkValues[k] = best;
-                    topkIndices[k] = bestIdx;
-                }
-
-                results[b] = new GptStepOutput
-                {
-                    TopkValues = topkValues,
-                    TopkIndices = topkIndices,
-                    KNew = kNews[b],
-                    VNew = vNews[b],
-                    WriteIdx = writePositions[b],
-                };
             }
         }
 
@@ -413,11 +442,13 @@ public sealed partial class SafetensorsGptStep
     }
 
     private unsafe void QuantizedMatMulBatch(float[] input, int inputStride, int B, int inDim,
-        QuantWeight w, float[]? bias, float[] output, int outputStride, BatchWorkspace ws)
+        QuantWeight w, float[]? bias, float[] output, int outputStride, BatchWorkspace ws, bool preQuantized = false)
     {
-        ws.Ensure(B);
-        for (int b = 0; b < B; b++)
-            QuantizeTo(input, b * inputStride, inDim, ws.QBuf, b * Ffn, out ws.QScale[b], out ws.QZp[b]);
+        if (!preQuantized)
+        {
+            for (int b = 0; b < B; b++)
+                QuantizeTo(input, b * inputStride, inDim, ws.QBuf, b * Ffn, out ws.QScale[b], out ws.QZp[b]);
+        }
 
         int outDim = w.OutDim;
         int blocks = outDim / 4;
@@ -765,185 +796,194 @@ public sealed partial class SafetensorsGptStep
         return sum;
     }
 
+    /// <summary>
+    /// Fused multi-slot multi-head attention across all B * Heads in a single spin-barrier dispatch.
+    /// Eliminates up to 168 per-layer dispatches, partialMax/partialCtx reductions, and serial softmax.
+    /// Preserves bit-exact parity with single-request Step by reproducing the exact segment accumulation
+    /// order for writePos &gt;= 64 while executing everything per-(b,h) in registers with L1-local scores.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private unsafe void ForwardAttentionBatchItem(int layerIndex, float[] qkv, int qkvOffset,
-        float[] attnOut, int attnOffset, float[] kCache, float[] vCache,
-        int writePos, int validLen, float[] kNew, float[] vNew, int newBase)
+    private unsafe void ForwardAttentionBatch(int layerIndex, int B, int newBase, BatchWorkspace ws)
     {
         long layerCacheBase = (long)layerIndex * CacheSeq * Hidden;
         int threads = _pool.ThreadCount;
-        int qkThreads = writePos >= 64 ? threads : 1;
+        int totalTasks = B * Heads;
 
-        void QkChunk(int tid, int activeThreads)
+        void HeadChunk(int tid)
         {
-            int j0 = tid * writePos / activeThreads;
-            int j1 = (tid + 1) * writePos / activeThreads;
-            int mBase = tid * Heads;
-            for (int h = 0; h < Heads; h++) _partialMax[mBase + h] = float.NegativeInfinity;
-
-            fixed (float* qp = qkv, kp = kCache, knp = kNew, sp = _scores, mp = _partialMax)
+            float* segBuf = stackalloc float[HeadDim];
+            fixed (float* qkvAll = ws.QkvBuf, attnAll = ws.AttnBuf, scoresAll = ws.ScoresPerThread)
             {
-                float* qBase = qp + qkvOffset;
-                for (int j = j0; j < j1; j++)
+                float* row = scoresAll + tid * CacheSeq;
+                // Interleave by head (h = task / B, b = task % B) so mixed validLens balance evenly.
+                for (int task = tid; task < totalTasks; task += threads)
                 {
-                    float* kRow = kp + layerCacheBase + (long)j * Hidden;
-                    for (int h = 0; h < Heads; h++)
+                    int h = task / B;
+                    int b = task - h * B;
+                    int col = h * HeadDim;
+                    int writePos = ws.WritePositions[b];
+                    int validLen = ws.ValidLens[b];
+                    float* qHead = qkvAll + b * (3 * Hidden) + col;
+                    float* dst = attnAll + b * Hidden + col;
+
+                    fixed (float* kp = ws.KCaches[b], vp = ws.VCaches[b], knp = ws.KNews[b], vnp = ws.VNews[b])
                     {
-                        int col = h * HeadDim;
-                        float s = Dot32Ptr(qBase + col, kRow + col) * QkScale;
-                        sp[h * validLen + j] = s;
-                        if (s > mp[mBase + h]) mp[mBase + h] = s;
-                    }
-                }
-                if (tid == 0)
-                {
-                    float* kNewRow = knp + newBase;
-                    for (int h = 0; h < Heads; h++)
-                    {
-                        int col = h * HeadDim;
-                        float s = Dot32Ptr(qBase + col, kNewRow + col) * QkScale;
-                        sp[h * validLen + writePos] = s;
-                        if (s > mp[h]) mp[h] = s;
+                        float* kLayer = kp + layerCacheBase + col;
+                        float* vLayer = vp + layerCacheBase + col;
+                        float* kNewHead = knp + newBase + col;
+                        float* vNewHead = vnp + newBase + col;
+
+                        // 1. QK dot products + max
+                        float max = float.NegativeInfinity;
+                        for (int j = 0; j < writePos; j++)
+                        {
+                            float s = Dot32Ptr(qHead, kLayer + (long)j * Hidden) * QkScale;
+                            row[j] = s;
+                            if (s > max) max = s;
+                        }
+                        {
+                            float s = Dot32Ptr(qHead, kNewHead) * QkScale;
+                            row[writePos] = s;
+                            if (s > max) max = s;
+                        }
+
+                        // 2. Softmax (bit-exact MathF.Exp + double sum, parallel across all B * Heads)
+                        double sum = 0.0;
+                        for (int j = 0; j < validLen; j++)
+                        {
+                            float e = MathF.Exp(row[j] - max);
+                            row[j] = e;
+                            sum += e;
+                        }
+                        float inv = sum > 0.0 ? (float)(1.0 / sum) : 0f;
+                        int jj = 0;
+                        if (Avx.IsSupported)
+                        {
+                            var invV = Vector256.Create(inv);
+                            for (; jj + 8 <= validLen; jj += 8)
+                                Avx.Store(row + jj, Avx.Multiply(Avx.LoadVector256(row + jj), invV));
+                        }
+                        for (; jj < validLen; jj++) row[jj] *= inv;
+
+                        // 3. PV in registers (reproduces exact segment reduction order when writePos >= 64).
+                        if (Avx2.IsSupported && Fma.IsSupported)
+                        {
+                            if (writePos >= 64)
+                            {
+                                var tot0 = Vector256<float>.Zero;
+                                var tot1 = Vector256<float>.Zero;
+                                var tot2 = Vector256<float>.Zero;
+                                var tot3 = Vector256<float>.Zero;
+                                for (int seg = 0; seg < threads; seg++)
+                                {
+                                    int j0 = seg * writePos / threads;
+                                    int j1 = (seg + 1) * writePos / threads;
+                                    var c0 = Vector256<float>.Zero;
+                                    var c1 = Vector256<float>.Zero;
+                                    var c2 = Vector256<float>.Zero;
+                                    var c3 = Vector256<float>.Zero;
+                                    for (int j = j0; j < j1; j++)
+                                    {
+                                        var pv = Avx.BroadcastScalarToVector256(row + j);
+                                        float* vr = vLayer + (long)j * Hidden;
+                                        c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), c0);
+                                        c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), c1);
+                                        c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), c2);
+                                        c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), c3);
+                                    }
+                                    if (seg == 0)
+                                    {
+                                        var pv = Avx.BroadcastScalarToVector256(row + writePos);
+                                        c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 0), c0);
+                                        c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 8), c1);
+                                        c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 16), c2);
+                                        c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 24), c3);
+                                        tot0 = c0; tot1 = c1; tot2 = c2; tot3 = c3;
+                                    }
+                                    else
+                                    {
+                                        tot0 = Avx.Add(tot0, c0);
+                                        tot1 = Avx.Add(tot1, c1);
+                                        tot2 = Avx.Add(tot2, c2);
+                                        tot3 = Avx.Add(tot3, c3);
+                                    }
+                                }
+                                Avx.Store(dst + 0, tot0);
+                                Avx.Store(dst + 8, tot1);
+                                Avx.Store(dst + 16, tot2);
+                                Avx.Store(dst + 24, tot3);
+                            }
+                            else
+                            {
+                                var c0 = Vector256<float>.Zero;
+                                var c1 = Vector256<float>.Zero;
+                                var c2 = Vector256<float>.Zero;
+                                var c3 = Vector256<float>.Zero;
+                                for (int j = 0; j < writePos; j++)
+                                {
+                                    var pv = Avx.BroadcastScalarToVector256(row + j);
+                                    float* vr = vLayer + (long)j * Hidden;
+                                    c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), c0);
+                                    c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), c1);
+                                    c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), c2);
+                                    c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), c3);
+                                }
+                                var pvn = Avx.BroadcastScalarToVector256(row + writePos);
+                                c0 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 0), c0);
+                                c1 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 8), c1);
+                                c2 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 16), c2);
+                                c3 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 24), c3);
+                                Avx.Store(dst + 0, c0);
+                                Avx.Store(dst + 8, c1);
+                                Avx.Store(dst + 16, c2);
+                                Avx.Store(dst + 24, c3);
+                            }
+                        }
+                        else
+                        {
+                            for (int d = 0; d < HeadDim; d++) dst[d] = 0f;
+                            if (writePos >= 64)
+                            {
+                                for (int seg = 0; seg < threads; seg++)
+                                {
+                                    int j0 = seg * writePos / threads;
+                                    int j1 = (seg + 1) * writePos / threads;
+                                    for (int d = 0; d < HeadDim; d++) segBuf[d] = 0f;
+                                    for (int j = j0; j < j1; j++)
+                                    {
+                                        float p = row[j];
+                                        float* vr = vLayer + (long)j * Hidden;
+                                        for (int d = 0; d < HeadDim; d++) segBuf[d] += p * vr[d];
+                                    }
+                                    if (seg == 0)
+                                    {
+                                        float p = row[writePos];
+                                        for (int d = 0; d < HeadDim; d++) dst[d] = segBuf[d] + p * vNewHead[d];
+                                    }
+                                    else
+                                    {
+                                        for (int d = 0; d < HeadDim; d++) dst[d] += segBuf[d];
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                for (int j = 0; j < writePos; j++)
+                                {
+                                    float p = row[j];
+                                    float* vr = vLayer + (long)j * Hidden;
+                                    for (int d = 0; d < HeadDim; d++) dst[d] += p * vr[d];
+                                }
+                                float pn = row[writePos];
+                                for (int d = 0; d < HeadDim; d++) dst[d] += pn * vNewHead[d];
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (qkThreads > 1) _pool.Dispatch(tid => QkChunk(tid, threads));
-        else QkChunk(0, 1);
-
-        fixed (float* sp = _scores, mp = _partialMax)
-        {
-            for (int h = 0; h < Heads; h++)
-            {
-                float max = mp[h];
-                for (int t = 1; t < qkThreads; t++)
-                {
-                    float m = mp[t * Heads + h];
-                    if (m > max) max = m;
-                }
-                float* row = sp + h * validLen;
-                double sum = 0;
-                for (int j = 0; j < validLen; j++)
-                {
-                    float e = MathF.Exp(row[j] - max);
-                    row[j] = e;
-                    sum += e;
-                }
-                float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
-                int jj = 0;
-                if (Avx.IsSupported)
-                {
-                    var invV = Vector256.Create(inv);
-                    for (; jj + 8 <= validLen; jj += 8)
-                        Avx.Store(row + jj, Avx.Multiply(Avx.LoadVector256(row + jj), invV));
-                }
-                for (; jj < validLen; jj++) row[jj] *= inv;
-            }
-        }
-
-        int pvThreads = writePos >= 64 ? threads : 1;
-        void PvChunk(int tid, int activeThreads)
-        {
-            int j0 = tid * writePos / activeThreads;
-            int j1 = (tid + 1) * writePos / activeThreads;
-            int cBase = tid * Hidden;
-            Array.Clear(_partialCtx, cBase, Hidden);
-
-            fixed (float* vp = vCache, vnp = vNew, sp = _scores, cp = _partialCtx)
-            {
-                float* ctx = cp + cBase;
-                if (Avx2.IsSupported && Fma.IsSupported)
-                {
-                    for (int j = j0; j < j1; j++)
-                    {
-                        float* vRow = vp + layerCacheBase + (long)j * Hidden;
-                        for (int h = 0; h < Heads; h++)
-                        {
-                            int col = h * HeadDim;
-                            var pv = Avx.BroadcastScalarToVector256(sp + h * validLen + j);
-                            float* vr = vRow + col;
-                            float* cr = ctx + col;
-                            Avx.Store(cr + 0, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), Avx.LoadVector256(cr + 0)));
-                            Avx.Store(cr + 8, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), Avx.LoadVector256(cr + 8)));
-                            Avx.Store(cr + 16, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), Avx.LoadVector256(cr + 16)));
-                            Avx.Store(cr + 24, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), Avx.LoadVector256(cr + 24)));
-                        }
-                    }
-                    if (tid == 0)
-                    {
-                        float* vNewRow = vnp + newBase;
-                        for (int h = 0; h < Heads; h++)
-                        {
-                            int col = h * HeadDim;
-                            var pv = Avx.BroadcastScalarToVector256(sp + h * validLen + writePos);
-                            float* vr = vNewRow + col;
-                            float* cr = ctx + col;
-                            Avx.Store(cr + 0, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), Avx.LoadVector256(cr + 0)));
-                            Avx.Store(cr + 8, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), Avx.LoadVector256(cr + 8)));
-                            Avx.Store(cr + 16, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), Avx.LoadVector256(cr + 16)));
-                            Avx.Store(cr + 24, Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), Avx.LoadVector256(cr + 24)));
-                        }
-                    }
-                }
-                else
-                {
-                    for (int j = j0; j < j1; j++)
-                    {
-                        float* vRow = vp + layerCacheBase + (long)j * Hidden;
-                        for (int h = 0; h < Heads; h++)
-                        {
-                            int col = h * HeadDim;
-                            float p = sp[h * validLen + j];
-                            for (int d = 0; d < HeadDim; d++) ctx[col + d] += p * vRow[col + d];
-                        }
-                    }
-                    if (tid == 0)
-                    {
-                        float* vNewRow = vnp + newBase;
-                        for (int h = 0; h < Heads; h++)
-                        {
-                            int col = h * HeadDim;
-                            float p = sp[h * validLen + writePos];
-                            for (int d = 0; d < HeadDim; d++) ctx[col + d] += p * vNewRow[col + d];
-                        }
-                    }
-                }
-            }
-        }
-
-        if (pvThreads > 1)
-        {
-            _pool.Dispatch(tid => PvChunk(tid, threads));
-            fixed (float* dst = attnOut, pc = _partialCtx)
-            {
-                float* d = dst + attnOffset;
-                if (Avx.IsSupported)
-                {
-                    for (int c = 0; c < Hidden; c += 8)
-                    {
-                        var acc = Avx.LoadVector256(pc + c);
-                        for (int t = 1; t < threads; t++)
-                            acc = Avx.Add(acc, Avx.LoadVector256(pc + t * Hidden + c));
-                        Avx.Store(d + c, acc);
-                    }
-                }
-                else
-                {
-                    for (int c = 0; c < Hidden; c++)
-                    {
-                        float acc = pc[c];
-                        for (int t = 1; t < threads; t++) acc += pc[t * Hidden + c];
-                        d[c] = acc;
-                    }
-                }
-            }
-        }
-        else
-        {
-            PvChunk(0, 1);
-            Array.Copy(_partialCtx, 0, attnOut, attnOffset, Hidden);
-        }
+        _pool.Dispatch(HeadChunk);
     }
 
     private static unsafe void AddInPlaceOffset(float[] dst, int dstOffset, float[] src, int srcOffset, int len)

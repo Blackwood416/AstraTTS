@@ -124,6 +124,7 @@ public static unsafe class VulkanDeviceQuery
         info.MinSubgroupSize = sub.minSubgroupSize;
         info.MaxSubgroupSize = sub.maxSubgroupSize;
         info.SubgroupSize = subgroup.subgroupSize;
+        info.HasSubgroupClustered = (subgroup.supportedOperations & VkSubgroupFeatureFlags.Clustered) != 0;
 
         uint cmCount = 0;
         VkResult cr = api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(dev, &cmCount, null);

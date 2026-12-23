@@ -81,6 +81,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private readonly bool _ownsRuntime;
     private readonly bool _useFp16;
     private readonly bool _useSubgroup32Attn;
+    private readonly bool _useSubgroupClusteredAttn;
     private readonly bool _useSubgroupMatVec;
     private readonly uint _subgroupSize;
     private readonly VulkanArena _weights;
@@ -256,6 +257,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         var info = runtime.Context.DeviceInfo;
         _subgroupSize = info.SubgroupSize;
         _useSubgroup32Attn = info.SubgroupSize == 32 && info.MaxComputeWorkGroupInvocations >= 512;
+        _useSubgroupClusteredAttn = info.SubgroupSize >= 8 && (info.SubgroupSize % 8) == 0
+            && info.HasSubgroupClustered && info.MaxComputeWorkGroupInvocations >= 256;
         _useSubgroupMatVec = info.SubgroupSize >= 8 && info.SubgroupSize <= 64;
         if (tensors.Count != 323)
             throw new InvalidDataException($"Expected 323 cfm_step tensors, found {tensors.Count}");
@@ -535,8 +538,12 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private void RecordLinearF32(VulkanGraphRecorder rec, VulkanBufferSlice a, VulkanBufferSlice b,
         VulkanBufferSlice c, uint m, uint n, uint k, bool barrierAfter = true)
     {
-        if (m <= 256u && (k & 3u) == 0u && (n & 3u) == 0u)
+        if (m <= 256u && (k & 3u) == 0u && (n & 3u) == 0u
+            && ((a.Offset | b.Offset | c.Offset) & 15UL) == 0UL)
             VulkanCfmOps.CfmGemm32x64F32(rec, a, b, c, m, n, k, barrierAfter);
+        else if ((k & 15u) == 0u && (n & 63u) == 0u
+                 && ((a.Offset | b.Offset | c.Offset) & 15UL) == 0UL)
+            VulkanCfmOps.GemmF32Vec4Full(rec, a, b, c, m, n, k, barrierAfter);
         else
             VulkanCfmOps.GemmF32(rec, a, b, c, m, n, k, barrierAfter);
     }
@@ -838,7 +845,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                     RecordLinearF32(rec, normModView, block.VWeight, vView, uT, Hidden, Hidden, barrierAfter: true);
                 }
                 VulkanCfmOps.CfmBiasRope(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
-                VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn);
+                VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                 if (_useFp16)
                 {
                     VulkanCfmOps.PadF32ToFp16(rec, attnView, aLow1024, uT, Hidden, tPad, Hidden);
@@ -863,7 +870,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 {
                     RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uT, Ffn, Hidden);
                 }
-                VulkanCfmOps.BiasAct(rec, interView, block.Ff1Bias, inter2View, uT, Ffn, VulkanActivation.GeluTanh);
+                VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uT);
                 if (_useFp16)
                 {
                     VulkanCfmOps.PadF32ToFp16(rec, inter2View, aLow2048, uT, Ffn, tPad, Ffn);
@@ -1115,7 +1122,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 }
                 VulkanCfmOps.CfmBiasRopeBatch(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias,
                     _ropeFreq, metaView, uSum, uB);
-                VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn);
+                VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                 if (_useFp16)
                 {
                     VulkanCfmOps.PadF32ToFp16(rec, attnView, aLow1024, uSum, Hidden, tPad, Hidden);
@@ -1140,7 +1147,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 {
                     RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uSum, Ffn, Hidden);
                 }
-                VulkanCfmOps.BiasAct(rec, interView, block.Ff1Bias, inter2View, uSum, Ffn, VulkanActivation.GeluTanh);
+                VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uSum);
                 if (_useFp16)
                 {
                     VulkanCfmOps.PadF32ToFp16(rec, inter2View, aLow2048, uSum, Ffn, tPad, Ffn);

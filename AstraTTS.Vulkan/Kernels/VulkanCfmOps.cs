@@ -36,6 +36,19 @@ public static class VulkanCfmOps
             barrierAfter: barrierAfter);
     }
 
+    public static void GemmF32Vec4Full(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c,
+        uint m, uint n, uint k, bool barrierAfter = true)
+    {
+        r.Dispatch("gemm_f32_vec4_full", 12, 3, new[] { a, b, c }, Push(m, n, k), n / 64, (m + 63) / 64,
+            barrierAfter: barrierAfter);
+    }
+
+    public static void CfmBiasGeluF32(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice bias,
+        VulkanBufferSlice output, uint rows)
+    {
+        r.Dispatch("cfm_bias_gelu_f32", 4, 3, new[] { x, bias, output }, Push(rows), rows);
+    }
+
     public static void CfmLayerNormModulate(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice shift,
         VulkanBufferSlice scale, VulkanBufferSlice output, uint rows, float eps)
     {
@@ -170,9 +183,13 @@ public static class VulkanCfmOps
         => CfmAttention(r, q, k, v, output, frames, useSubgroup32: true);
 
     public static void CfmAttention(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
-        VulkanBufferSlice output, uint frames, bool useSubgroup32)
+        VulkanBufferSlice output, uint frames, bool useSubgroup32, bool useSubgroupClustered = false)
     {
-        if (useSubgroup32)
+        if (useSubgroupClustered)
+        {
+            r.Dispatch("cfm_attention_c8_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 63) / 64, 16);
+        }
+        else if (useSubgroup32)
         {
             if (frames <= 256)
                 r.Dispatch("cfm_attention_f32", 4, 4, new[] { q, k, v, output }, Push(frames), (frames + 31) / 32, 16);
@@ -246,9 +263,14 @@ public static class VulkanCfmOps
     }
 
     public static void CfmAttentionBatch(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
-        VulkanBufferSlice output, VulkanBufferSlice meta, uint maxFrames, uint batchSize, bool useSubgroup32)
+        VulkanBufferSlice output, VulkanBufferSlice meta, uint maxFrames, uint batchSize, bool useSubgroup32, bool useSubgroupClustered = false)
     {
-        if (useSubgroup32)
+        if (useSubgroupClustered)
+        {
+            r.Dispatch("cfm_attention_c8_batch_f32", 0, 5, new[] { q, k, v, output, meta },
+                ReadOnlySpan<byte>.Empty, (maxFrames + 63) / 64, 16, batchSize);
+        }
+        else if (useSubgroup32)
         {
             if (maxFrames <= 256)
                 r.Dispatch("cfm_attention_batch_f32", 0, 5, new[] { q, k, v, output, meta },
@@ -268,8 +290,9 @@ public static class VulkanCfmOps
         VulkanBufferSlice mod, VulkanBufferSlice hiddenIn, VulkanBufferSlice hiddenOut, VulkanBufferSlice meta,
         uint sumFrames, uint cols, uint batchSize, uint modStride, uint gateOff)
     {
-        uint total = checked(sumFrames * cols);
+        if (cols != 1024u)
+            throw new ArgumentException($"CfmGateResidualBatch vectorized shader expects cols==1024, got {cols}", nameof(cols));
         r.Dispatch("cfm_gate_residual_batch_f32", 20, 6, new[] { src, bias, mod, hiddenIn, hiddenOut, meta },
-            Push(sumFrames, cols, batchSize, modStride, gateOff), (total + 255) / 256);
+            Push(sumFrames, cols, batchSize, modStride, gateOff), sumFrames);
     }
 }

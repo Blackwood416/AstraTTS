@@ -1,19 +1,18 @@
 #version 460
-// Ragged batched fused bias + gate * (src + bias) + hiddenIn.
-// meta[b] = (baseT, lenT, tSlot, _). gate indexed by tSlot * modStride + gateOff + c.
+// Vectorized ragged batched fused bias + gate * (src + bias) + hiddenIn (cols = 1024, 256 vec4/row).
+// One workgroup per row -> single meta[] lookup and zero integer division per element.
+// Dispatch: (sumFrames, 1, 1).
 layout(local_size_x = 256) in;
-layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
-layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
-layout(set = 0, binding = 2) readonly buffer Mod { float mod[]; };
-layout(set = 0, binding = 3) readonly buffer HiddenIn { float hiddenIn[]; };
-layout(set = 0, binding = 4) buffer HiddenOut { float hiddenOut[]; };
+layout(set = 0, binding = 0) readonly buffer Src { vec4 srcVec[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { vec4 biasVec[]; };
+layout(set = 0, binding = 2) readonly buffer Mod { vec4 modVec[]; };
+layout(set = 0, binding = 3) readonly buffer HiddenIn { vec4 inVec[]; };
+layout(set = 0, binding = 4) buffer HiddenOut { vec4 outVec[]; };
 layout(set = 0, binding = 5) readonly buffer Meta { uvec4 meta[]; };
 layout(push_constant) uniform PC { uint rows; uint cols; uint B; uint modStride; uint gateOff; } pc;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.rows * pc.cols) return;
-    uint row = i / pc.cols;
-    uint c = i - row * pc.cols;
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
     uint tSlot = 0u;
     for (uint b = 0u; b < pc.B; b++) {
         uvec4 m = meta[b];
@@ -22,6 +21,8 @@ void main() {
             break;
         }
     }
-    float g = mod[tSlot * pc.modStride + pc.gateOff + c];
-    hiddenOut[i] = fma(g, src[i] + bias[c], hiddenIn[i]);
+    uint tid = gl_LocalInvocationID.x;
+    uint idx = row * 256u + tid;
+    uint gIdx = ((tSlot * pc.modStride + pc.gateOff) >> 2u) + tid;
+    outVec[idx] = fma(modVec[gIdx], srcVec[idx] + biasVec[tid], inVec[idx]);
 }
