@@ -70,9 +70,25 @@
   增加 `Models` 数组；配置热重载后清空 `ModelCatalogService` 共享校验缓存。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- **Batch 推理研究**：与 agy-opt 完成调研并归档 `docs/BATCH_INFERENCE_RESEARCH.md`
-  （请求级调度、CFG `B=2`、`gpt_step` continuous batching、`cfm_step`/`bert` 变长批、分阶段 M0-M3 与验收门禁；尚未实现）。
-- 测试：核心套件 **159/159** + Web 套件 **159/159** 全部通过。
+- **Batch 推理实现（M0 探针 → M1/M2）**：
+  - **M0 探针**（`test_outputs/batch_probe`）：真实 gpt_step 权重 packed4 matmul B=1/2/4/8
+    单线程总耗时 6.93/7.08/11.30/21.09 ms，每样本吞吐 **1.96×/2.45×/2.63×**，逐位一致。
+  - **V5 gpt_step 自动批处理**：`SafetensorsGptStep.StepBatch` + leader-follower 协调器（`B<=4`，
+    单请求 B=1 无等待，多请求共享 72.5 MB INT8 权重）；`GptStepBatchSize`（默认 4，1 禁用）。
+    直接 `StepBatch` B=4 对拍单请求逐位一致（topk/KV exact），较 4×串行 Step 约 **1.65–1.75×**。
+  - **V5 cfm_step ragged 批处理（与 agy-opt）**：`VulkanV5CfmStep.StepBatch` + 8 个新 batch shader；
+    F32 T=173/450/632 B=4 加速 **1.44×/1.24×/1.16×**（vs 4×顺序），FP16-mixed 可选
+    **2.23×/1.38×/1.23×**；F32 parity `max_rel≈2.6e-7–2.9e-7`，FP16 `≈3.7e-5–4.4e-5`，
+    跨样本零串扰，validation 0 Error；`CfmStepBatchSize`（默认 4，1 禁用）。
+  - **共享 Vulkan 并发安全**：`VulkanRuntime.ExecutionLock` 串行化共享模型调用（修复
+    `PoolCapacity>1` 时 `VulkanGraphRecorder` 的 `Graph already recording`），SovitsStream.Push 同样加锁。
+  - **Batch API**：`AstraTtsSdk.PredictBatchAsync` + `POST /api/tts/batch`（最多 32 项/20000 字；
+    单项校验/推理失败隔离，返回 JSON 含每项 WAV base64、采样率、耗时）。
+  - **QPS 实测**（qps_probe，4 并发长句）：PoolCapacity=1 约 3.5–3.6 s（~1.13 req/s）；
+    PoolCapacity=4 F32 约 2.6–2.9 s（~1.4–1.5 req/s）；PoolCapacity=4 + `VulkanPrecision: fp16`
+    约 2.2–2.3 s（~1.8 req/s）。8 并发：PoolCapacity=1 6.54 s；PoolCapacity=4 4.0–4.4 s；
+    fp16 批处理 3.97 s。`config.template.yaml` 默认 `PoolCapacity: 4` + 批大小 4。
+- 测试：核心套件 **162/162** + Web 套件 **159/159** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -220,12 +236,14 @@
   ConverterPythonPolicy、StreamSessionManager、OpenAIApiKeyGuard、HealthController、
   ModelCatalogService、ModelsController、TtsConverterStatus。
 - `tools/converter/test_verify_model_dir.py`：13 个 verifier 自测（stdlib unittest）。
-- 新增 `MultiModelRoutingTests`（含 `GetSamplingRateAsync` 与取消测试）、`OpenAIApiKeyGuardTests`、
-  `HealthControllerTests`、`ModelCatalogServiceTests`、`ModelsControllerTests`、
-  `TtsConverterStatusTests`、`WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests`
-  `fs/avatars` 标注用例、`ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
+- 新增 `MultiModelRoutingTests`（含 `GetSamplingRateAsync`、取消与 `PredictBatchAsync` 错误隔离测试）、
+  `GptStepBatchTests`（真实权重 B=4/并发 Step 与单步逐位一致）、`VulkanCfmBatchTests`
+  （B=2/4 变长帧/不同 t 对拍、跨样本零串扰）、`OpenAIApiKeyGuardTests`、`HealthControllerTests`、
+  `ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`、
+  `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
+  `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **159/159** + Web **159/159** 通过；Release 构建 0 错误。
+  核心 **162/162** + Web **159/159** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -246,17 +264,24 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 
 ## 5. 已知缺口 / 后续优先级
 
-1. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
+1. **Batch 覆盖范围**：目前真张量批处理仅 V5 quantized `gpt_step`（B≤4）与 Vulkan `cfm_step`
+   （ragged B≤4）；v2ProPlus 的 F32 `gpt_step`（`SafetensorsGptStepF32`）、BERT、encp/vocoder 尚未批处理。
+   F32 `cfm_step` 在 T=450/632 已接近 A770 ~7.5 TFLOPS 算力墙（1.16–1.24×），继续提升需 fullTile GEMM
+   或可选 FP16（FP16 B=4 达 1.38–2.23×）；F32 下 >4 并发时 gpt/CFM 同步批可能出现锁步波次
+   （8 并发 4.4–4.6 s vs 非批 4.0–4.4 s），高并发建议配合 `VulkanPrecision: fp16` 或调优 PoolCapacity。
+   `/api/tts/batch` 当前 JSON+base64 WAV，未支持 NDJSON/流式逐项返回。
+2. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
    首次请求新模型需支付加载耗时。已提供 `ModelPoolIdleTimeoutSeconds`（默认 0 = 不回收）惰性空闲
    回收；后续可考虑预热列表/定时回收或显式卸载端点。
-2. **CFM 前端瓶颈**：per-call workspace 池已限制为 8（超出由 GC 释放）；共享 G2P/BERT 前端由
-   `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；后续可加按需独立前端实例。
-3. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
+3. **CFM 前端瓶颈**：per-call workspace 池已限制为 8（超出由 GC 释放）；共享 G2P/BERT 前端由
+   `_frontendProcessLock` 串行化（BERT 并发吞吐虽高但会造成请求锁步、GPU 堆积，暂保持串行），
+   高并发前端阶段仍是瓶颈；后续可加按需独立前端实例或真正 BERT 批处理。
+4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
    `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后
    旧缓存依赖 TTL；浏览器 localStorage 中的 key 可被同源 XSS 读取。
-4. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
+5. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
-5. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
+6. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
    等旧目录仍只有 ONNX，清单中会显示 invalid；推荐发布目录为 `default` 与 `v5opt`，后续可清理旧目录。
-6. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
+7. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。

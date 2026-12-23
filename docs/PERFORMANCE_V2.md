@@ -1276,3 +1276,22 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
   - 短句回归：V5 3.96 s / 总 1081 ms / RTF 0.273 / CER 0.000；V2 4.12 s / 总 1668 ms / RTF 0.405 / 首块 858 ms / CER 0.000。
 - 验收：Release 0 错误；全量 103/103 通过；`ASTRATTS_VK_VALIDATION=1` Vulkan 19/19、0 Validation Error。
 
+## 40. Batch 推理：探针、gpt_step/CFM 批处理与 QPS
+
+- **M0 gpt_step 探针**（真实 72.5 MB INT8 packed4 权重，单线程）：B=1/2/4/8 总耗时 6.93/7.08/11.30/21.09 ms，每样本吞吐相对 B=1 **1.96×/2.45×/2.63×**，与单步逐位一致。
+- **V5 gpt_step 自动批**：`SafetensorsGptStep.StepBatch` + leader-follower（B≤4，单请求无等待）；`StepBatch` B=4 对 4×串行 Step 约 **1.65–1.75×**，topk/KV 逐位一致；`GptStepBatchSize` 默认 4。
+- **V5 cfm_step ragged 批**（与 agy-opt）：`VulkanV5CfmStep.StepBatch` + 8 个 batch shader，按样本 `frames/t` 隔离、单次提交，权重只读 1 遍。F32 T=173/450/632 B=4 相对 4×顺序 **1.44×/1.24×/1.16×**；FP16-mixed 可选 **2.23×/1.38×/1.23×**；F32 parity `max_rel≈2.9e-7`，FP16 `≈4.4e-5`，validation 0 Error；`CfmStepBatchSize` 默认 4。
+- **并发安全**：`VulkanRuntime.ExecutionLock` 串行化共享 Vulkan 模型调用（单队列/单 recorder），修复 `PoolCapacity>1` 的 `Graph already recording`。
+- **端到端 QPS**（A770 + E5-2696 v3，`qps_probe`，4 并发 80 字左右长句）：
+
+| 配置 | 4 并发 wall | 4 并发 QPS | 8 并发 wall | 8 并发 QPS |
+| :--- | ---: | ---: | ---: | ---: |
+| `PoolCapacity=1`（串行） | 3.49–3.61 s | ~1.13 req/s | 6.54 s | ~1.22 req/s |
+| `PoolCapacity=4`（F32，批关闭） | 2.56–2.92 s | ~1.4–1.56 req/s | 4.00–4.39 s | ~1.82–2.0 req/s |
+| `PoolCapacity=4` + gpt/CFM 批（F32） | 2.64–2.75 s | ~1.45–1.52 req/s | 4.43–4.58 s | ~1.75–1.81 req/s |
+| `PoolCapacity=4` + gpt/CFM 批 + `VulkanPrecision=fp16` | **2.20–2.28 s** | **~1.75–1.82 req/s** | **3.97 s** | **~2.01 req/s** |
+
+- 说明：F32 默认路径受 A770 通用 F32 算力墙与 GPU 单队列串行限制，批处理在模块层收益明确（gpt_step ~1.7×、CFM T=173 1.44×），但 >4 并发时同步批会产生锁步波次，需配合 FP16 CFM 可选路径或更高并发调度；`config.template.yaml` 默认 `PoolCapacity: 4` + 批大小 4。
+- 新增 `POST /api/tts/batch`（最多 32 项/20000 字，单项错误隔离，JSON+WAV base64）与 `AstraTtsSdk.PredictBatchAsync`。
+- 验收：Release 0 错误；核心 162/162 + Web 159/159 通过；`VulkanCfmTests`+`VulkanCfmBatchTests` 在 `ASTRATTS_VK_VALIDATION=1` 下 4/4、0 Validation Error；`GptStepBatchTests` 真实权重逐位一致。
+

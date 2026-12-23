@@ -465,6 +465,9 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
 - 模型目录：`GET /api/tts/models`、`GET /api/tts/models/{id}`、`GET /api/tts/models/current`、
   `POST /api/tts/models/{id}/verify`（管理员）
 - OpenAI 兼容：`POST /v1/audio/speech`、`GET /v1/models`（支持 `OpenAIApiKey`，见 `docs/OPENAI_AUDIO_API.md`）
+- 批量合成：`POST /api/tts/batch`（最多 32 项/20000 字，单项错误隔离，返回每项 WAV base64；
+  配合 `PoolCapacity: 4` 与 `GptStepBatchSize`/`CfmStepBatchSize: 4` 提高 QPS；
+  `VulkanPrecision: fp16` 可进一步提升 GPU 吞吐）
 - 同一服务可按音色路由不同模型目录（`Avatar.ModelId` 或 `models_v2/<avatarId>`），默认模型启动加载，其余首次请求惰性加载。
 
 ## 📚 文档索引

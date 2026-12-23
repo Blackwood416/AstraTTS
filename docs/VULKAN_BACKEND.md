@@ -531,3 +531,10 @@ T=440 时 max abs `4.447e-5`；T=832 时 max abs `6.233e-5`。`ASTRATTS_VK_VALID
 - `SafetensorsGptStep` / `SafetensorsGptStepF32` `CacheSeq=1024`，引擎 `[24,1,1024,512]`；`VulkanGptEncoder` `MinCacheRows=1024`（CPU 2000 行由 `TrimCache` 裁剪）；修复 `GetMaxArSteps` 同时扣除 `xLen+yLen`。
 - 80 字（约 20–21 s）端到端：V5 总 **3576 ms / RTF 0.173**，首块 1812 ms，CER **0.000**；V2 总 **6270 ms / RTF 0.293**，首块 1280 ms，SoVITS 1283 ms/23 calls，CER **0.000**。52 字与短句均回归通过（CER 0.000；V5 52 字 CER 0.06 passed）。
 - 全量 103/103 通过；Vulkan validation 19/19、0 Validation Error。
+
+### 14.7 CFM DiT ragged 批处理（B≤4）
+
+- `VulkanV5CfmStep.StepBatch` 支持 B=2..4 变长帧/不同 `t`，8 个新 batch shader（matvec_bias_batch、grouped_conv31_batch、bias_rope_batch、layernorm_modulate_batch、gate_residual_batch、attention/attention_q4/attention_portable_batch），权重只读 1 遍，conv/attention 用 `gl_WorkGroupID.z` 物理隔离。
+- F32 T=173/450/632 B=4 相对 4×顺序 **1.44×/1.24×/1.16×**；FP16-mixed 可选 **2.23×/1.38×/1.23×**；F32 `max_rel≈2.6e-7–2.9e-7`，FP16 `≈3.7e-5–4.4e-5`，跨样本零串扰；VRAM B=4 T=632 增量 F32 ~+119 MiB / FP16 ~+128 MiB。
+- 透明并发批：`VulkanV5CfmStep.Step` 内置 leader-follower（`CfmStepBatchSize` 1..4，默认 4；单请求无等待），与 `VulkanRuntime.ExecutionLock` 配合保证共享模型并发安全。
+- 测试：`AstraTTS.Tests/VulkanCfmBatchTests.cs`（B=2 same-t / B=4 diff-t / B=1 委托 / B=3 跨样本零串扰），`ASTRATTS_VK_VALIDATION=1` 0 Validation Error。

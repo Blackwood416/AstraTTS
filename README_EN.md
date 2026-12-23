@@ -475,6 +475,8 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
 - Model catalog: `GET /api/tts/models`, `GET /api/tts/models/{id}`, `GET /api/tts/models/current`,
   `POST /api/tts/models/{id}/verify` (admin)
 - OpenAI-compatible: `POST /v1/audio/speech`, `GET /v1/models` (supports `OpenAIApiKey`, see `docs/OPENAI_AUDIO_API.md`)
+- Batch synthesis: `POST /api/tts/batch` (up to 32 items / 20000 chars, per-item error isolation, WAV base64 per item;
+  pair with `PoolCapacity: 4` and `GptStepBatchSize`/`CfmStepBatchSize: 4` for higher QPS; `VulkanPrecision: fp16` further improves GPU throughput)
 - Per-avatar model routing: `Avatar.ModelId` or `models_v2/<avatarId>`; the default model loads at startup, others lazily on first request.
 
 ## 📚 Documentation Index

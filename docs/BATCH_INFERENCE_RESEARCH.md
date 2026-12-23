@@ -1,7 +1,10 @@
-# AstraTTS Batch 推理研究（设计稿，尚未实现）
+# AstraTTS Batch 推理研究（设计稿 + 实现进展）
 
-> 本文为 2026-12-23 与 agy-opt 的只读调研产物，基于提交 `19f828e`；
-> 仅作架构与实验规划参考，生产代码尚未实现 batch 路径。
+> 本文为 2026-12-23 与 agy-opt 的只读调研产物，基于提交 `19f828e`。
+> **实现进展**：M0 探针、V5 quantized `gpt_step` 自动批（B≤4，逐位一致）、Vulkan `cfm_step` ragged 批（B≤4，F32/FP16）、
+> `VulkanRuntime.ExecutionLock` 共享并发安全、`AstraTtsSdk.PredictBatchAsync` 与 `POST /api/tts/batch` 已落地；
+> 实测数据见 `docs/PERFORMANCE_V2.md §40`、`docs/VULKAN_BACKEND.md §14.7` 与 `docs/ENGINEERING.md`。
+> 尚未实现：v2ProPlus F32 `gpt_step` 批、BERT 真批、encp/vocoder 批、CFG B=2 专用合并、请求级调度队列/NDJSON batch。
 
 # AstraTTS 批处理推理（Batch Inference）架构与性能研究报告
 
