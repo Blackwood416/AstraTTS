@@ -110,10 +110,13 @@ await foreach (var item in sdk.PredictBatchStreamAsync(items, cancellationToken)
 
 | 配置 | 4 并发 QPS | 8 并发 QPS |
 | :--- | ---: | ---: |
-| `PoolCapacity=4` F32（默认） | ~1.78 req/s（2.25 s） | ~2.14 req/s（3.74 s） |
-| `PoolCapacity=4` + `VulkanPrecision: fp16` | ~2.02 req/s（1.98 s） | ~2.57 req/s（3.11 s） |
+| `PoolCapacity=4` F32（V5，默认） | ~1.78 req/s（2.25 s） | ~2.14 req/s（3.74 s） |
+| `PoolCapacity=4` F32（v2ProPlus） | ~1.50 req/s（2.66 s） | ~1.73 req/s（4.63 s） |
+| `PoolCapacity=4` + `VulkanPrecision: fp16`（V5） | ~2.02 req/s（1.98 s） | ~2.57 req/s（3.11 s） |
 
 Web Batch（4 项长句，F32）：流式 NDJSON 总 2.2–2.3 s、首项 ~1.4 s；非流式紧凑 JSON 总 2.5–2.8 s。
 8 项 F32：流式 3.77 s vs 非流式 4.81 s；8 项 FP16：流式 3.31 s vs 非流式 4.23 s。
-模块级：`gpt_step` B=4 默认 6 线程 5.91 ms/步（逐位一致）；Vulkan F32 `cfm_step` T=450 B=4 95 ms（-18.9%），
-T=450 B=1 27.6 ms（-22.2%）。详见 `docs/PERFORMANCE_V2.md §41` 与 `docs/VULKAN_BACKEND.md §14.8`。
+模块级：`gpt_step` B=4 默认 6 线程 5.91 ms/步（V5，逐位一致）；V2 dense F32 `gpt_step` B=4 15.17 ms/4 请求
+（单步 10.26 ms×4，逐位一致，4 并发 4.22→2.66 s、8 并发 7.68→4.63 s）；Vulkan F32 `cfm_step` T=450 B=4
+95 ms（-18.9%），T=450 B=1 27.6 ms（-22.2%）。`GptStepBatchSize` 同时作用于 V5 与 v2ProPlus。
+详见 `docs/PERFORMANCE_V2.md §41/§42` 与 `docs/VULKAN_BACKEND.md §14.8`。

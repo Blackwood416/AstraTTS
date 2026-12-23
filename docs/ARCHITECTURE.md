@@ -160,9 +160,10 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
   `/api/tts/status` 返回各池运行时快照（key/采样率/租约/容量/最近使用时间）。
 - **流式取消**：`InferStream` 接收 `CancellationToken`，`finally` 等待后台
   `pendingBlocks`/`pendingSovits` 完成后归还租约；Web 链接 `RequestAborted`。
-- **Batch 与并发**：`PoolCapacity` 个引擎共享 `ReuseMemory` 后端；`SafetensorsGptStep` 对并发 `Step`
-  自动组成 B≤4 的 INT8 批（leader-follower，无专用协调线程；24 层 attention 融合为单次 `B*Heads`
-  派发），`VulkanV5CfmStep` 对并发 CFM 调用自动组成 B≤4 的 ragged 批（按样本 `frames/t` 隔离，
+- **Batch 与并发**：`PoolCapacity` 个引擎共享 `ReuseMemory` 后端；`SafetensorsGptStep`（V5 INT8）对并发 `Step`
+  自动组成 B≤4 批（leader-follower，无专用协调线程；24 层 attention 融合为单次 `B*Heads` 派发），
+  `SafetensorsGptStepF32`（v2ProPlus dense F32）按两槽成对共享 307 MB 权重并保持单步逐位一致；
+  `VulkanV5CfmStep` 对并发 CFM 调用自动组成 B≤4 的 ragged 批（按样本 `frames/t` 隔离，
   单次提交；F32 `gemm_f32_vec4_full` / 8-lane clustered attention）；`VulkanRuntime.ExecutionLock`
   串行化共享 Vulkan 模型的单队列/单 recorder。`AstraTtsSdk.PredictBatchAsync` / `PredictBatchStreamAsync`、
   `POST /api/tts/batch`（紧凑 JSON）与 `POST /api/tts/batch/stream`（NDJSON 逐项流式，
@@ -175,7 +176,7 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
 
 ## 6. 服务层
 
-- **AstraTTS.Web**：`/api/tts/predict`、`predict-stream`、`batch`、`batch/stream`、`stream/*`、`avatars`、`config`、
+- **AstraTTS.Web**：`/api/tts/predict`、`predict-stream`、`batch`、`batch/stream`、`stream/*`、`avatars`、`config`,
   `info/status`、`fs/*`（`fs/avatars` 与 `fs/avatars/{id}/references` 均为管理员端点）、
   `converter/*`；模型目录清单/校验 `GET /api/tts/models`、`GET /api/tts/models/{id}`、
   `GET /api/tts/models/current`、`POST /api/tts/models/{id}/verify`（管理员）；健康/就绪探针

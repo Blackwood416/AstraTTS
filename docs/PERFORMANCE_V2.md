@@ -1350,3 +1350,32 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
   - 8 项 F32：流式 **3.77 s** vs 非流式 4.81 s；8 项 FP16：流式 **3.31 s** vs 非流式 4.23 s。
 - 验收：Release 0 错误；核心 **163/163** + Web **163/163** 通过；单句流式 V5 ASR CER **0.000**、V2 CER 0.125 passed（尾字随机采样）。
 
+## 42. v2ProPlus dense F32 gpt_step 自动批
+
+### 42.1 实现
+
+- `SafetensorsGptStepF32` 拆为 partial 类，新增 `SafetensorsGptStepF32.Batch.cs`：
+  - `GptStepInput` / `StepBatch` / leader-follower 透明并发批（B≤4，`GptStepBatchSize` 同时作用于 V5 与 V2）。
+  - 307 MB dense F32 权重按 **2 槽成对** 共享：每个输出行流式读取权重向量一次，同时对两个槽做 4 累加器 FMA；
+    4 槽分两对，单矩阵 1–4 MB 命中 L3，B=4 总权重带宽从 4× 降到约 2×。
+  - 保留单步的 4 累加器 FMA 顺序、`(a0+a1)+(a2+a3)` 归约、尾元素标量累加和 bias 加法顺序，
+    因此 `StepBatch` 与单步 **逐位一致**（topk values/indices、KNew、VNew 全部相等）。
+  - Batch attention 按槽位顺序复用现有 `ForwardAttention`（含原有并行 QK/PV 归约顺序），
+    仅复制 QKV/attnOut 切片（每层 4 槽 × 8 KB，开销可忽略）。
+- 测试：`F32GptStepBatchTests` 用真实 `resources/models_v2/default/gpt_step.safetensors` 验证
+  B=4（两对）、B=3（一对+单槽回退）与 4 线程并发 `Step` 均与单步逐位一致。
+
+### 42.2 性能
+
+| 指标 | 批前（`GptStepBatchSize=1`） | 批后（`GptStepBatchSize=4`） | 提升 |
+| :--- | ---: | ---: | ---: |
+| V2 4 并发 wall（2 轮均值） | 4.22 s（~0.95 req/s） | **2.66 s（~1.50 req/s）** | **1.59×** |
+| V2 8 并发 wall（2 轮均值） | 7.68 s（~1.04 req/s） | **4.63 s（~1.73 req/s）** | **1.66×** |
+
+- 单次 B=4 `StepBatch` 执行约 **15.17 ms / 4 请求**（debug 采样 81 次均值），
+  单槽 B=1 约 10.26 ms/步（串行 4 槽约 41 ms），批处理吞吐约 **2.7×**；
+  B=2 约 12.2 ms，B=3 约 14.1 ms。
+- 4 并发时仍有 77/183 个 batch 为 B=1，主要来自共享前端串行化造成的请求错峰（front 120–774 ms），
+  以及 B=4 完成后同时进入 SoVITS 的 GPU 串行阶段；进一步 QPS 需前端 BERT/G2P 并发或批处理。
+- 验收：核心 **164/164** + Web **163/163** 通过；Release 0 错误。
+

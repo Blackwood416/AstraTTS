@@ -80,6 +80,10 @@
     **逐位一致**：B=4 `v=100×4` 6.90→**5.91 ms**（-14.3%），mixed 6.14→**4.91 ms**（-20.0%），
     `v=200×4` 8.77→**6.63 ms**（-24.4%）。可选 `ASTRATTS_GPT_STEP_THREADS=8/12` 降至
     4.39/3.85 ms（topk indices 仍一致，浮点最大差 ~2.9e-6/4.8e-6）。
+  - **v2ProPlus F32 gpt_step 自动批处理**：`SafetensorsGptStepF32.StepBatch` + leader-follower（B≤4），
+    307 MB dense F32 权重按 2 槽成对共享（每对只流式读一遍，4 槽读 2 遍，权重矩阵 1–4 MB 命中 L3），
+    保留单步 4 累加器 FMA 顺序，与单步 **逐位一致**；B=4 执行 15.17 ms/4 请求（单步 10.26 ms×4），
+    V2 4 并发 4.22→**2.66 s**（1.59×）、8 并发 7.68→**4.63 s**（1.66×）。
   - **V5 cfm_step ragged 批处理（与 agy-opt）**：`VulkanV5CfmStep.StepBatch` + batch shader；
     第二轮新增非转置 `vec4 sA` 的 `gemm_f32_vec4_full`、升级 `cfm_gemm_32x64_f32`、
     8-lane clustered `2×vec4` online-softmax attention `cfm_attention_c8(_batch)_f32`、
@@ -102,7 +106,7 @@
     - `config.template.yaml` 默认 `PoolCapacity: 4`、`GptStepBatchSize: 4`、`CfmStepBatchSize: 4`。
   - **Web 流式实测**：F32 4 项 NDJSON 总 2.2–2.3 s、首项 ~1.4 s（非流式 ~2.5–2.8 s）；
     8 项流式 3.8 s（非流式 4.8 s）；FP16 4 项 2.0 s、8 项 3.3 s（非流式 4.2 s）。
-- 测试：核心套件 **163/163** + Web 套件 **163/163** 全部通过。
+- 测试：核心套件 **164/164** + Web 套件 **163/163** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -251,14 +255,15 @@
   ModelCatalogService、ModelsController、TtsConverterStatus、BatchStreamingTests。
 - `tools/converter/test_verify_model_dir.py`：13 个 verifier 自测（stdlib unittest）。
 - 新增 `MultiModelRoutingTests`（含 `GetSamplingRateAsync`、取消、`PredictBatchAsync` 与
-  `PredictBatchStreamAsync` 错误隔离测试）、`GptStepBatchTests`（真实权重 B=4/并发 Step 与单步逐位一致）、
+  `PredictBatchStreamAsync` 错误隔离测试）、`GptStepBatchTests`（V5 真实权重 B=4/并发 Step 与单步逐位一致）、
+  `F32GptStepBatchTests`（v2ProPlus 真实权重 B=3/B=4/并发 Step 与单步逐位一致）、
   `VulkanCfmBatchTests`（B=2/4 变长帧/不同 t 对拍、跨样本零串扰）、`BatchStreamingTests`
   （NDJSON start/item/done、错误项、`?stream=true`、紧凑 JSON）、`OpenAIApiKeyGuardTests`、
   `HealthControllerTests`、`ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`、
   `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **163/163** + Web **163/163** 通过；Release 构建 0 错误。
+  核心 **164/164** + Web **163/163** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -279,8 +284,9 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 
 ## 5. 已知缺口 / 后续优先级
 
-1. **Batch 覆盖范围**：目前真张量批处理仅 V5 quantized `gpt_step`（B≤4）与 Vulkan `cfm_step`
-   （ragged B≤4）；v2ProPlus 的 F32 `gpt_step`（`SafetensorsGptStepF32`）、BERT、encp/vocoder 尚未批处理。
+1. **Batch 覆盖范围**：真张量批处理已覆盖 V5 quantized `gpt_step`（B≤4）、v2ProPlus F32 `gpt_step`
+   （B≤4，两槽成对共享权重，逐位一致）与 Vulkan `cfm_step`（ragged B≤4）；BERT、encp/vocoder 尚未批处理；
+   V2 F32 batch attention 目前按槽位顺序复用单槽实现（未跨槽融合）。
    第二轮 F32 `cfm_step` GEMM 已提升至 ~11 TFLOPS（T=450 B=4 95 ms）；剩余可挖：Q/K/V 权重拼接
    `[1024,3072]`（约 1.8 ms/步）、`ff2` 路由 32×64（约 0.7 ms/步）、`staticCond` 跨 ODE 步缓存
    （消除每批全量 H2D 上传，约数 ms/步）、长序列 T>512 专用 attention 分支（约 0.9 ms/步）。
