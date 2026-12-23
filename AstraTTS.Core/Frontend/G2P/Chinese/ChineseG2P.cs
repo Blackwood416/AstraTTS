@@ -90,8 +90,9 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             // --- 2. Normalization ---
             string normalized = TextNorm.ChineseTextNormalizer.Normalize(text);
-            // Replace full-width punctuation for inner processing
-            string processed = normalized.Replace("，", ",").Replace("。", ".").Replace("！", "!").Replace("？", "?");
+            // 清理模型符号表不支持的标点/引号，并统一为模型可接受的 ASCII 标点。
+            normalized = NormalizePunctuation(normalized);
+            string processed = normalized;
 
             // --- 3. Segmentation with POS ---
             var rawSegments = _segmenter.Cut(processed);
@@ -104,16 +105,18 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             foreach (var (word, pos) in segments)
             {
-                // Punctuation handling
+                // Punctuation / whitespace handling
                 if (Symbols.Punctuation.Contains(word) || word.All(c => char.IsPunctuation(c) || char.IsSeparator(c)))
                 {
-                    finalPhones.Add(word == " " ? "SP" : word);
+                    finalPhones.Add(MapPunctuation(word));
                     word2phList.Add(1);
                     continue;
                 }
 
-                // Get initial pinyin
-                List<string> pinyins = GetPinyin(word);
+                // Get initial pinyin (user custom dictionary has highest priority and bypasses
+                // automatic polyphone correction / tone sandhi so user pronunciations are exact).
+                bool isCustomWord = _customWordToPinyin.TryGetValue(word, out var customPinyins);
+                List<string> pinyins = isCustomWord ? new List<string>(customPinyins!) : GetPinyin(word);
                 if (pinyins.Count == 0 || pinyins[0] == "SP")
                 {
                     foreach (var c in word)
@@ -124,11 +127,14 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     continue;
                 }
 
-                // --- 5. Correct Pronunciation (Polyphonic) ---
-                pinyins = _corrector.Correct(word, pinyins);
+                if (!isCustomWord)
+                {
+                    // --- 5. Correct Pronunciation (Polyphonic) ---
+                    pinyins = _corrector.Correct(word, pinyins);
 
-                // --- 6. Tone Sandhi ---
-                pinyins = _toneSandhi.ModifyTones(word, pos, pinyins);
+                    // --- 6. Tone Sandhi ---
+                    pinyins = _toneSandhi.ModifyTones(word, pos, pinyins);
+                }
 
                 // --- 7. Erhua Processing (R-coloring) ---
                 // Need to split into initials/finals for Erhua
@@ -163,6 +169,55 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 PhoneIds = Symbols.GetIds(finalPhones),
                 Word2Ph = word2phList.ToArray()
             };
+        }
+
+        private static string NormalizePunctuation(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var sb = new System.Text.StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                switch (c)
+                {
+                    case '“': case '”': case '‘': case '’':
+                    case '「': case '」': case '『': case '』':
+                    case '"': case '《': case '》': case '【': case '】':
+                    case '（': case '）': case '(': case ')':
+                    case '[': case ']':
+                        continue;
+                    case '，': case '、': case '；': case '：': case ';': case ':':
+                    case '—': case '–': case '-': case '_': case '/':
+                        sb.Append(',');
+                        break;
+                    case '。':
+                        sb.Append('.');
+                        break;
+                    case '！':
+                        sb.Append('!');
+                        break;
+                    case '？':
+                        sb.Append('?');
+                        break;
+                    case '\t': case '\r': case '\n':
+                        sb.Append(' ');
+                        break;
+                    default:
+                        sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string MapPunctuation(string word)
+        {
+            if (string.IsNullOrWhiteSpace(word)) return "SP";
+            if (word == "…") return "…";
+            if (word == "!") return "!";
+            if (word == "?") return "?";
+            if (word == ".") return ".";
+            if (word == ",") return ",";
+            return "SP";
         }
 
         private G2PResult ProcessNativeMode(string text)

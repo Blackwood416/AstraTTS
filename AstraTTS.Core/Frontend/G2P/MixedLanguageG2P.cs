@@ -68,6 +68,8 @@ namespace AstraTTS.Core.Frontend.G2P
         /// <param name="priorityMode">G2P 优先级模式</param>
         public G2PResult Process(string text, string? explicitLanguage, int? priorityMode = null)
         {
+            // 0. 清理模型符号表不支持的引号，避免它们被当成音素 UNK。
+            text = SanitizeQuotes(text);
             // 1. 使用 TaggedTextParser 解析文本标签 ([lang] 和 {ph})
             var textSegments = TaggedTextParser.Parse(text);
 
@@ -114,8 +116,9 @@ namespace AstraTTS.Core.Frontend.G2P
                 }
                 else
                 {
-                    // 普通文本：进行正常的语种分割
-                    string normalizedSeg = TextNorm.EnglishTextNormalizer.NormalizeSymbols(textSeg.Text);
+                    // 普通文本：进行正常的语种分割（符号展开放到各语言 G2P 内，
+                    // 避免中文语境里的 20% 被全局替换成英文 percent）。
+                    string normalizedSeg = textSeg.Text;
 
                     // 确定该段落的语言倾向
                     Language? preference = null;
@@ -127,8 +130,9 @@ namespace AstraTTS.Core.Frontend.G2P
                 }
 
                 // 3. 路由到具体 G2P
-                foreach (var (segment, lang) in subSegments)
+                for (int si = 0; si < subSegments.Count; si++)
                 {
+                    var (segment, lang) = subSegments[si];
                     if (string.IsNullOrWhiteSpace(segment)) continue;
 
 
@@ -144,13 +148,25 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else if (lang == Language.English)
                     {
+                        bool nextIsCjk = si + 1 < subSegments.Count &&
+                            (subSegments[si + 1].lang == Language.Chinese || subSegments[si + 1].lang == Language.Japanese);
+                        bool singleLetter = segment.Length == 1 &&
+                            ((segment[0] >= 'A' && segment[0] <= 'Z') || (segment[0] >= 'a' && segment[0] <= 'z'));
+                        // 中文语境中的单字母（A座、维生素C、U盘）按字母名读，且不额外插入 SP。
+                        bool letterInCjkContext = singleLetter &&
+                            (prevLang == Language.Chinese || prevLang == Language.Japanese || nextIsCjk);
                         if (prevLang == Language.Chinese || prevLang == Language.Japanese)
                         {
-                            allPhones.Add("SP");
-                            allWord2Ph.Add(1);
-                            languageTags.Add(PhoneLanguage.Other);
+                            if (!letterInCjkContext)
+                            {
+                                allPhones.Add("SP");
+                                allWord2Ph.Add(1);
+                                languageTags.Add(PhoneLanguage.Other);
+                            }
                         }
-                        result = _englishG2P.Process(segment, priorityMode);
+                        result = letterInCjkContext
+                            ? _englishG2P.ProcessSingleLetter(segment[0])
+                            : _englishG2P.Process(segment, priorityMode);
                         phoneLang = PhoneLanguage.English;
                         prevLang = Language.English;
                     }
@@ -183,21 +199,21 @@ namespace AstraTTS.Core.Frontend.G2P
                         // 映射常见标点到静态音素表支持的符号
                         string mapped = punc switch
                         {
-                            "，" or "、" or "；" or "：" => ",",
-                            "。" or "！" or "？" or "!" or "?" or "." => punc == "。" ? "." : punc,
-                            "《" or "》" or "【" or "】" or "（" or "）" or "(" or ")" or "[" or "]" => " ", // 结构化符号转为空格/边界
-                            _ => punc
+                            "，" or "、" or "；" or "：" or "," or ";" or ":" => ",",
+                            "。" or "." => ".",
+                            "！" or "!" => "!",
+                            "？" or "?" => "?",
+                            "…" => "…",
+                            "—" or "–" or "-" or "_" => ",",
+                            "《" or "》" or "【" or "】" or "（" or "）" or "(" or ")" or "[" or "]" or "\"" or "'" => "",
+                            _ => ""
                         };
 
-                        if (Symbols.Punctuation.Contains(mapped))
+                        if (!string.IsNullOrEmpty(mapped) && Symbols.Punctuation.Contains(mapped))
                         {
                             allPhones.Add(mapped);
                             allWord2Ph.Add(1);
                             languageTags.Add(PhoneLanguage.Other);
-                        }
-                        else if (mapped == " ")
-                        {
-                            // 结构化符号产生一个极其微小的边界感，不增加音素但更新文本
                         }
 
                         normalizedBuilder.Append(segment);
@@ -205,12 +221,6 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else
                     {
-                        if (Symbols.Punctuation.Contains(segment))
-                        {
-                            allPhones.Add(segment);
-                            allWord2Ph.Add(1);
-                            languageTags.Add(PhoneLanguage.Other);
-                        }
                         normalizedBuilder.Append(segment);
                         continue;
                     }
@@ -321,30 +331,32 @@ namespace AstraTTS.Core.Frontend.G2P
             {
                 chars.Add((c, DetectCharLanguage(c)));
             }
-
-            // 2. 识别汉字片段的归属
-            var segments = new List<(string text, Language lang)>();
             if (chars.Count == 0) return result;
 
-            StringBuilder sb = new StringBuilder();
-            Language currentType = chars[0].lang;
-            sb.Append(chars[0].c);
-
-            for (int i = 1; i < chars.Count; i++)
+            // 2. 识别汉字片段的归属；数字 + 常见单位合并为一个整体（3kg / 100km/h）
+            var rawSegments = new List<(string text, Language lang)>();
             {
-                if (chars[i].lang == currentType)
+                StringBuilder sb = new StringBuilder();
+                Language currentType = chars[0].lang;
+                sb.Append(chars[0].c);
+                for (int i = 1; i < chars.Count; i++)
                 {
-                    sb.Append(chars[i].c);
+                    if (chars[i].lang == currentType)
+                    {
+                        sb.Append(chars[i].c);
+                    }
+                    else
+                    {
+                        rawSegments.Add((sb.ToString(), currentType));
+                        sb.Clear();
+                        currentType = chars[i].lang;
+                        sb.Append(chars[i].c);
+                    }
                 }
-                else
-                {
-                    segments.Add((sb.ToString(), currentType));
-                    sb.Clear();
-                    currentType = chars[i].lang;
-                    sb.Append(chars[i].c);
-                }
+                rawSegments.Add((sb.ToString(), currentType));
+                rawSegments = MergeNumericUnits(rawSegments);
             }
-            segments.Add((sb.ToString(), currentType));
+            var segments = rawSegments;
 
             // 3. 上下文修正
             for (int i = 0; i < segments.Count; i++)
@@ -432,6 +444,11 @@ namespace AstraTTS.Core.Frontend.G2P
 
                     if (seg.lang == Language.Numeric)
                     {
+                        if (seg.text.Contains('￥') || seg.text.Contains('¥'))
+                        {
+                            segments[i] = (seg.text, Language.Chinese);
+                            continue;
+                        }
                         bool hasCurrencyPrefix = false;
                         if (i > 0)
                         {
@@ -533,6 +550,62 @@ namespace AstraTTS.Core.Frontend.G2P
             return result;
         }
 
+        private static string SanitizeQuotes(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var sb = new StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                if (c == '“' || c == '”' || c == '「' || c == '」' || c == '『' || c == '』' || c == '"' || c == '«' || c == '»')
+                    continue;
+                if (c == '‘' || c == '’') sb.Append('\'');
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static readonly HashSet<string> NumericUnitSuffixes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "kg", "mg", "km", "cm", "mm", "ml", "mL", "L", "m"
+        };
+
+        private static List<(string text, Language lang)> MergeNumericUnits(List<(string text, Language lang)> segments)
+        {
+            var merged = new List<(string text, Language lang)>(segments.Count);
+            for (int i = 0; i < segments.Count; i++)
+            {
+                var seg = segments[i];
+                if (seg.lang == Language.Numeric)
+                {
+                    while (i + 1 < segments.Count)
+                    {
+                        // 3kg / 100km / 5mL
+                        if (segments[i + 1].lang == Language.English && NumericUnitSuffixes.Contains(segments[i + 1].text))
+                        {
+                            seg = (seg.text + segments[i + 1].text, Language.Numeric);
+                            i++;
+                            continue;
+                        }
+                        // 100km/h
+                        if (i + 3 < segments.Count &&
+                            segments[i + 1].lang == Language.English &&
+                            segments[i + 1].text.Equals("km", StringComparison.OrdinalIgnoreCase) &&
+                            segments[i + 2].text == "/" &&
+                            segments[i + 3].lang == Language.English &&
+                            segments[i + 3].text.Equals("h", StringComparison.OrdinalIgnoreCase))
+                        {
+                            seg = (seg.text + segments[i + 1].text + "/" + segments[i + 3].text, Language.Numeric);
+                            i += 3;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                merged.Add(seg);
+            }
+            return merged;
+        }
+
         private Language DetectCharLanguage(char c)
         {
             if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) ||
@@ -542,7 +615,7 @@ namespace AstraTTS.Core.Frontend.G2P
             if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
                 return Language.Han;
 
-            if (char.IsDigit(c) || c == '.') return Language.Numeric;
+            if (char.IsDigit(c) || c == '.' || c == '￥' || c == '¥') return Language.Numeric;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Language.English;
             if (c == '$' || c == '£' || c == '€' || c == '@' || c == '&') return Language.English;
 

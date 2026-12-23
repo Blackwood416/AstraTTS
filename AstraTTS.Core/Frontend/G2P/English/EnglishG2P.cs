@@ -163,8 +163,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
         {
             // Use override if provided, otherwise use property
             int effectiveMode = priorityMode ?? PriorityMode;
-            // 0. 文本正规化 (数字 -> 英文)
+            // 0. 文本正规化 (数字 -> 英文)，再清理模型不支持的引号/括号
             text = TextNorm.EnglishTextNormalizer.Normalize(text);
+            text = NormalizePunctuation(text);
 
             // 2. Split by whitespace and punctuation, but KEEPing them as tokens
             var words = Regex.Split(text, @"([\s,\.!?;:\(\)\[\]])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
@@ -218,15 +219,19 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     // 记录当前词对应的音素数量
                     int phCount = qRes.Count;
 
-                    // 在单词之间添加 SP (如果不是最后一个单词且下一个不是标点)
-                    if (i < words.Length - 1)
+                    // 在单词之间添加 SP (空格也是 Regex.Split 的 token，必须向后找第一个非空白 token)
+                    if (isAlpha && i < words.Length - 1)
                     {
-                        var nextWord = words[i + 1].Trim();
-                        // Only add SP if the next "word" is not empty and is not a punctuation mark
-                        if (!string.IsNullOrEmpty(nextWord) && !Regex.IsMatch(nextWord, @"^[\.,!?;:\(\)\[\]]$"))
+                        int nextNonWs = i + 1;
+                        while (nextNonWs < words.Length && string.IsNullOrWhiteSpace(words[nextNonWs])) nextNonWs++;
+                        if (nextNonWs < words.Length)
                         {
-                            phones.Add("SP");
-                            phCount++;
+                            var nextWord = words[nextNonWs].Trim();
+                            if (!string.IsNullOrEmpty(nextWord) && !Regex.IsMatch(nextWord, @"^[\.,!?;:\(\)\[\]]$"))
+                            {
+                                phones.Add("SP");
+                                phCount++;
+                            }
                         }
                     }
 
@@ -241,7 +246,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 word2ph.Add(1);
             }
 
-            if (true)
+            if (DebugMode)
             {
                 Console.WriteLine($"[EnglishG2P] Final phones ({phones.Count}): {string.Join(", ", phones)}");
             }
@@ -253,6 +258,60 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 PhoneIds = Symbols.GetIds(phones),
                 Word2Ph = word2ph.ToArray()
             };
+        }
+
+        public G2PResult ProcessSingleLetter(char c)
+        {
+            string lower = char.ToLowerInvariant(c).ToString();
+            var phones = _manualDict.TryGetValue(lower, out var manual)
+                ? manual.ToList()
+                : new List<string> { "SP" };
+            return new G2PResult
+            {
+                NormalizedText = c.ToString(),
+                Phones = phones,
+                PhoneIds = Symbols.GetIds(phones),
+                Word2Ph = new[] { phones.Count }
+            };
+        }
+
+        private static string NormalizePunctuation(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var sb = new System.Text.StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                switch (c)
+                {
+                    case '“': case '”': case '「': case '」': case '『': case '』': case '"':
+                        continue;
+                    case '‘': case '’':
+                        sb.Append('\'');
+                        break;
+                    case '，': case '、': case '；': case '：': case ';': case ':':
+                        sb.Append(',');
+                        break;
+                    case '。':
+                        sb.Append('.');
+                        break;
+                    case '！':
+                        sb.Append('!');
+                        break;
+                    case '？':
+                        sb.Append('?');
+                        break;
+                    case '（': case '）': case '【': case '】': case '(': case ')': case '[': case ']':
+                        sb.Append(' ');
+                        break;
+                    case '—': case '–':
+                        sb.Append(' ');
+                        break;
+                    default:
+                        sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         private List<string> QueryWord(string word, string? tag, int priorityMode)
@@ -275,7 +334,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
 
 
             // 4. Advanced Homograph Handling
-            if (PriorityMode != 2 && tag != null)
+            if (priorityMode != 2 && tag != null)
             {
                 if (lower == "read")
                 {
@@ -362,7 +421,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            if (lower == "a") return new List<string> { "AH0" };
+            if (lower == "a") return new List<string> { (word == "A" && tag != "DT") ? "EY1" : "AH0" };
 
             // 5. CMUDict Lookup
             if (_cmuDict.TryGetValue(lower, out var phonemes))

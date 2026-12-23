@@ -87,6 +87,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = ExpandDimensions(text); // 10x20
             text = ExpandRomanNumerals(text);
             text = ExpandDecades(text); // 1990s
+            text = ExpandIsoDates(text); // 2024-10-01
             text = ExpandScores(text); // 3-1
             text = ExpandDates(text); // 10/1/2023
             text = ExpandTimes(text); // 10:30pm
@@ -115,6 +116,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, @"(?<![A-Za-z])F#(?![A-Za-z])", "F sharp", RegexOptions.IgnoreCase);
             text = Regex.Replace(text, @"(?<![A-Za-z])C\+\+(?![A-Za-z])", "C plus plus", RegexOptions.IgnoreCase);
             text = Regex.Replace(text, @"\.NET(?![A-Za-z])", "dot net", RegexOptions.IgnoreCase);
+            text = text.Replace("℃", "°C").Replace("℉", "°F");
             text = Regex.Replace(text, @"@", " at ");
             text = Regex.Replace(text, @"&", " and ");
             text = Regex.Replace(text, @"%", " percent ");
@@ -210,6 +212,19 @@ namespace AstraTTS.Core.Frontend.TextNorm
             return Regex.Replace(text, @"\b(\d{1,2})-(\d{1,2})\b", m =>
             {
                 return $"{ConvertNumber(m.Groups[1].Value)} to {ConvertNumber(m.Groups[2].Value)}";
+            });
+        }
+
+        private static string ExpandIsoDates(string text)
+        {
+            return Regex.Replace(text, @"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", m =>
+            {
+                int month = int.Parse(m.Groups[2].Value);
+                if (month < 1 || month > 12) return m.Value;
+                int day = int.Parse(m.Groups[3].Value);
+                if (day < 1 || day > 31) return m.Value;
+                string monthName = CultureInfo.InvariantCulture.DateTimeFormat.GetMonthName(month);
+                return $"{monthName} {ConvertOrdinal(day.ToString())}, {ConvertYear(m.Groups[1].Value)}";
             });
         }
 
