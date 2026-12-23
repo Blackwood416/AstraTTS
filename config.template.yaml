@@ -116,12 +116,17 @@ UseCoreML: false
 # CoreMLFlags: CoreML 标志位 (按位或)，2=子图回退；4=优先 ANE；16=MLProgram 格式
 CoreMLFlags: 2
 
-# 推理会话池容量：支持的最大并发合成请求数
-PoolCapacity: 1
+# 推理会话池容量：支持的最大并发合成请求数（配合 ReuseMemory=true 共享权重；
+# 4 可让 /api/tts/batch 与并发请求充分利用 gpt_step 自动批处理）
+PoolCapacity: 4
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
 # 多模型空闲池回收超时（秒）；0 = 不回收。启用后下次请求时惰性回收空闲模型以释放内存
 ModelPoolIdleTimeoutSeconds: 0
+# V5 量化 gpt_step 自动批大小（1..4）；并发请求共享后端时自动合并，提高 QPS
+GptStepBatchSize: 4
+# V5 Vulkan cfm_step 跨请求 ragged 自动批大小（1..4）
+CfmStepBatchSize: 4
 
 # --- 合成参数默认值 ---
 Speed: 1.0                       # 语速控制 (0.5 - 2.0)

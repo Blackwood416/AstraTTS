@@ -8,6 +8,21 @@ using AstraTTS.Core.Config;
 
 namespace AstraTTS.Core.Core
 {
+    /// <summary>Batch 推理请求项。</summary>
+    public sealed record TtsBatchRequestItem(
+        string Text,
+        TtsOptions? Options = null,
+        string? AvatarId = null,
+        string? ReferenceId = null);
+
+    /// <summary>Batch 推理单项结果（成功或错误隔离）。</summary>
+    public sealed record TtsBatchItemResult(
+        int Index,
+        string Text,
+        bool Success,
+        TtsResult? Result,
+        string? Error);
+
     /// <summary>运行时单个模型池的状态快照（用于 /api/tts/status 与诊断）。</summary>
     public sealed record ModelPoolStatus(
         string Key,
@@ -492,6 +507,8 @@ namespace AstraTTS.Core.Core
                 PoolCapacity = source.PoolCapacity,
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
+                GptStepBatchSize = source.GptStepBatchSize,
+                CfmStepBatchSize = source.CfmStepBatchSize,
 
                 Speed = source.Speed,
                 NoiseScale = source.NoiseScale,

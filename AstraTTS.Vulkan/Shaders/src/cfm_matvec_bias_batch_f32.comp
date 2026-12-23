@@ -1,0 +1,63 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Batched vec4 subgroup MatVec + bias + optional SiLU (reads weight matrix W ONCE for up to 4 time vectors).
+// Layout: W [N, K] row-major (K % 4 == 0), X [U, K], bias [N], Y [U, N] (1 <= U <= 4).
+// Portable across subgroup sizes 8..64.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { vec4 wVec[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float b[]; };
+layout(set = 0, binding = 3) buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint N; uint K; uint U; uint applySilu; } pc;
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgSize = gl_SubgroupSize;
+    uint nsg = gl_NumSubgroups;
+    uint row = gl_WorkGroupID.x * nsg + sg;
+    if (row >= pc.N) return;
+    uint k4 = pc.K >> 2u;
+    uint wBase = row * k4;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint i = lane; i < k4; i += sgSize) {
+        vec4 wv = wVec[wBase + i];
+        a0 = fma(wv.x, xVec[i].x, fma(wv.y, xVec[i].y, fma(wv.z, xVec[i].z, fma(wv.w, xVec[i].w, a0))));
+        if (pc.U > 1u) {
+            vec4 xv = xVec[k4 + i];
+            a1 = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, a1))));
+        }
+        if (pc.U > 2u) {
+            vec4 xv = xVec[2u * k4 + i];
+            a2 = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, a2))));
+        }
+        if (pc.U > 3u) {
+            vec4 xv = xVec[3u * k4 + i];
+            a3 = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, a3))));
+        }
+    }
+    float s0 = subgroupAdd(a0);
+    float s1 = (pc.U > 1u) ? subgroupAdd(a1) : 0.0;
+    float s2 = (pc.U > 2u) ? subgroupAdd(a2) : 0.0;
+    float s3 = (pc.U > 3u) ? subgroupAdd(a3) : 0.0;
+    if (lane == 0u) {
+        float bv = b[row];
+        float v0 = s0 + bv;
+        if (pc.applySilu != 0u) v0 = v0 / (1.0 + exp(-clamp(v0, -80.0, 80.0)));
+        y[row] = v0;
+        if (pc.U > 1u) {
+            float v1 = s1 + bv;
+            if (pc.applySilu != 0u) v1 = v1 / (1.0 + exp(-clamp(v1, -80.0, 80.0)));
+            y[pc.N + row] = v1;
+        }
+        if (pc.U > 2u) {
+            float v2 = s2 + bv;
+            if (pc.applySilu != 0u) v2 = v2 / (1.0 + exp(-clamp(v2, -80.0, 80.0)));
+            y[2u * pc.N + row] = v2;
+        }
+        if (pc.U > 3u) {
+            float v3 = s3 + bv;
+            if (pc.applySilu != 0u) v3 = v3 / (1.0 + exp(-clamp(v3, -80.0, 80.0)));
+            y[3u * pc.N + row] = v3;
+        }
+    }
+}

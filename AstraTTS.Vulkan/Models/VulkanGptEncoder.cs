@@ -280,6 +280,12 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
     {
+        lock (_runtime.ExecutionLock)
+            return EncodeCore(phonemeIds, prompts, bertFeature);
+    }
+
+    private GptEncoderOutput EncodeCore(long[] phonemeIds, long[] prompts, float[] bertFeature)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanGptEncoder));
         if (phonemeIds == null) throw new ArgumentNullException(nameof(phonemeIds));
         if (prompts == null) throw new ArgumentNullException(nameof(prompts));

@@ -77,6 +77,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     }
 
     private readonly VulkanRuntime _runtime;
+    internal object ExecutionLock => _runtime.ExecutionLock;
     private readonly bool _ownsRuntime;
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
@@ -1070,6 +1071,13 @@ public sealed class VulkanSovits : ISovits, IDisposable
     public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale)
     {
+        lock (_runtime.ExecutionLock)
+            return SynthesizeCore(codes, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+    }
+
+    private float[] SynthesizeCore(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
         if (codes == null || codes.Length == 0) throw new ArgumentException("semantic codes empty", nameof(codes));
         if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
@@ -1179,6 +1187,12 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
 
         public float[] Push(long[] newCodes, bool isFinal)
+        {
+            lock (_owner.ExecutionLock)
+                return PushCore(newCodes, isFinal);
+        }
+
+        private float[] PushCore(long[] newCodes, bool isFinal)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
             int newLen = newCodes?.Length ?? 0;

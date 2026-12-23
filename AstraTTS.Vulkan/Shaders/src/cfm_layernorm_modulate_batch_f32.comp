@@ -1,0 +1,48 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Ragged batched fused LayerNorm(gamma=1, beta=0, cols=1024) + per-sample AdaLN Modulate.
+// meta[b] = (baseT, lenT, tSlot, _). shift/scale indexed by tSlot * modStride + shiftOff/scaleOff.
+// Portable across subgroup sizes 8..64. Dispatch: (sumFrames, 1, 1).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer Mod { vec4 modVec[]; };
+layout(set = 0, binding = 2) readonly buffer Meta { uvec4 meta[]; };
+layout(set = 0, binding = 3) buffer Out { vec4 outVec[]; };
+layout(push_constant) uniform PC { uint rows; uint B; uint modStride; uint shiftOff; uint scaleOff; float eps; } pc;
+shared float sSum[32];
+shared float sVar[32];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tSlot = 0u;
+    for (uint i = 0u; i < pc.B; i++) {
+        uvec4 m = meta[i];
+        if (row >= m.x && row < m.x + m.y) {
+            tSlot = m.z;
+            break;
+        }
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsg = gl_NumSubgroups;
+    uint idx = row * 256u + tid;
+    vec4 v = xVec[idx];
+    float pSum = subgroupAdd((v.x + v.y) + (v.z + v.w));
+    if (lane == 0u) sSum[sg] = pSum;
+    barrier();
+    float totSum = 0.0;
+    for (uint s = 0u; s < nsg; s++) totSum += sSum[s];
+    float mean = totSum * (1.0 / 1024.0);
+    vec4 d = v - vec4(mean);
+    float pVar = subgroupAdd(dot(d, d));
+    if (lane == 0u) sVar[sg] = pVar;
+    barrier();
+    float totVar = 0.0;
+    for (uint s = 0u; s < nsg; s++) totVar += sVar[s];
+    float inv = inversesqrt(max(totVar * (1.0 / 1024.0), 0.0) + pc.eps);
+    uint mBase = (tSlot * pc.modStride) >> 2u;
+    vec4 sh = modVec[mBase + (pc.shiftOff >> 2u) + tid];
+    vec4 sc = modVec[mBase + (pc.scaleOff >> 2u) + tid];
+    outVec[idx] = fma(d * inv, vec4(1.0) + sc, sh);
+}

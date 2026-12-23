@@ -37,7 +37,7 @@ public interface IGptStep
 /// DynamicQuantizeLinear/MatMulInteger), 24 GPT layers with 16x32 attention over the
 /// caller-owned KV cache, and top-50 prediction.
 /// </summary>
-public sealed class SafetensorsGptStep : IGptStep, IDisposable
+public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
 {
     private const int Hidden = 512;
     private const int Layers = 24;
@@ -257,14 +257,20 @@ public sealed class SafetensorsGptStep : IGptStep, IDisposable
 
     public string ComputeBackend => NativeBlas.BackendName;
 
-    public static SafetensorsGptStep Load(string weightsPath)
+    public static SafetensorsGptStep Load(string weightsPath) => Load(weightsPath, null);
+
+    public static SafetensorsGptStep Load(string weightsPath, int? batchSize)
     {
         NativeBlas.Initialize();
         var tensors = SafeTensorFile.LoadGptStep(weightsPath);
-        return new SafetensorsGptStep(tensors);
+        return new SafetensorsGptStep(tensors, batchSize);
     }
 
-    public void Dispose() => _pool.Dispose();
+    public void Dispose()
+    {
+        DisposeBatch();
+        _pool.Dispose();
+    }
 
     private static float[] GetF32(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
     {
@@ -339,7 +345,7 @@ public sealed class SafetensorsGptStep : IGptStep, IDisposable
                 throw new InvalidDataException($"{name}: expected shape [{string.Join(",", shape)}], got [{string.Join(",", tensor.Shape)}]");
     }
 
-    private SafetensorsGptStep(Dictionary<string, SafeTensor> tensors)
+    private SafetensorsGptStep(Dictionary<string, SafeTensor> tensors, int? batchSize)
     {
         if (tensors.Count != 389)
             throw new InvalidDataException($"Expected 389 gpt_step tensors, found {tensors.Count}");
@@ -375,9 +381,10 @@ public sealed class SafetensorsGptStep : IGptStep, IDisposable
         _pool = new StepWorkerPool(threads);
         _partialCtx = new float[threads * Hidden];
         _partialMax = new float[threads * Heads];
+        InitBatch(batchSize);
     }
 
-    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+    private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));

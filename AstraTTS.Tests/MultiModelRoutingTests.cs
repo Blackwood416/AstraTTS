@@ -717,6 +717,34 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Sdk_PredictBatchAsync_PreservesOrder_AndIsolatesItemErrors()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+            await sdk.InitializeAsync();
+
+            var results = await sdk.PredictBatchAsync(new[]
+            {
+                new TtsBatchRequestItem("first"),
+                new TtsBatchRequestItem("   "),
+                new TtsBatchRequestItem("third", AvatarId: "default"),
+            });
+
+            Assert.Equal(3, results.Length);
+            Assert.True(results[0].Success);
+            Assert.Equal("first", results[0].Text);
+            Assert.Equal(0, results[0].Index);
+            Assert.False(results[1].Success);
+            Assert.Equal(1, results[1].Index);
+            Assert.Contains("empty", results[1].Error, StringComparison.OrdinalIgnoreCase);
+            Assert.True(results[2].Success);
+            Assert.Equal("third", results[2].Text);
+            Assert.Equal(2, results[2].Index);
+        }
+
+        [Fact]
         public async Task Sdk_PredictAsync_ObservesCancellationBeforeLease()
         {
             using var res = new TempResources();

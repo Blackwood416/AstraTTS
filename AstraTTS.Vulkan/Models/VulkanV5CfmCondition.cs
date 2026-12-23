@@ -213,6 +213,12 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
 
     public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
     {
+        lock (_runtime.ExecutionLock)
+            return ComputeCore(promptX, frames, condition);
+    }
+
+    private (float[] Static, float[] NegativeStatic) ComputeCore(float[] promptX, int frames, float[] condition)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5CfmCondition));
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)

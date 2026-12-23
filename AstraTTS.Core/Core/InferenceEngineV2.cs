@@ -238,7 +238,7 @@ namespace AstraTTS.Core.Core
             string gptStepPath = RequireFile(Path.Combine(modelDir, "gpt_step.safetensors"), "GPT Step");
             tasks.Add(() =>
             {
-                _gptStepBackend = SafetensorsGptStepLoader.LoadAny(gptStepPath);
+                _gptStepBackend = SafetensorsGptStepLoader.LoadAny(gptStepPath, config.GptStepBatchSize);
                 Console.WriteLine($"[V2] safetensors GPT Step 已加载（{_gptStepBackend.ComputeBackend}）");
             });
 
@@ -333,7 +333,7 @@ namespace AstraTTS.Core.Core
                             : vkPrecision;
                         try
                         {
-                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, requested);
+                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, requested, config.CfmStepBatchSize);
                             Console.WriteLine($"[V5] Vulkan CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
@@ -343,7 +343,7 @@ namespace AstraTTS.Core.Core
                             {
                                 try
                                 {
-                                    _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, "f32");
+                                    _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, "f32", config.CfmStepBatchSize);
                                     Console.WriteLine($"[V5] Vulkan CFM DiT 回退 F32 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                                 }
                                 catch (Exception ex2)

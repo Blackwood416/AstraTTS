@@ -334,6 +334,12 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
 
     public float[] Synthesize(float[] deNormalizedMel, int frames)
     {
+        lock (_runtime.ExecutionLock)
+            return SynthesizeCore(deNormalizedMel, frames);
+    }
+
+    private float[] SynthesizeCore(float[] deNormalizedMel, int frames)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Vocoder));
         if (frames <= 0 || deNormalizedMel.Length != 100 * frames)
             throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");

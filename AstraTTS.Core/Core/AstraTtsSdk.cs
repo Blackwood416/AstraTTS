@@ -287,6 +287,46 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 并发执行多个请求并隔离单项失败。底层通过池容量并发，共享后端会自动批处理 gpt_step；
+        /// 结果顺序与输入 items 一致。
+        /// </summary>
+        public async Task<TtsBatchItemResult[]> PredictBatchAsync(
+            IReadOnlyList<TtsBatchRequestItem> items,
+            CancellationToken cancellationToken = default)
+        {
+            if (items == null) throw new ArgumentNullException(nameof(items));
+            if (items.Count == 0) return Array.Empty<TtsBatchItemResult>();
+
+            var tasks = new Task<TtsBatchItemResult>[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                int index = i;
+                var item = items[i] ?? throw new ArgumentNullException(nameof(items), "batch item is null");
+                tasks[index] = RunBatchItemAsync(index, item, cancellationToken);
+            }
+            return await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        private async Task<TtsBatchItemResult> RunBatchItemAsync(int index, TtsBatchRequestItem item, CancellationToken ct)
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var result = await PredictAsync(item.Text, item.Options, item.AvatarId, item.ReferenceId, ct)
+                    .ConfigureAwait(false);
+                return new TtsBatchItemResult(index, item.Text, true, result, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new TtsBatchItemResult(index, item.Text, false, null, ex.Message);
+            }
+        }
+
+        /// <summary>
         /// 流式合成音频。
         /// </summary>
         /// <param name="text">待合成文本</param>

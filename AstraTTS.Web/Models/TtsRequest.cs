@@ -65,4 +65,16 @@ namespace AstraTTS.Web.Models
         [System.Text.Json.Serialization.JsonPropertyName("languages")]
         public List<string>? Languages { get; set; }
     }
+
+    /// <summary>Batch 请求项（可带客户端 id）。</summary>
+    public class TtsBatchItemRequest : TtsRequest
+    {
+        public string? Id { get; set; }
+    }
+
+    /// <summary>POST /api/tts/batch 请求体。</summary>
+    public class TtsBatchRequest
+    {
+        public List<TtsBatchItemRequest> Items { get; set; } = new();
+    }
 }

@@ -529,6 +529,15 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen)
     {
+        lock (_runtime.ExecutionLock)
+            return ComputeCore(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+    }
+
+    private (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) ComputeCore(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Encp));
         if (promptSemantic.Length == 0) throw new ArgumentException("prompt semantic codes empty");
         if (targetSemantic.Length == 0) throw new ArgumentException("target semantic codes empty");

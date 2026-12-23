@@ -123,6 +123,10 @@ PoolCapacity: 1
 ReuseMemory: true
 # 多模型空闲池回收超时（秒）；0 = 不回收
 ModelPoolIdleTimeoutSeconds: 0
+# V5 量化 gpt_step 自动批大小（1..4）
+GptStepBatchSize: 4
+# V5 Vulkan cfm_step 跨请求 ragged 自动批大小（1..4）
+CfmStepBatchSize: 4
 
 # --- 合成参数默认值 ---
 Speed: 1.0                       # 语速控制 (0.5 - 2.0)

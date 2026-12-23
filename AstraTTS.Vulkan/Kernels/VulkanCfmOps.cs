@@ -192,4 +192,84 @@ public static class VulkanCfmOps
         r.Dispatch("cfm_gate_residual_f32", 8, 5, new[] { src, bias, gate, hiddenIn, hiddenOut },
             Push(rows, cols), (total + 255) / 256);
     }
+
+    public static void CfmMatVecBiasBatch(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k, uint uCount, bool applySilu, uint subgroupSize)
+    {
+        if (uCount == 0 || uCount > 4)
+            throw new ArgumentOutOfRangeException(nameof(uCount), $"uCount must be in [1, 4], got {uCount}");
+        if (subgroupSize >= 8 && subgroupSize <= 64 && (k & 3u) == 0u)
+        {
+            uint sgPerWg = 256u / subgroupSize;
+            uint gx = (n + sgPerWg - 1u) / sgPerWg;
+            r.Dispatch("cfm_matvec_bias_batch_f32", 16, 4, new[] { w, x, bias, y },
+                Push(n, k, uCount, applySilu ? 1u : 0u), gx);
+        }
+        else
+        {
+            if (applySilu)
+                throw new NotSupportedException("SiLU fallback in CfmMatVecBiasBatch requires subgroupSize in [8,64] and k%4==0.");
+            ulong xStride = (ulong)k * 4UL;
+            ulong yStride = (ulong)n * 4UL;
+            for (uint u = 0; u < uCount; u++)
+            {
+                var xSlice = new VulkanBufferSlice(x.Buffer, x.Offset + u * xStride, xStride);
+                var ySlice = new VulkanBufferSlice(y.Buffer, y.Offset + u * yStride, yStride);
+                r.Dispatch("matvec_bias_f32", 8, 4, new[] { w, xSlice, bias, ySlice }, Push(n, k), (n + 255) / 256,
+                    barrierAfter: u + 1 == uCount);
+            }
+        }
+    }
+
+    public static void CfmGroupedConv31Batch(VulkanGraphRecorder r, VulkanBufferSlice input, VulkanBufferSlice weight,
+        VulkanBufferSlice bias, VulkanBufferSlice residual, VulkanBufferSlice output, VulkanBufferSlice meta,
+        uint maxFrames, uint batchSize, bool hasResidual)
+    {
+        r.Dispatch("cfm_grouped_conv31_batch_f32", 4, 6, new[] { input, weight, bias, residual, output, meta },
+            Push(hasResidual ? 1u : 0u), (maxFrames + 31) / 32, 16, batchSize);
+    }
+
+    public static void CfmLayerNormModulateBatch(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice mod,
+        VulkanBufferSlice meta, VulkanBufferSlice output, uint sumFrames, uint batchSize,
+        uint modStride, uint shiftOff, uint scaleOff, float eps)
+    {
+        r.Dispatch("cfm_layernorm_modulate_batch_f32", 24, 4, new[] { x, mod, meta, output },
+            Push(sumFrames, batchSize, modStride, shiftOff, scaleOff, F32Bits(eps)), sumFrames);
+    }
+
+    public static void CfmBiasRopeBatch(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice qb, VulkanBufferSlice kb, VulkanBufferSlice vb, VulkanBufferSlice ropeFreq,
+        VulkanBufferSlice meta, uint sumFrames, uint batchSize)
+    {
+        r.Dispatch("cfm_bias_rope_batch_f32", 8, 8, new[] { q, k, v, qb, kb, vb, ropeFreq, meta },
+            Push(sumFrames, batchSize), sumFrames);
+    }
+
+    public static void CfmAttentionBatch(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice output, VulkanBufferSlice meta, uint maxFrames, uint batchSize, bool useSubgroup32)
+    {
+        if (useSubgroup32)
+        {
+            if (maxFrames <= 256)
+                r.Dispatch("cfm_attention_batch_f32", 0, 5, new[] { q, k, v, output, meta },
+                    ReadOnlySpan<byte>.Empty, (maxFrames + 31) / 32, 16, batchSize);
+            else
+                r.Dispatch("cfm_attention_q4_batch_f32", 0, 5, new[] { q, k, v, output, meta },
+                    ReadOnlySpan<byte>.Empty, (maxFrames + 63) / 64, 16, batchSize);
+        }
+        else
+        {
+            r.Dispatch("cfm_attention_portable_batch_f32", 0, 5, new[] { q, k, v, output, meta },
+                ReadOnlySpan<byte>.Empty, (maxFrames + 127) / 128, 16, batchSize);
+        }
+    }
+
+    public static void CfmGateResidualBatch(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice bias,
+        VulkanBufferSlice mod, VulkanBufferSlice hiddenIn, VulkanBufferSlice hiddenOut, VulkanBufferSlice meta,
+        uint sumFrames, uint cols, uint batchSize, uint modStride, uint gateOff)
+    {
+        uint total = checked(sumFrames * cols);
+        r.Dispatch("cfm_gate_residual_batch_f32", 20, 6, new[] { src, bias, mod, hiddenIn, hiddenOut, meta },
+            Push(sumFrames, cols, batchSize, modStride, gateOff), (total + 255) / 256);
+    }
 }

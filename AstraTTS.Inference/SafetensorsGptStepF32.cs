@@ -712,11 +712,11 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
 
 public static class SafetensorsGptStepLoader
 {
-    public static IGptStep LoadAny(string weightsPath)
+    public static IGptStep LoadAny(string weightsPath, int? gptStepBatchSize = null)
     {
         string schema = SafeTensorFile.ReadSchema(weightsPath);
         if (schema == "astratts-gpt-step-inference-v1")
-            return SafetensorsGptStep.Load(weightsPath);
+            return SafetensorsGptStep.Load(weightsPath, gptStepBatchSize);
         if (schema == "astratts-gpt-step-f32-inference-v1")
             return SafetensorsGptStepF32.Load(weightsPath);
         throw new InvalidDataException($"Unsupported gpt_step safetensors schema '{schema}'");

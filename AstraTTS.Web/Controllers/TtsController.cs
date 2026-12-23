@@ -80,6 +80,135 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
+        /// 批量语音合成：并发执行多项请求（受 PoolCapacity 限制），共享后端会自动批处理 gpt_step；
+        /// 单项校验/推理失败不影响其他项，返回 JSON 含每项 WAV base64。
+        /// </summary>
+        [HttpPost("batch")]
+        public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
+        {
+            if (request?.Items == null || request.Items.Count == 0)
+                return BadRequest(new { error = "items cannot be empty" });
+            if (request.Items.Count > 32)
+                return BadRequest(new { error = "too many items (max 32)" });
+            int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
+            if (totalChars > 20000)
+                return BadRequest(new { error = "total text length too large (max 20000 characters)" });
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int count = request.Items.Count;
+            var results = new TtsBatchItemResult?[count];
+            var validIndices = new List<int>();
+            var validItems = new List<TtsBatchRequestItem>();
+
+            for (int i = 0; i < count; i++)
+            {
+                var item = request.Items[i];
+                if (item == null || string.IsNullOrWhiteSpace(item.Text))
+                {
+                    results[i] = new TtsBatchItemResult(i, item?.Text ?? "", false, null, "Text cannot be empty");
+                    continue;
+                }
+                if (ValidateRequestOptions(item) is { } validationError)
+                {
+                    results[i] = new TtsBatchItemResult(i, item.Text, false, null, validationError);
+                    continue;
+                }
+
+                var options = new TtsOptions
+                {
+                    Speed = item.Speed ?? _sdk.Config.Speed,
+                    NoiseScale = item.NoiseScale ?? _sdk.Config.NoiseScale,
+                    Temperature = item.Temperature ?? _sdk.Config.Temperature,
+                    TopK = item.TopK ?? _sdk.Config.TopK,
+                    StreamingChunkSize = item.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
+                    G2PPriorityMode = item.G2PPriorityMode,
+                    Languages = item.Languages,
+                    SampleSteps = item.SampleSteps,
+                    CfgRate = item.CfgRate
+                };
+                validIndices.Add(i);
+                validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
+            }
+
+            if (validItems.Count > 0)
+            {
+                try
+                {
+                    var batchResults = await _sdk.PredictBatchAsync(validItems, HttpContext.RequestAborted);
+                    for (int j = 0; j < batchResults.Length; j++)
+                    {
+                        int originalIndex = validIndices[j];
+                        var br = batchResults[j];
+                        results[originalIndex] = br with { Index = originalIndex, Text = request.Items[originalIndex]!.Text };
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    Response.StatusCode = 499;
+                    return new EmptyResult();
+                }
+            }
+
+            var responseItems = new List<object>(count);
+            int succeeded = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var r = results[i]!;
+                if (r.Success && r.Result != null)
+                {
+                    succeeded++;
+                    int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : _sdk.SamplingRate;
+                    double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
+                    using var ms = new MemoryStream();
+                    AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
+                    responseItems.Add(new
+                    {
+                        index = i,
+                        id = request.Items[i]?.Id,
+                        text = r.Text,
+                        success = true,
+                        error = (string?)null,
+                        sampleRate,
+                        audioDurationSec = audioSeconds,
+                        synthesisTimeMs = r.Result.Stats?.TotalMs,
+                        tokenCount = r.Result.TokenCount,
+                        wavBase64 = Convert.ToBase64String(ms.ToArray())
+                    });
+                }
+                else
+                {
+                    responseItems.Add(new
+                    {
+                        index = i,
+                        id = request.Items[i]?.Id,
+                        text = r.Text,
+                        success = false,
+                        error = r.Error ?? "synthesis failed",
+                        sampleRate = (int?)null,
+                        audioDurationSec = (double?)null,
+                        synthesisTimeMs = (double?)null,
+                        tokenCount = (int?)null,
+                        wavBase64 = (string?)null
+                    });
+                }
+            }
+
+            sw.Stop();
+            Response.Headers.Append("X-Batch-Count", count.ToString());
+            Response.Headers.Append("X-Batch-Succeeded", succeeded.ToString());
+            Response.Headers.Append("X-Batch-Failed", (count - succeeded).ToString());
+            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
+            return Ok(new
+            {
+                count,
+                succeeded,
+                failed = count - succeeded,
+                totalMs = sw.Elapsed.TotalMilliseconds,
+                items = responseItems
+            });
+        }
+
+        /// <summary>
         /// 流式语音合成（GET 方法，支持 ffplay 直接读取）。返回音频流 (PCM Float32)。
         /// 使用示例: ffplay -f f32le -ar 44100 -ac 1 "http://localhost:5000/api/tts/predict-stream?text=你好世界"
         /// </summary>
@@ -486,6 +615,7 @@ namespace AstraTTS.Web.Controllers
                 Accelerator = cfg.UseEngineV2 ? cfg.V2Accelerator : "onnx",
                 SamplingRate = _sdk.SamplingRate,
                 PoolCapacity = _sdk.PoolCapacity,
+                GptStepBatchSize = cfg.GptStepBatchSize,
                 ActiveLeases = _sdk.ActiveLeases,
                 AvailableEngines = _sdk.AvailableEngines,
                 DefaultAvatarId = cfg.DefaultAvatarId,

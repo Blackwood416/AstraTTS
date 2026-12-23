@@ -1,0 +1,72 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Ragged batched V5 CFM DiT self-attention (16 heads x 64, hidden 1024, scale = 0.125).
+// WorkGroupID.z selects batch item b; meta[b] = (baseT, lenT, tSlot, _). Physically isolated per sample.
+// 16 subgroups/WG (512 threads), 4 queries/SG (64 queries/WG), BK=16 SLM K/V tile, lazy-max online softmax.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec2 qBuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec2 kBuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec2 vBuf[]; };
+layout(set = 0, binding = 3) buffer Out { vec2 outBuf[]; };
+layout(set = 0, binding = 4) readonly buffer Meta { uvec4 meta[]; };
+shared vec2 sK[16][32];
+shared vec2 sV[16][32];
+void main() {
+    uint b = gl_WorkGroupID.z;
+    uvec4 metaB = meta[b];
+    uint baseT = metaB.x;
+    uint lenT = metaB.y;
+    uint wgQ0 = gl_WorkGroupID.x * 64u;
+    if (wgQ0 >= lenT) return;
+
+    uint d = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint head = gl_WorkGroupID.y;
+    uint qb = wgQ0 + sg * 4u;
+    uint hOff = head * 32u;
+    vec2 q[4];
+    vec2 acc[4];
+    float m[4];
+    float s[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint qi = qb + i;
+        q[i] = (qi < lenT) ? qBuf[(baseT + qi) * 512u + hOff + d] * (0.125 * 1.4426950408889634) : vec2(0.0);
+        acc[i] = vec2(0.0);
+        m[i] = -3.4e38;
+        s[i] = 0.0;
+    }
+    for (uint j0 = 0u; j0 < lenT; j0 += 16u) {
+        uint j = j0 + sg;
+        if (j < lenT) {
+            uint kvIdx = (baseT + j) * 512u + hOff + d;
+            sK[sg][d] = kBuf[kvIdx];
+            sV[sg][d] = vBuf[kvIdx];
+        }
+        barrier();
+        uint tileLen = min(16u, lenT - j0);
+        if (qb < lenT) {
+            for (uint r = 0u; r < tileLen; r++) {
+                vec2 kv = sK[r][d];
+                vec2 vv = sV[r][d];
+                for (uint i = 0u; i < 4u; i++) {
+                    float dot = subgroupAdd(fma(q[i].x, kv.x, q[i].y * kv.y));
+                    if (dot > m[i]) {
+                        float alpha = exp2(m[i] - dot);
+                        m[i] = dot;
+                        s[i] = s[i] * alpha + 1.0;
+                        acc[i] = fma(acc[i], vec2(alpha), vv);
+                    } else {
+                        float e = exp2(dot - m[i]);
+                        s[i] += e;
+                        acc[i] = fma(vec2(e), vv, acc[i]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 4u; i++) {
+        uint qi = qb + i;
+        if (qi < lenT) outBuf[(baseT + qi) * 512u + hOff + d] = acc[i] * (1.0 / s[i]);
+    }
+}

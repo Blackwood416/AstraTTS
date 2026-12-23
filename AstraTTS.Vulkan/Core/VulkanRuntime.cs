@@ -9,6 +9,8 @@ public sealed class VulkanRuntime : IDisposable
     public VulkanContext Context { get; }
     public VulkanPipelineCache PipelineCache { get; }
     public VulkanOperatorLibrary Ops { get; }
+    /// <summary>Serializes Vulkan model execution across shared engine instances (single command buffer/graph recorder).</summary>
+    public object ExecutionLock { get; } = new();
     private bool _disposed;
 
     public VulkanRuntime(VulkanContext context, VulkanPipelineCache cache, VulkanOperatorLibrary ops)

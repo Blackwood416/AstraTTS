@@ -452,6 +452,18 @@ namespace AstraTTS.Core.Config
         /// </summary>
         public int ModelPoolIdleTimeoutSeconds { get; set; } = 0;
 
+        /// <summary>
+        /// V5 量化 gpt_step 自动批大小（1..4，默认 4）。
+        /// 多个并发请求共享同一后端时自动合并为批处理；单请求仍走 B=1 路径。
+        /// </summary>
+        public int GptStepBatchSize { get; set; } = 4;
+
+        /// <summary>
+        /// V5 Vulkan CFM DiT（cfm_step）跨请求 ragged 批大小（1..4，默认 4）。
+        /// 并发请求共享 CFM 后端时自动合并为批处理，单请求仍走 B=1 路径。
+        /// </summary>
+        public int CfmStepBatchSize { get; set; } = 4;
+
         // ============================================================
         // 合成参数
         // ============================================================
