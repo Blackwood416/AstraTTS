@@ -64,9 +64,15 @@
   `GET /api/tts/fs/avatars` 纳入 `[AdminEndpoint]`；`WebInputValidation.IsPathWithinRoot`
   新增逐段符号链接/目录联接 realpath 解析，防止 root 内链接逃逸；CFM per-call workspace
   池增加上限 8（`MaxPooledWorkspaces`，超出不回收、由 GC 释放）。
+- **模型池空闲回收与可观测性**：新增 `TTSConfig.ModelPoolIdleTimeoutSeconds`（默认 0 不回收）；
+  启用后 `TtsModelPoolRouter` 在每次请求时惰性回收无活跃租约、无在途初始化且空闲超时的模型池；
+  `AstraTtsSdk.GetModelPools()` 返回各池 key/采样率/租约/容量/最近使用时间，`/api/tts/status`
+  增加 `Models` 数组；配置热重载后清空 `ModelCatalogService` 共享校验缓存。
 - **OpenAI Audio 兼容端点**：`POST /v1/audio/speech` 与 `GET /v1/models`，详见
   `docs/OPENAI_AUDIO_API.md`。
-- 测试：核心套件 **157/157** + Web 套件 **159/159** 全部通过。
+- **Batch 推理研究**：与 agy-opt 完成调研并归档 `docs/BATCH_INFERENCE_RESEARCH.md`
+  （请求级调度、CFG `B=2`、`gpt_step` continuous batching、`cfm_step`/`bert` 变长批、分阶段 M0-M3 与验收门禁；尚未实现）。
+- 测试：核心套件 **159/159** + Web 套件 **159/159** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -219,7 +225,7 @@
   `TtsConverterStatusTests`、`WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests`
   `fs/avatars` 标注用例、`ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **157/157** + Web **159/159** 通过；Release 构建 0 错误。
+  核心 **159/159** + Web **159/159** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -241,7 +247,8 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
 ## 5. 已知缺口 / 后续优先级
 
 1. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
-   首次请求新模型需支付加载耗时；可考虑模型池空闲淘汰/预热列表。
+   首次请求新模型需支付加载耗时。已提供 `ModelPoolIdleTimeoutSeconds`（默认 0 = 不回收）惰性空闲
+   回收；后续可考虑预热列表/定时回收或显式卸载端点。
 2. **CFM 前端瓶颈**：per-call workspace 池已限制为 8（超出由 GC 释放）；共享 G2P/BERT 前端由
    `_frontendProcessLock` 串行化，高并发前端阶段仍是瓶颈；后续可加按需独立前端实例。
 3. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，

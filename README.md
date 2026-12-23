@@ -481,6 +481,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
 | [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) | Vulkan GPU 后端（M0–M8：模块、性能、验证） |
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | 工程化状态：SDK/池生命周期、资源引用计数、Web/安全、CLI、模型校验、转换器与测试 |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio 兼容端点（/v1/audio/speech、/v1/models） |
+| [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch 推理设计研究（请求级调度、CFG B=2、gpt_step continuous batching、分阶段规划） |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
 
 ## 📄 许可证

@@ -155,6 +155,9 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
 - **引擎池**：`TtsEnginePool` 串行初始化模板；`ReuseMemory=true` 时池内实例共享模型资源
   （`InferenceEngineV2.ShareModelsFrom` / `TtsEngineV2.ShareResourcesFrom`）；租约计数与
   延迟释放避免共享资源 UAF；引用计数/所有权细节见 `docs/ENGINEERING.md`。
+- **多模型池**：`TtsModelPoolRouter` 为每个模型维护独立池；`ModelPoolIdleTimeoutSeconds > 0`
+  时在请求路径惰性回收空闲超时且无活跃租约/无在途初始化的池，下次请求重建；
+  `/api/tts/status` 返回各池运行时快照（key/采样率/租约/容量/最近使用时间）。
 - **流式取消**：`InferStream` 接收 `CancellationToken`，`finally` 等待后台
   `pendingBlocks`/`pendingSovits` 完成后归还租约；Web 链接 `RequestAborted`。
 - **Web 会话**：`StreamSessionManager` 管理流式会话，单次消费预留、过期清理与取消安全
