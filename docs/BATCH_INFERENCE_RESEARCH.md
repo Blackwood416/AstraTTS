@@ -5,9 +5,10 @@
 > （B≤4，两槽成对共享 307 MB 权重，逐位一致）、Vulkan `cfm_step` ragged 批（B≤4，F32/FP16）、
 > `VulkanRuntime.ExecutionLock` 共享并发安全、`AstraTtsSdk.PredictBatchAsync` / `PredictBatchStreamAsync`、
 > `POST /api/tts/batch`（紧凑 JSON）与 `POST /api/tts/batch/stream`（NDJSON 流式）已落地；第二轮 agy-opt 优化
-> （gpt_step 融合 attention、Vulkan `gemm_f32_vec4_full` / 8-lane clustered attention）已合入。
-> 实测数据见 `docs/PERFORMANCE_V2.md §41/§42`、`docs/VULKAN_BACKEND.md §14.7/§14.8`、`docs/BATCH_API.md` 与 `docs/ENGINEERING.md`。
-> 尚未实现：BERT 真批、encp/vocoder 批、CFG B=2 专用合并、V2 batch attention 跨槽融合、请求级优先级调度队列、二进制 multipart 逐项 WAV 流。
+> （gpt_step 融合 attention、Vulkan `gemm_f32_vec4_full` / 8-lane clustered attention）已合入；第三轮
+> V5 gpt_step 默认 8 线程、前端 BERT 受控并发、G2P 文本正规化/标点/英文 SP 修复已合入（详见 `docs/G2P.md`）。
+> 实测数据见 `docs/PERFORMANCE_V2.md §41/§42/§43`、`docs/VULKAN_BACKEND.md §14.7/§14.8`、`docs/BATCH_API.md`、`docs/G2P.md` 与 `docs/ENGINEERING.md`。
+> 尚未实现：BERT 真批、encp/vocoder 批、CFG B=2 专用合并、V2 batch attention 跨槽融合、神经多音字消歧、Seed-TTS-Eval 评测脚本、请求级优先级调度队列、二进制 multipart 逐项 WAV 流。
 
 # AstraTTS 批处理推理（Batch Inference）架构与性能研究报告
 

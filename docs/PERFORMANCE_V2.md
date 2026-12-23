@@ -1299,7 +1299,7 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 
 ## 41. Batch 优化第二轮（agy-opt）与 NDJSON 流式返回
 
-### 41.1 gpt_step B=4
+### 41.1 gpt_step B=4（第二轮默认 6 线程；§43 已将默认调为 8）
 
 - 24 层 attention 合并为单次 `B*Heads` 派发（spin-barrier 192→24 次/步），按 `h=task/B, b=task%B` 交错负载均衡；每线程私有 L1 scores 消除 `_partialMax/_partialCtx/Array.Clear`；融合 embedding/QuantizeTo、Add+LN+QuantizeTo、Relu+QuantizeTo 与 top-50 提取；复用 BatchWorkspace cache/knew/vnew 数组。
 - 默认 6 线程保持与单核 `Step` **逐位一致**：
@@ -1378,4 +1378,35 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - 4 并发时仍有 77/183 个 batch 为 B=1，主要来自共享前端串行化造成的请求错峰（front 120–774 ms），
   以及 B=4 完成后同时进入 SoVITS 的 GPU 串行阶段；进一步 QPS 需前端 BERT/G2P 并发或批处理。
 - 验收：核心 **164/164** + Web **163/163** 通过；Release 0 错误。
+
+## 43. 前端受控并发、G2P 正规化与 V5 默认 8 线程
+
+### 43.1 V5 gpt_step 默认 8 线程
+
+- `DefaultStepThreads` 6→**8**：B=4 `v=100×4` 5.91→**4.39 ms**、mixed 4.91→**4.45 ms**、`v=200×4` 6.63→**5.54 ms**；
+  单槽与 Batch 在同一线程数下仍逐位一致，与旧 6 线程结果 topk indices 一致、浮点最大差 ~2.86e-6；
+  `ASTRATTS_GPT_STEP_THREADS` 可覆盖（6/8/12）。
+- 端到端（qps_probe，2 轮均值，V5 F32）：4 并发 **2.22 s（~1.80 req/s）**、8 并发 **3.65 s（~2.19 req/s）**；
+  上一轮为 2.25 s / 3.74 s。
+
+### 43.2 前端 BERT 受控并发
+
+- `RobertaFeatureExtractor` 拆分 `Prepare`（tokenizer，持 `_frontendProcessLock`）与 `ExtractPrepared`
+  （native RoBERTa 编码，锁外）；`SafetensorsBertEncoder` 增加 `maxThreads` 上限。
+- `TtsEngineV2` 共享 `BertEncodeLimiter`：V5 默认 1 路（避免与 GPU/gpt_step 抢 CPU），v2ProPlus
+  默认 4 路（更快对齐成批），第二路起限制 6 线程；`ASTRATTS_FRONTEND_BERT_CONCURRENCY` 可覆盖。
+- 4 并发 front 最长耗时：V5 493→~350 ms，V2 774→~380 ms；前端输出与串行基线逐位一致
+  （`SharedG2P_ConcurrentProcessFrontend_MatchesSerialBaseline`）。
+- v2ProPlus F32 QPS（2 轮均值）：4 并发 **2.62 s（~1.53 req/s）**、8 并发 **4.67 s（~1.71 req/s）**。
+
+### 43.3 G2P 正规化修复
+
+- 修复：全局 `%` 被英文 `percent` 化、`2024-10-01 10:30` 的 `-`/`:` 进入音素、`￥8999` 被英文读、
+  `3kg` 拆分、引号产生 UNK、英文词间无 `SP`、`A座` 读成冠词、自定义词典被多音字表覆盖。
+- 中文补齐：日期/时间/百分比/货币/单位/分数/范围/负数/小数/长数字/量词“两”/中间零；
+  英文补齐 ISO 日期与 `℃/℉`。
+- 单测：`ChineseTextNormalizerTests` 16 条 + `G2PNormalizationTests` 7 条 + `BertConcurrencyTests`；
+  全量核心 **188/188** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
+- 注意：本地 Whisper 会把“一千元/三点五/百分之二十”转写为 `1000元/3.5/20%`，CER 评测必须统一
+  数字归一化口径；详见 `docs/G2P.md`。
 

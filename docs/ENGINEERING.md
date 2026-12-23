@@ -76,10 +76,22 @@
   - **V5 gpt_step 自动批处理**：`SafetensorsGptStep.StepBatch` + leader-follower 协调器（`B<=4`，
     单请求 B=1 无等待，多请求共享 72.5 MB INT8 权重）；`GptStepBatchSize`（默认 4，1 禁用）。
     第二轮（与 agy-opt）将 24 层 attention 合并为单次 `B*Heads` 派发（barrier 192→24 次/步）、
-    每线程私有 L1 scores、融合 embedding/QuantizeTo/Add+LN/Relu/topk；默认 6 线程保持与单核
-    **逐位一致**：B=4 `v=100×4` 6.90→**5.91 ms**（-14.3%），mixed 6.14→**4.91 ms**（-20.0%），
-    `v=200×4` 8.77→**6.63 ms**（-24.4%）。可选 `ASTRATTS_GPT_STEP_THREADS=8/12` 降至
-    4.39/3.85 ms（topk indices 仍一致，浮点最大差 ~2.9e-6/4.8e-6）。
+    每线程私有 L1 scores、融合 embedding/QuantizeTo/Add+LN/Relu/topk；
+    **默认已调为 8 线程**：B=4 `v=100×4` **4.39 ms**、mixed **4.45 ms**、`v=200×4` **5.54 ms**
+    （6 线程时为 5.91/4.91/6.63 ms）；单槽与 Batch 在同一线程数下仍逐位一致，与旧 6 线程结果
+    topk indices 一致、浮点最大差 ~2.9e-6。`ASTRATTS_GPT_STEP_THREADS` 可覆盖（6/8/12）。
+  - **前端 BERT 受控并发**：`RobertaFeatureExtractor` 拆为 `Prepare`（tokenizer，持锁）与
+    `ExtractPrepared`（native 编码，锁外）；`SafetensorsBertEncoder` 支持 `maxThreads` 上限；
+    `TtsEngineV2` 共享 `BertEncodeLimiter`：V5 默认 1 路（避免与 GPU/ gpt_step 抢 CPU），
+    v2ProPlus 默认 4 路（更快对齐成批），第二路起限 6 线程；可用
+    `ASTRATTS_FRONTEND_BERT_CONCURRENCY` 覆盖。V2 4 并发 front 最长 774→~380 ms，
+    V5 4 并发 front 最长 493→~350 ms；并发前端输出与串行基线逐位一致（
+    `SharedG2P_ConcurrentProcessFrontend_MatchesSerialBaseline`）。
+  - **G2P 质量修复（详见 `docs/G2P.md`）**：修复全局 `%` 被英文 `percent` 化、日期/时间
+    `-`/`:` 进入音素、`￥8999` 被英文读、`3kg` 拆分、引号产生 UNK、英文单词间无 `SP`、
+    `A座` 读成冠词、自定义词典被多音字表覆盖；中文正规化补齐日期/时间/百分比/货币/单位/
+    分数/范围/负数/小数/长数字/量词“两”/中间零。新增 `ChineseTextNormalizerTests` 16 条、
+    `G2PNormalizationTests` 7 条。
   - **v2ProPlus F32 gpt_step 自动批处理**：`SafetensorsGptStepF32.StepBatch` + leader-follower（B≤4），
     307 MB dense F32 权重按 2 槽成对共享（每对只流式读一遍，4 槽读 2 遍，权重矩阵 1–4 MB 命中 L3），
     保留单步 4 累加器 FMA 顺序，与单步 **逐位一致**；B=4 执行 15.17 ms/4 请求（单步 10.26 ms×4），
@@ -106,7 +118,7 @@
     - `config.template.yaml` 默认 `PoolCapacity: 4`、`GptStepBatchSize: 4`、`CfmStepBatchSize: 4`。
   - **Web 流式实测**：F32 4 项 NDJSON 总 2.2–2.3 s、首项 ~1.4 s（非流式 ~2.5–2.8 s）；
     8 项流式 3.8 s（非流式 4.8 s）；FP16 4 项 2.0 s、8 项 3.3 s（非流式 4.2 s）。
-- 测试：核心套件 **164/164** + Web 套件 **163/163** 全部通过。
+- 测试：核心套件 **188/188** + Web 套件 **163/163** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -257,13 +269,15 @@
 - 新增 `MultiModelRoutingTests`（含 `GetSamplingRateAsync`、取消、`PredictBatchAsync` 与
   `PredictBatchStreamAsync` 错误隔离测试）、`GptStepBatchTests`（V5 真实权重 B=4/并发 Step 与单步逐位一致）、
   `F32GptStepBatchTests`（v2ProPlus 真实权重 B=3/B=4/并发 Step 与单步逐位一致）、
+  `ChineseTextNormalizerTests`/`G2PNormalizationTests`（中文数字日期/时间/单位/货币/百分比/
+  引号/英文 SP/字母 A 读音）、`BertConcurrencyTests`（native RoBERTa 并发编码与串行基线逐位一致）、
   `VulkanCfmBatchTests`（B=2/4 变长帧/不同 t 对拍、跨样本零串扰）、`BatchStreamingTests`
   （NDJSON start/item/done、错误项、`?stream=true`、紧凑 JSON）、`OpenAIApiKeyGuardTests`、
   `HealthControllerTests`、`ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`、
   `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **164/164** + Web **163/163** 通过；Release 构建 0 错误。
+  核心 **188/188** + Web **163/163** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -290,15 +304,20 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    第二轮 F32 `cfm_step` GEMM 已提升至 ~11 TFLOPS（T=450 B=4 95 ms）；剩余可挖：Q/K/V 权重拼接
    `[1024,3072]`（约 1.8 ms/步）、`ff2` 路由 32×64（约 0.7 ms/步）、`staticCond` 跨 ODE 步缓存
    （消除每批全量 H2D 上传，约数 ms/步）、长序列 T>512 专用 attention 分支（约 0.9 ms/步）。
-   gpt_step 默认 6 线程严格逐位一致；8/12 线程更快但浮点有 ~3e-6 差异，作为可选环境变量保留。
+   gpt_step 默认 8 线程（单槽/批在同一线程数下逐位一致；与旧 6 线程结果浮点差 ~3e-6，
+   topk indices 一致），`ASTRATTS_GPT_STEP_THREADS` 可调。
    `/api/tts/batch/stream` 当前为 NDJSON+base64 WAV（每项独立 JSON 行），尚未支持二进制分块 /
    multipart 逐项 WAV 流；高并发 F32 仍建议配合 `VulkanPrecision: fp16` 或调小批大小做流水线。
+   前端 BERT 仍非真张量批处理；G2P 多音字仍依赖词典，尚无神经消歧与 Seed-TTS-Eval 评测脚本
+   （方案见 `docs/G2P.md`）。
 2. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
    首次请求新模型需支付加载耗时。已提供 `ModelPoolIdleTimeoutSeconds`（默认 0 = 不回收）惰性空闲
    回收；后续可考虑预热列表/定时回收或显式卸载端点。
-3. **CFM 前端瓶颈**：per-call workspace 池已限制为 8（超出由 GC 释放）；共享 G2P/BERT 前端由
-   `_frontendProcessLock` 串行化（BERT 并发吞吐虽高但会造成请求锁步、GPU 堆积，暂保持串行），
-   高并发前端阶段仍是瓶颈；后续可加按需独立前端实例或真正 BERT 批处理。
+3. **前端与 G2P 质量**：per-call CFM workspace 池已限制为 8；G2P/tokenizer 仍由
+   `_frontendProcessLock` 串行化，BERT native 编码已改为锁外受控并发（V5 1 路 / V2 4 路）；
+   高并发下 BERT 仍非真批处理。G2P 常见数字/日期/单位/标点/英文 SP 已修复，但多音字/地名/
+   生僻词仍依赖词典（如单县/解县/会稽山/阆中），且尚无 Seed-TTS-Eval 统一评测脚本；后续方案见
+   `docs/G2P.md`（神经多音字消歧 + 评测门禁）。
 4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
    `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后
    旧缓存依赖 TTL；浏览器 localStorage 中的 key 可被同源 XSS 读取。

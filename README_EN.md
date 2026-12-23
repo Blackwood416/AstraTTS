@@ -495,6 +495,7 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | Engineering status: SDK/pool lifecycle, resource refcounting, Web/security, CLI, model verifier, converters, tests |
 | [docs/OPENAI_AUDIO_API.md](docs/OPENAI_AUDIO_API.md) | OpenAI Audio-compatible endpoints (/v1/audio/speech, /v1/models) |
 | [docs/BATCH_API.md](docs/BATCH_API.md) | Batch synthesis API (JSON batch, NDJSON streaming, SDK and performance notes) |
+| [docs/G2P.md](docs/G2P.md) | G2P pipeline, normalization fixes, polyphone / Seed-TTS-Eval plan |
 | [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch inference design research (request scheduling, CFG B=2, gpt_step continuous batching, phased plan) |
 | [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
 
