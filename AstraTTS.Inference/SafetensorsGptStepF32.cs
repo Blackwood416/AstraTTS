@@ -10,7 +10,7 @@ namespace AstraTTS.Inference;
 /// export stores dense F32 MatMul weights, so each layer is a small set of memory-bound
 /// F32 GEMVs (307 MB/step) executed by a reusable spin-barrier worker pool.
 /// </summary>
-public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
+public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
 {
     private const int Hidden = 512;
     private const int Layers = 24;
@@ -189,14 +189,18 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
 
     public string ComputeBackend => NativeBlas.BackendName;
 
-    public static SafetensorsGptStepF32 Load(string weightsPath)
+    public static SafetensorsGptStepF32 Load(string weightsPath, int? gptStepBatchSize = null)
     {
         NativeBlas.Initialize();
         var tensors = SafeTensorFile.LoadGptStepF32(weightsPath);
-        return new SafetensorsGptStepF32(tensors);
+        return new SafetensorsGptStepF32(tensors, gptStepBatchSize);
     }
 
-    public void Dispose() => _pool.Dispose();
+    public void Dispose()
+    {
+        DisposeBatch();
+        _pool.Dispose();
+    }
 
     private static float[] GetF32(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
     {
@@ -224,7 +228,7 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
                 throw new InvalidDataException($"{name}: expected shape [{string.Join(",", shape)}], got [{string.Join(",", tensor.Shape)}]");
     }
 
-    private SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors)
+    private SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors, int? gptStepBatchSize = null)
     {
         if (tensors.Count != 292)
             throw new InvalidDataException($"Expected 292 gpt_step F32 tensors, found {tensors.Count}");
@@ -260,9 +264,10 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
         _pool = new StepWorkerPool(threads);
         _partialCtx = new float[threads * Hidden];
         _partialMax = new float[threads * Heads];
+        InitBatch(gptStepBatchSize);
     }
 
-    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+    private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -653,11 +658,15 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
     }
 
     private static unsafe void LayerNormInPlace(float[] data, int len, float[] weight, float[] bias)
+        => LayerNormInPlace(data, 0, len, weight, bias);
+
+    private static unsafe void LayerNormInPlace(float[] data, int offset, int len, float[] weight, float[] bias)
     {
         if (Avx.IsSupported && len >= 8)
         {
-            fixed (float* dp = data, wp = weight, bp = bias)
+            fixed (float* dp0 = data, wp = weight, bp = bias)
             {
+                float* dp = dp0 + offset;
                 var sum0 = Vector256<double>.Zero;
                 var sum1 = Vector256<double>.Zero;
                 int i = 0;
@@ -699,14 +708,14 @@ public sealed class SafetensorsGptStepF32 : IGptStep, IDisposable
             return;
         }
         double s = 0;
-        for (int i = 0; i < len; i++) s += data[i];
+        for (int i = 0; i < len; i++) s += data[offset + i];
         double m = s / len;
         double vr = 0;
-        for (int i = 0; i < len; i++) { double d = data[i] - m; vr += d * d; }
+        for (int i = 0; i < len; i++) { double d = data[offset + i] - m; vr += d * d; }
         float istd = 1f / MathF.Sqrt((float)(vr / len) + LayerNormEps);
         float mf = (float)m;
         for (int i = 0; i < len; i++)
-            data[i] = (data[i] - mf) * istd * weight[i] + bias[i];
+            data[offset + i] = (data[offset + i] - mf) * istd * weight[i] + bias[i];
     }
 }
 
@@ -718,7 +727,7 @@ public static class SafetensorsGptStepLoader
         if (schema == "astratts-gpt-step-inference-v1")
             return SafetensorsGptStep.Load(weightsPath, gptStepBatchSize);
         if (schema == "astratts-gpt-step-f32-inference-v1")
-            return SafetensorsGptStepF32.Load(weightsPath);
+            return SafetensorsGptStepF32.Load(weightsPath, gptStepBatchSize);
         throw new InvalidDataException($"Unsupported gpt_step safetensors schema '{schema}'");
     }
 }

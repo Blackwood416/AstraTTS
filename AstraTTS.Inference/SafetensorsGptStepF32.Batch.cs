@@ -1,0 +1,570 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
+namespace AstraTTS.Inference;
+
+public sealed partial class SafetensorsGptStepF32
+{
+    private sealed class PendingStep
+    {
+        public PendingStep(GptStepInput input) => Input = input;
+        public GptStepInput Input { get; }
+        public volatile bool Done;
+        public GptStepOutput? Result;
+        public Exception? Error;
+
+        public void Complete(GptStepOutput output)
+        {
+            Result = output;
+            Done = true;
+        }
+
+        public void Fail(Exception error)
+        {
+            Error = error;
+            Done = true;
+        }
+    }
+
+    private sealed class BatchWorkspace
+    {
+        public int Capacity;
+        public float[] HiddenBuf = Array.Empty<float>();
+        public float[] QkvBuf = Array.Empty<float>();
+        public float[] AttnBuf = Array.Empty<float>();
+        public float[] ProjBuf = Array.Empty<float>();
+        public float[] InterBuf = Array.Empty<float>();
+        public float[] FfBuf = Array.Empty<float>();
+        public float[] LogitsBuf = Array.Empty<float>();
+        public bool[] UsedBuf = Array.Empty<bool>();
+        public float[][] KCaches = Array.Empty<float[]>();
+        public float[][] VCaches = Array.Empty<float[]>();
+        public float[][] KNews = Array.Empty<float[]>();
+        public float[][] VNews = Array.Empty<float[]>();
+        public int[] WritePositions = Array.Empty<int>();
+        public int[] ValidLens = Array.Empty<int>();
+        public int[] Positions = Array.Empty<int>();
+
+        public void Ensure(int batch)
+        {
+            int cap = Math.Max(4, batch);
+            if (Capacity >= cap) return;
+            Capacity = cap;
+            HiddenBuf = new float[cap * Hidden];
+            QkvBuf = new float[cap * 3 * Hidden];
+            AttnBuf = new float[cap * Hidden];
+            ProjBuf = new float[cap * Hidden];
+            InterBuf = new float[cap * Ffn];
+            FfBuf = new float[cap * Hidden];
+            LogitsBuf = new float[cap * PredictVocab];
+            UsedBuf = new bool[cap * PredictVocab];
+            KCaches = new float[cap][];
+            VCaches = new float[cap][];
+            KNews = new float[cap][];
+            VNews = new float[cap][];
+            WritePositions = new int[cap];
+            ValidLens = new int[cap];
+            Positions = new int[cap];
+        }
+    }
+
+    private readonly object _batchLock = new();
+    private readonly ConcurrentQueue<PendingStep> _pendingSteps = new();
+    private int _maxBatchSize = 1;
+    private bool _batchEnabled;
+    private int _batchDisposed;
+    private BatchWorkspace? _batchWorkspace;
+    private int _activeStepCalls;
+    private int _leader;
+    private double _batchWaitMs = 1.0;
+    private long _lastMultiBatchTicks;
+    private bool _batchDebug;
+
+    private void InitBatch(int? batchSize)
+    {
+        int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_SIZE"), out int eb) ? eb : 0;
+        int requested = batchSize ?? (env > 0 ? env : 4);
+        _maxBatchSize = Math.Clamp(requested, 1, 4);
+        if (double.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_WAIT_MS"),
+                System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double waitMs))
+            _batchWaitMs = Math.Clamp(waitMs, 0.0, 5.0);
+        _batchEnabled = _maxBatchSize > 1;
+        _batchDebug = Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_DEBUG") == "1";
+    }
+
+    private void DisposeBatch()
+    {
+        if (Interlocked.Exchange(ref _batchDisposed, 1) != 0) return;
+        lock (_batchLock)
+        {
+            while (_pendingSteps.TryDequeue(out var pending))
+                pending.Fail(new ObjectDisposedException(nameof(SafetensorsGptStepF32)));
+            Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    /// <summary>
+    /// Runs one decoding step. Concurrent callers on the shared v2ProPlus F32 backend are
+    /// collected into a small batch (up to 4) so the 307 MB dense weights are read once per
+    /// pair of slots instead of once per slot. The first caller becomes the leader.
+    /// </summary>
+    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+    {
+        ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, out _, out _, out _);
+        if (!_batchEnabled)
+            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx);
+
+        if (Volatile.Read(ref _batchDisposed) != 0)
+            throw new ObjectDisposedException(nameof(SafetensorsGptStepF32));
+        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx));
+        _pendingSteps.Enqueue(pending);
+        lock (_batchLock)
+        {
+            _activeStepCalls++;
+            Monitor.PulseAll(_batchLock);
+        }
+
+        try
+        {
+            while (true)
+            {
+                bool lead = false;
+                lock (_batchLock)
+                {
+                    if (pending.Done) break;
+                    if (Volatile.Read(ref _batchDisposed) != 0)
+                        throw new ObjectDisposedException(nameof(SafetensorsGptStepF32));
+                    if (_leader == 0)
+                    {
+                        _leader = 1;
+                        lead = true;
+                    }
+                    else
+                    {
+                        Monitor.Wait(_batchLock);
+                        continue;
+                    }
+                }
+
+                if (lead)
+                {
+                    try
+                    {
+                        ProcessAsLeader();
+                    }
+                    finally
+                    {
+                        lock (_batchLock)
+                        {
+                            _leader = 0;
+                            Monitor.PulseAll(_batchLock);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            lock (_batchLock)
+            {
+                if (_activeStepCalls > 0) _activeStepCalls--;
+            }
+        }
+
+        if (pending.Error != null)
+            ExceptionDispatchInfo.Capture(pending.Error).Throw();
+        return pending.Result!;
+    }
+
+    private void ProcessAsLeader()
+    {
+        var batch = new List<PendingStep>(_maxBatchSize);
+        while (batch.Count < _maxBatchSize && _pendingSteps.TryDequeue(out var pending))
+            batch.Add(pending);
+        if (batch.Count == 0) return;
+
+        int active;
+        lock (_batchLock) active = _activeStepCalls;
+        double freq = System.Diagnostics.Stopwatch.Frequency;
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool recentlyMulti = Volatile.Read(ref _lastMultiBatchTicks) != 0 &&
+                             (nowTicks - Volatile.Read(ref _lastMultiBatchTicks)) * 1000.0 / freq < 20.0;
+        int target = recentlyMulti
+            ? _maxBatchSize
+            : Math.Min(_maxBatchSize, Math.Max(1, active));
+        if (batch.Count < target && _batchWaitMs > 0)
+        {
+            long start = nowTicks;
+            while (batch.Count < target && Volatile.Read(ref _batchDisposed) == 0)
+            {
+                if (_pendingSteps.TryDequeue(out var extra)) batch.Add(extra);
+                else if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
+                else Thread.SpinWait(64);
+            }
+        }
+        if (batch.Count > 1)
+            Volatile.Write(ref _lastMultiBatchTicks, System.Diagnostics.Stopwatch.GetTimestamp());
+        bool dbg = _batchDebug;
+        long execStart = dbg ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        try
+        {
+            if (batch.Count == 1)
+            {
+                var p = batch[0];
+                var input = p.Input;
+                p.Complete(StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx));
+            }
+            else
+            {
+                var inputs = new GptStepInput[batch.Count];
+                for (int i = 0; i < batch.Count; i++) inputs[i] = batch[i].Input;
+                var outputs = StepBatchCore(inputs);
+                for (int i = 0; i < batch.Count; i++)
+                    batch[i].Complete(outputs[i]);
+            }
+            if (dbg)
+            {
+                double execMs = (System.Diagnostics.Stopwatch.GetTimestamp() - execStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Console.WriteLine($"[gpt_batch_f32] count={batch.Count} active={active} target={target} recent={recentlyMulti} execMs={execMs:F2}");
+            }
+        }
+        catch (Exception ex)
+        {
+            foreach (var pending in batch)
+                pending.Fail(ex);
+        }
+    }
+
+    /// <summary>Explicit batch entry point (B=1..4); bit-exact with single Step per slot.</summary>
+    public GptStepOutput[] StepBatch(IReadOnlyList<GptStepInput> inputs)
+    {
+        if (inputs == null) throw new ArgumentNullException(nameof(inputs));
+        if (inputs.Count == 0) return Array.Empty<GptStepOutput>();
+        foreach (var input in inputs)
+        {
+            if (input == null) throw new ArgumentNullException(nameof(inputs), "batch item is null");
+            ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
+                out _, out _, out _);
+        }
+        if (inputs.Count == 1)
+        {
+            var x = inputs[0];
+            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx) };
+        }
+        if (inputs.Count > _maxBatchSize && inputs.Count > 4)
+            throw new ArgumentOutOfRangeException(nameof(inputs), "batch size exceeds supported maximum (4)");
+        return StepBatchCore(inputs);
+    }
+
+    private static void ValidateStepInput(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        out int writePos, out int validLen, out int pos)
+    {
+        if (kCache == null) throw new ArgumentNullException(nameof(kCache));
+        if (vCache == null) throw new ArgumentNullException(nameof(vCache));
+        long expectedCache = (long)Layers * CacheSeq * Hidden;
+        if (kCache.LongLength != expectedCache || vCache.LongLength != expectedCache)
+            throw new ArgumentException($"kCache/vCache must contain {expectedCache} floats each");
+        if (token < 0 || token >= AudioVocab)
+            throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
+        if (xLen < 0 || yLen < 0 || idx < 0)
+            throw new ArgumentOutOfRangeException(nameof(idx), "xLen, yLen and idx must be non-negative");
+        long writePosL = xLen + yLen + idx;
+        if (writePosL < 0 || writePosL >= CacheSeq)
+            throw new ArgumentOutOfRangeException(nameof(idx), $"cache write position {writePosL} out of range [0, {CacheSeq})");
+        writePos = (int)writePosL;
+        validLen = writePos + 1;
+        long posL = yLen + idx;
+        if (posL < 0 || posL >= MaxPositions)
+            throw new ArgumentOutOfRangeException(nameof(idx), $"position {posL} out of range [0, {MaxPositions})");
+        pos = (int)posL;
+    }
+
+    private GptStepOutput[] StepBatchCore(IReadOnlyList<GptStepInput> inputs)
+    {
+        int B = inputs.Count;
+        var results = new GptStepOutput[B];
+
+        lock (_stepLock)
+        {
+            var ws = _batchWorkspace ??= new BatchWorkspace();
+            ws.Ensure(B);
+
+            for (int b = 0; b < B; b++)
+            {
+                var input = inputs[b];
+                ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
+                    out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
+                ws.KCaches[b] = input.KCache;
+                ws.VCaches[b] = input.VCache;
+                ws.KNews[b] = new float[Layers * Hidden];
+                ws.VNews[b] = new float[Layers * Hidden];
+            }
+
+            _pool.BeginSession();
+            try
+            {
+                for (int b = 0; b < B; b++)
+                {
+                    int tokenBase = (int)inputs[b].Token * Hidden;
+                    int posBase = ws.Positions[b] * Hidden;
+                    int hBase = b * Hidden;
+                    for (int c = 0; c < Hidden; c++)
+                        ws.HiddenBuf[hBase + c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
+                }
+
+                for (int n = 0; n < Layers; n++)
+                {
+                    var layer = _layers[n];
+                    F32MatMulBatch(ws.HiddenBuf, 0, Hidden, B, layer.InProj, layer.InProjBias,
+                        ws.QkvBuf, 0);
+
+                    int newBase = n * Hidden;
+                    for (int b = 0; b < B; b++)
+                    {
+                        int qkvBase = b * 3 * Hidden;
+                        Array.Copy(ws.QkvBuf, qkvBase + Hidden, ws.KNews[b], newBase, Hidden);
+                        Array.Copy(ws.QkvBuf, qkvBase + 2 * Hidden, ws.VNews[b], newBase, Hidden);
+                    }
+
+                    // Attention per slot is deterministic and reuses the existing worker-pool
+                    // implementation (including its exact reduction order).
+                    for (int b = 0; b < B; b++)
+                    {
+                        Array.Copy(ws.QkvBuf, b * 3 * Hidden, _qkv, 0, 3 * Hidden);
+                        ForwardAttention(n, ws.KCaches[b], ws.VCaches[b],
+                            ws.WritePositions[b], ws.ValidLens[b], ws.KNews[b], ws.VNews[b], newBase);
+                        Array.Copy(_attnOut, 0, ws.AttnBuf, b * Hidden, Hidden);
+                    }
+
+                    F32MatMulBatch(ws.AttnBuf, 0, Hidden, B, layer.OutProj, layer.OutProjBias,
+                        ws.ProjBuf, 0);
+                    for (int b = 0; b < B; b++)
+                    {
+                        int hBase = b * Hidden;
+                        for (int c = 0; c < Hidden; c++)
+                            ws.HiddenBuf[hBase + c] += ws.ProjBuf[hBase + c];
+                        LayerNormInPlace(ws.HiddenBuf, hBase, Hidden, layer.Norm1Weight, layer.Norm1Bias);
+                    }
+
+                    F32MatMulBatch(ws.HiddenBuf, 0, Hidden, B, layer.Linear1, layer.Linear1Bias,
+                        ws.InterBuf, 0);
+                    for (int b = 0; b < B; b++)
+                        ReluSlice(ws.InterBuf, b * Ffn, Ffn);
+
+                    F32MatMulBatch(ws.InterBuf, 0, Ffn, B, layer.Linear2, layer.Linear2Bias,
+                        ws.FfBuf, 0);
+                    for (int b = 0; b < B; b++)
+                    {
+                        int hBase = b * Hidden;
+                        for (int c = 0; c < Hidden; c++)
+                            ws.HiddenBuf[hBase + c] += ws.FfBuf[hBase + c];
+                        LayerNormInPlace(ws.HiddenBuf, hBase, Hidden, layer.Norm2Weight, layer.Norm2Bias);
+                    }
+                }
+
+                F32MatMulBatch(ws.HiddenBuf, 0, Hidden, B, _predict, null, ws.LogitsBuf, 0);
+                for (int b = 0; b < B; b++)
+                {
+                    int logBase = b * PredictVocab;
+                    int usedBase = b * PredictVocab;
+                    Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
+                    var topkValues = new float[TopK];
+                    var topkIndices = new long[TopK];
+                    for (int k = 0; k < TopK; k++)
+                    {
+                        float best = float.NegativeInfinity;
+                        int bestIdx = 0;
+                        for (int j = 0; j < PredictVocab; j++)
+                        {
+                            if (ws.UsedBuf[usedBase + j]) continue;
+                            float v = ws.LogitsBuf[logBase + j];
+                            if (v > best)
+                            {
+                                best = v;
+                                bestIdx = j;
+                            }
+                        }
+                        ws.UsedBuf[usedBase + bestIdx] = true;
+                        topkValues[k] = best;
+                        topkIndices[k] = bestIdx;
+                    }
+                    results[b] = new GptStepOutput
+                    {
+                        TopkValues = topkValues,
+                        TopkIndices = topkIndices,
+                        KNew = ws.KNews[b],
+                        VNew = ws.VNews[b],
+                        WriteIdx = ws.WritePositions[b],
+                    };
+                }
+            }
+            finally
+            {
+                _pool.EndSession();
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Dense F32 GEMV for B slots. Processes slots in pairs so the 307 MB weight matrix is
+    /// streamed once per pair (2x less bandwidth for B=4) while preserving the exact
+    /// 4-accumulator FMA order and tail/bias arithmetic of <see cref="F32MatMul"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private unsafe void F32MatMulBatch(float[] inputs, int inputOffset, int inDim, int batch,
+        F32Weight w, float[]? bias, float[] outputs, int outputOffset)
+    {
+        int outDim = w.OutDim;
+        int threads = _pool.ThreadCount;
+        _pool.Dispatch(tid =>
+        {
+            int o0 = tid * outDim / threads;
+            int o1 = (tid + 1) * outDim / threads;
+            if (o0 >= o1) return;
+            float[] weights = w.Weight;
+            fixed (float* wp = weights, ip = inputs, op = outputs, bp = bias)
+            {
+                float* inBase = ip + inputOffset;
+                float* outBase = op + outputOffset;
+                if (Avx2.IsSupported && Fma.IsSupported && inDim >= 32)
+                {
+                    int kFull = inDim & ~31;
+                    for (int b0 = 0; b0 < batch; b0 += 2)
+                    {
+                        int b1 = b0 + 1;
+                        if (b1 < batch)
+                        {
+                            float* x0 = inBase + b0 * inDim;
+                            float* x1 = inBase + b1 * inDim;
+                            float* y0 = outBase + b0 * outDim;
+                            float* y1 = outBase + b1 * outDim;
+                            for (int o = o0; o < o1; o++)
+                            {
+                                float* row = wp + (long)o * inDim;
+                                var a00 = Vector256<float>.Zero;
+                                var a01 = Vector256<float>.Zero;
+                                var a02 = Vector256<float>.Zero;
+                                var a03 = Vector256<float>.Zero;
+                                var a10 = Vector256<float>.Zero;
+                                var a11 = Vector256<float>.Zero;
+                                var a12 = Vector256<float>.Zero;
+                                var a13 = Vector256<float>.Zero;
+                                int k = 0;
+                                for (; k < kFull; k += 32)
+                                {
+                                    var w0 = Avx.LoadVector256(row + k);
+                                    a00 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k), w0, a00);
+                                    a10 = Fma.MultiplyAdd(Avx.LoadVector256(x1 + k), w0, a10);
+                                    var w1 = Avx.LoadVector256(row + k + 8);
+                                    a01 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 8), w1, a01);
+                                    a11 = Fma.MultiplyAdd(Avx.LoadVector256(x1 + k + 8), w1, a11);
+                                    var w2 = Avx.LoadVector256(row + k + 16);
+                                    a02 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 16), w2, a02);
+                                    a12 = Fma.MultiplyAdd(Avx.LoadVector256(x1 + k + 16), w2, a12);
+                                    var w3 = Avx.LoadVector256(row + k + 24);
+                                    a03 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 24), w3, a03);
+                                    a13 = Fma.MultiplyAdd(Avx.LoadVector256(x1 + k + 24), w3, a13);
+                                }
+                                float s0 = Vector256.Sum((a00 + a01) + (a02 + a03));
+                                float s1 = Vector256.Sum((a10 + a11) + (a12 + a13));
+                                for (; k < inDim; k++)
+                                {
+                                    float wv = row[k];
+                                    s0 += x0[k] * wv;
+                                    s1 += x1[k] * wv;
+                                }
+                                y0[o] = bias != null ? s0 + bp[o] : s0;
+                                y1[o] = bias != null ? s1 + bp[o] : s1;
+                            }
+                        }
+                        else
+                        {
+                            float* x0 = inBase + b0 * inDim;
+                            float* y0 = outBase + b0 * outDim;
+                            for (int o = o0; o < o1; o++)
+                            {
+                                float* row = wp + (long)o * inDim;
+                                var a0 = Vector256<float>.Zero;
+                                var a1 = Vector256<float>.Zero;
+                                var a2 = Vector256<float>.Zero;
+                                var a3 = Vector256<float>.Zero;
+                                int k = 0;
+                                for (; k < kFull; k += 32)
+                                {
+                                    a0 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k), Avx.LoadVector256(row + k), a0);
+                                    a1 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 8), Avx.LoadVector256(row + k + 8), a1);
+                                    a2 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 16), Avx.LoadVector256(row + k + 16), a2);
+                                    a3 = Fma.MultiplyAdd(Avx.LoadVector256(x0 + k + 24), Avx.LoadVector256(row + k + 24), a3);
+                                }
+                                float sum = Vector256.Sum((a0 + a1) + (a2 + a3));
+                                for (; k < inDim; k++) sum += x0[k] * row[k];
+                                y0[o] = bias != null ? sum + bp[o] : sum;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (int b0 = 0; b0 < batch; b0 += 2)
+                    {
+                        int b1 = b0 + 1;
+                        if (b1 < batch)
+                        {
+                            float* x0 = inBase + b0 * inDim;
+                            float* x1 = inBase + b1 * inDim;
+                            float* y0 = outBase + b0 * outDim;
+                            float* y1 = outBase + b1 * outDim;
+                            for (int o = o0; o < o1; o++)
+                            {
+                                float* row = wp + (long)o * inDim;
+                                float s0 = 0;
+                                float s1 = 0;
+                                for (int k = 0; k < inDim; k++)
+                                {
+                                    float wv = row[k];
+                                    s0 += x0[k] * wv;
+                                    s1 += x1[k] * wv;
+                                }
+                                y0[o] = bias != null ? s0 + bp[o] : s0;
+                                y1[o] = bias != null ? s1 + bp[o] : s1;
+                            }
+                        }
+                        else
+                        {
+                            float* x0 = inBase + b0 * inDim;
+                            float* y0 = outBase + b0 * outDim;
+                            for (int o = o0; o < o1; o++)
+                            {
+                                float* row = wp + (long)o * inDim;
+                                float sum = 0;
+                                for (int k = 0; k < inDim; k++) sum += x0[k] * row[k];
+                                y0[o] = bias != null ? sum + bp[o] : sum;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static unsafe void ReluSlice(float[] data, int offset, int len)
+    {
+        fixed (float* dp0 = data)
+        {
+            float* dp = dp0 + offset;
+            int i = 0;
+            if (Avx.IsSupported)
+            {
+                var zero = Vector256<float>.Zero;
+                for (; i + 8 <= len; i += 8)
+                    Avx.Store(dp + i, Avx.Max(Avx.LoadVector256(dp + i), zero));
+            }
+            for (; i < len; i++) if (dp[i] < 0f) dp[i] = 0f;
+        }
+    }
+}
