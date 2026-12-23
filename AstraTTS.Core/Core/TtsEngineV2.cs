@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Frontend.BERT;
@@ -39,6 +40,17 @@ namespace AstraTTS.Core.Core
         // 该锁不跨越 GPT/SoVITS/CFM 等重模型推理，避免池化并行时互相阻塞。
         // ShareResourcesFrom 时池内实例共享同一个锁对象。
         private object _frontendProcessLock = new();
+
+        // BERT native 编码本身只读权重 + ThreadStatic scratch，可在线程安全的前提下并发；
+        // 但每个 BERT 默认会占满全部 CPU 核，故共享一个最多 2 路的门限，第二路起限制线程数，
+        // 避免与 gpt_step worker pool 互相抢占。
+        private sealed class BertEncodeLimiter
+        {
+            public readonly SemaphoreSlim Gate;
+            public int Active;
+            public BertEncodeLimiter(int capacity) => Gate = new SemaphoreSlim(capacity, capacity);
+        }
+        private BertEncodeLimiter _bertEncodeLimiter = new(1);
 
         private TTSConfig? _config;
         private V2ModelConfig? _modelConfig;
@@ -136,6 +148,14 @@ namespace AstraTTS.Core.Core
                 _frontendResources = new SharedFrontendResources(_bert, _japaneseG2p);
                 _ownsFrontendResources = true;
 
+                // V5 的 GPU 声学阶段已串行化，并发 BERT 反而与 gpt_step 抢 CPU，保持 1 路；
+                // v2ProPlus 主要瓶颈是 CPU gpt_step，允许 4 路并发 BERT 让前端更快对齐成批。
+                int bertConcurrency = int.TryParse(
+                    Environment.GetEnvironmentVariable("ASTRATTS_FRONTEND_BERT_CONCURRENCY"), out int bc) && bc > 0
+                    ? Math.Clamp(bc, 1, 8)
+                    : (_engine.IsV5 ? 1 : 4);
+                _bertEncodeLimiter = new BertEncodeLimiter(bertConcurrency);
+
                 // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
                 await Task.Run(PrepareDefaultReference);
             }
@@ -194,6 +214,7 @@ namespace AstraTTS.Core.Core
             TTSConfig? config;
             object referenceLock;
             object frontendProcessLock;
+            BertEncodeLimiter bertEncodeLimiter;
             lock (other._resourceLock)
             {
                 if (other._disposed != 0)
@@ -209,6 +230,7 @@ namespace AstraTTS.Core.Core
                 config = other._config;
                 referenceLock = other._referenceLock;
                 frontendProcessLock = other._frontendProcessLock;
+                bertEncodeLimiter = other._bertEncodeLimiter;
             }
 
             try
@@ -238,6 +260,7 @@ namespace AstraTTS.Core.Core
             // 避免复用模式下实例的缓存为空而重复推理。
             _referenceLock = referenceLock;
             _frontendProcessLock = frontendProcessLock;
+            _bertEncodeLimiter = bertEncodeLimiter;
             lock (_referenceLock)
             {
                 _referenceCache.CopyFrom(other._referenceCache);
@@ -510,6 +533,8 @@ namespace AstraTTS.Core.Core
             }
         }
 
+        private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, RobertaFeatureExtractor.BertInput Input);
+
         private (G2PResult res, long[] phoneIds, float[,] bert) ProcessFrontend(string text, TtsOptions options, string? explicitLanguage = null)
         {
             // 仅进行标点符号归一化，有助于后续语种识别
@@ -524,23 +549,73 @@ namespace AstraTTS.Core.Core
             }
 
             G2PResult res;
-            float[,] bertFeat;
+            List<PreparedBertSegment> prepared = new();
             long[] phoneIds;
-            // 共享 G2P（jieba/词典/日语 OpenJTalk）与 BERT tokenizer/提取器均非线程安全；
-            // 只在纯前端阶段持锁，不覆盖后续 GPT/SoVITS/CFM 推理。
+            bool timing = Environment.GetEnvironmentVariable("ASTRATTS_FRONTEND_TIMING") == "1";
+            long t0 = timing ? Stopwatch.GetTimestamp() : 0;
+            // 共享 G2P（jieba/词典/日语 OpenJTalk）与 BERT tokenizer 非线程安全，持锁完成；
+            // BERT native 编码只读权重 + ThreadStatic scratch，释放锁后受控并发执行。
             lock (_frontendProcessLock)
             {
                 res = g2p.Process(normalized, explicitLanguage, options.G2PPriorityMode);
 
                 var mode = LanguageDetector.DetectMode(res.NormalizedText);
-                if (mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
-                    bertFeat = ExtractMixedBertFeature(_bert, res);
-                else
-                    bertFeat = new float[res.PhoneIds.Length, 1024];
+                if ((mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
+                    && _bert != null && res.Segments != null)
+                {
+                    foreach (var seg in res.Segments)
+                    {
+                        if (seg.Language == PhoneLanguage.Chinese && !string.IsNullOrWhiteSpace(seg.Text) && seg.Word2Ph.Length > 0)
+                        {
+                            try
+                            {
+                                prepared.Add(new PreparedBertSegment(seg.StartPhoneIndex, seg.PhoneCount, _bert.Prepare(seg.Text, seg.Word2Ph)));
+                            }
+                            catch { }
+                        }
+                    }
+                }
 
                 phoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
             }
+            long t1 = timing ? Stopwatch.GetTimestamp() : 0;
+
+            float[,] bertFeat = new float[res.PhoneIds.Length, 1024];
+            if (prepared.Count > 0)
+                EncodePreparedBertFeatures(prepared, bertFeat);
+            if (timing)
+            {
+                long t2 = Stopwatch.GetTimestamp();
+                Console.WriteLine($"[frontend_timing] lock={Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F1}ms bert={Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds:F1}ms segs={prepared.Count}");
+            }
             return (res, phoneIds, bertFeat);
+        }
+
+        private void EncodePreparedBertFeatures(List<PreparedBertSegment> prepared, float[,] final)
+        {
+            _bertEncodeLimiter.Gate.Wait();
+            try
+            {
+                int active = Interlocked.Increment(ref _bertEncodeLimiter.Active);
+                int maxThreads = active > 1 ? Math.Min(6, Math.Max(1, Environment.ProcessorCount / 3)) : 0;
+                foreach (var item in prepared)
+                {
+                    try
+                    {
+                        var feat = _bert!.ExtractPrepared(item.Input, maxThreads);
+                        int rows = Math.Min(feat.GetLength(0), item.PhoneCount);
+                        rows = Math.Min(rows, final.GetLength(0) - item.StartPhoneIndex);
+                        if (rows > 0)
+                            Buffer.BlockCopy(feat, 0, final, item.StartPhoneIndex * 1024 * sizeof(float), rows * 1024 * sizeof(float));
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _bertEncodeLimiter.Active);
+                _bertEncodeLimiter.Gate.Release();
+            }
         }
 
         #region Helpers (Migrated from Program_V2)

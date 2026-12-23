@@ -16,6 +16,13 @@ namespace AstraTTS.Core.Frontend.BERT
         private readonly IBertEncoder? _nativeBert;
         public bool DebugMode { get; set; } = false;
 
+        public sealed class BertInput
+        {
+            public required long[] Ids { get; init; }
+            public required long[] Mask { get; init; }
+            public required long[] Repeats { get; init; }
+        }
+
         public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null)
         {
             if (!File.Exists(tokenizerJsonPath)) throw new FileNotFoundException(tokenizerJsonPath);
@@ -30,7 +37,11 @@ namespace AstraTTS.Core.Frontend.BERT
             }
         }
 
-        public float[,] Extract(string text, int[] word2ph)
+        /// <summary>
+        /// Tokenize and align word2ph to token repeats. Tokenizer is not thread-safe, so callers
+        /// must hold their frontend lock around Prepare; ExtractPrepared may then run concurrently.
+        /// </summary>
+        public BertInput Prepare(string text, int[] word2ph)
         {
             // 1. 分词 - 获取 Token IDs 和 Word 映射
             var encodings = _tokenizer.Encode(text, addSpecialTokens: true);
@@ -93,10 +104,25 @@ namespace AstraTTS.Core.Frontend.BERT
                 Console.WriteLine($"[BERT Debug] Repeats (Content): {string.Join(",", inferenceRepeats)}");
             }
 
+            return new BertInput { Ids = ids, Mask = mask, Repeats = inferenceRepeats };
+        }
+
+        /// <summary>
+        /// Run the native/ONNX encoder for a prepared input. Thread-safe for the native
+        /// encoder (readonly weights + ThreadStatic scratch); maxThreads caps internal parallelism.
+        /// </summary>
+        public float[,] ExtractPrepared(BertInput input, int maxThreads = 0)
+        {
+            var ids = input.Ids;
+            var mask = input.Mask;
+            var inferenceRepeats = input.Repeats;
+
             // 4. 推理（native 或 ONNX）
             if (_nativeBert != null)
             {
-                var flat = _nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats);
+                float[] flat = _nativeBert is SafetensorsBertEncoder nativeBert
+                    ? nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats, maxThreads)
+                    : _nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats);
                 int nativeRows = flat.Length / 1024;
                 float[,] nativeFeatures = new float[nativeRows, 1024];
                 if (flat.Length > 0)
@@ -163,6 +189,9 @@ namespace AstraTTS.Core.Frontend.BERT
 
             return features;
         }
+
+        public float[,] Extract(string text, int[] word2ph)
+            => ExtractPrepared(Prepare(text, word2ph));
 
         public void Dispose()
         {

@@ -51,7 +51,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
     private const int TopK = 50;
     private const float LayerNormEps = 1e-5f;
     private const float QkScale = 0.176776695f; // 1 / sqrt(32)
-    private const int DefaultStepThreads = 6;
+    private const int DefaultStepThreads = 8;
 
     private sealed class QuantWeight
     {

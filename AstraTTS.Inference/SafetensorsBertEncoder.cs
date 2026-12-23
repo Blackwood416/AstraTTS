@@ -133,7 +133,10 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         }
     }
 
-    public unsafe float[] Encode(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
+    public float[] Encode(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
+        => Encode(inputIds, attentionMask, tokenTypeIds, 0);
+
+    public unsafe float[] Encode(long[] inputIds, long[] attentionMask, long[] tokenTypeIds, int maxThreads)
     {
         if (inputIds == null) throw new ArgumentNullException(nameof(inputIds));
         if (attentionMask == null) throw new ArgumentNullException(nameof(attentionMask));
@@ -145,6 +148,7 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         if (t > MaxPositions)
             throw new ArgumentException($"sequence length {t} exceeds max positions {MaxPositions}");
         int threads = Math.Max(1, NativeBlas.Threads);
+        if (maxThreads > 0) threads = Math.Min(threads, maxThreads);
         int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
@@ -211,6 +215,9 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
     }
 
     public float[] EncodePhoneFeatures(long[] inputIds, long[] attentionMask, long[] repeats)
+        => EncodePhoneFeatures(inputIds, attentionMask, repeats, 0);
+
+    public float[] EncodePhoneFeatures(long[] inputIds, long[] attentionMask, long[] repeats, int maxThreads)
     {
         if (inputIds == null) throw new ArgumentNullException(nameof(inputIds));
         if (attentionMask == null) throw new ArgumentNullException(nameof(attentionMask));
@@ -222,7 +229,7 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         if (expectedRepeats == 0) return Array.Empty<float>();
 
         var tokenTypeIds = new long[t];
-        var hidden = Encode(inputIds, attentionMask, tokenTypeIds);
+        var hidden = Encode(inputIds, attentionMask, tokenTypeIds, maxThreads);
 
         long total = 0;
         for (int i = 0; i < repeats.Length; i++)
