@@ -659,6 +659,64 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Router_EvictsIdlePools_AfterTimeout_AndKeepsActiveLeasePool()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "v5model");
+            var config = CreateConfig(res);
+            config.ModelPoolIdleTimeoutSeconds = 60;
+            config.Avatars.Add(new Avatar { Id = "v5", ModelId = "v5model" });
+
+            DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new List<FakeEngine>();
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var engine = new FakeEngine
+                {
+                    SamplingRate = cfg.DefaultAvatarId == "v5model" ? 48000 : 32000
+                };
+                lock (engines) engines.Add(engine);
+                return engine;
+            }, () => now);
+
+            await router.InitializeAsync();
+            var lease = await router.LeaseAsync("v5");
+            Assert.Equal(2, router.PoolCount);
+
+            now = now.AddSeconds(61);
+            Assert.Equal(1, router.EvictIdlePools(now)); // 默认池空闲可回收，v5 有活跃租约保留
+            Assert.Equal(1, router.PoolCount);
+            var statuses = router.GetPoolStatuses();
+            var status = Assert.Single(statuses);
+            Assert.Equal("v2:v5model", status.Key);
+            Assert.Equal("v5model", status.ModelId);
+            Assert.True(status.Initialized);
+            Assert.Equal(48000, status.SamplingRate);
+            Assert.Equal(1, status.ActiveLeases);
+
+            lease.Dispose();
+            now = now.AddSeconds(61);
+            Assert.Equal(1, router.EvictIdlePools(now));
+            Assert.Equal(0, router.PoolCount);
+            Assert.All(engines, e => Assert.Equal(1, e.DisposeCount));
+        }
+
+        [Fact]
+        public async Task Router_DoesNotEvict_WhenIdleTimeoutDisabled()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.ModelPoolIdleTimeoutSeconds = 0;
+            using var router = new TtsModelPoolRouter(config, _ => new FakeEngine(), () => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            await router.InitializeAsync();
+            Assert.Equal(0, router.EvictIdlePools(new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
+            Assert.Equal(1, router.PoolCount);
+        }
+
+        [Fact]
         public async Task Sdk_PredictAsync_ObservesCancellationBeforeLease()
         {
             using var res = new TempResources();

@@ -98,6 +98,9 @@ namespace AstraTTS.Web.Services
     {
         public static ModelCatalogCache SharedCache { get; } = new();
 
+        /// <summary>清空共享模型目录校验缓存（配置热重载后调用）。</summary>
+        public static void InvalidateSharedCache() => SharedCache.Entries.Clear();
+
         private static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan DefaultVerifyTimeout = TimeSpan.FromSeconds(30);
         private static readonly string[] V5Markers =

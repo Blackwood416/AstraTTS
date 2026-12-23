@@ -48,6 +48,32 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 获取当前已创建模型池的运行时状态快照。
+        /// </summary>
+        public IReadOnlyList<ModelPoolStatus> GetModelPools()
+        {
+            TtsModelPoolRouter router;
+            lock (_lock)
+            {
+                ThrowIfDisposed();
+                router = _router!;
+            }
+            return router.GetPoolStatuses();
+        }
+
+        /// <summary>按配置的空闲超时回收空闲模型池，返回回收数量。</summary>
+        public int EvictIdleModelPools()
+        {
+            TtsModelPoolRouter router;
+            lock (_lock)
+            {
+                ThrowIfDisposed();
+                router = _router!;
+            }
+            return router.EvictIdlePools();
+        }
+
+        /// <summary>
         /// 获取当前生效的配置。
         /// </summary>
         public TTSConfig Config

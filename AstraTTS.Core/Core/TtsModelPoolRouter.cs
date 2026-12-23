@@ -8,6 +8,18 @@ using AstraTTS.Core.Config;
 
 namespace AstraTTS.Core.Core
 {
+    /// <summary>运行时单个模型池的状态快照（用于 /api/tts/status 与诊断）。</summary>
+    public sealed record ModelPoolStatus(
+        string Key,
+        string ModelId,
+        bool UseEngineV2,
+        bool Initialized,
+        int? SamplingRate,
+        int ActiveLeases,
+        int AvailableEngines,
+        int Capacity,
+        DateTimeOffset LastUsedUtc);
+
     /// <summary>
     /// 按音色/请求路由到不同模型目录的引擎池路由器。
     /// 每个模型（引擎类型 + 模型 ID）拥有一个独立的 <see cref="TtsEnginePool"/>：
@@ -17,23 +29,32 @@ namespace AstraTTS.Core.Core
     {
         private readonly TTSConfig _config;
         private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
+        private readonly Func<DateTime> _utcNow;
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
         private bool _disposed;
 
         private sealed class PoolSlot
         {
-            public PoolSlot(string key, TtsEnginePool pool)
+            public PoolSlot(string key, string modelId, bool useEngineV2, TtsEnginePool pool, DateTime lastUsedUtc)
             {
                 Key = key;
+                ModelId = modelId;
+                UseEngineV2 = useEngineV2;
                 Pool = pool;
+                LastUsedUtc = lastUsedUtc;
             }
 
             public string Key { get; }
+            public string ModelId { get; }
+            public bool UseEngineV2 { get; }
             public TtsEnginePool Pool { get; }
             public SemaphoreSlim InitGate { get; } = new(1, 1);
             public volatile bool Initialized;
             public volatile Exception? InitError;
+            public int InUse;                 // 受 _gate 保护：正在初始化/租借中的请求数
+            public DateTime LastUsedUtc;      // 受 _gate 保护
+            public bool Evicted;              // 受 _gate 保护
         }
 
         /// <summary>
@@ -123,7 +144,7 @@ namespace AstraTTS.Core.Core
         }
 
         public TtsModelPoolRouter(TTSConfig config)
-            : this(config, null)
+            : this(config, null, null)
         {
         }
 
@@ -131,9 +152,15 @@ namespace AstraTTS.Core.Core
         /// 可注入引擎工厂（供单元测试使用）。
         /// </summary>
         public TtsModelPoolRouter(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory)
+            : this(config, engineFactory, null)
+        {
+        }
+
+        internal TtsModelPoolRouter(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory, Func<DateTime>? utcNow)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _engineFactory = engineFactory;
+            _utcNow = utcNow ?? (() => DateTime.UtcNow);
         }
 
         /// <summary>
@@ -144,8 +171,15 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             var route = ResolveRoute(null);
-            var slot = GetOrCreateSlot(route);
-            await EnsureInitializedAsync(slot, CancellationToken.None).ConfigureAwait(false);
+            var slot = AcquireSlot(route);
+            try
+            {
+                await EnsureInitializedAsync(slot, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseSlot(slot);
+            }
         }
 
         /// <summary>
@@ -159,11 +193,19 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
+            EvictIdlePools();
 
             var route = ResolveRoute(avatarId);
-            var slot = GetOrCreateSlot(route);
-            await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-            return await slot.Pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
+            var slot = AcquireSlot(route);
+            try
+            {
+                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+                return await slot.Pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseSlot(slot);
+            }
         }
 
         /// <summary>
@@ -174,10 +216,74 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
+            EvictIdlePools();
             var route = ResolveRoute(avatarId);
-            var slot = GetOrCreateSlot(route);
-            await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-            return slot.Pool.SamplingRate;
+            var slot = AcquireSlot(route);
+            try
+            {
+                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+                return slot.Pool.SamplingRate;
+            }
+            finally
+            {
+                ReleaseSlot(slot);
+            }
+        }
+
+        /// <summary>当前已创建模型池的状态快照（按 key 排序）。</summary>
+        public IReadOnlyList<ModelPoolStatus> GetPoolStatuses()
+        {
+            lock (_gate)
+            {
+                return _pools.Values
+                    .OrderBy(s => s.Key, StringComparer.Ordinal)
+                    .Select(s => new ModelPoolStatus(
+                        s.Key,
+                        s.ModelId,
+                        s.UseEngineV2,
+                        s.Initialized && s.Pool.IsInitialized,
+                        s.Initialized && s.Pool.IsInitialized ? s.Pool.SamplingRate : null,
+                        s.Pool.ActiveLeases,
+                        s.Pool.Available,
+                        s.Pool.Capacity,
+                        new DateTimeOffset(DateTime.SpecifyKind(s.LastUsedUtc, DateTimeKind.Utc))))
+                    .ToList();
+            }
+        }
+
+        /// <summary>
+        /// 回收空闲超过 <see cref="TTSConfig.ModelPoolIdleTimeoutSeconds"/> 的模型池。
+        /// 仅当池无活跃租约、无在途初始化/租借（InUse=0）时才会移除；
+        /// 移除后旧池的 Dispose 延迟至在途租约归还，下一次请求会重建该模型池。
+        /// </summary>
+        public int EvictIdlePools() => EvictIdlePools(_utcNow());
+
+        internal int EvictIdlePools(DateTime utcNow)
+        {
+            int timeoutSeconds = _config.ModelPoolIdleTimeoutSeconds;
+            if (timeoutSeconds <= 0) return 0;
+            var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            var toDispose = new List<TtsEnginePool>();
+
+            lock (_gate)
+            {
+                if (_disposed) return 0;
+                foreach (var pair in _pools.ToList())
+                {
+                    var slot = pair.Value;
+                    if (slot.Evicted || slot.InUse > 0 || !slot.Initialized) continue;
+                    if (slot.Pool.ActiveLeases > 0) continue;
+                    if (utcNow - slot.LastUsedUtc < timeout) continue;
+
+                    slot.Evicted = true;
+                    _pools.Remove(pair.Key);
+                    toDispose.Add(slot.Pool);
+                }
+            }
+
+            foreach (var pool in toDispose)
+                pool.Dispose();
+            return toDispose.Count;
         }
 
         /// <summary>
@@ -224,19 +330,30 @@ namespace AstraTTS.Core.Core
             return _config.DefaultAvatarId;
         }
 
-        private PoolSlot GetOrCreateSlot((string Key, string ModelId, bool UseEngineV2) route)
+        private PoolSlot AcquireSlot((string Key, string ModelId, bool UseEngineV2) route)
         {
             lock (_gate)
             {
                 ThrowIfDisposed();
-                if (_pools.TryGetValue(route.Key, out var existing))
-                    return existing;
+                if (!_pools.TryGetValue(route.Key, out var slot))
+                {
+                    var poolConfig = CreatePoolConfig(_config, route.ModelId, route.UseEngineV2);
+                    var pool = new TtsEnginePool(poolConfig, _engineFactory);
+                    slot = new PoolSlot(route.Key, route.ModelId, route.UseEngineV2, pool, _utcNow());
+                    _pools[route.Key] = slot;
+                }
 
-                var poolConfig = CreatePoolConfig(_config, route.ModelId, route.UseEngineV2);
-                var pool = new TtsEnginePool(poolConfig, _engineFactory);
-                var slot = new PoolSlot(route.Key, pool);
-                _pools[route.Key] = slot;
+                slot.InUse++;
+                slot.LastUsedUtc = _utcNow();
                 return slot;
+            }
+        }
+
+        private void ReleaseSlot(PoolSlot slot)
+        {
+            lock (_gate)
+            {
+                if (slot.InUse > 0) slot.InUse--;
             }
         }
 
@@ -374,6 +491,7 @@ namespace AstraTTS.Core.Core
                 IntraOpAllowSpinning = source.IntraOpAllowSpinning,
                 PoolCapacity = source.PoolCapacity,
                 ReuseMemory = source.ReuseMemory,
+                ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
 
                 Speed = source.Speed,
                 NoiseScale = source.NoiseScale,

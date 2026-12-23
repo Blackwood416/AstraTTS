@@ -446,6 +446,12 @@ namespace AstraTTS.Core.Config
         /// </summary>
         public bool ReuseMemory { get; set; } = true;
 
+        /// <summary>
+        /// 多模型路由中空闲模型池的回收超时（秒）。0 表示不回收（默认，保留所有已加载模型）。
+        /// 仅在池无活跃租约、无在途初始化且空闲超过该时长时，在下一次请求时惰性回收。
+        /// </summary>
+        public int ModelPoolIdleTimeoutSeconds { get; set; } = 0;
+
         // ============================================================
         // 合成参数
         // ============================================================

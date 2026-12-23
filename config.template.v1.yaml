@@ -121,6 +121,8 @@ CoreMLFlags: 2
 PoolCapacity: 1
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
+# 多模型空闲池回收超时（秒）；0 = 不回收
+ModelPoolIdleTimeoutSeconds: 0
 
 # --- 合成参数默认值 ---
 Speed: 1.0                       # 语速控制 (0.5 - 2.0)

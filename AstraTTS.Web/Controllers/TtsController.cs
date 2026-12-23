@@ -439,6 +439,7 @@ namespace AstraTTS.Web.Controllers
             try
             {
                 await _sdk.ReloadConfigAsync();
+                ModelCatalogService.InvalidateSharedCache();
                 return Ok(new { success = true, message = "Configuration reloaded successfully." });
             }
             catch (Exception ex)
@@ -488,7 +489,8 @@ namespace AstraTTS.Web.Controllers
                 ActiveLeases = _sdk.ActiveLeases,
                 AvailableEngines = _sdk.AvailableEngines,
                 DefaultAvatarId = cfg.DefaultAvatarId,
-                ModelVersion = cfg.ModelsV2Dir
+                ModelVersion = cfg.ModelsV2Dir,
+                Models = _sdk.GetModelPools()
             });
         }
 
@@ -518,6 +520,7 @@ namespace AstraTTS.Web.Controllers
 
                 newConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ReloadConfigAsync();
+                ModelCatalogService.InvalidateSharedCache();
                 return Ok(new { success = true, message = "Configuration updated and saved successfully." });
             }
             catch (Exception ex)
@@ -549,6 +552,7 @@ namespace AstraTTS.Web.Controllers
 
                 System.IO.File.Copy(templatePath, TTSConfig.LoadedPath, true);
                 await _sdk.ReloadConfigAsync();
+                ModelCatalogService.InvalidateSharedCache();
 
                 return Ok(new { success = true, message = "Configuration reset to default successfully." });
             }
@@ -760,6 +764,7 @@ namespace AstraTTS.Web.Controllers
 
                 _sdk.Config.Save(TTSConfig.LoadedPath);
                 await _sdk.ReloadConfigAsync();
+                ModelCatalogService.InvalidateSharedCache();
                 return Ok(new { success = true, message = "Changes saved and reloaded." });
             }
             catch (Exception ex)
