@@ -16,6 +16,7 @@ namespace AstraTTS.Tests
         private readonly EnglishG2P _english = null!;
         private readonly JapaneseG2P? _japanese;
         private readonly MixedLanguageG2P? _mixed;
+        private readonly string? _jpDictDir;
         private MixedLanguageG2P Mixed => _mixed ?? throw new InvalidOperationException("G2P resources unavailable");
 
         private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -51,6 +52,7 @@ namespace AstraTTS.Tests
             string jpDictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
             if (Directory.Exists(jpDictDir))
             {
+                _jpDictDir = jpDictDir;
                 _japanese = new JapaneseG2P(jpDictDir, customDict);
             }
 
@@ -317,20 +319,34 @@ namespace AstraTTS.Tests
         public void TestJapaneseCustomDict()
         {
             Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
-            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+            Skip.If(_japanese == null || _jpDictDir == null, "Japanese dictionary unavailable");
 
-            // "TEST_JP" is in custom_dict.txt as "v i d e o"
-            var res = Mixed.Process("TEST_JP");
-            Assert.Contains("v", res.Phones);
-            Assert.Contains("i", res.Phones);
-            Assert.Contains("d", res.Phones);
-            Assert.Contains("e", res.Phones);
-            Assert.Contains("o", res.Phones);
+            // Use a self-contained test dictionary instead of relying on optional entries
+            // in resources/shared/custom_dict.txt (the shipped minimal resources may comment them out).
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_custom_{Guid.NewGuid():N}.txt");
+            try
+            {
+                File.WriteAllText(tempDict, "TEST_JP\tv i d e o\nこんにちは\ta k i b a r a\n");
+                using var jp = new JapaneseG2P(_jpDictDir, tempDict);
+                var mixed = new MixedLanguageG2P(_chinese, _english, jp, new[] { "zh", "en", "ja" });
 
-            // "こんにちは" is in custom_dict.txt as "a k i b a r a"
-            var res2 = Mixed.Process("こんにちは");
-            Assert.Contains("k", res2.Phones);
-            Assert.Contains("b", res2.Phones);
+                // "TEST_JP" is ASCII, so force Japanese routing to exercise the Japanese custom dict.
+                var res = mixed.Process("{ja TEST_JP}");
+                Assert.Contains("v", res.Phones);
+                Assert.Contains("i", res.Phones);
+                Assert.Contains("d", res.Phones);
+                Assert.Contains("e", res.Phones);
+                Assert.Contains("o", res.Phones);
+
+                // "こんにちは" is in the test custom dict as "a k i b a r a"
+                var res2 = mixed.Process("こんにちは");
+                Assert.Contains("k", res2.Phones);
+                Assert.Contains("b", res2.Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
         }
 
         [SkippableFact]
