@@ -497,7 +497,8 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "Hello"
 | [docs/BATCH_API.md](docs/BATCH_API.md) | Batch synthesis API (JSON batch, NDJSON streaming, SDK and performance notes) |
 | [docs/G2P.md](docs/G2P.md) | G2P pipeline, normalization fixes, polyphone / Seed-TTS-Eval plan |
 | [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch inference design research (request scheduling, CFG B=2, gpt_step continuous batching, phased plan) |
-| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes |
+| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS compatibility changes (v1.2.2 historical) |
+| [docs/MACOS_CI.md](docs/MACOS_CI.md) | V2Engine macOS/ARM64 portable fallback, Vulkan loader compatibility and GitHub Actions CI validation |
 
 ## 📄 License
 MIT License

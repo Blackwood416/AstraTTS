@@ -1,5 +1,8 @@
 # AstraTTS macOS 兼容性改动文档
 
+> 注：本文记录的是 v1.2.2 的 V1/打包层 macOS 兼容改动。V2Engine 的 ARM64 可移植回退、
+> Vulkan loader/MoltenVK 兼容与 GitHub Actions CI 见 `docs/MACOS_CI.md`。
+
 > 本文档详细记录此次为兼容 macOS 平台所做的全部改动。改动覆盖 **暂存区（staged）** 与 **工作区已修改未暂存（unstaged）** 共 **13 个文件**：3 个新增脚本 + 10 个修改文件。
 
 ## 一、改动总览

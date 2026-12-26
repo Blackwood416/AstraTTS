@@ -120,7 +120,13 @@
     - `config.template.yaml` 默认 `PoolCapacity: 4`、`GptStepBatchSize: 4`、`CfmStepBatchSize: 4`。
   - **Web 流式实测**：F32 4 项 NDJSON 总 2.2–2.3 s、首项 ~1.4 s（非流式 ~2.5–2.8 s）；
     8 项流式 3.8 s（非流式 4.8 s）；FP16 4 项 2.0 s、8 项 3.3 s（非流式 4.2 s）。
-- 测试：核心套件 **190/190** + Web 套件 **163/163** 全部通过。
+  - **macOS / GitHub Actions（详见 `docs/MACOS_CI.md`）**：`NativeBlas.PortableSgemmPackedB` 与
+    `SafetensorsV5CfmStep.AttentionScalar` 改为 `Vector<float>` 可移植回退（ARM64/NEON，无 AVX2 可正确推理）；
+    Vulkan loader 支持 macOS 多路径/portability enumeration/API 版本钳制/条件特性链；CLI 与 OpenAI 端点
+    增加 Homebrew 路径探测；G2P 测试在无 `resources/` 时跳过。新增 `.github/workflows/ci.yml`
+    （linux-x64 / windows-x64 / macos-arm64），CI run `51980825825` 三个 job 全部通过，macOS 额外完成
+    osx-arm64 self-contained publish、原生 dylib 校验与 `astra-cli --help` 冒烟。
+- 测试：核心套件 **191/191** + Web 套件 **163/163** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -280,7 +286,11 @@
   `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **190/190** + Web **163/163** 通过；Release 构建 0 错误。
+  核心 **191/191** + Web **163/163** 通过；Release 构建 0 错误。
+- GitHub Actions（`.github/workflows/ci.yml`，run `51980825825`）：Linux/macOS/Windows 三平台构建与测试通过；
+  无资源干净 checkout 下核心 122 pass/69 skip（Linux/macOS）、134 pass/57 skip（Windows），Web 163 pass；
+  x64 禁硬件 intrinsic 的 `NativeInferenceKernelTests` 24/24；macOS arm64 self-contained publish 与 CLI 冒烟通过。
+  本地禁 AVX2/FMA 端到端：V5PipelineParityTests 2/2、V2/V5 CLI 合成成功（详见 `docs/MACOS_CI.md`）。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -330,3 +340,6 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    等旧目录仍只有 ONNX，清单中会显示 invalid；推荐发布目录为 `default` 与 `v5opt`，后续可清理旧目录。
 7. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。
+8. **macOS / 跨平台 CI**：已完成 Apple Silicon 可移植 CPU 回退、macOS Vulkan loader 兼容与
+   GitHub Actions 三平台 CI；macOS 实机模型推理（资源包过大）与 MoltenVK GPU 数值验收尚未在 CI 中覆盖，
+   Intel Mac 的 V1 ORT 原生库缺失，详见 `docs/MACOS_CI.md`。

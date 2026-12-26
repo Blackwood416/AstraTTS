@@ -1411,7 +1411,9 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
   V5 zh 0.128（随机采样波动）、V5 en WER 0.087、V2 en 0.141、V5 hardcase CER 0.356；结论：
   暂不需要默认神经多音字模型，主要误差在声学/模型/ASR，详见 `docs/G2P.md` §6。
 - 单测：`ChineseTextNormalizerTests` 16 条 + `G2PNormalizationTests` 9 条 + `BertConcurrencyTests`；
-  全量核心 **190/190** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
+  全量核心 **191/191** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
+- macOS / ARM64：可移植 `Vector<float>` packed SGEMM 与 CFM 注意力回退、Vulkan loader 兼容、
+  GitHub Actions 三平台 CI（run `51980825825` 全绿），详见 `docs/MACOS_CI.md`。
 - 注意：本地 Whisper 会把“一千元/三点五/百分之二十”转写为 `1000元/3.5/20%`，CER 评测必须统一
   数字归一化口径；详见 `docs/G2P.md`。
 

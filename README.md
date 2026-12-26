@@ -488,7 +488,8 @@ astra-cli -c config.yaml --bench 3 --bench-json bench.json -- "你好"
 | [docs/BATCH_API.md](docs/BATCH_API.md) | Batch 合成 API（JSON 批量、NDJSON 流式返回、SDK 与性能建议） |
 | [docs/G2P.md](docs/G2P.md) | G2P 前端链路、文本正规化修复、多音字/Seed-TTS-Eval 改进方案 |
 | [docs/BATCH_INFERENCE_RESEARCH.md](docs/BATCH_INFERENCE_RESEARCH.md) | Batch 推理设计研究（请求级调度、CFG B=2、gpt_step continuous batching、分阶段规划） |
-| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录 |
+| [docs/MAC_COMPATIBILITY_CHANGES.md](docs/MAC_COMPATIBILITY_CHANGES.md) | macOS 兼容性改造记录（v1.2.2 历史） |
+| [docs/MACOS_CI.md](docs/MACOS_CI.md) | V2Engine macOS/ARM64 可移植回退、Vulkan loader 兼容与 GitHub Actions CI 验证 |
 
 ## 📄 许可证
 MIT License
