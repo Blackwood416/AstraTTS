@@ -139,14 +139,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
             var sb = new StringBuilder(text.Length);
             foreach (char c in text)
             {
-                if (c >= '０' && c <= '９') sb.Append((char)(c - '０' + '0'));
-                else if (c == '％') sb.Append('%');
-                else if (c == '．') sb.Append('.');
-                else if (c == '：') sb.Append(':');
-                else if (c == '－' || c == '−') sb.Append('-');
-                else if (c == '／') sb.Append('/');
-                else if (c == '＋') sb.Append('+');
-                else if (c == '＝') sb.Append('=');
+                if (c >= 0xFF01 && c <= 0xFF5E) sb.Append((char)(c - 0xFEE0));
+                else if (c == '−') sb.Append('-');
                 else sb.Append(c);
             }
             return sb.ToString();

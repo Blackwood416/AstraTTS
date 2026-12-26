@@ -307,6 +307,12 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     initials.Add(ps.Length > 1 ? ps[0] : "");
                     finals.Add((ps.Length > 1 ? ps[1] : ps[0]) + tone);
                 }
+                else if (pure is "n" or "ng" or "m" or "hm" or "hng")
+                {
+                    // 嗯/呣/唔等鼻音/成音节叹词：模型符号表使用 En1..En5，避免输出 UNK。
+                    initials.Add("");
+                    finals.Add("En" + tone);
+                }
                 else
                 {
                     initials.Add("");

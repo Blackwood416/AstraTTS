@@ -123,13 +123,32 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void EnglishWords_GetSpacePhonemeBetweenWords()
+        public void EnglishWords_DoNotInsertInterWordSpacePhoneme()
         {
+            // Seed-TTS-Eval A/B 表明模型训练时英文词间是连续音素；插入 SP 会明显抬高 WER。
             var res = _mixed.Process("Hello World");
-            int firstSp = res.Phones.IndexOf("SP");
-            Assert.True(firstSp > 0, "Expected SP between English words: " + string.Join(" ", res.Phones));
+            Assert.DoesNotContain("SP", res.Phones);
             Assert.Contains("HH", res.Phones);
             Assert.Contains("W", res.Phones);
+        }
+
+        [Fact]
+        public void FullWidthLatinLetters_ArePronouncedAsEnglishLetters()
+        {
+            var res = _mixed.Process("建议您更换四Ｇ网络。");
+            Assert.Contains("四G网络", res.NormalizedText);
+            Assert.Contains("JH", res.Phones);
+            Assert.Contains("IY1", res.Phones);
+            Assert.DoesNotContain("SP", res.Phones.Take(2));
+        }
+
+        [Fact]
+        public void NasalInterjection_UsesEnSymbols_NotUnknown()
+        {
+            var res = _mixed.Process("嗯，我知道了。");
+            Assert.Contains("En2", res.Phones);
+            Assert.DoesNotContain("n2", res.Phones);
+            Assert.All(res.Phones, p => Assert.NotEqual(0, p.Length));
         }
 
         [Fact]

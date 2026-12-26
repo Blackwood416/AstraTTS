@@ -68,7 +68,8 @@ namespace AstraTTS.Core.Frontend.G2P
         /// <param name="priorityMode">G2P 优先级模式</param>
         public G2PResult Process(string text, string? explicitLanguage, int? priorityMode = null)
         {
-            // 0. 清理模型符号表不支持的引号，避免它们被当成音素 UNK。
+            // 0. 全角 ASCII 转半角（如 四Ｇ网络 / Ｆ四 / Ｃ一驾驶证），再清理引号。
+            text = NormalizeFullWidthAscii(text);
             text = SanitizeQuotes(text);
             // 1. 使用 TaggedTextParser 解析文本标签 ([lang] 和 {ph})
             var textSegments = TaggedTextParser.Parse(text);
@@ -548,6 +549,18 @@ namespace AstraTTS.Core.Frontend.G2P
             }
 
             return result;
+        }
+
+        private static string NormalizeFullWidthAscii(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var sb = new StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                if (c >= 0xFF01 && c <= 0xFF5E) sb.Append((char)(c - 0xFEE0));
+                else sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         private static string SanitizeQuotes(string text)

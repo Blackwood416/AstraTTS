@@ -216,25 +216,11 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 {
                     phones.AddRange(qRes);
 
-                    // 记录当前词对应的音素数量
+                    // 记录当前词对应的音素数量。
+                    // 注意：英文词之间不插入 SP —— Seed-TTS-Eval 实测显示插入 SP 会显著抬高 WER
+                    // （V5 30 句 WER 0.414→0.087、V2 0.306→0.141，no-SP 明显更好），
+                    // 模型训练时英文词间就是连续音素，停顿由标点/韵律决定。
                     int phCount = qRes.Count;
-
-                    // 在单词之间添加 SP (空格也是 Regex.Split 的 token，必须向后找第一个非空白 token)
-                    if (isAlpha && i < words.Length - 1)
-                    {
-                        int nextNonWs = i + 1;
-                        while (nextNonWs < words.Length && string.IsNullOrWhiteSpace(words[nextNonWs])) nextNonWs++;
-                        if (nextNonWs < words.Length)
-                        {
-                            var nextWord = words[nextNonWs].Trim();
-                            if (!string.IsNullOrEmpty(nextWord) && !Regex.IsMatch(nextWord, @"^[\.,!?;:\(\)\[\]]$"))
-                            {
-                                phones.Add("SP");
-                                phCount++;
-                            }
-                        }
-                    }
-
                     word2ph.Add(phCount);
                 }
             }
