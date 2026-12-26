@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.Buffers;
 using System.Globalization;
 using System.Reflection;
-using System.Runtime.Versioning;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using NAudio.Wave;
@@ -47,7 +46,6 @@ namespace AstraTTS.CLI
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
 
-        [SupportedOSPlatform("windows")]
         static async Task<int> Main(string[] args)
         {
             TextWriter? realOut = null;
@@ -975,6 +973,7 @@ namespace AstraTTS.CLI
             private Process? _process;
             private Stream? _stdin;
             private string _command = "aplay";
+            private string _commandName = "aplay";
             private bool _isStarted = false;
             private bool _isMac = false;
 
@@ -989,24 +988,44 @@ namespace AstraTTS.CLI
                 _sampleRate = sampleRate;
                 _isMac = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX);
 
-                // 探测播放器（优先选择支持 stdin 的）
-                if (CanRun("ffplay")) _command = "ffplay";
-                else if (CanRun("play")) _command = "play"; // sox
-                else if (!_isMac && CanRun("pw-play")) _command = "pw-play";
-                else if (!_isMac && CanRun("paplay")) _command = "paplay";
-                else if (!_isMac && CanRun("aplay")) _command = "aplay";
-                else if (_isMac && CanRun("afplay")) _command = "afplay"; // 文件回退
-                else _command = _isMac ? "afplay" : "aplay";
+                // 探测播放器（优先选择支持 stdin 的）。macOS .app 从 Finder 启动时 PATH 很精简，
+                // 因此额外检查 Homebrew / 系统目录。
+                var candidates = new List<(string Name, string? Path)>
+                {
+                    ("ffplay", FindExecutable("ffplay")),
+                    ("play", FindExecutable("play")),
+                };
+                if (!_isMac)
+                {
+                    candidates.Add(("pw-play", FindExecutable("pw-play")));
+                    candidates.Add(("paplay", FindExecutable("paplay")));
+                    candidates.Add(("aplay", FindExecutable("aplay")));
+                }
+                else
+                {
+                    candidates.Add(("afplay", FindExecutable("afplay")));
+                }
+                var chosen = candidates.FirstOrDefault(c => c.Path != null);
+                if (chosen.Path == null)
+                {
+                    _commandName = _isMac ? "afplay" : "aplay";
+                    _command = _commandName;
+                }
+                else
+                {
+                    _commandName = chosen.Name;
+                    _command = chosen.Path!;
+                }
 
                 // afplay 不支持 stdin，使用文件回退模式
-                if (_command == "afplay")
+                if (_commandName == "afplay")
                 {
                     _pcmBuffer = new MemoryStream();
                     _tempWavPath = Path.Combine(Path.GetTempPath(), $"astratts_stream_{Guid.NewGuid():N}.wav");
                     return;
                 }
 
-                var args = _command switch
+                var args = _commandName switch
                 {
                     "ffplay" => $"-f s16le -ar {sampleRate} -ac 1 -nodisp -autoexit -loglevel quiet -i pipe:0",
                     "play" => $"-q -t raw -r {sampleRate} -e signed -b 16 -c 1 -",
@@ -1036,29 +1055,35 @@ namespace AstraTTS.CLI
                 }
             }
 
-            private bool CanRun(string cmd)
+            private static string? FindExecutable(string cmd)
             {
-                try
+                var dirs = new List<string>();
+                string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(pathEnv))
+                    dirs.AddRange(pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+                if (OperatingSystem.IsMacOS())
                 {
-                    using var p = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "which",
-                        Arguments = cmd,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    });
-                    p?.WaitForExit();
-                    return p?.ExitCode == 0;
+                    dirs.Add("/opt/homebrew/bin");
+                    dirs.Add("/usr/local/bin");
                 }
-                catch { return false; }
+                dirs.Add("/usr/bin");
+                dirs.Add("/bin");
+                foreach (var dir in dirs)
+                {
+                    try
+                    {
+                        string candidate = Path.Combine(dir.Trim(), cmd);
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                    catch { /* ignore malformed PATH entries */ }
+                }
+                return null;
             }
 
             public void Play()
             {
                 if (_isStarted) return;
-                if (_command == "afplay")
+                if (_commandName == "afplay")
                 {
                     // 文件回退模式：在 WaitForFinish 时统一播放
                     _isStarted = true;
@@ -1078,7 +1103,7 @@ namespace AstraTTS.CLI
 
             public void AddSamples(byte[] buffer, int offset, int count)
             {
-                if (_command == "afplay")
+                if (_commandName == "afplay")
                 {
                     lock (_bufLock) { _pcmBuffer?.Write(buffer, offset, count); }
                     return;
@@ -1093,7 +1118,7 @@ namespace AstraTTS.CLI
 
             public void WaitForFinish()
             {
-                if (_command == "afplay")
+                if (_commandName == "afplay")
                 {
                     // 写入完整 WAV 文件后用 afplay 阻塞播放
                     try
@@ -1104,7 +1129,7 @@ namespace AstraTTS.CLI
                         WriteWavFile(_tempWavPath, pcm, _sampleRate);
                         var p = Process.Start(new ProcessStartInfo
                         {
-                            FileName = "afplay",
+                            FileName = _command,
                             Arguments = $"\"{_tempWavPath}\"",
                             UseShellExecute = false,
                             CreateNoWindow = true

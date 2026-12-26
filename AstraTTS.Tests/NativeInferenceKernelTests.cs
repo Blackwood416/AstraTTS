@@ -101,6 +101,7 @@ namespace AstraTTS.Tests
         }
 
         [Theory]
+        [InlineData(8, 5, 1, 1, 25, 0.1f)]
         [InlineData(8, 5, 3, 1, 131, 0f)]
         [InlineData(8, 5, 7, 3, 131, 0.1f)]
         [InlineData(8, 5, 11, 5, 440, 0.1f)]

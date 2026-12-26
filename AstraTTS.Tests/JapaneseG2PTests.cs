@@ -23,14 +23,18 @@ namespace AstraTTS.Tests
 
         private static string GetDictPath()
         {
-            // 尝试多个可能的词典位置
+            // 尝试多个可能的词典位置（跨平台路径拼接）
+            string sharedEnv = Environment.GetEnvironmentVariable("ASTRATTS_SHARED_DIR") ?? "";
             var possiblePaths = new[]
             {
+                !string.IsNullOrWhiteSpace(sharedEnv)
+                    ? Path.Combine(sharedEnv, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")
+                    : "",
                 // 从测试项目 bin 目录向上查找 (新位置)
                 Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                    @"..\..\..\..\resources\shared\g2p\dicts\japanese\open_jtalk_dic_utf_8-1.11")),
-                // 直接使用绝对路径
-                @"E:\RiderProjects\AstraTTS\resources\shared\g2p\dicts\japanese\open_jtalk_dic_utf_8-1.11",
+                    "..", "..", "..", "..", "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")),
+                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(),
+                    "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")),
             };
 
             foreach (var path in possiblePaths)
@@ -63,7 +67,7 @@ namespace AstraTTS.Tests
             _g2p?.Dispose();
         }
 
-        [Fact]
+        [SkippableFact]
         public void JapaneseG2P_Hiragana_ReturnsPhonemes()
         {
             Skip.If(_g2p == null, "Dictionary not available");
@@ -83,7 +87,7 @@ namespace AstraTTS.Tests
             Assert.Contains("o", result.Phones);
         }
 
-        [Fact]
+        [SkippableFact]
         public void JapaneseG2P_Katakana_ReturnsPhonemes()
         {
             Skip.If(_g2p == null, "Dictionary not available");
@@ -98,7 +102,7 @@ namespace AstraTTS.Tests
             Assert.True(result.Phones.Count > 1, "Should produce multiple phonemes");
         }
 
-        [Fact]
+        [SkippableFact]
         public void JapaneseG2P_Kanji_ReturnsPhonemes()
         {
             Skip.If(_g2p == null, "Dictionary not available");
@@ -113,7 +117,7 @@ namespace AstraTTS.Tests
             // 今日 -> きょう (kyou) 或 こんにち (konnichi)
         }
 
-        [Fact]
+        [SkippableFact]
         public void JapaneseG2P_MixedText_ReturnsPhonemes()
         {
             Skip.If(_g2p == null, "Dictionary not available");
@@ -128,7 +132,7 @@ namespace AstraTTS.Tests
             Assert.NotEmpty(result.Phones);
         }
 
-        [Fact]
+        [SkippableFact]
         public void JapaneseG2P_EmptyInput_ReturnsDefault()
         {
             Skip.If(_g2p == null, "Dictionary not available");
@@ -139,7 +143,7 @@ namespace AstraTTS.Tests
             Assert.Contains("SP", result.Phones);
         }
 
-        [Theory]
+        [SkippableTheory]
         [InlineData("あ", "a")]  // 单个平假名
         [InlineData("い", "i")]
         [InlineData("う", "u")]
@@ -163,7 +167,7 @@ namespace AstraTTS.Tests
     /// </summary>
     public class JapaneseTextNormalizerTests
     {
-        [Fact]
+        [SkippableFact]
         public void Normalize_FullWidthPunctuation_StaysFullWidth()
         {
             var input = "こんにちは。这是、测试です！";
@@ -174,7 +178,7 @@ namespace AstraTTS.Tests
             Assert.Contains("！", result);
         }
 
-        [Fact]
+        [SkippableFact]
         public void Normalize_HalfWidthPunctuation_ConvertsToFullWidth()
         {
             var input = "こんにちは. 这是, 测试です!";
@@ -186,7 +190,7 @@ namespace AstraTTS.Tests
             Assert.DoesNotContain(".", result);
         }
 
-        [Fact]
+        [SkippableFact]
         public void Normalize_PercentSymbol_ConvertsToJapanese()
         {
             var input = "100%の確率";
@@ -196,7 +200,7 @@ namespace AstraTTS.Tests
             Assert.DoesNotContain("%", result);
         }
 
-        [Fact]
+        [SkippableFact]
         public void Normalize_ConsecutivePunctuation_MergesIntoOne()
         {
             var input = "なに！！！";
@@ -206,7 +210,7 @@ namespace AstraTTS.Tests
             Assert.Equal(1, result.Count(c => c == '！'));
         }
 
-        [Fact]
+        [SkippableFact]
         public void PostReplacePunctuation_JapanesePunctuation_ReturnsEnglish()
         {
             Assert.Equal(".", JapaneseTextNormalizer.PostReplacePunctuation("。"));
@@ -221,7 +225,7 @@ namespace AstraTTS.Tests
     /// </summary>
     public class MixedLanguageG2PJapaneseTests
     {
-        [Fact]
+        [SkippableFact]
         public void CharDetection_Hiragana_DetectedAsJapanese()
         {
             // 测试平假名字符范围
@@ -229,7 +233,7 @@ namespace AstraTTS.Tests
             Assert.True(hiragana >= 0x3040 && hiragana <= 0x309F);
         }
 
-        [Fact]
+        [SkippableFact]
         public void CharDetection_Katakana_DetectedAsJapanese()
         {
             // 测试片假名字符范围
@@ -237,7 +241,7 @@ namespace AstraTTS.Tests
             Assert.True(katakana >= 0x30A0 && katakana <= 0x30FF);
         }
 
-        [Fact]
+        [SkippableFact]
         public void CharDetection_Kanji_DetectedAsChineseByDefault()
         {
             // 在没有上下文时，汉字默认检测为中文
@@ -245,7 +249,7 @@ namespace AstraTTS.Tests
             Assert.True(kanji >= 0x4E00 && kanji <= 0x9FFF);
         }
 
-        [Fact]
+        [SkippableFact]
         public void ContextDetection_KanjiWithKana_ReturnsJapanese()
         {
             // 这个测试验证我们新增的启示逻辑：如果包含假名，则 CJK 应该判定为日语

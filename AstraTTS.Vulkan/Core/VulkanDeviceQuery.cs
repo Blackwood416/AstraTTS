@@ -77,82 +77,97 @@ public static unsafe class VulkanDeviceQuery
             });
         }
 
-        VkPhysicalDeviceVulkan11Features f11 = new() { sType = VkStructureType.PhysicalDeviceVulkan11Features };
-        VkPhysicalDeviceVulkan12Features f12 = new() { sType = VkStructureType.PhysicalDeviceVulkan12Features };
-        VkPhysicalDeviceVulkan13Features f13 = new() { sType = VkStructureType.PhysicalDeviceVulkan13Features };
-        VkPhysicalDeviceShaderFloat16Int8Features ffi = new() { sType = VkStructureType.PhysicalDeviceShaderFloat16Int8Features };
-        VkPhysicalDevice16BitStorageFeatures f16 = new() { sType = VkStructureType.PhysicalDevice16BitStorageFeatures };
-        VkPhysicalDevice8BitStorageFeatures f8 = new() { sType = VkStructureType.PhysicalDevice8BitStorageFeatures };
-        VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = new() { sType = VkStructureType.PhysicalDeviceCooperativeMatrixFeaturesKHR };
-        VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf = new() { sType = VkStructureType.PhysicalDeviceShaderBfloat16FeaturesKHR };
-        VkPhysicalDeviceSubgroupSizeControlFeatures fsc = new() { sType = VkStructureType.PhysicalDeviceSubgroupSizeControlFeatures };
-        f11.pNext = &f12;
-        f12.pNext = &f13;
-        f13.pNext = &ffi;
-        ffi.pNext = &f16;
-        f16.pNext = &f8;
-        f8.pNext = &fcm;
-        fcm.pNext = &fbf;
-        fbf.pNext = &fsc;
-        var f2 = new VkPhysicalDeviceFeatures2
+        // Vulkan 1.0 devices do not expose vkGetPhysicalDeviceFeatures2/Properties2; keep defaults.
+        if (info.ApiVersion >= new VkVersion(1, 1, 0))
         {
-            sType = VkStructureType.PhysicalDeviceFeatures2,
-            pNext = &f11,
-        };
-        api.vkGetPhysicalDeviceFeatures2(dev, &f2);
-        info.HasStorageBuffer16Bit = f16.storageBuffer16BitAccess;
-        info.HasStorageBuffer8Bit = f8.storageBuffer8BitAccess;
-        info.HasShaderFloat16 = f12.shaderFloat16 || ffi.shaderFloat16;
-        info.HasShaderInt8 = f12.shaderInt8 || ffi.shaderInt8;
-        info.HasCooperativeMatrix = fcm.cooperativeMatrix;
-        info.HasBfloat16Type = fbf.shaderBFloat16Type;
-        info.HasBfloat16DotProduct = fbf.shaderBFloat16DotProduct;
-        info.HasBfloat16CoopMat = fbf.shaderBFloat16CooperativeMatrix;
-        info.HasVulkanMemoryModel = f12.vulkanMemoryModel;
-        info.HasSynchronization2 = f13.synchronization2;
-        info.HasSubgroupSizeControl = f13.subgroupSizeControl || fsc.subgroupSizeControl;
+            bool api12 = info.ApiVersion >= new VkVersion(1, 2, 0);
+            bool api13 = info.ApiVersion >= new VkVersion(1, 3, 0);
+            bool hasCoopExt = info.Extensions.Contains("VK_KHR_cooperative_matrix");
+            bool hasBf16Ext = info.Extensions.Contains("VK_KHR_shader_bfloat16");
 
-        VkPhysicalDeviceSubgroupSizeControlProperties sub = new() { sType = VkStructureType.PhysicalDeviceSubgroupSizeControlProperties };
-        VkPhysicalDeviceSubgroupProperties subgroup = new() { sType = VkStructureType.PhysicalDeviceSubgroupProperties };
-        sub.pNext = &subgroup;
-        var p2 = new VkPhysicalDeviceProperties2
-        {
-            sType = VkStructureType.PhysicalDeviceProperties2,
-            pNext = &sub,
-        };
-        api.vkGetPhysicalDeviceProperties2(dev, &p2);
-        info.MinSubgroupSize = sub.minSubgroupSize;
-        info.MaxSubgroupSize = sub.maxSubgroupSize;
-        info.SubgroupSize = subgroup.subgroupSize;
-        info.HasSubgroupClustered = (subgroup.supportedOperations & VkSubgroupFeatureFlags.Clustered) != 0;
+            VkPhysicalDeviceVulkan11Features f11 = new() { sType = VkStructureType.PhysicalDeviceVulkan11Features };
+            VkPhysicalDeviceVulkan12Features f12 = new() { sType = VkStructureType.PhysicalDeviceVulkan12Features };
+            VkPhysicalDeviceVulkan13Features f13 = new() { sType = VkStructureType.PhysicalDeviceVulkan13Features };
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = new() { sType = VkStructureType.PhysicalDeviceCooperativeMatrixFeaturesKHR };
+            VkPhysicalDeviceShaderBfloat16FeaturesKHR fbf = new() { sType = VkStructureType.PhysicalDeviceShaderBfloat16FeaturesKHR };
 
-        uint cmCount = 0;
-        VkResult cr = api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(dev, &cmCount, null);
-        if (cr == VkResult.Success && cmCount > 0)
-        {
-            var cm = new VkCooperativeMatrixPropertiesKHR[cmCount];
-            for (int i = 0; i < cm.Length; i++)
-                cm[i].sType = VkStructureType.CooperativeMatrixPropertiesKHR;
-            fixed (VkCooperativeMatrixPropertiesKHR* cp = cm)
+            // Only chain feature structs supported by the device's Vulkan version/extensions.
+            // MoltenVK (macOS) is Vulkan 1.2 without coop-matrix/bfloat16; Vulkan13Features in
+            // pNext on a 1.2 driver is invalid.
+            void* next = null;
+            if (hasBf16Ext) { fbf.pNext = next; next = &fbf; }
+            if (hasCoopExt) { fcm.pNext = next; next = &fcm; }
+            if (api13) { f13.pNext = next; next = &f13; }
+            if (api12) { f12.pNext = next; next = &f12; f11.pNext = &f12; next = &f11; }
+
+            var f2 = new VkPhysicalDeviceFeatures2
             {
-                cr = api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(dev, &cmCount, cp);
+                sType = VkStructureType.PhysicalDeviceFeatures2,
+                pNext = next,
+            };
+            api.vkGetPhysicalDeviceFeatures2(dev, &f2);
+            info.HasStorageBuffer16Bit = api12 && f11.storageBuffer16BitAccess;
+            info.HasStorageBuffer8Bit = api12 && f12.storageBuffer8BitAccess;
+            info.HasShaderFloat16 = api12 && f12.shaderFloat16;
+            info.HasShaderInt8 = api12 && f12.shaderInt8;
+            info.HasCooperativeMatrix = hasCoopExt && fcm.cooperativeMatrix;
+            info.HasBfloat16Type = hasBf16Ext && fbf.shaderBFloat16Type;
+            info.HasBfloat16DotProduct = hasBf16Ext && fbf.shaderBFloat16DotProduct;
+            info.HasBfloat16CoopMat = hasBf16Ext && fbf.shaderBFloat16CooperativeMatrix;
+            info.HasVulkanMemoryModel = api12 && f12.vulkanMemoryModel;
+            info.HasSynchronization2 = api13 && f13.synchronization2;
+            info.HasSubgroupSizeControl = api13 && f13.subgroupSizeControl;
+
+            VkPhysicalDeviceSubgroupSizeControlProperties sub = new() { sType = VkStructureType.PhysicalDeviceSubgroupSizeControlProperties };
+            VkPhysicalDeviceSubgroupProperties subgroup = new() { sType = VkStructureType.PhysicalDeviceSubgroupProperties };
+            void* propNext = &subgroup;
+            if (api13)
+            {
+                sub.pNext = &subgroup;
+                propNext = &sub;
             }
-            if (cr == VkResult.Success)
+            var p2 = new VkPhysicalDeviceProperties2
             {
-                for (int i = 0; i < cmCount; i++)
+                sType = VkStructureType.PhysicalDeviceProperties2,
+                pNext = propNext,
+            };
+            api.vkGetPhysicalDeviceProperties2(dev, &p2);
+            info.MinSubgroupSize = api13 ? sub.minSubgroupSize : 0;
+            info.MaxSubgroupSize = api13 ? sub.maxSubgroupSize : 0;
+            info.SubgroupSize = subgroup.subgroupSize;
+            info.HasSubgroupClustered = (subgroup.supportedOperations & VkSubgroupFeatureFlags.Clustered) != 0;
+
+            if (hasCoopExt)
+            {
+                uint cmCount = 0;
+                VkResult cr = api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(dev, &cmCount, null);
+                if (cr == VkResult.Success && cmCount > 0)
                 {
-                    info.CooperativeMatrix.Add(new VulkanCoopMatInfo
+                    var cm = new VkCooperativeMatrixPropertiesKHR[cmCount];
+                    for (int i = 0; i < cm.Length; i++)
+                        cm[i].sType = VkStructureType.CooperativeMatrixPropertiesKHR;
+                    fixed (VkCooperativeMatrixPropertiesKHR* cp = cm)
                     {
-                        M = cm[i].MSize,
-                        N = cm[i].NSize,
-                        K = cm[i].KSize,
-                        AType = cm[i].AType,
-                        BType = cm[i].BType,
-                        CType = cm[i].CType,
-                        ResultType = cm[i].ResultType,
-                        Scope = cm[i].scope,
-                        SaturatingAccumulation = cm[i].saturatingAccumulation,
-                    });
+                        cr = api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(dev, &cmCount, cp);
+                    }
+                    if (cr == VkResult.Success)
+                    {
+                        for (int i = 0; i < cmCount; i++)
+                        {
+                            info.CooperativeMatrix.Add(new VulkanCoopMatInfo
+                            {
+                                M = cm[i].MSize,
+                                N = cm[i].NSize,
+                                K = cm[i].KSize,
+                                AType = cm[i].AType,
+                                BType = cm[i].BType,
+                                CType = cm[i].CType,
+                                ResultType = cm[i].ResultType,
+                                Scope = cm[i].scope,
+                                SaturatingAccumulation = cm[i].saturatingAccumulation,
+                            });
+                        }
+                    }
                 }
             }
         }

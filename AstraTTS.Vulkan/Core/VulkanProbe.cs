@@ -89,22 +89,14 @@ public static unsafe class VulkanProbe
         VkInstance instance = default;
         try
         {
-            string loader = OperatingSystem.IsWindows() ? "vulkan-1.dll"
-                : OperatingSystem.IsMacOS() ? "libvulkan.1.dylib"
-                : "libvulkan.so.1";
-            VkResult init = VorticeVk.vkInitialize(loader);
-            if (init != VkResult.Success)
+            if (!VulkanLoader.TryInitialize(out string loader, out VkResult init))
             {
-                result.Error = $"Vulkan loader '{loader}' unavailable: {init}";
+                result.Error = $"Vulkan loader unavailable (tried {string.Join(", ", VulkanLoader.CandidateLoaders())}): {init}";
                 return result;
             }
-            uint loaderVersion = 0;
-            if (VorticeVk.vkEnumerateInstanceVersion(&loaderVersion) != VkResult.Success)
-            {
-                result.Error = "vkEnumerateInstanceVersion failed";
-                return result;
-            }
-            result.LoaderVersion = new VkVersion(loaderVersion);
+            result.LoaderVersion = VulkanLoader.QueryLoaderVersion();
+            VkVersion appApiVersion = VulkanLoader.ClampApplicationApiVersion(result.LoaderVersion);
+            bool portability = VulkanLoader.HasInstanceExtension(VulkanLoader.PortabilityEnumerationExtension);
 
             byte* appName = (byte*)Marshal.StringToCoTaskMemUTF8("AstraTTS.Vulkan.Probe");
             byte* engineName = (byte*)Marshal.StringToCoTaskMemUTF8("AstraTTS");
@@ -117,21 +109,35 @@ public static unsafe class VulkanProbe
                     applicationVersion = new VkVersion(1, 0, 0),
                     pEngineName = engineName,
                     engineVersion = new VkVersion(1, 0, 0),
-                    apiVersion = new VkVersion(1, 3, 0),
+                    apiVersion = appApiVersion,
                 };
-                var create = new VkInstanceCreateInfo
+                byte* portabilityName = portability
+                    ? (byte*)Marshal.StringToCoTaskMemUTF8(VulkanLoader.PortabilityEnumerationExtension)
+                    : null;
+                byte** portabilityPtrs = portability ? &portabilityName : null;
+                try
                 {
-                    sType = VkStructureType.InstanceCreateInfo,
-                    pApplicationInfo = &app,
-                };
-                VkInstance inst = default;
-                VkResult r = VorticeVk.vkCreateInstance(&create, null, &inst);
-                if (r != VkResult.Success)
-                {
-                    result.Error = $"vkCreateInstance failed: {r}";
-                    return result;
+                    var create = new VkInstanceCreateInfo
+                    {
+                        sType = VkStructureType.InstanceCreateInfo,
+                        pApplicationInfo = &app,
+                        flags = portability ? VkInstanceCreateFlags.EnumeratePortabilityKHR : VkInstanceCreateFlags.None,
+                        enabledExtensionCount = portability ? 1u : 0u,
+                        ppEnabledExtensionNames = portabilityPtrs,
+                    };
+                    VkInstance inst = default;
+                    VkResult r = VorticeVk.vkCreateInstance(&create, null, &inst);
+                    if (r != VkResult.Success)
+                    {
+                        result.Error = $"vkCreateInstance failed: {r}";
+                        return result;
+                    }
+                    instance = inst;
                 }
-                instance = inst;
+                finally
+                {
+                    if (portabilityName != null) Marshal.FreeCoTaskMem((IntPtr)portabilityName);
+                }
             }
             finally
             {

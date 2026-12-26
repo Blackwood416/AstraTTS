@@ -321,28 +321,221 @@ internal static class NativeBlas
             Avx2SgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads, aOffset);
             return;
         }
+        PortableSgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads, aOffset);
+    }
+
+    /// <summary>
+    /// Portable packed-B SGEMM fallback (ARM64 NEON / non-AVX2 x86). Uses System.Numerics.Vector&lt;float&gt;
+    /// across output columns and reuses each B vector across 4 output rows, so macOS/ARM64 CPU inference
+    /// does not fall back to a scalar dot-product loop.
+    /// </summary>
+    private static unsafe void PortableSgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,
+        float[] c, int ldc, bool accumulate, int threads, int aOffset)
+    {
+        int nPanels = (n + NR - 1) / NR;
         int width = Vector<float>.Count;
-        void Row(int i)
+        int fullBlocks = m / 4;
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+
+        void RunBlock(int block)
         {
+            int i0 = block * 4;
             fixed (float* ap = a)
             fixed (float* bp = packedB)
             fixed (float* cp = c)
             {
-                float* aRow = ap + aOffset + (long)i * lda;
-                float* cRow = cp + (long)i * ldc;
-                for (int j = 0; j < n; j++)
+                float* a0 = ap + aOffset + (long)(i0 + 0) * lda;
+                float* a1 = a0 + lda;
+                float* a2 = a1 + lda;
+                float* a3 = a2 + lda;
+                float* c0 = cp + (long)(i0 + 0) * ldc;
+                float* c1 = c0 + ldc;
+                float* c2 = c1 + ldc;
+                float* c3 = c2 + ldc;
+                for (int jp = 0; jp < nPanels; jp++)
                 {
-                    int panel = j / NR;
-                    int lane = j - panel * NR;
-                    float* bpPanel = bp + (long)panel * k * NR + lane;
-                    float acc = accumulate ? cRow[j] : 0f;
-                    for (int kk = 0; kk < k; kk++) acc += aRow[kk] * bpPanel[(long)kk * NR];
-                    cRow[j] = acc;
+                    int col = jp * NR;
+                    int cols = Math.Min(NR, n - col);
+                    float* pbPanel = bp + (long)jp * k * NR;
+                    int cvec = 0;
+                    if (width == 4)
+                    {
+                        // Process 8 columns at once with 4 rows: B is read once per 4 rows and
+                        // each 32-byte B pair is loaded contiguously (avoids 4x cache-line waste).
+                        for (; cvec + 8 <= cols; cvec += 8)
+                        {
+                            Vector<float> v00, v01, v10, v11, v20, v21, v30, v31;
+                            if (accumulate)
+                            {
+                                v00 = Unsafe.ReadUnaligned<Vector<float>>(c0 + col + cvec);
+                                v01 = Unsafe.ReadUnaligned<Vector<float>>(c0 + col + cvec + 4);
+                                v10 = Unsafe.ReadUnaligned<Vector<float>>(c1 + col + cvec);
+                                v11 = Unsafe.ReadUnaligned<Vector<float>>(c1 + col + cvec + 4);
+                                v20 = Unsafe.ReadUnaligned<Vector<float>>(c2 + col + cvec);
+                                v21 = Unsafe.ReadUnaligned<Vector<float>>(c2 + col + cvec + 4);
+                                v30 = Unsafe.ReadUnaligned<Vector<float>>(c3 + col + cvec);
+                                v31 = Unsafe.ReadUnaligned<Vector<float>>(c3 + col + cvec + 4);
+                            }
+                            else
+                            {
+                                v00 = v01 = v10 = v11 = v20 = v21 = v30 = v31 = Vector<float>.Zero;
+                            }
+                            for (int kk = 0; kk < k; kk++)
+                            {
+                                float* prow = pbPanel + (long)kk * NR + cvec;
+                                var b0 = Unsafe.ReadUnaligned<Vector<float>>(prow);
+                                var b1 = Unsafe.ReadUnaligned<Vector<float>>(prow + 4);
+                                var s0 = new Vector<float>(a0[kk]);
+                                var s1 = new Vector<float>(a1[kk]);
+                                var s2 = new Vector<float>(a2[kk]);
+                                var s3 = new Vector<float>(a3[kk]);
+                                v00 = Vector.Add(v00, Vector.Multiply(s0, b0));
+                                v01 = Vector.Add(v01, Vector.Multiply(s0, b1));
+                                v10 = Vector.Add(v10, Vector.Multiply(s1, b0));
+                                v11 = Vector.Add(v11, Vector.Multiply(s1, b1));
+                                v20 = Vector.Add(v20, Vector.Multiply(s2, b0));
+                                v21 = Vector.Add(v21, Vector.Multiply(s2, b1));
+                                v30 = Vector.Add(v30, Vector.Multiply(s3, b0));
+                                v31 = Vector.Add(v31, Vector.Multiply(s3, b1));
+                            }
+                            Unsafe.WriteUnaligned(c0 + col + cvec, v00);
+                            Unsafe.WriteUnaligned(c0 + col + cvec + 4, v01);
+                            Unsafe.WriteUnaligned(c1 + col + cvec, v10);
+                            Unsafe.WriteUnaligned(c1 + col + cvec + 4, v11);
+                            Unsafe.WriteUnaligned(c2 + col + cvec, v20);
+                            Unsafe.WriteUnaligned(c2 + col + cvec + 4, v21);
+                            Unsafe.WriteUnaligned(c3 + col + cvec, v30);
+                            Unsafe.WriteUnaligned(c3 + col + cvec + 4, v31);
+                        }
+                    }
+                    else
+                    {
+                        for (; cvec + width <= cols; cvec += width)
+                        {
+                            Vector<float> v0, v1, v2, v3;
+                            if (accumulate)
+                            {
+                                v0 = Unsafe.ReadUnaligned<Vector<float>>(c0 + col + cvec);
+                                v1 = Unsafe.ReadUnaligned<Vector<float>>(c1 + col + cvec);
+                                v2 = Unsafe.ReadUnaligned<Vector<float>>(c2 + col + cvec);
+                                v3 = Unsafe.ReadUnaligned<Vector<float>>(c3 + col + cvec);
+                            }
+                            else
+                            {
+                                v0 = v1 = v2 = v3 = Vector<float>.Zero;
+                            }
+                            for (int kk = 0; kk < k; kk++)
+                            {
+                                var bv = Unsafe.ReadUnaligned<Vector<float>>(pbPanel + (long)kk * NR + cvec);
+                                v0 = Vector.Add(v0, Vector.Multiply(new Vector<float>(a0[kk]), bv));
+                                v1 = Vector.Add(v1, Vector.Multiply(new Vector<float>(a1[kk]), bv));
+                                v2 = Vector.Add(v2, Vector.Multiply(new Vector<float>(a2[kk]), bv));
+                                v3 = Vector.Add(v3, Vector.Multiply(new Vector<float>(a3[kk]), bv));
+                            }
+                            Unsafe.WriteUnaligned(c0 + col + cvec, v0);
+                            Unsafe.WriteUnaligned(c1 + col + cvec, v1);
+                            Unsafe.WriteUnaligned(c2 + col + cvec, v2);
+                            Unsafe.WriteUnaligned(c3 + col + cvec, v3);
+                        }
+                    }
+                    for (; cvec < cols; cvec++)
+                    {
+                        float* p = pbPanel + cvec;
+                        float s0 = accumulate ? c0[col + cvec] : 0f;
+                        float s1 = accumulate ? c1[col + cvec] : 0f;
+                        float s2 = accumulate ? c2[col + cvec] : 0f;
+                        float s3 = accumulate ? c3[col + cvec] : 0f;
+                        for (int kk = 0; kk < k; kk++)
+                        {
+                            float w = p[(long)kk * NR];
+                            s0 += a0[kk] * w; s1 += a1[kk] * w; s2 += a2[kk] * w; s3 += a3[kk] * w;
+                        }
+                        c0[col + cvec] = s0; c1[col + cvec] = s1; c2[col + cvec] = s2; c3[col + cvec] = s3;
+                    }
                 }
             }
         }
-        if (threads <= 1) { for (int i = 0; i < m; i++) Row(i); }
-        else Parallel.For(0, m, new ParallelOptions { MaxDegreeOfParallelism = threads }, Row);
+
+        if (fullBlocks > 0)
+        {
+            if (threads <= 1 || fullBlocks == 1)
+            {
+                for (int b = 0; b < fullBlocks; b++) RunBlock(b);
+            }
+            else
+            {
+                Parallel.For(0, fullBlocks, po, RunBlock);
+            }
+        }
+
+        int tailStart = fullBlocks * 4;
+        if (tailStart < m)
+        {
+            void RunTail(int i)
+            {
+                fixed (float* ap = a)
+                fixed (float* bp = packedB)
+                fixed (float* cp = c)
+                {
+                    float* aRow = ap + aOffset + (long)i * lda;
+                    float* cRow = cp + (long)i * ldc;
+                    for (int jp = 0; jp < nPanels; jp++)
+                    {
+                        int col = jp * NR;
+                        int cols = Math.Min(NR, n - col);
+                        float* pbPanel = bp + (long)jp * k * NR;
+                        int cvec = 0;
+                        if (width == 4)
+                        {
+                            for (; cvec + 8 <= cols; cvec += 8)
+                            {
+                                var v0 = accumulate ? Unsafe.ReadUnaligned<Vector<float>>(cRow + col + cvec) : Vector<float>.Zero;
+                                var v1 = accumulate ? Unsafe.ReadUnaligned<Vector<float>>(cRow + col + cvec + 4) : Vector<float>.Zero;
+                                for (int kk = 0; kk < k; kk++)
+                                {
+                                    float* prow = pbPanel + (long)kk * NR + cvec;
+                                    var s = new Vector<float>(aRow[kk]);
+                                    v0 = Vector.Add(v0, Vector.Multiply(s, Unsafe.ReadUnaligned<Vector<float>>(prow)));
+                                    v1 = Vector.Add(v1, Vector.Multiply(s, Unsafe.ReadUnaligned<Vector<float>>(prow + 4)));
+                                }
+                                Unsafe.WriteUnaligned(cRow + col + cvec, v0);
+                                Unsafe.WriteUnaligned(cRow + col + cvec + 4, v1);
+                            }
+                        }
+                        else
+                        {
+                            for (; cvec + width <= cols; cvec += width)
+                            {
+                                var acc = accumulate
+                                    ? Unsafe.ReadUnaligned<Vector<float>>(cRow + col + cvec)
+                                    : Vector<float>.Zero;
+                                for (int kk = 0; kk < k; kk++)
+                                {
+                                    var bv = Unsafe.ReadUnaligned<Vector<float>>(pbPanel + (long)kk * NR + cvec);
+                                    acc = Vector.Add(acc, Vector.Multiply(new Vector<float>(aRow[kk]), bv));
+                                }
+                                Unsafe.WriteUnaligned(cRow + col + cvec, acc);
+                            }
+                        }
+                        for (; cvec < cols; cvec++)
+                        {
+                            float s = accumulate ? cRow[col + cvec] : 0f;
+                            float* p = pbPanel + cvec;
+                            for (int kk = 0; kk < k; kk++) s += aRow[kk] * p[(long)kk * NR];
+                            cRow[col + cvec] = s;
+                        }
+                    }
+                }
+            }
+            if (threads <= 1)
+            {
+                for (int i = tailStart; i < m; i++) RunTail(i);
+            }
+            else
+            {
+                Parallel.For(tailStart, m, po, RunTail);
+            }
+        }
     }
 
     private static unsafe void Avx2SgemmPackedB(int m, int n, int k, float[] a, int lda, float[] packedB,

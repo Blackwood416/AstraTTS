@@ -12,10 +12,11 @@ namespace AstraTTS.Tests
 {
     public class MixedLanguageG2PTests
     {
-        private readonly ChineseG2P _chinese;
-        private readonly EnglishG2P _english;
+        private readonly ChineseG2P _chinese = null!;
+        private readonly EnglishG2P _english = null!;
         private readonly JapaneseG2P? _japanese;
-        private readonly MixedLanguageG2P _mixed;
+        private readonly MixedLanguageG2P? _mixed;
+        private MixedLanguageG2P Mixed => _mixed ?? throw new InvalidOperationException("G2P resources unavailable");
 
         private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
         private static readonly string ProjectDir = Path.GetFullPath(Path.Combine(BaseDir, "..", "..", "..", ".."));
@@ -30,7 +31,6 @@ namespace AstraTTS.Tests
             string poly = Path.Combine(DictDir, "polyphonic.json");
             string jieba = Path.Combine(DictDir, "jieba");
             string customDict = Path.Combine(ProjectDir, "resources", "shared", "custom_dict.txt");
-            _chinese = new ChineseG2P(vocab, dict, customDict, poly, jieba);
 
             string cmu = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "english", "cmudict.dict");
             string g2pBase = Path.Combine(ProjectDir, "resources", "shared", "g2p", "models", "english");
@@ -40,6 +40,12 @@ namespace AstraTTS.Tests
             string segDir = Path.Combine(g2pBase, "wordsegment");
 
             string special = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "english", "en_special_words.txt");
+            if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba) ||
+                !File.Exists(cmu) || !File.Exists(special) || !File.Exists(g2pModel) ||
+                !Directory.Exists(posDir) || !Directory.Exists(segDir))
+                return;
+
+            _chinese = new ChineseG2P(vocab, dict, customDict, poly, jieba);
             _english = new EnglishG2P(cmu, g2pModel, customDict, posDir, segDir, special);
 
             string jpDictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
@@ -55,32 +61,35 @@ namespace AstraTTS.Tests
             Assert.True(_english.HasWordSegmenter, "EnglishWordSegmenter failed to load.");
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestNumericRoutingInheritance()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // Case 1: Numbers following Chinese
-            var res1 = _mixed.Process("你好123");
+            var res1 = Mixed.Process("你好123");
             Assert.Contains(res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
                 s => s.Text.Contains("一百二十三") && s.Language == PhoneLanguage.Chinese);
 
             // Case 2: Numbers following English
-            var res2 = _mixed.Process("Apple 123");
+            var res2 = Mixed.Process("Apple 123");
             Assert.Contains(res2.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
                 s => s.Text.ToLower().Contains("one hundred twenty three") && s.Language == PhoneLanguage.English);
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestLanguageTag()
         {
-            var res = _mixed.Process("{en 123}");
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            var res = Mixed.Process("{en 123}");
             Assert.Contains(res.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
                 s => s.Text.ToLower().Contains("one hundred twenty three") && s.Language == PhoneLanguage.English);
         }
-        [Fact]
+        [SkippableFact]
         public void TestReportedIssue()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // GPT{zh 5.3}-Codex should not be split inside the tag
-            var res = _mixed.Process("GPT{zh 5.3}-Codex");
+            var res = Mixed.Process("GPT{zh 5.3}-Codex");
             var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
 
 
@@ -93,27 +102,29 @@ namespace AstraTTS.Tests
             Assert.Contains(segments, s => s.Text.Contains("Codex") && s.Language == PhoneLanguage.English);
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestNumericDominantLanguage()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // Case 1: 主体为中文的句子，数字应被正规化为中文
-            var res1 = _mixed.Process("GPT 5.3 Codex 刚刚发布");
+            var res1 = Mixed.Process("GPT 5.3 Codex 刚刚发布");
             var seg1 = res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
             string debug1 = string.Join(" | ", seg1.Select(s => $"{s.Text} ({s.Language})"));
             Assert.True(seg1.Any(s => s.Text.Contains("五点三") && s.Language == PhoneLanguage.Chinese),
                 $"Expected '五点三' in Chinese segment, but got: {debug1}");
 
             // Case 2: 纯英文句子，数字仍正规化为英文
-            var res2 = _mixed.Process("GPT 5.3 Codex just released");
+            var res2 = Mixed.Process("GPT 5.3 Codex just released");
             var seg2 = res2.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
             string debug2 = string.Join(" | ", seg2.Select(s => $"{s.Text} ({s.Language})"));
             Assert.True(seg2.Any(s => s.Language == PhoneLanguage.English && s.Text.ToLower().Contains("five point three")),
                 $"Expected 'five point three' in English segment, but got: {debug2}");
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestLanguageRestriction()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // 默认构造，仅允许 zh, en
             var restrictedMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
 
@@ -125,36 +136,38 @@ namespace AstraTTS.Tests
             Assert.ThrowsAny<InvalidOperationException>(() => triMixed.Process("GPT さくら 刚刚发布"));
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestNativeModeTag()
         {
-            var res = _mixed.Process("你好 {ni3}{hao3}");
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            var res = Mixed.Process("你好 {ni3}{hao3}");
             Assert.Contains("n", res.Phones);
             Assert.Contains("i3", res.Phones);
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestComplexEnglish()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // Test Currency
-            var res1 = _mixed.Process("$5.20");
+            var res1 = Mixed.Process("$5.20");
             string s1 = string.Join(" | ", (res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>()).Select(s => $"{s.Text} ({s.Language})"));
             Assert.True((res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>()).Any(s => s.Text.ToLower().Contains("five dollars and twenty cents")),
                 $"Expected 'five dollars and twenty cents', but got: {s1}");
 
             // Test Date
-            var res2 = _mixed.Process("10/1/2023");
+            var res2 = Mixed.Process("10/1/2023");
             string s2 = string.Join(" | ", (res2.Segments ?? new System.Collections.Generic.List<LanguageSegment>()).Select(s => $"{s.Text} ({s.Language})"));
             Assert.True((res2.Segments ?? new System.Collections.Generic.List<LanguageSegment>()).Any(s => s.Text.ToLower().Contains("october first, twenty twenty three")),
                 $"Expected 'october first, twenty twenty three', but got: {s2}");
 
             // Test Possessive
-            var res3 = _mixed.Process("Apple's price");
+            var res3 = Mixed.Process("Apple's price");
             // Apple -> AE1 P AH0 L -> ends with L -> + Z
             Assert.Contains("z", res3.Phones.Select(p => p.ToLower()));
 
             // Test Mixed Currency
-            var res4 = _mixed.Process("价格为$5.20");
+            var res4 = Mixed.Process("价格为$5.20");
             string s4 = string.Join(" | ", (res4.Segments ?? new List<LanguageSegment>()).Select(s => $"{s.Text} ({s.Language})"));
             Assert.True((res4.Segments ?? new List<LanguageSegment>()).Any(s => s.Language == PhoneLanguage.Chinese && s.Text.Contains("价格为")),
                 $"Expected Chinese '价格为', but got: {s4}");
@@ -163,29 +176,31 @@ namespace AstraTTS.Tests
         }
 
 
-        [Fact]
+        [SkippableFact]
         public void TestSpecialDictCase()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // "OpenAI" should match "openai" in specialDict despite camelCase splitting
-            var res = _mixed.Process("OpenAI");
+            var res = Mixed.Process("OpenAI");
             // openai in special dict is: OW1 P AH0 N EY0 AY1
             // If split into "Open AI", it becomes: OW1 P AH0 N [SP] EY1 AY1
             Assert.Contains("ey0", res.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("sp", res.Phones.Select(p => p.ToLower())); // Should not be split with a space/SP
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestAcronymsAndAlphanumeric()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // AI should match specialDict and NOT be split into A I
-            var resAI = _mixed.Process("AI is helpful");
+            var resAI = Mixed.Process("AI is helpful");
             Assert.Contains("ey1", resAI.Phones.Select(p => p.ToLower()));
             Assert.Contains("ay1", resAI.Phones.Select(p => p.ToLower()));
             // If it was split into "A I", it would contain "ah0" (from A)
             Assert.DoesNotContain("ah0", resAI.Phones.Select(p => p.ToLower()).Take(1));
 
             // GPT4 should become GPT 4 and match GPT in specialDict
-            var resGPT4 = _mixed.Process("GPT4");
+            var resGPT4 = Mixed.Process("GPT4");
             // GPT in specialDict: JH IY1 P IY1 T IY1
             Assert.Contains("jh", resGPT4.Phones.Select(p => p.ToLower()));
             // 4 should be normalized to "four": F AO1 R
@@ -193,16 +208,17 @@ namespace AstraTTS.Tests
             Assert.Contains("ao1", resGPT4.Phones.Select(p => p.ToLower()));
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestHomographs()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // Test "read"
             // "I will read" -> read (VB) -> /riːd/ (IY1)
-            var res1 = _mixed.Process("I will read it");
+            var res1 = Mixed.Process("I will read it");
             Assert.Contains("iy1", res1.Phones.Select(p => p.ToLower()));
 
             // "I read it yesterday" -> read (VBD) -> /rɛd/ (EH1)
-            var res2 = _mixed.Process("I read it yesterday");
+            var res2 = Mixed.Process("I read it yesterday");
             string phones2 = string.Join(" ", res2.Phones);
             Assert.True(res2.Phones.Any(p => p.Equals("eh1", StringComparison.OrdinalIgnoreCase)),
                 $"Expected 'eh1' for 'read' (VBD) in 'I read it yesterday', but got: {phones2}");
@@ -210,7 +226,7 @@ namespace AstraTTS.Tests
                 $"Expected NOT to have 'iy1' for 'read' (VBD) in 'I read it yesterday', but got: {phones2}");
 
             // "I have read this" -> read (VBN) -> /rɛd/ (EH1)
-            var res2b = _mixed.Process("I have read this yesterday");
+            var res2b = Mixed.Process("I have read this yesterday");
             string phones2b = string.Join(" ", res2b.Phones);
             Assert.True(res2b.Phones.Any(p => p.Equals("eh1", StringComparison.OrdinalIgnoreCase)),
                 $"Expected 'eh1' for 'read' (VBN) in 'I have read this yesterday', but got: {phones2b}");
@@ -219,21 +235,21 @@ namespace AstraTTS.Tests
 
             // Test "lead"
             // "lead pipe" -> lead (NN) -> /lɛd/ (EH1)
-            var res3 = _mixed.Process("lead pipe");
+            var res3 = Mixed.Process("lead pipe");
             Assert.Contains("eh1", res3.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("iy1", res3.Phones.Select(p => p.ToLower()));
 
             // "they lead the way" -> lead (VB/VBP) -> /liːd/ (IY1)
-            var res4 = _mixed.Process("they lead the way");
+            var res4 = Mixed.Process("they lead the way");
             Assert.Contains("iy1", res4.Phones.Select(p => p.ToLower()));
 
             // Test "present"
             // "they present the award" -> present (VB) -> /prɪˈzɛnt/ (IY0 Z EH1 N T)
-            var res5 = _mixed.Process("they present the award");
+            var res5 = Mixed.Process("they present the award");
             Assert.Contains("z", res5.Phones.Select(p => p.ToLower()));
 
             // "a birthday present" -> present (NN) -> /ˈprɛzənt/ (EH1 Z AH0 N T)
-            var res6 = _mixed.Process("a birthday present");
+            var res6 = Mixed.Process("a birthday present");
             // actually "present" as NN has [P R EH1 Z AH0 N T] as well in some dicts, 
             // but the main difference is stress and phonemes in some cases.
             // My implementation: VB -> IY0 Z EH1 N T, NN -> EH1 Z AH0 N T
@@ -242,67 +258,69 @@ namespace AstraTTS.Tests
 
             // Test "live"
             // "They live here" -> live (VBP) -> /lɪv/ (IH1)
-            var res7 = _mixed.Process("They live here");
+            var res7 = Mixed.Process("They live here");
             Assert.Contains("ih1", res7.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("ay1", res7.Phones.Select(p => p.ToLower()));
 
             // "a live show" -> live (JJ) -> /laɪv/ (AY1)
-            var res8 = _mixed.Process("a live show");
+            var res8 = Mixed.Process("a live show");
             Assert.Contains("ay1", res8.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("ih1", res8.Phones.Select(p => p.ToLower()));
 
             // Test "record"
             // "record a song" -> record (VB) -> /rɪˈkɔːrd/ (IH0)
-            var res9 = _mixed.Process("I record a song");
+            var res9 = Mixed.Process("I record a song");
             Assert.Contains("ih0", res9.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("eh1", res9.Phones.Select(p => p.ToLower()));
 
             // "a new record" -> record (NN) -> /ˈrɛkərd/ (EH1)
-            var res10 = _mixed.Process("a new record");
+            var res10 = Mixed.Process("a new record");
             Assert.Contains("eh1", res10.Phones.Select(p => p.ToLower()));
             Assert.DoesNotContain("ih0", res10.Phones.Select(p => p.ToLower()));
 
             // Test "object"
             // "I object" -> object (VBP) -> /əbˈdʒɛkt/ (AH0)
-            var res11 = _mixed.Process("I object");
+            var res11 = Mixed.Process("I object");
             Assert.Contains("ah0", res11.Phones.Select(p => p.ToLower()));
 
             // "a flying object" -> object (NN) -> /ˈɒbdʒɪkt/ (AA1)
-            var res12 = _mixed.Process("a flying object");
+            var res12 = Mixed.Process("a flying object");
             Assert.Contains("aa1", res12.Phones.Select(p => p.ToLower()));
 
             // Test "desert"
             // "do not desert me" -> desert (VB) -> /dɪˈzɜːrt/ (IH0 Z ER1 T)
-            var res13 = _mixed.Process("do not desert me");
+            var res13 = Mixed.Process("do not desert me");
             Assert.Contains("er1", res13.Phones.Select(p => p.ToLower()));
 
             // "a hot desert" -> desert (NN) -> /ˈdɛzərt/ (EH1 Z ER0 T)
-            var res14 = _mixed.Process("a hot desert");
+            var res14 = Mixed.Process("a hot desert");
             Assert.Contains("eh1", res14.Phones.Select(p => p.ToLower()));
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestCompoundWords()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // "overload" -> over + load
-            var res1 = _mixed.Process("overload");
+            var res1 = Mixed.Process("overload");
             // "over" -> OW1 V ER0, "load" -> L OW1 D
             Assert.Contains("v", res1.Phones.Select(p => p.ToLower()));
             Assert.Contains("l", res1.Phones.Select(p => p.ToLower()));
 
             // "waterfall" -> water + fall
-            var res2 = _mixed.Process("waterfall");
+            var res2 = Mixed.Process("waterfall");
             Assert.Contains("w", res2.Phones.Select(p => p.ToLower()));
             Assert.Contains("f", res2.Phones.Select(p => p.ToLower()));
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestJapaneseCustomDict()
         {
-            if (_japanese == null) return;
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            Skip.If(_japanese == null, "Japanese dictionary unavailable");
 
             // "TEST_JP" is in custom_dict.txt as "v i d e o"
-            var res = _mixed.Process("TEST_JP");
+            var res = Mixed.Process("TEST_JP");
             Assert.Contains("v", res.Phones);
             Assert.Contains("i", res.Phones);
             Assert.Contains("d", res.Phones);
@@ -310,14 +328,15 @@ namespace AstraTTS.Tests
             Assert.Contains("o", res.Phones);
 
             // "こんにちは" is in custom_dict.txt as "a k i b a r a"
-            var res2 = _mixed.Process("こんにちは");
+            var res2 = Mixed.Process("こんにちは");
             Assert.Contains("k", res2.Phones);
             Assert.Contains("b", res2.Phones);
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestJapaneseLanguageSwitching()
         {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
             // "我刚才在听《さくら》，旋律非常优美。"
             // Expected Segments:
             // 1. "我刚才在听" (ZH)
@@ -326,7 +345,7 @@ namespace AstraTTS.Tests
             // 4. "》，" (Other/Symbol+Punc -> separate or handled)
             // 5. "旋律非常优美" (ZH)
 
-            var res = _mixed.Process("我刚才在听《さくら》，旋律非常优美。");
+            var res = Mixed.Process("我刚才在听《さくら》，旋律非常优美。");
             var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
 
             // Check segments
@@ -342,12 +361,13 @@ namespace AstraTTS.Tests
             // but punctuation should.
             Assert.Contains(".", res.Phones); // Ending period
         }
-        [Fact]
+        [SkippableFact]
         public void TestIssue5_ChineseJapaneseMixedWithKanaDoesNotTurnWholeSentenceToJapanese()
         {
-            if (_japanese == null) return;
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            Skip.If(_japanese == null, "Japanese dictionary unavailable");
 
-            var res = _mixed.Process("今天天气真好，我们去吃ラーメン吧。");
+            var res = Mixed.Process("今天天气真好，我们去吃ラーメン吧。");
             var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
 
             Assert.Contains(segments, s => s.Text.Contains("今天天气真好") && s.Language == PhoneLanguage.Chinese);

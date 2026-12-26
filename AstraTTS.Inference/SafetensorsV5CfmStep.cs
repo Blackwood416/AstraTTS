@@ -1030,42 +1030,136 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         return s.GetElement(0) + s.GetElement(1);
     }
 
-    private static void AttentionScalar(float[] q, float[] k, float[] v, float[] attnOut, int frames, int threads)
+    private static unsafe void AttentionScalar(float[] q, float[] k, float[] v, float[] attnOut, int frames, int threads)
     {
-        Parallel.For(0, Heads, new ParallelOptions { MaxDegreeOfParallelism = threads }, head =>
+        // Portable Vector<float> attention fallback for ARM64/NEON and non-AVX2 x86.
+        // Processes 4 queries per block so K/V vector loads are reused across queries.
+        const int Br = 4;
+        int width = Vector<float>.Count;
+        int qBlocks = (frames + Br - 1) / Br;
+        Parallel.For(0, Heads * qBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, task =>
         {
-            var scores = new float[frames];
+            int head = task / qBlocks;
+            int qb = task % qBlocks;
+            int i0 = qb * Br;
+            int rows = Math.Min(Br, frames - i0);
             int col = head * HeadDim;
-            for (int i = 0; i < frames; i++)
+            var scores = ArrayPool<float>.Shared.Rent(Br * frames);
+            try
             {
-                int qi = i * Hidden + col;
-                float max = float.NegativeInfinity;
-                for (int j = 0; j < frames; j++)
+                fixed (float* qp = q, kp = k, vp = v, op = attnOut, sc = scores)
                 {
-                    int kj = j * Hidden + col;
-                    float dot = 0;
-                    for (int d = 0; d < HeadDim; d++) dot += q[qi + d] * k[kj + d];
-                    dot *= 0.125f;
-                    scores[j] = dot;
-                    if (dot > max) max = dot;
-                }
-                double sum = 0;
-                for (int j = 0; j < frames; j++)
-                {
-                    float e = MathF.Exp(scores[j] - max);
-                    scores[j] = e;
-                    sum += e;
-                }
-                float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
-                int oi = i * Hidden + col;
-                for (int d = 0; d < HeadDim; d++)
-                {
-                    float acc = 0;
-                    for (int j = 0; j < frames; j++) acc += scores[j] * inv * v[j * Hidden + col + d];
-                    attnOut[oi + d] = acc;
+                    if (rows == Br)
+                    {
+                        for (int j = 0; j < frames; j++)
+                        {
+                            float* krow = kp + (long)j * Hidden + col;
+                            var a0 = Vector<float>.Zero; var a1 = Vector<float>.Zero;
+                            var a2 = Vector<float>.Zero; var a3 = Vector<float>.Zero;
+                            float* q0 = qp + (long)(i0 + 0) * Hidden + col;
+                            float* q1 = qp + (long)(i0 + 1) * Hidden + col;
+                            float* q2 = qp + (long)(i0 + 2) * Hidden + col;
+                            float* q3 = qp + (long)(i0 + 3) * Hidden + col;
+                            for (int d = 0; d < HeadDim; d += width)
+                            {
+                                var kv = Unsafe.ReadUnaligned<Vector<float>>(krow + d);
+                                a0 = Vector.Add(a0, Vector.Multiply(Unsafe.ReadUnaligned<Vector<float>>(q0 + d), kv));
+                                a1 = Vector.Add(a1, Vector.Multiply(Unsafe.ReadUnaligned<Vector<float>>(q1 + d), kv));
+                                a2 = Vector.Add(a2, Vector.Multiply(Unsafe.ReadUnaligned<Vector<float>>(q2 + d), kv));
+                                a3 = Vector.Add(a3, Vector.Multiply(Unsafe.ReadUnaligned<Vector<float>>(q3 + d), kv));
+                            }
+                            sc[0 * frames + j] = PortableVectorSum(a0) * 0.125f;
+                            sc[1 * frames + j] = PortableVectorSum(a1) * 0.125f;
+                            sc[2 * frames + j] = PortableVectorSum(a2) * 0.125f;
+                            sc[3 * frames + j] = PortableVectorSum(a3) * 0.125f;
+                        }
+                        for (int r = 0; r < Br; r++)
+                        {
+                            float* row = sc + r * frames;
+                            float max = float.NegativeInfinity;
+                            for (int j = 0; j < frames; j++) if (row[j] > max) max = row[j];
+                            double sum = 0;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float e = MathF.Exp(row[j] - max);
+                                row[j] = e;
+                                sum += e;
+                            }
+                            float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
+                            for (int j = 0; j < frames; j++) row[j] *= inv;
+                        }
+                        for (int dc = 0; dc < HeadDim; dc += width)
+                        {
+                            var a0 = Vector<float>.Zero; var a1 = Vector<float>.Zero;
+                            var a2 = Vector<float>.Zero; var a3 = Vector<float>.Zero;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                var vv = Unsafe.ReadUnaligned<Vector<float>>(vp + (long)j * Hidden + col + dc);
+                                a0 = Vector.Add(a0, Vector.Multiply(new Vector<float>(sc[0 * frames + j]), vv));
+                                a1 = Vector.Add(a1, Vector.Multiply(new Vector<float>(sc[1 * frames + j]), vv));
+                                a2 = Vector.Add(a2, Vector.Multiply(new Vector<float>(sc[2 * frames + j]), vv));
+                                a3 = Vector.Add(a3, Vector.Multiply(new Vector<float>(sc[3 * frames + j]), vv));
+                            }
+                            Unsafe.WriteUnaligned(op + (long)(i0 + 0) * Hidden + col + dc, a0);
+                            Unsafe.WriteUnaligned(op + (long)(i0 + 1) * Hidden + col + dc, a1);
+                            Unsafe.WriteUnaligned(op + (long)(i0 + 2) * Hidden + col + dc, a2);
+                            Unsafe.WriteUnaligned(op + (long)(i0 + 3) * Hidden + col + dc, a3);
+                        }
+                    }
+                    else
+                    {
+                        for (int r = 0; r < rows; r++)
+                        {
+                            int i = i0 + r;
+                            float* qrow = qp + (long)i * Hidden + col;
+                            float* row = sc + r * frames;
+                            float max = float.NegativeInfinity;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float* krow = kp + (long)j * Hidden + col;
+                                var acc = Vector<float>.Zero;
+                                for (int d = 0; d < HeadDim; d += width)
+                                    acc = Vector.Add(acc, Vector.Multiply(
+                                        Unsafe.ReadUnaligned<Vector<float>>(qrow + d),
+                                        Unsafe.ReadUnaligned<Vector<float>>(krow + d)));
+                                float s = PortableVectorSum(acc) * 0.125f;
+                                row[j] = s;
+                                if (s > max) max = s;
+                            }
+                            double sum = 0;
+                            for (int j = 0; j < frames; j++)
+                            {
+                                float e = MathF.Exp(row[j] - max);
+                                row[j] = e;
+                                sum += e;
+                            }
+                            float inv = sum > 0 ? (float)(1.0 / sum) : 0f;
+                            for (int j = 0; j < frames; j++) row[j] *= inv;
+                            float* orow = op + (long)i * Hidden + col;
+                            for (int dc = 0; dc < HeadDim; dc += width)
+                            {
+                                var acc = Vector<float>.Zero;
+                                for (int j = 0; j < frames; j++)
+                                    acc = Vector.Add(acc, Vector.Multiply(new Vector<float>(row[j]),
+                                        Unsafe.ReadUnaligned<Vector<float>>(vp + (long)j * Hidden + col + dc)));
+                                Unsafe.WriteUnaligned(orow + dc, acc);
+                            }
+                        }
+                    }
                 }
             }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(scores);
+            }
         });
+    }
+
+    private static float PortableVectorSum(Vector<float> v)
+    {
+        float s = 0f;
+        for (int i = 0; i < Vector<float>.Count; i++) s += v[i];
+        return s;
     }
 
     private static void ApplyRope(float[] data, int frames, float[] cosTable, float[] sinTable)

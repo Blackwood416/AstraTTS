@@ -320,18 +320,24 @@ namespace AstraTTS.Web.Controllers
         private static string? FindFfmpeg()
         {
             string exe = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+            var dirs = new List<string>();
             string? pathEnv = Environment.GetEnvironmentVariable("PATH");
             if (!string.IsNullOrEmpty(pathEnv))
+                dirs.AddRange(pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+            if (OperatingSystem.IsMacOS())
             {
-                foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                // .app launched from Finder has a minimal PATH; Homebrew installs live here.
+                dirs.Add("/opt/homebrew/bin");
+                dirs.Add("/usr/local/bin");
+            }
+            foreach (var dir in dirs)
+            {
+                try
                 {
-                    try
-                    {
-                        string candidate = Path.Combine(dir.Trim(), exe);
-                        if (System.IO.File.Exists(candidate)) return candidate;
-                    }
-                    catch { /* ignore malformed PATH entries */ }
+                    string candidate = Path.Combine(dir.Trim(), exe);
+                    if (System.IO.File.Exists(candidate)) return candidate;
                 }
+                catch { /* ignore malformed PATH entries */ }
             }
             return null;
         }

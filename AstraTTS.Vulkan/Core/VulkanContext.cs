@@ -52,12 +52,12 @@ public sealed unsafe class VulkanContext : IDisposable
 
     private void Initialize(int deviceIndex, bool enableValidation)
     {
-        string loader = OperatingSystem.IsWindows() ? "vulkan-1.dll"
-            : OperatingSystem.IsMacOS() ? "libvulkan.1.dylib"
-            : "libvulkan.so.1";
-        VkResult init = VorticeVk.vkInitialize(loader);
-        if (init != VkResult.Success)
-            throw new VulkanException($"Vulkan loader '{loader}' unavailable: {init}");
+        if (!VulkanLoader.TryInitialize(out string loader, out VkResult init))
+            throw new VulkanException(
+                $"Vulkan loader unavailable (tried {string.Join(", ", VulkanLoader.CandidateLoaders())}): {init}");
+        VkVersion loaderVersion = VulkanLoader.QueryLoaderVersion();
+        VkVersion appApiVersion = VulkanLoader.ClampApplicationApiVersion(loaderVersion);
+        bool portability = VulkanLoader.HasInstanceExtension(VulkanLoader.PortabilityEnumerationExtension);
 
         // Pick physical device first using probe-like enumeration so device selection is explicit.
         byte* appName = (byte*)Marshal.StringToCoTaskMemUTF8("AstraTTS.Vulkan");
@@ -71,7 +71,7 @@ public sealed unsafe class VulkanContext : IDisposable
                 applicationVersion = new VkVersion(1, 0, 0),
                 pEngineName = engineName,
                 engineVersion = new VkVersion(1, 0, 0),
-                apiVersion = new VkVersion(1, 3, 0),
+                apiVersion = appApiVersion,
             };
 
             var layerName = Marshal.StringToCoTaskMemUTF8("VK_LAYER_KHRONOS_validation");
@@ -109,18 +109,32 @@ public sealed unsafe class VulkanContext : IDisposable
                     }
                 }
 
-                var create = new VkInstanceCreateInfo
+                byte* portabilityName = portability
+                    ? (byte*)Marshal.StringToCoTaskMemUTF8(VulkanLoader.PortabilityEnumerationExtension)
+                    : null;
+                byte** portabilityPtrs = portability ? &portabilityName : null;
+                try
                 {
-                    sType = VkStructureType.InstanceCreateInfo,
-                    pApplicationInfo = &app,
-                    enabledLayerCount = layerCount,
-                    ppEnabledLayerNames = layerPtrs,
-                };
-                VkInstance instance = default;
-                VkResult r = VorticeVk.vkCreateInstance(&create, null, &instance);
-                if (r != VkResult.Success)
-                    throw new VulkanException($"vkCreateInstance failed: {r}");
-                Instance = instance;
+                    var create = new VkInstanceCreateInfo
+                    {
+                        sType = VkStructureType.InstanceCreateInfo,
+                        pApplicationInfo = &app,
+                        enabledLayerCount = layerCount,
+                        ppEnabledLayerNames = layerPtrs,
+                        flags = portability ? VkInstanceCreateFlags.EnumeratePortabilityKHR : VkInstanceCreateFlags.None,
+                        enabledExtensionCount = portability ? 1u : 0u,
+                        ppEnabledExtensionNames = portabilityPtrs,
+                    };
+                    VkInstance instance = default;
+                    VkResult r = VorticeVk.vkCreateInstance(&create, null, &instance);
+                    if (r != VkResult.Success)
+                        throw new VulkanException($"vkCreateInstance failed: {r}");
+                    Instance = instance;
+                }
+                finally
+                {
+                    if (portabilityName != null) Marshal.FreeCoTaskMem((IntPtr)portabilityName);
+                }
             }
             finally
             {
@@ -180,6 +194,8 @@ public sealed unsafe class VulkanContext : IDisposable
             enabledExts.Add("VK_KHR_shader_bfloat16");
         if (DeviceInfo.Extensions.Contains("VK_KHR_push_descriptor"))
             enabledExts.Add("VK_KHR_push_descriptor");
+        if (DeviceInfo.Extensions.Contains("VK_KHR_portability_subset"))
+            enabledExts.Add("VK_KHR_portability_subset");
         // These are core in 1.2/1.3, but enabling when exposed is harmless and documents intent.
         // Do not enable promoted extensions that the loader may reject on strict implementations.
 
@@ -199,26 +215,28 @@ public sealed unsafe class VulkanContext : IDisposable
 
             bool hasCoopExt = enabledExts.Contains("VK_KHR_cooperative_matrix");
             bool hasBf16Ext = enabledExts.Contains("VK_KHR_shader_bfloat16");
+            bool api12 = DeviceInfo.ApiVersion >= new VkVersion(1, 2, 0);
+            bool api13 = DeviceInfo.ApiVersion >= new VkVersion(1, 3, 0);
             VkPhysicalDeviceVulkan11Features f11 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan11Features,
-                storageBuffer16BitAccess = DeviceInfo.HasStorageBuffer16Bit,
-                uniformAndStorageBuffer16BitAccess = DeviceInfo.HasStorageBuffer16Bit,
+                storageBuffer16BitAccess = api12 && DeviceInfo.HasStorageBuffer16Bit,
+                uniformAndStorageBuffer16BitAccess = api12 && DeviceInfo.HasStorageBuffer16Bit,
             };
             VkPhysicalDeviceVulkan12Features f12 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan12Features,
-                storageBuffer8BitAccess = DeviceInfo.HasStorageBuffer8Bit,
-                uniformAndStorageBuffer8BitAccess = DeviceInfo.HasStorageBuffer8Bit,
-                shaderFloat16 = DeviceInfo.HasShaderFloat16,
-                shaderInt8 = DeviceInfo.HasShaderInt8,
-                vulkanMemoryModel = DeviceInfo.HasVulkanMemoryModel,
+                storageBuffer8BitAccess = api12 && DeviceInfo.HasStorageBuffer8Bit,
+                uniformAndStorageBuffer8BitAccess = api12 && DeviceInfo.HasStorageBuffer8Bit,
+                shaderFloat16 = api12 && DeviceInfo.HasShaderFloat16,
+                shaderInt8 = api12 && DeviceInfo.HasShaderInt8,
+                vulkanMemoryModel = api12 && DeviceInfo.HasVulkanMemoryModel,
             };
             VkPhysicalDeviceVulkan13Features f13 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan13Features,
-                synchronization2 = DeviceInfo.HasSynchronization2,
-                subgroupSizeControl = DeviceInfo.HasSubgroupSizeControl,
+                synchronization2 = api13 && DeviceInfo.HasSynchronization2,
+                subgroupSizeControl = api13 && DeviceInfo.HasSubgroupSizeControl,
             };
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = new()
             {
@@ -233,15 +251,19 @@ public sealed unsafe class VulkanContext : IDisposable
                 shaderBFloat16DotProduct = hasBf16Ext && DeviceInfo.HasBfloat16DotProduct,
                 shaderBFloat16CooperativeMatrix = hasBf16Ext && DeviceInfo.HasBfloat16CoopMat,
             };
-            f11.pNext = &f12;
-            f12.pNext = &f13;
-            f13.pNext = &fcm;
-            fcm.pNext = &fbf;
+            // Chain only feature structs supported by the device's Vulkan version/extensions.
+            // MoltenVK (macOS) exposes Vulkan 1.2 and no cooperative-matrix/bfloat16 extensions;
+            // putting Vulkan13Features or unsupported extension structs in pNext is invalid there.
+            void* next = null;
+            if (hasBf16Ext) { fbf.pNext = next; next = &fbf; }
+            if (hasCoopExt) { fcm.pNext = next; next = &fcm; }
+            if (api13) { f13.pNext = next; next = &f13; }
+            if (api12) { f12.pNext = next; next = &f12; f11.pNext = &f12; next = &f11; }
 
             var deviceCreate = new VkDeviceCreateInfo
             {
                 sType = VkStructureType.DeviceCreateInfo,
-                pNext = &f11,
+                pNext = next,
                 queueCreateInfoCount = 1,
                 pQueueCreateInfos = &qci,
                 enabledExtensionCount = (uint)enabledExts.Count,
