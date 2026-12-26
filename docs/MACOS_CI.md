@@ -27,11 +27,31 @@ V2Engine 的纯托管推理内核原先大量依赖 AVX2/FMA 快路径；Apple S
 - 本地用 `DOTNET_EnableAVX2=0` / `DOTNET_EnableAVX=0` / `DOTNET_EnableFMA=0`
   （以及在 x64 上进一步用 `DOTNET_EnableHWIntrinsic=0`）验证了回退路径：
   - `V5PipelineParityTests` 2/2 通过（CPU 回退约 4m36s；AVX2 正常路径为秒级）。
-  - `NativeInferenceKernelTests` 24/24（含 `DOTNET_EnableHWIntrinsic=0`）。
-  - `F32GptStepBatchTests`、`GptStepBatchTests` 在 `DOTNET_EnableHWIntrinsic=0` 下通过。
+  - `NativeInferenceKernelTests` 26/26（含 `DOTNET_EnableHWIntrinsic=0`，新增 `SgemmPackedBTaps` 越界 shift 与 `ManagedSgemm` 仅清零输出区回归用例）。
+  - `F32GptStepBatchTests`、`GptStepBatchTests` 在 `DOTNET_EnableHWIntrinsic=0`、`ASTRATTS_GPT_STEP_THREADS=3` 下通过。
   - CLI 端到端：V2 短句合成约 3.5s；V5 短句合成约 9s（模型加载约 14s，CFM ODE 约 7.4s）。
   - 结论：macOS ARM64 无 AVX2 时可正确推理，但 CPU 性能明显低于 AVX2 桌面路径；
     需要 GPU 加速时可尝试 MoltenVK/Vulkan（见 1.2）。
+- **真实模型 CI 首轮暴露并修复的 ARM64 问题**：
+  - `SafetensorsGptStep.Batch.cs` 的 5 处按槽位 `_pool.Dispatch(tid => if (tid >= B) return; ...)` 在
+    低核 macOS runner（3 核，`ThreadCount=3 < B=4`）下第 4 槽未执行，导致 `StepBatch` 返回 `null`。
+    已改为 `for (int b = tid; b < B; b += threads)` 跨步循环，并同步修正 `QScale/QZp/QBuf` 槽位下标；
+    在本地以 `ASTRATTS_GPT_STEP_THREADS=1/2/3/8` 验证逐位一致。
+  - `NativeBlas.SgemmPackedBTaps` 非 AVX2 回退对 `shift < -m`（膨胀卷积短序列）未钳制上界，
+    `Array.Clear` 会越过 `tmp` 租用长度抛 `IndexOutOfRangeException`；已改为 `Math.Clamp(-shift, 0, m)` /
+    `Math.Clamp(m - shift, 0, m)`。
+  - `NativeBlas.ManagedSgemm` 在 `accumulate=false` 时由 `Array.Clear(c)` 改为只清零 `[0..m, 0..n)`
+    输出区域（保留池化缓冲/子矩阵切片相邻数据）；`BackendName` 在 ARM64 返回 `managed portable` 而非
+    `managed AVX2/FMA`。
+  - `SafetensorsGptStep` / `SafetensorsGptStepF32` 的 `Dispose` 在 `DisposeBatch()` 后等待 `_stepLock`
+    再释放 `_pool`，避免与在途 `StepSingleCore`/`StepBatchCore` 竞态；`StepBatch` 边界检查改为
+    `inputs.Count > _maxBatchSize || inputs.Count > 4`，防止 `Load(path, 1/2)` 仍接受 4 项显式批。
+  - `tools/verify_wav.py` 补齐截断 chunk、`block_align`、`channels/sample_rate`、数据对齐、非有限样本
+    与 `--max-peak` 校验；CI 增加 `--max-duration 15`、`2>&1 | tee` 捕获失败原因。
+  - `MixedLanguageG2PTests.TestJapaneseCustomDict` 改为自建临时词典并用 `{ja TEST_JP}` 强制走日语路由，
+    不再依赖 `resources/shared/custom_dict.txt` 中被注释掉的测试条目（resources-minimal.zip 中这些条目是注释）。
+  - 以上修复经 agy-opt 与 debug-agy 只读审查复核（报告在 `test_outputs/agy_macos_review.md`、
+    `test_outputs/debug_macos_review.md`，未入库）。
 
 ### 1.2 Vulkan / MoltenVK 兼容
 
@@ -78,43 +98,97 @@ V2Engine 的纯托管推理内核原先大量依赖 AVX2/FMA 快路径；Apple S
 - `ChineseG2PTests`、`G2PNormalizationTests`、`MixedLanguageG2PTests`、`JapaneseG2PTests`
   在资源文件缺失时通过 `SkippableFact` / `SkippableTheory` + `Skip.If` 跳过；
 - `JapaneseG2PTests` 的词典查找改用 `Path.Combine`（兼容 `/`），支持 `ASTRATTS_SHARED_DIR`；
-- 干净 checkout（无 `resources/`、无模型）测试结果：
-  - Linux/macOS：核心 **122 passed / 69 skipped / 191**，Web **163/163**；
-  - Windows：核心 **134 passed / 57 skipped / 191**，Web **163/163**；
-  - 带真实资源与模型时（本地）：核心 **191/191**，Web **163/163**。
+- 干净 checkout（无 `resources/`、无模型）测试结果（run `51993091136`）：
+  - Linux/macOS：核心 **124 passed / 69 skipped / 193**，Web **163/163**；
+  - Windows：核心 **136 passed / 57 skipped / 193**，Web **163/163**；
+  - 带真实资源与模型时（本地）：核心 **193/193**，Web **163/163**。
 
-### 1.5 GitHub Actions CI
+### 1.5 GitHub Actions CI（标准矩阵）
 
-新增 `.github/workflows/ci.yml`：
+`.github/workflows/ci.yml`：
 
-- 触发：`push`（任意分支）、`pull_request`、`workflow_dispatch`。
+- 触发：`push`（仅 `main`，忽略 `docs/**` / `*.md` / `**/*.md`）、`pull_request`（同样忽略纯文档改动）、
+  `workflow_dispatch`（可选 `real_models: true` 只跑真实模型 job，不重复跑标准矩阵）。
+- 并发组按 `inputs.real_models` 拆为 `standard` / `real-models`，避免手动真实模型验证与普通 CI 互相取消；
+  标准矩阵与真实模型 job 均设置 `timeout-minutes: 30`，防止 macOS runner 挂起消耗资源。
 - 矩阵：`linux-x64`（ubuntu-latest）、`windows-x64`（windows-latest）、`macos-arm64`（macos-latest）。
 - 每个平台：
   1. `dotnet restore` / `dotnet build -c Release`；
-  2. `dotnet test` 核心与 Web 测试；
+  2. `dotnet test` 核心与 Web 测试；失败时上传 `TestResults/**` artifact（`test-results-<platform>`）；
   3. Linux/Windows 额外以 `DOTNET_EnableHWIntrinsic=0`、`DOTNET_EnableAVX=0`、`DOTNET_EnableAVX2=0`、
      `DOTNET_EnableFMA=0` 运行 `NativeInferenceKernelTests`，防止回退路径退化；
-  4. macOS 额外执行 `dotnet publish`（osx-arm64，self-contained）发布 Web + CLI，校验
-     `astra-server` / `astra-cli` 可执行文件、`libopenjtalk-lang.dylib` / `libtokenizers_proto.dylib` /
-     `libonnxruntime.dylib` 存在，并运行 `./publish-mac-arm64/astra-cli --help` 冒烟。
+  4. macOS 额外执行 `dotnet publish`（osx-arm64，self-contained）分别发布到 `publish-mac-web` / `publish-mac-cli`，
+     校验 `astra-server` / `astra-cli` 可执行文件、`libopenjtalk-lang.dylib` / `libtokenizers_proto.dylib` /
+     `libonnxruntime.dylib` 存在，并运行 `./publish-mac-cli/astra-cli --help` 冒烟。
 
-CI 运行结果（run `51980825825`，2026-12-27）：
+标准 CI 结果（run `51993091136`，2026-12-27）：
 
 | Job | 结果 | 说明 |
 | :--- | :--- | :--- |
-| `linux-x64` | ✅ success | 核心 122 pass / 69 skip，Web 163 pass，fallback 24/24 |
-| `windows-x64` | ✅ success | 核心 134 pass / 57 skip，Web 163 pass，fallback 24/24 |
-| `macos-arm64` | ✅ success | 核心 122 pass / 69 skip，Web 163 pass，osx-arm64 publish + dylib 校验 + CLI `--help` |
+| `linux-x64` | ✅ success | 核心 124 pass / 69 skip / 193，Web 163 pass，fallback 26/26 |
+| `windows-x64` | ✅ success | 核心 136 pass / 57 skip / 193，Web 163 pass，fallback 26/26 |
+| `macos-arm64` | ✅ success | 核心 124 pass / 69 skip / 193，Web 163 pass，osx-arm64 publish + dylib 校验 + CLI `--help` |
+
+### 1.6 macOS ARM64 真实模型 CI（手动，按需触发）
+
+为满足“在 macOS CI 上跑真实模型”的需求，新增 `macos-real-model` job（`workflow_dispatch` 且
+`real_models=true` 时运行，标准矩阵自动跳过，仅占 1 个 macOS runner）：
+
+```bash
+gh workflow run ci.yml --repo Blackwood416/AstraTTS --ref main -f real_models=true
+```
+
+资源来源：
+- 共享 G2P/BERT：从 Release `1.2.2` 下载 `resources-minimal.zip`（约 1.23GB），只解压
+  `shared/g2p`、`shared/v1_extra/bert`（含 tokenizer 与 `roberta.onnx`）与 `custom_dict.txt`，
+  在 runner 上安装 `onnx/numpy/safetensors` 并运行 `tools/converter/bert_safetensors.py`
+  生成 `shared/v1_extra/bert/bert.safetensors`（约 8s）。
+- V5/V2 native 模型：新增 GitHub Release **`ci-models-v1`**，包含 19 个资产（共 3.74GB）：
+  `v5opt__*`（9 个 safetensors + config.json + 参考 wav，2.27GB）与 `default__*`
+  （5 个 safetensors + config.json + sv_emb.npy + 参考 wav，1.29GB）。仅真实模型 job 按需下载，
+  不进入仓库与标准 CI。
+
+真实模型 job 步骤（全部在 macOS ARM64 runner，CPU 可移植回退路径，3 核）：
+1. 下载/转换上述资源到 `resources/`（标准下载约 1 分钟）；
+2. `dotnet test` Web 测试（163/163）；
+3. `dotnet publish -r osx-arm64 --self-contained true` 发布 Web（`publish-mac-web`）与 CLI（`publish-mac-cli`），
+   校验可执行文件与 3 个 dylib，链接 `publish-mac-cli/resources -> resources`；
+4. 真实模型 CLI 非流式合成：`config.ci-v5.yaml`（V5 v5opt）与 `config.ci-v2.yaml`（v2ProPlus default）
+   各合成“今天天气不错。”，`tools/verify_wav.py` 校验采样率/声道/时长/峰值/RMS/文件完整性；
+5. 真实模型 CLI 流式合成（V5 `--stream-file`）并校验 WAV；
+6. 真实权重单测分 5 组串行执行（控内存）：`GptStepBatchTests`（含 F32 子串匹配，2 个）、
+   `F32GptStepBatchTests`（1）、`BertConcurrencyTests`（1）、`ConcurrentBackendSafetyTests`（6）、
+   G2P 四类测试（38）；
+7. 写 `$GITHUB_STEP_SUMMARY`（资源大小、WAV 指标、测试结果）并上传 artifact
+   `macos-real-model-audio`（3 个 WAV、指标与测试日志，保留 7 天）。
+
+真实模型 CI 成功结果（run **`51991623731`**，2026-12-27，head `0f22941`，总耗时约 11 分钟）：
+
+| 项目 | 结果 |
+| :--- | :--- |
+| V5 CLI 非流式 | 合成 54.9s（3 核 ARM64 CPU 回退），WAV **48000Hz** 1ch 1.880s peak 0.9138 rms 0.1544 |
+| V2 CLI 非流式 | 合成 38.4s，WAV **32000Hz** 1ch 2.840s peak 0.9233 rms 0.1586 |
+| V5 CLI 流式 | 首块 53.8s，WAV **48000Hz** 1ch 2.160s peak 0.9192 rms 0.1926（CPU 回退 RTF 24.9） |
+| Web 测试 | 163/163 通过 |
+| 真实权重单测 | GptStep/F32 batch 3 项、BertConcurrency 1 项、ConcurrentBackendSafety 6 项、G2P 38 项全部通过（0 failed/0 skipped） |
+| 发布产物 | `astra-server`/`astra-cli` 可执行，3 个 dylib 存在，`astra-cli --help` 通过 |
+| Artifact | `macos-real-model-audio`（约 1.05MB，含 3 个 WAV + 指标/测试日志） |
+
+该 job 首轮运行（`51985644433`）暴露了低核 ARM64 下 `gpt_step` 批量 `ThreadCount < B` 空引用与
+`resources-minimal.zip` 中 `custom_dict.txt` 测试条目被注释导致 G2P 测试失败，均已修复并在
+run `51991623731` 验证通过。
 
 ---
 
 ## 2. 已知限制与后续
 
-1. **macOS 实机模型推理未在 CI 中跑**：模型/G2P 资源体积过大（`resources-minimal.zip` 约 1.2GB），
-   CI 仅验证构建、无资源单测、ARM64 可移植内核测试和发布产物；本地已用 x64 禁 AVX2 端到端验证
-   V5/V2 回退推理。后续可选加一个手动触发的 macOS 实机推理 job，从 Release 下载资源包。
+1. **真实模型 CI 为手动按需 job**：需下载约 4.9GB 资源，3 核 macOS runner 上总耗时约 11 分钟
+   （CPU 回退 V5 合成 ~55s、流式 RTF ~25），因此不随 push/PR 自动运行；资源已托管在 Release
+   `ci-models-v1`，不会占用仓库体积。后续可加缓存或直接把 `bert.safetensors` 也放进 Release 省去转换。
 2. **Apple Silicon CPU 性能**：非 AVX2 回退正确但比 AVX2 慢（V5 CFM 500 帧约 1.5s/步，AVX2 为
-   数十毫秒级）；后续可为 ARM64 增加 NEON 专用 micro-kernel / 批处理，或依赖 MoltenVK Vulkan。
+   数十毫秒级；真实模型 CI 上 V5 合成 ~55s）；agy 审查指出非 AVX2 的 `QuantizedMatMulBatch` /
+   `F32MatMulBatch` 仍为单线程标量、`AttentionScalar` 目前未被调用（实际走 `AttentionSgemm`），
+   后续可为 ARM64 增加 NEON/AdvSimd 专用 micro-kernel 与并行回退，或依赖 MoltenVK Vulkan。
 3. **Intel Mac（osx-x64）**：`Microsoft.ML.OnnxRuntime 1.31.1` 不包含 `osx-x64` 原生库，
    因此 V1 ONNX 引擎在 Intel Mac 上不可用；V2 纯托管 native safetensors 路径不依赖 ORT，
    可在 osx-x64 构建运行。本轮 CI 仅覆盖 `osx-arm64`。

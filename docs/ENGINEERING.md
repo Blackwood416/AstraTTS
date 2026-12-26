@@ -124,9 +124,19 @@
     `SafetensorsV5CfmStep.AttentionScalar` 改为 `Vector<float>` 可移植回退（ARM64/NEON，无 AVX2 可正确推理）；
     Vulkan loader 支持 macOS 多路径/portability enumeration/API 版本钳制/条件特性链；CLI 与 OpenAI 端点
     增加 Homebrew 路径探测；G2P 测试在无 `resources/` 时跳过。新增 `.github/workflows/ci.yml`
-    （linux-x64 / windows-x64 / macos-arm64），CI run `51980825825` 三个 job 全部通过，macOS 额外完成
-    osx-arm64 self-contained publish、原生 dylib 校验与 `astra-cli --help` 冒烟。
-- 测试：核心套件 **191/191** + Web 套件 **163/163** 全部通过。
+    （linux-x64 / windows-x64 / macos-arm64），标准 CI run `51993091136` 三个 job 全部通过，macOS 额外完成
+    osx-arm64 self-contained publish（Web/CLI 分目录）、原生 dylib 校验与 `astra-cli --help` 冒烟。
+  - **macOS ARM64 真实模型 CI（手动按需）**：`workflow_dispatch` 输入 `real_models=true` 只跑
+    `macos-real-model` job（标准矩阵自动跳过）；从 Release `1.2.2` 的 `resources-minimal.zip` 提取
+    g2p/tokenizer 并转换 `bert.safetensors`，从 Release `ci-models-v1`（19 资产/3.74GB）下载
+    v5opt/default native safetensors，执行 Web 测试、osx-arm64 Web/CLI 发布与 dylib 校验、
+    V5/V2 非流式与 V5 流式真实模型 CLI 合成（`tools/verify_wav.py` 校验 WAV）及 5 组真实权重单测，
+    输出 `$GITHUB_STEP_SUMMARY` 与 `macos-real-model-audio` artifact。run `51991623731` 全部通过
+    （V5 48kHz/1.880s、V2 32kHz/2.840s、V5 流式 48kHz/2.160s；真实权重单测 48 项 + Web 163 项全过）。
+    首轮真实模型 CI 暴露并修复了低核 ARM64 下 V5 `gpt_step` 批量 `ThreadCount < B` 空引用、
+    `SgemmPackedBTaps` 越界 shift、`ManagedSgemm` 全数组清零、`Dispose` 与 worker 竞态、
+    `verify_wav.py` 截断/对齐校验等（详见 `docs/MACOS_CI.md`）。
+- 测试：核心套件 **193/193** + Web 套件 **163/163** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -286,10 +296,12 @@
   `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **191/191** + Web **163/163** 通过；Release 构建 0 错误。
-- GitHub Actions（`.github/workflows/ci.yml`，run `51980825825`）：Linux/macOS/Windows 三平台构建与测试通过；
-  无资源干净 checkout 下核心 122 pass/69 skip（Linux/macOS）、134 pass/57 skip（Windows），Web 163 pass；
-  x64 禁硬件 intrinsic 的 `NativeInferenceKernelTests` 24/24；macOS arm64 self-contained publish 与 CLI 冒烟通过。
+  核心 **193/193** + Web **163/163** 通过；Release 构建 0 错误。
+- GitHub Actions 标准矩阵（`.github/workflows/ci.yml`，run `51993091136`）：Linux/macOS/Windows 三平台构建与测试通过；
+  无资源干净 checkout 下核心 124 pass/69 skip（Linux/macOS）、136 pass/57 skip（Windows），Web 163 pass；
+  x64 禁硬件 intrinsic 的 `NativeInferenceKernelTests` 26/26；macOS arm64 self-contained publish 与 CLI 冒烟通过。
+- GitHub Actions 真实模型 job（run `51991623731`，macOS ARM64 3 核）：V5/V2 非流式与 V5 流式 CLI 合成成功，
+  WAV 校验通过，真实权重单测 48 项与 Web 163 项全部通过；artifact `macos-real-model-audio` 保留 7 天。
   本地禁 AVX2/FMA 端到端：V5PipelineParityTests 2/2、V2/V5 CLI 合成成功（详见 `docs/MACOS_CI.md`）。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
@@ -340,6 +352,7 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    等旧目录仍只有 ONNX，清单中会显示 invalid；推荐发布目录为 `default` 与 `v5opt`，后续可清理旧目录。
 7. **文档历史化**：`docs/ARCHITECTURE.md` 与 `docs/MODEL_SPECIFICATION.md` 已更新为当前架构；
    `docs/HANDOFF_V5_REAL_MODEL.md`、`docs/GSV_V5_NATIVE_ONNX_RESEARCH.md` 已加归档标注并保留为历史记录。
-8. **macOS / 跨平台 CI**：已完成 Apple Silicon 可移植 CPU 回退、macOS Vulkan loader 兼容与
-   GitHub Actions 三平台 CI；macOS 实机模型推理（资源包过大）与 MoltenVK GPU 数值验收尚未在 CI 中覆盖，
-   Intel Mac 的 V1 ORT 原生库缺失，详见 `docs/MACOS_CI.md`。
+8. **macOS / 跨平台 CI**：已完成 Apple Silicon 可移植 CPU 回退、macOS Vulkan loader 兼容、
+   GitHub Actions 三平台标准 CI 与手动 macOS ARM64 真实模型 CI（V5/V2/流式 CLI + 真实权重单测）；
+   真实模型 job 为按需手动（约 4.9GB 下载、约 11 分钟），MoltenVK GPU 数值验收与 Intel Mac V1 ORT
+   原生库仍未覆盖，详见 `docs/MACOS_CI.md`。
