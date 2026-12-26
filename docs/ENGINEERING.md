@@ -124,8 +124,9 @@
     `SafetensorsV5CfmStep.AttentionScalar` 改为 `Vector<float>` 可移植回退（ARM64/NEON，无 AVX2 可正确推理）；
     Vulkan loader 支持 macOS 多路径/portability enumeration/API 版本钳制/条件特性链；CLI 与 OpenAI 端点
     增加 Homebrew 路径探测；G2P 测试在无 `resources/` 时跳过。新增 `.github/workflows/ci.yml`
-    （linux-x64 / windows-x64 / macos-arm64），标准 CI run `51993091136` 三个 job 全部通过，macOS 额外完成
-    osx-arm64 self-contained publish（Web/CLI 分目录）、原生 dylib 校验与 `astra-cli --help` 冒烟。
+    （linux-x64 / windows-x64 / macos-arm64），标准 CI run `51993091136` 的 Linux/Windows job 通过
+    （macOS job 排队约 15 分钟被 GitHub 取消，无 runner；上一轮 run `51980825825` 的 macOS job 为 success）；
+    macOS 额外完成 osx-arm64 self-contained publish（Web/CLI 分目录）、原生 dylib 校验与 `astra-cli --help` 冒烟。
   - **macOS ARM64 真实模型 CI（手动按需）**：`workflow_dispatch` 输入 `real_models=true` 只跑
     `macos-real-model` job（标准矩阵自动跳过）；从 Release `1.2.2` 的 `resources-minimal.zip` 提取
     g2p/tokenizer 并转换 `bert.safetensors`，从 Release `ci-models-v1`（19 资产/3.74GB）下载
@@ -297,9 +298,10 @@
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
   核心 **193/193** + Web **163/163** 通过；Release 构建 0 错误。
-- GitHub Actions 标准矩阵（`.github/workflows/ci.yml`，run `51993091136`）：Linux/macOS/Windows 三平台构建与测试通过；
-  无资源干净 checkout 下核心 124 pass/69 skip（Linux/macOS）、136 pass/57 skip（Windows），Web 163 pass；
-  x64 禁硬件 intrinsic 的 `NativeInferenceKernelTests` 26/26；macOS arm64 self-contained publish 与 CLI 冒烟通过。
+- GitHub Actions 标准矩阵（`.github/workflows/ci.yml`，run `51993091136`）：Linux/Windows job 通过
+  （macOS job 排队约 15 分钟被 GitHub 取消，未分配 runner；上一轮 run `51980825825` 的 macOS job 通过）；
+  无资源干净 checkout 下核心 124 pass/69 skip（Linux）、136 pass/57 skip（Windows），Web 163 pass；
+  x64 禁硬件 intrinsic 的 `NativeInferenceKernelTests` 26/26；macOS arm64 构建/Web 163/发布/CLI 冒烟由真实模型 run `51991623731` 覆盖。
 - GitHub Actions 真实模型 job（run `51991623731`，macOS ARM64 3 核）：V5/V2 非流式与 V5 流式 CLI 合成成功，
   WAV 校验通过，真实权重单测 48 项与 Web 163 项全部通过；artifact `macos-real-model-audio` 保留 7 天。
   本地禁 AVX2/FMA 端到端：V5PipelineParityTests 2/2、V2/V5 CLI 合成成功（详见 `docs/MACOS_CI.md`）。

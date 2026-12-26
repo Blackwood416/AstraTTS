@@ -1413,7 +1413,8 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - 单测：`ChineseTextNormalizerTests` 16 条 + `G2PNormalizationTests` 9 条 + `BertConcurrencyTests`；
   全量核心 **193/193** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
 - macOS / ARM64：可移植 `Vector<float>` packed SGEMM 与 CFM 注意力回退、Vulkan loader 兼容、
-  GitHub Actions 三平台标准 CI（run `51993091136` 全绿）与手动真实模型 CI（run `51991623731`：
+  GitHub Actions 标准 CI（run `51993091136`：Linux/Windows 通过，macOS job 因 runner 排队被取消；
+  上一轮 run `51980825825` macOS 通过）与手动真实模型 CI（run `51991623731`：
   V5 48kHz/1.880s、V2 32kHz/2.840s、V5 流式 48kHz/2.160s，Web 163/163 + 真实权重单测 48 项全过），
   详见 `docs/MACOS_CI.md`。
 - 注意：本地 Whisper 会把“一千元/三点五/百分之二十”转写为 `1000元/3.5/20%`，CER 评测必须统一

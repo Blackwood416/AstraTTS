@@ -98,10 +98,13 @@ V2Engine 的纯托管推理内核原先大量依赖 AVX2/FMA 快路径；Apple S
 - `ChineseG2PTests`、`G2PNormalizationTests`、`MixedLanguageG2PTests`、`JapaneseG2PTests`
   在资源文件缺失时通过 `SkippableFact` / `SkippableTheory` + `Skip.If` 跳过；
 - `JapaneseG2PTests` 的词典查找改用 `Path.Combine`（兼容 `/`），支持 `ASTRATTS_SHARED_DIR`；
-- 干净 checkout（无 `resources/`、无模型）测试结果（run `51993091136`）：
-  - Linux/macOS：核心 **124 passed / 69 skipped / 193**，Web **163/163**；
-  - Windows：核心 **136 passed / 57 skipped / 193**，Web **163/163**；
-  - 带真实资源与模型时（本地）：核心 **193/193**，Web **163/163**。
+- 干净 checkout（无 `resources/`、无模型）测试结果：
+  - Linux（run `51993091136`）：核心 **124 passed / 69 skipped / 193**，Web **163/163**；
+  - Windows（run `51993091136`）：核心 **136 passed / 57 skipped / 193**，Web **163/163**；
+  - macOS 标准 job：最近 run `51993091136` 在队列等待约 15 分钟后被 GitHub 取消（macos-latest 未分配 runner）；
+    前一轮标准 run `51980825825` 为 122 passed / 69 skipped / 191（新增 2 个 `NativeInferenceKernelTests`
+    后预期 124/69/193），macOS ARM64 的构建/Web 163/发布/真实权重单测已由真实模型 run `51991623731` 覆盖；
+  - 带真实资源与模型时（本地 Windows）：核心 **193/193**，Web **163/163**。
 
 ### 1.5 GitHub Actions CI（标准矩阵）
 
@@ -127,7 +130,7 @@ V2Engine 的纯托管推理内核原先大量依赖 AVX2/FMA 快路径；Apple S
 | :--- | :--- | :--- |
 | `linux-x64` | ✅ success | 核心 124 pass / 69 skip / 193，Web 163 pass，fallback 26/26 |
 | `windows-x64` | ✅ success | 核心 136 pass / 57 skip / 193，Web 163 pass，fallback 26/26 |
-| `macos-arm64` | ✅ success | 核心 124 pass / 69 skip / 193，Web 163 pass，osx-arm64 publish + dylib 校验 + CLI `--help` |
+| `macos-arm64` | ⚠️ cancelled | 排队约 15 分钟未分配到 macos-latest runner，被 GitHub 取消；macOS 构建/Web 163/发布/真实权重单测由 run `51991623731` 覆盖；上一轮标准 run `51980825825` 的 macOS job 为 success |
 
 ### 1.6 macOS ARM64 真实模型 CI（手动，按需触发）
 
