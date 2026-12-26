@@ -65,6 +65,37 @@ namespace AstraTTS.Tests
             AssertClose(expected, c);
         }
 
+        [Fact]
+        public void Sgemm_NonAccumulate_ClearsOnlyOutputRegion()
+        {
+            const int m = 3, n = 17, k = 4;
+            var a = RandomArray(m * k, 101);
+            var b = RandomArray(k * n, 102);
+            var c = new float[m * n + 7];
+            for (int i = 0; i < c.Length; i++) c[i] = 12345f;
+            NativeBlas.Sgemm(m, n, k, a, k, b, n, c, n, accumulate: false);
+            for (int i = m * n; i < c.Length; i++)
+                Assert.Equal(12345f, c[i]);
+        }
+
+        [Fact]
+        public void SgemmPackedBTaps_OutOfRangeShifts_DoNotOverrunAndProduceZero()
+        {
+            const int m = 3, n = 16, k = 4;
+            var x = RandomArray(m * k, 103);
+            var w0 = RandomArray(k * n, 104);
+            var w1 = RandomArray(k * n, 105);
+            var packed = new[] { NativeBlas.PackWeightB(w0, k, n), NativeBlas.PackWeightB(w1, k, n) };
+            // Both shifts point completely outside [0, m): previously the non-AVX2 fallback
+            // cleared tmp beyond its rented length when tStart > m.
+            var shifts = new[] { -10, 10 };
+            var y = new float[m * n];
+            for (int i = 0; i < y.Length; i++) y[i] = 999f;
+            NativeBlas.SgemmPackedBTaps(m, n, k, x, packed, shifts, y);
+            for (int i = 0; i < y.Length; i++)
+                Assert.Equal(0f, y[i]);
+        }
+
         private static (Dictionary<string, SafeTensor> Tensors, float[] Weight, float[] Bias) MakeConvTensors(
             int outChannels, int inChannels, int kernel, int seed)
         {

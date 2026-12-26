@@ -269,7 +269,12 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
     public void Dispose()
     {
         DisposeBatch();
-        _pool.Dispose();
+        // Wait for an in-flight StepBatchCore/StepSingleCore (both hold _stepLock) before
+        // disposing the worker pool; otherwise workers may observe a disposed pool.
+        lock (_stepLock)
+        {
+            _pool.Dispose();
+        }
     }
 
     private static float[] GetF32(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)

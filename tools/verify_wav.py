@@ -2,8 +2,8 @@
 """Validate a synthesized WAV file (stdlib only).
 
 Supports PCM 16/24/32-bit and IEEE float 32-bit, mono or multi-channel.
-Used by the macOS real-model CI job to assert sample rate, duration and
-non-silence without requiring numpy/soundfile on the runner.
+Used by the macOS real-model CI job to assert sample rate, duration,
+non-silence and file integrity without requiring numpy/soundfile.
 """
 from __future__ import annotations
 
@@ -21,36 +21,67 @@ def read_wav(path: Path):
     pos = 12
     fmt = None
     audio = None
+    data_chunk_size = None
     while pos + 8 <= len(data):
         chunk_id = data[pos:pos + 4]
         size = struct.unpack_from("<I", data, pos + 4)[0]
-        payload = data[pos + 8:pos + 8 + size]
+        chunk_end = pos + 8 + size
+        if chunk_end > len(data):
+            raise ValueError(f"{path}: truncated {chunk_id!r} chunk (declared {size} bytes, only {len(data) - pos - 8} available)")
+        payload = data[pos + 8:chunk_end]
         if chunk_id == b"fmt ":
             if len(payload) < 16:
                 raise ValueError(f"{path}: truncated fmt chunk")
             tag, channels, rate, byte_rate, block_align, bits = struct.unpack_from("<HHIIHH", payload, 0)
             fmt = {"tag": tag, "channels": channels, "rate": rate, "bits": bits, "block_align": block_align}
-        elif chunk_id == b"data":
+        elif chunk_id == b"data" and audio is None:
             audio = payload
-            break
-        pos += 8 + size + (size & 1)
-    if fmt is None or audio is None:
-        raise ValueError(f"{path}: missing fmt or data chunk")
-    return fmt, audio
+            data_chunk_size = size
+        pos = chunk_end + (size & 1)
+    if fmt is None:
+        raise ValueError(f"{path}: missing fmt chunk")
+    if audio is None:
+        raise ValueError(f"{path}: missing data chunk")
+
+    channels = fmt["channels"]
+    rate = fmt["rate"]
+    bits = fmt["bits"]
+    block = fmt["block_align"]
+    tag = fmt["tag"]
+    if channels <= 0:
+        raise ValueError(f"{path}: invalid channel count {channels}")
+    if rate <= 0:
+        raise ValueError(f"{path}: invalid sample rate {rate}")
+    if tag == 3:
+        if bits != 32:
+            raise ValueError(f"{path}: IEEE float WAV must be 32-bit, got {bits}")
+    elif tag == 1:
+        if bits not in (16, 24, 32):
+            raise ValueError(f"{path}: unsupported PCM bit depth {bits}")
+    else:
+        raise ValueError(f"{path}: unsupported WAV format tag {tag}")
+    expected_block = channels * (bits // 8)
+    if block != expected_block:
+        raise ValueError(f"{path}: block_align {block} != channels * bytes_per_sample ({expected_block})")
+    if len(audio) == 0:
+        raise ValueError(f"{path}: empty data chunk")
+    if len(audio) % block != 0:
+        raise ValueError(f"{path}: data length {len(audio)} is not a multiple of block_align {block}")
+    return fmt, audio, data_chunk_size
 
 
 def analyze(path: Path):
-    fmt, audio = read_wav(path)
+    fmt, audio, data_chunk_size = read_wav(path)
     tag = fmt["tag"]
     channels = fmt["channels"]
     bits = fmt["bits"]
     block = fmt["block_align"]
-    frames = len(audio) // block if block else 0
+    frames = len(audio) // block
     peak = 0.0
     sum_sq = 0.0
     count = 0
-    if tag == 3 and bits == 32:
-        samples = struct.unpack("<%df" % (len(audio) // 4), audio[:len(audio) // 4 * 4])
+    if tag == 3:
+        samples = struct.unpack("<%df" % (len(audio) // 4), audio)
         for v in samples:
             if not math.isfinite(v):
                 raise ValueError(f"{path}: non-finite float sample")
@@ -59,36 +90,38 @@ def analyze(path: Path):
                 peak = av
             sum_sq += v * v
             count += 1
-    elif tag == 1 and bits == 16:
-        samples = struct.unpack("<%dh" % (len(audio) // 2), audio[:len(audio) // 2 * 2])
+    elif bits == 16:
+        samples = struct.unpack("<%dh" % (len(audio) // 2), audio)
         for v in samples:
-            av = abs(v) / 32768.0
+            fv = v / 32768.0
+            av = abs(fv)
             if av > peak:
                 peak = av
-            sum_sq += (v / 32768.0) ** 2
+            sum_sq += fv * fv
             count += 1
-    elif tag == 1 and bits == 24:
-        for i in range(0, len(audio) - 2, 3):
+    elif bits == 24:
+        for i in range(0, len(audio), 3):
             raw = audio[i] | (audio[i + 1] << 8) | (audio[i + 2] << 16)
             if raw & 0x800000:
                 raw -= 0x1000000
-            v = raw / 8388608.0
-            av = abs(v)
+            fv = raw / 8388608.0
+            av = abs(fv)
             if av > peak:
                 peak = av
-            sum_sq += v * v
+            sum_sq += fv * fv
             count += 1
-    elif tag == 1 and bits == 32:
-        samples = struct.unpack("<%di" % (len(audio) // 4), audio[:len(audio) // 4 * 4])
+    else:  # PCM 32-bit
+        samples = struct.unpack("<%di" % (len(audio) // 4), audio)
         for v in samples:
-            av = abs(v) / 2147483648.0
+            fv = v / 2147483648.0
+            av = abs(fv)
             if av > peak:
                 peak = av
-            sum_sq += (v / 2147483648.0) ** 2
+            sum_sq += fv * fv
             count += 1
-    else:
-        raise ValueError(f"{path}: unsupported WAV format tag={tag} bits={bits}")
-    duration = frames / float(fmt["rate"]) if fmt["rate"] else 0.0
+    if not math.isfinite(sum_sq) or not math.isfinite(peak):
+        raise ValueError(f"{path}: non-finite signal energy")
+    duration = frames / float(fmt["rate"])
     rms = math.sqrt(sum_sq / count) if count else 0.0
     return {
         "path": str(path),
@@ -100,6 +133,7 @@ def analyze(path: Path):
         "duration": duration,
         "peak": peak,
         "rms": rms,
+        "data_bytes": data_chunk_size,
     }
 
 
@@ -112,6 +146,7 @@ def main() -> int:
     parser.add_argument("--max-duration", type=float)
     parser.add_argument("--min-rms", type=float, default=0.0)
     parser.add_argument("--min-peak", type=float, default=0.0)
+    parser.add_argument("--max-peak", type=float)
     args = parser.parse_args()
 
     try:
@@ -137,6 +172,8 @@ def main() -> int:
         errors.append(f"rms {info['rms']:.4f} < {args.min_rms}")
     if info["peak"] < args.min_peak:
         errors.append(f"peak {info['peak']:.4f} < {args.min_peak}")
+    if args.max_peak is not None and info["peak"] > args.max_peak:
+        errors.append(f"peak {info['peak']:.4f} > {args.max_peak}")
     if errors:
         print("FAIL " + "; ".join(errors), file=sys.stderr)
         return 1

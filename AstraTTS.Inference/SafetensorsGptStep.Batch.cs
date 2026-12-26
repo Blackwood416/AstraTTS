@@ -279,8 +279,8 @@ public sealed partial class SafetensorsGptStep
             var x = inputs[0];
             return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx) };
         }
-        if (inputs.Count > _maxBatchSize && inputs.Count > 4)
-            throw new ArgumentOutOfRangeException(nameof(inputs), "batch size exceeds supported maximum (4)");
+        if (inputs.Count > _maxBatchSize || inputs.Count > 4)
+            throw new ArgumentOutOfRangeException(nameof(inputs), $"batch size {inputs.Count} exceeds supported maximum ({Math.Min(_maxBatchSize, 4)})");
         return StepBatchCore(inputs);
     }
 

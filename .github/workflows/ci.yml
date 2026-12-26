@@ -6,10 +6,12 @@ on:
     paths-ignore:
       - 'docs/**'
       - '*.md'
+      - '**/*.md'
   pull_request:
     paths-ignore:
       - 'docs/**'
       - '*.md'
+      - '**/*.md'
   workflow_dispatch:
     inputs:
       real_models:
@@ -30,6 +32,7 @@ jobs:
     name: ${{ matrix.name }}
     if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -81,24 +84,33 @@ jobs:
         run: |
           set -euo pipefail
           dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
+            -o publish-mac-web /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
           dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          test -x publish-mac-arm64/astra-server
-          test -x publish-mac-arm64/astra-cli
+            -o publish-mac-cli /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
+          test -x publish-mac-web/astra-server
+          test -x publish-mac-cli/astra-cli
           for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib libonnxruntime.dylib; do
-            if ! find publish-mac-arm64 -name "$lib" -print -quit | grep -q .; then
+            if ! find publish-mac-web publish-mac-cli -name "$lib" -print -quit | grep -q .; then
               echo "missing native library: $lib"
               exit 1
             fi
           done
-          ./publish-mac-arm64/astra-cli --help
+          ./publish-mac-cli/astra-cli --help
+
+      - name: Upload test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.name }}
+          path: TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7
 
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       ASTRATTS_V5_MODELS: ${{ github.workspace }}/resources/models_v2/v5opt
       ASTRATTS_V2_MODELS: ${{ github.workspace }}/resources/models_v2/default
@@ -130,7 +142,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -sS -o resources-minimal.zip \
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
             https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
           python3 - <<'PY'
           import zipfile
@@ -172,15 +184,15 @@ jobs:
                    ssl.safetensors v5_encp.safetensors v5_frontend.safetensors vocoder.safetensors \
                    vq_encoder.safetensors config.json; do
             echo "download v5opt/$f"
-            curl -fL --retry 3 -sS -o "resources/models_v2/v5opt/$f" "$base/v5opt__$f"
+            curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o "resources/models_v2/v5opt/$f" "$base/v5opt__$f"
           done
-          curl -fL --retry 3 -sS -o resources/avatars/v5opt/references/normal.wav "$base/v5opt__normal.wav"
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources/avatars/v5opt/references/normal.wav "$base/v5opt__normal.wav"
           for f in gpt_encoder.safetensors gpt_step.safetensors sovits.safetensors ssl.safetensors \
                    vq_encoder.safetensors config.json sv_emb.npy; do
             echo "download default/$f"
-            curl -fL --retry 3 -sS -o "resources/models_v2/default/$f" "$base/default__$f"
+            curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o "resources/models_v2/default/$f" "$base/default__$f"
           done
-          curl -fL --retry 3 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
 
       - name: Test web
         run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
@@ -190,36 +202,36 @@ jobs:
         run: |
           set -euo pipefail
           dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
+            -o publish-mac-web /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
           dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          test -x publish-mac-arm64/astra-server
-          test -x publish-mac-arm64/astra-cli
+            -o publish-mac-cli /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
+          test -x publish-mac-web/astra-server
+          test -x publish-mac-cli/astra-cli
           for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib libonnxruntime.dylib; do
-            if ! find publish-mac-arm64 -name "$lib" -print -quit | grep -q .; then
+            if ! find publish-mac-web publish-mac-cli -name "$lib" -print -quit | grep -q .; then
               echo "missing native library: $lib"
               exit 1
             fi
           done
-          ln -sfn "$PWD/resources" publish-mac-arm64/resources
-          ./publish-mac-arm64/astra-cli --help
+          ln -sfn "$PWD/resources" publish-mac-cli/resources
+          ./publish-mac-cli/astra-cli --help
 
       - name: Real-model CLI synthesis (V5 + V2)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p test_outputs
-          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
-          ./publish-mac-arm64/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
-          python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05 | tee test_outputs/wav_metrics.txt
-          python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05 | tee -a test_outputs/wav_metrics.txt
+          ./publish-mac-cli/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
+          ./publish-mac-cli/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
+          python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee test_outputs/wav_metrics.txt
+          python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee -a test_outputs/wav_metrics.txt
 
       - name: Real-model streaming CLI (V5)
         shell: bash
         run: |
           set -euo pipefail
-          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
-          python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --min-rms 0.005 --min-peak 0.05 | tee -a test_outputs/wav_metrics.txt
+          ./publish-mac-cli/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
+          python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee -a test_outputs/wav_metrics.txt
 
       - name: Real-model core tests (V5/V2)
         shell: bash

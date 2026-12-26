@@ -32,14 +32,20 @@ internal static class NativeBlas
     private static bool _openBlasAvailable = true;
 #endif
 
+    private static string ManagedBackendLabel =>
+        Avx2.IsSupported && Fma.IsSupported ? "managed AVX2/FMA" : "managed portable";
+
+    private static string ConvBackendLabel =>
+        Avx2.IsSupported && Fma.IsSupported ? "AVX2/FMA" : "portable";
+
     public static string BackendName
     {
         get
         {
 #if ASTRA_NATIVE_BLAS
-            return _openBlasAvailable ? "OpenBLAS + AVX2/FMA conv" : "managed AVX2/FMA";
+            return _openBlasAvailable ? $"OpenBLAS + {ConvBackendLabel} conv" : ManagedBackendLabel;
 #else
-            return "managed AVX2/FMA";
+            return ManagedBackendLabel;
 #endif
         }
     }
@@ -118,8 +124,10 @@ internal static class NativeBlas
                 for (int tap = 0; tap < numTaps; tap++)
                 {
                     int shift = shifts[tap];
-                    int tStart = Math.Max(0, -shift);
-                    int tEnd = Math.Min(m, m - shift);
+                    // Clamp both bounds to [0, m]: for large negative/positive shifts the valid
+                    // source range can lie completely outside the destination rows.
+                    int tStart = Math.Clamp(-shift, 0, m);
+                    int tEnd = Math.Clamp(m - shift, 0, m);
                     int copyCount = Math.Max(0, tEnd - tStart);
                     if (tStart > 0) Array.Clear(tmp, 0, tStart * k);
                     int tailStart = tStart + copyCount;
@@ -1419,7 +1427,11 @@ internal static class NativeBlas
     private static unsafe void ManagedSgemm(int m, int n, int k, float[] a, int lda, float[] b, int ldb,
         float[] c, int ldc, bool accumulate, int bOffset, int threads)
     {
-        if (!accumulate) Array.Clear(c);
+        if (!accumulate)
+        {
+            if (ldc == n) Array.Clear(c, 0, checked(m * n));
+            else for (int i = 0; i < m; i++) Array.Clear(c, i * ldc, n);
+        }
         int width = Vector<float>.Count;
         int vectorN = n / width * width;
         void ProcessRow(int i)
