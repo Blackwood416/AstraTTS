@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      real_models:
+        description: 'Download real V5/V2 models (~4.8 GB) and run macOS ARM64 real-model validation'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -79,3 +85,127 @@ jobs:
             fi
           done
           ./publish-mac-arm64/astra-cli --help
+
+  macos-real-model:
+    name: macos-arm64 real models (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.real_models == true
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      ASTRATTS_V5_MODELS: ${{ github.workspace }}/resources/models_v2/v5opt
+      ASTRATTS_V2_MODELS: ${{ github.workspace }}/resources/models_v2/default
+      ASTRATTS_SHARED_DIR: ${{ github.workspace }}/resources/shared
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore
+        run: dotnet restore AstraTTS.sln --nologo
+
+      - name: Build (Release)
+        run: dotnet build AstraTTS.sln -c Release --no-restore --nologo
+
+      - name: Download shared resources (g2p + BERT tokenizer/roberta.onnx)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -sS -o resources-minimal.zip \
+            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+          python3 - <<'PY'
+          import zipfile
+          prefixes = (
+              'resources-minimal/shared/g2p/',
+              'resources-minimal/shared/v1_extra/bert/',
+          )
+          with zipfile.ZipFile('resources-minimal.zip') as z:
+              for info in z.infolist():
+                  if info.filename.startswith(prefixes) or info.filename == 'resources-minimal/shared/custom_dict.txt':
+                      z.extract(info, 'resources-minimal-extract')
+          PY
+          mkdir -p resources/shared/v1_extra
+          cp -R resources-minimal-extract/resources-minimal/shared/g2p resources/shared/
+          cp -R resources-minimal-extract/resources-minimal/shared/v1_extra/bert resources/shared/v1_extra/
+          cp resources-minimal-extract/resources-minimal/shared/custom_dict.txt resources/shared/
+          rm -rf resources-minimal.zip resources-minimal-extract
+
+      - name: Install Python deps for BERT conversion
+        run: python3 -m pip install --quiet --disable-pip-version-check onnx numpy safetensors
+
+      - name: Convert roberta.onnx -> bert.safetensors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/converter/bert_safetensors.py \
+            --source resources/shared/v1_extra/bert/roberta.onnx \
+            --output resources/shared/v1_extra/bert/bert.safetensors \
+            --force
+
+      - name: Download real V5/V2 native models
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/Blackwood416/AstraTTS/releases/download/ci-models-v1
+          mkdir -p resources/models_v2/v5opt resources/models_v2/default \
+            resources/avatars/v5opt/references resources/avatars/default/references
+          for f in cfm_cond.safetensors cfm_step.safetensors gpt_encoder.safetensors gpt_step.safetensors \
+                   ssl.safetensors v5_encp.safetensors v5_frontend.safetensors vocoder.safetensors \
+                   vq_encoder.safetensors config.json; do
+            echo "download v5opt/$f"
+            curl -fL --retry 3 -sS -o "resources/models_v2/v5opt/$f" "$base/v5opt__$f"
+          done
+          curl -fL --retry 3 -sS -o resources/avatars/v5opt/references/normal.wav "$base/v5opt__normal.wav"
+          for f in gpt_encoder.safetensors gpt_step.safetensors sovits.safetensors ssl.safetensors \
+                   vq_encoder.safetensors config.json sv_emb.npy; do
+            echo "download default/$f"
+            curl -fL --retry 3 -sS -o "resources/models_v2/default/$f" "$base/default__$f"
+          done
+          curl -fL --retry 3 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
+
+      - name: Publish CLI (osx-arm64) and link resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
+            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
+          ln -sfn "$PWD/resources" publish-mac-arm64/resources
+          test -x publish-mac-arm64/astra-cli
+
+      - name: Real-model CLI synthesis (V5 + V2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p test_outputs
+          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
+          ./publish-mac-arm64/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
+          python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05
+          python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05
+
+      - name: Real-model streaming CLI (V5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
+          python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --min-rms 0.005 --min-peak 0.05
+
+      - name: Real-model core tests (V5/V2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~GptStepBatchTests"
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~F32GptStepBatchTests"
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~BertConcurrencyTests"
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~ConcurrentBackendSafetyTests"
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~ChineseG2PTests|FullyQualifiedName~MixedLanguageG2PTests|FullyQualifiedName~G2PNormalizationTests|FullyQualifiedName~JapaneseG2PTests"

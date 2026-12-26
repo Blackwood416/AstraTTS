@@ -1,0 +1,35 @@
+# CI / 本地真实模型验证配置（V5 v5opt，纯 CPU native safetensors）
+# 需要 resources/models_v2/v5opt（safetensors + config.json）与 resources/shared（g2p + BERT）。
+ResourcesDir: "./resources"
+
+UseEngineV2: true
+DebugMode: false
+Speed: 1.0
+StreamingMode: false
+
+DefaultAvatarId: "v5opt"
+Avatars:
+  - Id: "v5opt"
+    Name: "V5 opt"
+    Description: "V5 v5opt native safetensors (CI real-model validation)"
+    UseEngineV2: true
+    DefaultReferenceId: "normal"
+    References:
+      - Id: "normal"
+        Name: "正常语调"
+        AudioPath: "normal.wav"
+        Text: "良宵方始，不必心急。"
+        Language: "zh"
+
+G2P:
+  CustomDictPath: "custom_dict.txt"
+  PriorityMode: 0
+  Languages: ["zh", "en"]
+
+V2Accelerator: cpu
+VulkanFallbackToCpu: true
+
+PoolCapacity: 1
+ReuseMemory: true
+GptStepBatchSize: 4
+CfmStepBatchSize: 4
