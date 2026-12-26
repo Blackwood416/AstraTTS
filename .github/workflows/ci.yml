@@ -2,11 +2,18 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
     inputs:
       real_models:
-        description: 'Download real V5/V2 models (~4.8 GB) and run macOS ARM64 real-model validation'
+        description: 'Download real V5/V2 models (~4.8 GB) and run macOS ARM64 real-model validation (only this job runs)'
         required: false
         default: false
         type: boolean
@@ -15,12 +22,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.real_models == true && 'real-models' || 'standard' }}
   cancel-in-progress: true
 
 jobs:
   test:
     name: ${{ matrix.name }}
+    if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -174,14 +182,27 @@ jobs:
           done
           curl -fL --retry 3 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
 
-      - name: Publish CLI (osx-arm64) and link resources
+      - name: Test web
+        run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
+
+      - name: Publish Web + CLI (osx-arm64), check dylibs and link resources
         shell: bash
         run: |
           set -euo pipefail
+          dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r osx-arm64 --self-contained true \
+            -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
           dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
             -o publish-mac-arm64 /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          ln -sfn "$PWD/resources" publish-mac-arm64/resources
+          test -x publish-mac-arm64/astra-server
           test -x publish-mac-arm64/astra-cli
+          for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib libonnxruntime.dylib; do
+            if ! find publish-mac-arm64 -name "$lib" -print -quit | grep -q .; then
+              echo "missing native library: $lib"
+              exit 1
+            fi
+          done
+          ln -sfn "$PWD/resources" publish-mac-arm64/resources
+          ./publish-mac-arm64/astra-cli --help
 
       - name: Real-model CLI synthesis (V5 + V2)
         shell: bash
@@ -190,22 +211,61 @@ jobs:
           mkdir -p test_outputs
           ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
           ./publish-mac-arm64/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
-          python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05
-          python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05
+          python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05 | tee test_outputs/wav_metrics.txt
+          python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --min-rms 0.005 --min-peak 0.05 | tee -a test_outputs/wav_metrics.txt
 
       - name: Real-model streaming CLI (V5)
         shell: bash
         run: |
           set -euo pipefail
           ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
-          python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --min-rms 0.005 --min-peak 0.05
+          python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --min-rms 0.005 --min-peak 0.05 | tee -a test_outputs/wav_metrics.txt
 
       - name: Real-model core tests (V5/V2)
         shell: bash
         run: |
           set -euo pipefail
-          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~GptStepBatchTests"
-          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~F32GptStepBatchTests"
-          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~BertConcurrencyTests"
-          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~ConcurrentBackendSafetyTests"
-          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "FullyQualifiedName~ChineseG2PTests|FullyQualifiedName~MixedLanguageG2PTests|FullyQualifiedName~G2PNormalizationTests|FullyQualifiedName~JapaneseG2PTests"
+          log=test_outputs/real-model-tests.log
+          : > "$log"
+          filters=(
+            "FullyQualifiedName~GptStepBatchTests"
+            "FullyQualifiedName~F32GptStepBatchTests"
+            "FullyQualifiedName~BertConcurrencyTests"
+            "FullyQualifiedName~ConcurrentBackendSafetyTests"
+            "FullyQualifiedName~ChineseG2PTests|FullyQualifiedName~MixedLanguageG2PTests|FullyQualifiedName~G2PNormalizationTests|FullyQualifiedName~JapaneseG2PTests"
+          )
+          for f in "${filters[@]}"; do
+            echo "=== $f ===" | tee -a "$log"
+            dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "$f" 2>&1 | tee -a "$log"
+          done
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### macOS ARM64 real-model validation"
+            echo "- resources: $(du -sh resources 2>/dev/null | cut -f1)"
+            if [ -f test_outputs/wav_metrics.txt ]; then
+              echo "- wav metrics:"
+              sed 's/^/  - /' test_outputs/wav_metrics.txt
+            fi
+            if [ -f test_outputs/real-model-tests.log ]; then
+              echo "- test results:"
+              grep -E "Passed!|Failed!|通过!|失败!" test_outputs/real-model-tests.log | tail -n 10 | sed 's/^/  - /' || true
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload real-model artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-real-model-audio
+          path: |
+            test_outputs/ci_v5.wav
+            test_outputs/ci_v2.wav
+            test_outputs/ci_v5_stream.wav
+            test_outputs/wav_metrics.txt
+            test_outputs/real-model-tests.log
+          if-no-files-found: ignore
+          retention-days: 7
