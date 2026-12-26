@@ -34,7 +34,9 @@ Text
 | `3kg` | 被切成中文 `3` + 英文 `kg` → `三` + `K G` | `三公斤` |
 | `“你好，”他说` | 引号保留在文本/音素中，映射为 UNK；尾部多补一个 `.` | 引号剥离，`Word2Ph` 对齐 |
 | `A座` / `维生素C` | 英文 `A` 被当成冠词读 `AH0` | 中文语境单字母按字母名读 `EY1` |
-| `Hello World` | 英文词之间没有 `SP`（空格 token 导致插入逻辑失效） | 正确插入 `SP` |
+| `Hello World` | 原实现因空格 token 实际未插入词间 `SP` | **保持不插入词间 `SP`**：Seed-TTS A/B 显示插入 `SP` 会大幅抬高 WER（V5 0.414→0.087，V2 0.306→0.141），已回退并固定为模型训练约定 |
+| `四Ｇ网络` / `Ｆ四` / `Ｃ一` | 全角拉丁字母落入中文段，输出 `SP` 静音 | 全角 ASCII 转半角后按英文单字母读（`JH IY1` 等） |
+| `嗯` / `呣` | pinyin `n2` 不在音素表，映射为 UNK | 映射为模型已有的 `En2` 等符号 |
 | 用户自定义词典 | 会被 `polyphonic.json` / 变调覆盖 | 自定义词典最高优先级，原样生效 |
 | `1/2 + 3.14 = 3.64`、`-5℃` | 符号原样进入音素 | `二分之一 加 三点一四 等于 三点六四`、`负五摄氏度` |
 
@@ -45,10 +47,12 @@ Text
 
 验证：
 - `ChineseTextNormalizerTests` 16 条规则用例；
-- `G2PNormalizationTests` 7 条混合语种/标点/英文 SP/字母名/单位/货币用例；
+- `G2PNormalizationTests` 9 条混合语种/标点/英文词间不插 SP/全角字母/`嗯` En 映射/字母名/单位/货币用例；
 - 原有 `ChineseG2PTests`、`MixedLanguageG2PTests`、`JapaneseG2PTests` 全部通过；
 - 共享前端并发一致性测试 `SharedG2P_ConcurrentProcessFrontend_MatchesSerialBaseline` 与
   `BertConcurrencyTests`（native RoBERTa 并发编码逐位一致）通过。
+- Seed-TTS-Eval 全部 3508 条目标文本（zh 2020 / hardcase 400 / en 1088）G2P 覆盖检查：
+  **0 异常、0 空音素、0 UNK、0 `Word2Ph` 错位、0 裸标点音素**。
 
 ## 3. 仍然存在的质量风险
 
@@ -67,8 +71,8 @@ Text
 3. **文本正规化覆盖面**：当前是规则式正则；Seed-TTS 测试集中可能出现更复杂的日期范围、金额大写、
    单位组合、缩写、URL/邮箱、特殊符号、中文数字混合等，需要成体系的规则表/评测语料驱动补齐。
 4. **英文**：CMUDict 多读音词（bass/wind/tear/bow/row/close/use/invalid/minute 等）目前只硬编码了
-   少数几个词性消歧；缩写、数字、单位、所有格、OOV 依赖 POS/NeuralG2P；Seed-TTS 英文 WER 需要
-   单独统计。
+   少数几个词性消歧；缩写、数字、单位、所有格、OOV 依赖 POS/NeuralG2P。Seed-TTS 抽样显示
+   英文 WER 在关闭词间 SP 后已降到 ~0.09–0.14（medium ASR），剩余主要是模型发音/声学与 ASR 误差。
 5. **评测口径**：本地 `tools/verify_asr.py` 目前只做全半角/标点/繁简归一化，不转换数字。
    Whisper 对“一千元”可能输出 `1000元`，对“百分之二十”可能输出 `20%`，会把正确朗读误算成
    CER 错误；Seed-TTS-Eval 的真实评测也需要确认数字/英文大小写归一化口径，否则 G2P 修复效果
@@ -83,7 +87,7 @@ Text
 
 1. 增加 G2P 诊断输出：给定文本输出规范化文本、分词、每个词的拼音（声母/韵母/声调）、音素 ID、
    `Word2Ph`、语言分段与 BERT token 对齐；可做成 CLI 子命令或 `tools/g2p_dump`，不依赖推理。
-2. 建立 `tools/eval_seed_tts.py`（或扩展 `verify_asr.py`）：
+2. 已建立 `tools/eval_seed_tts.py`（本轮已用于 §6 抽样评测）：
    - 支持 Seed-TTS-Eval `test_zh` / `test_en` 文本与参考音频；
    - 评测前对参考文本和 ASR 文本统一做：全半角、繁简、标点、数字转写（中文数字/阿拉伯数字统一到
      同一读法）、英文大小写/缩写归一化；
@@ -92,12 +96,18 @@ Text
 3. 建立 300–500 条硬文本 G2P 回归集（多音字、地名、数字、日期时间、单位货币、中英混合、引号
    标点、长句），锁定规范化文本与音素结果。
 
-### 4.2 阶段二：中文多音字上下文消歧（质量主攻方向）
+### 4.2 阶段二：中文多音字上下文消歧（可选增强，非当前瓶颈）
+
+2026-12-26 的 Seed-TTS-Eval 抽样显示：中文 G2P 与 pypinyin 的**不带调拼音一致率**已达
+99.91%（zh normal 41730 字仅 36 处差异）/ 99.65%（hardcase 19973 字 70 处差异），且差异中相当
+一部分是 pypinyin 自身的轻声/变调/生僻词默认读音问题（如“的/了/着/都/将/谁/佛”），我们当前
+输出多数更符合语境。Seed-TTS 音频 CER 的主要误差来自声学/模型/ASR（漏词、误识别、长绕口令截断），
+不是多音字。因此**不建议现在把神经多音字模型作为默认依赖**；保留为可选增强：
 
 当前“大词典 + 静态多音字表 + Jieba”对常见词够用，但无法覆盖真实测试中的上下文多音字。建议
 引入**可选的中文多音字消歧模型**，而不是继续无限扩词典：
 
-- 方案 A（推荐）：接入开源 `g2pW` / BERT 多音字消歧模型（例如基于 BERT-base 的字符级
+- 方案 A（可选，暂不默认）：接入开源 `g2pW` / BERT 多音字消歧模型（例如基于 BERT-base 的字符级
   多音字分类），转换为 safetensors，用纯托管 C# 前向（不引入 ORT；可与现有
   `SafetensorsBertEncoder` 共用 AVX2/FMA SGEMM 基础设施）。输出仍映射到 opencpop 声母/韵母/声调，
   与现有模型输入完全兼容；加载失败或未启用时自动回退当前词典路径。
@@ -131,3 +141,74 @@ Text
 - 批量性能：4/8 并发 QPS 不回归；V5/V2 单请求首块与 RTF 不回归；`ASTRATTS_VK_VALIDATION=1`
   0 Validation Error。
 - 回退能力：神经多音字模型不可用时自动回退词典路径；用户自定义词典始终优先。
+
+## 6. 2026-12-26 Seed-TTS-Eval 抽样评测
+
+### 6.1 数据与方法
+
+- 数据：官方 `seed-tts-eval` 测试集 tar 中的 meta 文件（仅取目标文本；未使用官方参考音频，固定使用
+  当前配置音色，因此是**内容 CER/WER 抽样评测**，不是完整零样本 SIM 评测）：
+  - `zh/meta.lst` 2020 条，`zh/hardcase.lst` 400 条，`en/meta.lst` 1088 条。
+- 合成：V5（`test_outputs/qps_pool4_both.yaml`，F32）与 v2ProPlus（`test_outputs/qps_v2_pool4.yaml`，
+  Vulkan SoVITS），每类随机抽样 30 条（seed=42），PoolCapacity=4 并发合成。
+- ASR：本地 `faster-whisper medium` CPU（官方中文用 Paraformer-zh、英文用 Whisper-large-v3；
+  本机无 Paraformer，且 medium 对数字写法更不稳定，绝对值仅作相对参考）。
+- 归一化：与官方 `run_wer.py` 类似，去除标点（保留英文撇号）、中文 `zhconv` 繁转简；
+  `tools/eval_seed_tts.py` 另提供 `--normalize_numbers` 选项，把阿拉伯数字/百分比转为中文读法。
+- 复现：
+  ```powershell
+  dotnet run --project test_outputs/seed_eval/seed_eval.csproj -c Release --no-build -- `
+    test_outputs/qps_pool4_both.yaml test_outputs/seedtts_testset/seedtts_testset/zh/meta.lst `
+    test_outputs/seed_eval/v5_zh_final --sample 30 --seed 42
+  python tools/eval_seed_tts.py --manifest test_outputs/seed_eval/v5_zh_final/manifest.jsonl `
+    --language zh --model medium --json_out test_outputs/seed_eval/v5_zh_final/eval.json
+  ```
+
+### 6.2 结果
+
+**G2P 全量覆盖（3508 条目标文本）**：
+
+| 数据集 | 条数 | 异常/空/UNK/错位/裸标点 | 说明 |
+| :--- | ---: | ---: | :--- |
+| zh/meta | 2020 | **0** | 5 条含全角字母（四Ｇ/Ｆ四/Ｃ一）已按英文单字母读 |
+| zh/hardcase | 400 | **0** | 含 2 条引号、多个 `\xa0`、`嗯` 重复（En2） |
+| en/meta | 1088 | **0** | 1523 个英文段，无词间 SP |
+
+**中文 G2P vs pypinyin（去声调、段位一致率）**：
+
+| 数据集 | 比较字数 | 差异 | 一致率 | 差异说明 |
+| :--- | ---: | ---: | ---: | :--- |
+| zh/meta | 41730 | 36 | **99.91%** | 主要是 pypinyin 对“的/了/着/都/将/谁/佛”等的默认读音；少量多音字/地名仍值得补 |
+| zh/hardcase | 19973 | 70 | **99.65%** | 含绕口令重复字/生僻字；部分为 pypinyin 默认读音差异 |
+
+**音频 ASR 抽样（30 条/类，faster-whisper medium）**：
+
+| 模型/集合 | 指标 | 结果 | 备注 |
+| :--- | :--- | ---: | :--- |
+| V5 zh（30 条） | CER mean / median / exact | 0.128 / 0.095 / 4/30 | 采样随机性较大（早先一轮 0.106） |
+| V2 zh（30 条） | CER mean / median / exact | **0.082 / 0.053 / 8/30** | 本轮 V2 明显好于 V5 |
+| V5 zh/hardcase（30 条） | CER mean / median / exact | 0.356 / 0.271 / 1/30 | 长绕口令/重复句，ASR 常截断 |
+| V5 en（30 条） | WER：词间 SP / **无 SP** | 0.414 / **0.087** | 无 SP 时 exact **20/30** |
+| V2 en（30 条） | WER：词间 SP / **无 SP** | 0.306 / **0.141** | 无 SP 时 exact **20/30** |
+
+### 6.3 误差归因
+
+1. **英文词间 SP 是确定性大坑**：A/B 证明 V2/V5 训练时英文词间是连续音素；插入 SP 后 ASR
+   出现大量多余 “a/are” 和漏词，WER 从 0.087 恶化到 0.414（V5）。已回退为不插词间 SP。
+2. **中文误差主要是声学/模型/ASR**：典型错误如“靠脸吃饭”整段漏读、“工本费”听成“公本费”、
+   “民警”听成“明景”、“尾号幺三五五”被 Whisper 写成 `1355`（数字写法差异）；不是 G2P 音素
+   错误。多音字词典问题在 Seed-TTS 目标文本中占比很低。
+3. **hardcase 是长绕口令/重复句**：模型输出长音频后 Whisper 出现截断/重复/漏词，CER 高；
+   需要声学/解码/长文本稳定性改进，不是 G2P 优先项。
+4. **评测局限**：仅 30 条/类、medium ASR、固定音色（非零样本）、未测 SIM；绝对 CER/WER 只能
+   作为趋势参考；官方评测应使用 Paraformer-zh / Whisper-large-v3 并统一数字归一化。
+
+### 6.4 结论与建议
+
+- **暂不需要引入神经多音字模型作为默认路径**：G2P 与 pypinyin 段位一致率 99.9%+，Seed-TTS
+  音频误差主要不在 G2P；增加模型会带来体积、许可证、macOS/CPU 推理与维护成本。
+- 保留 `custom_dict.txt` 最高优先级（已修复）作为领域/地名快速修正手段；后续可按真实 badcase
+  逐步补一个小的多音字/地名 override 表。
+- 如果以后专门优化 hardcase 或发现多音字错误率明显上升，再以**可选后端**方式接入神经多音字
+  消歧，不阻塞默认跨平台路径。
+- 建议下一步转入 **macOS 兼容性 / GitHub Actions** 工作。

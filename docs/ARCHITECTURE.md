@@ -160,7 +160,8 @@ x_t [100,T] + 条件 + t ─▶ cfm_step（22 层 DiT）─▶ velocity ─▶ x
   `/api/tts/status` 返回各池运行时快照（key/采样率/租约/容量/最近使用时间）。
 - **前端与 G2P**：`MixedLanguageG2P` 先清理引号/标点、按脚本切分并合并数字+单位，再路由中/英/日
   G2P；中文 `ChineseTextNormalizer` 处理日期/时间/百分比/货币/单位/分数/范围/负数/小数/长数字，
-  英文 `EnglishTextNormalizer` 处理数字/日期/时间/货币/度量衡，英文词间插入 `SP`。
+  英文 `EnglishTextNormalizer` 处理数字/日期/时间/货币/度量衡；英文词间**不插入 `SP`**（Seed-TTS-Eval
+  A/B 证明模型训练时为连续音素，插 `SP` 会显著抬高 WER）；全角字母转半角后按单字母读，`嗯` 映射 `En2`。
   `RobertaFeatureExtractor` 拆分为持锁的 tokenizer `Prepare` 与锁外的 native `ExtractPrepared`，
   `TtsEngineV2` 共享 `BertEncodeLimiter`（V5 默认 1 路、v2ProPlus 默认 4 路，第二路起限 6 线程），
   输出与串行基线逐位一致；G2P 细节与后续多音字/评测方案见 `docs/G2P.md`。

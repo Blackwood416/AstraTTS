@@ -1402,11 +1402,16 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 ### 43.3 G2P 正规化修复
 
 - 修复：全局 `%` 被英文 `percent` 化、`2024-10-01 10:30` 的 `-`/`:` 进入音素、`￥8999` 被英文读、
-  `3kg` 拆分、引号产生 UNK、英文词间无 `SP`、`A座` 读成冠词、自定义词典被多音字表覆盖。
+  `3kg` 拆分、引号产生 UNK、全角字母输出静音、`嗯` 映射 UNK、`A座` 读成冠词、自定义词典被多音字表覆盖；
+  英文词间保持不插 `SP`（Seed-TTS A/B：插 SP 使 V5 WER 0.414 vs 0.087、V2 0.306 vs 0.141）。
 - 中文补齐：日期/时间/百分比/货币/单位/分数/范围/负数/小数/长数字/量词“两”/中间零；
   英文补齐 ISO 日期与 `℃/℉`。
-- 单测：`ChineseTextNormalizerTests` 16 条 + `G2PNormalizationTests` 7 条 + `BertConcurrencyTests`；
-  全量核心 **188/188** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
+- Seed-TTS-Eval 3508 条目标文本 G2P 覆盖：0 异常/UNK/错位/裸标点；与 pypinyin 段位一致率
+  99.91%（zh）/ 99.65%（hardcase）；抽样 30 条/类（faster-whisper medium）：V2 zh CER 0.082、
+  V5 zh 0.128（随机采样波动）、V5 en WER 0.087、V2 en 0.141、V5 hardcase CER 0.356；结论：
+  暂不需要默认神经多音字模型，主要误差在声学/模型/ASR，详见 `docs/G2P.md` §6。
+- 单测：`ChineseTextNormalizerTests` 16 条 + `G2PNormalizationTests` 9 条 + `BertConcurrencyTests`；
+  全量核心 **190/190** + Web **163/163**；V5 简单句流式 ASR CER **0.000**。
 - 注意：本地 Whisper 会把“一千元/三点五/百分之二十”转写为 `1000元/3.5/20%`，CER 评测必须统一
   数字归一化口径；详见 `docs/G2P.md`。
 

@@ -88,10 +88,12 @@
     V5 4 并发 front 最长 493→~350 ms；并发前端输出与串行基线逐位一致（
     `SharedG2P_ConcurrentProcessFrontend_MatchesSerialBaseline`）。
   - **G2P 质量修复（详见 `docs/G2P.md`）**：修复全局 `%` 被英文 `percent` 化、日期/时间
-    `-`/`:` 进入音素、`￥8999` 被英文读、`3kg` 拆分、引号产生 UNK、英文单词间无 `SP`、
-    `A座` 读成冠词、自定义词典被多音字表覆盖；中文正规化补齐日期/时间/百分比/货币/单位/
-    分数/范围/负数/小数/长数字/量词“两”/中间零。新增 `ChineseTextNormalizerTests` 16 条、
-    `G2PNormalizationTests` 7 条。
+    `-`/`:` 进入音素、`￥8999` 被英文读、`3kg` 拆分、引号产生 UNK、全角字母（四Ｇ/Ｆ四/Ｃ一）
+    落入中文段输出静音、`嗯` 映射 UNK、`A座` 读成冠词、自定义词典被多音字表覆盖；中文正规化补齐
+    日期/时间/百分比/货币/单位/分数/范围/负数/小数/长数字/量词“两”/中间零。Seed-TTS-Eval 抽样
+    发现英文词间插 `SP` 会显著抬高 WER，已固定为不插词间 SP（V5 WER 0.414→0.087，V2 0.306→0.141）。
+    Seed-TTS-Eval 全部 3508 条目标文本 G2P 覆盖：0 异常/0 UNK/0 错位/0 裸标点。
+    新增 `ChineseTextNormalizerTests` 16 条、`G2PNormalizationTests` 9 条。
   - **v2ProPlus F32 gpt_step 自动批处理**：`SafetensorsGptStepF32.StepBatch` + leader-follower（B≤4），
     307 MB dense F32 权重按 2 槽成对共享（每对只流式读一遍，4 槽读 2 遍，权重矩阵 1–4 MB 命中 L3），
     保留单步 4 累加器 FMA 顺序，与单步 **逐位一致**；B=4 执行 15.17 ms/4 请求（单步 10.26 ms×4），
@@ -118,7 +120,7 @@
     - `config.template.yaml` 默认 `PoolCapacity: 4`、`GptStepBatchSize: 4`、`CfmStepBatchSize: 4`。
   - **Web 流式实测**：F32 4 项 NDJSON 总 2.2–2.3 s、首项 ~1.4 s（非流式 ~2.5–2.8 s）；
     8 项流式 3.8 s（非流式 4.8 s）；FP16 4 项 2.0 s、8 项 3.3 s（非流式 4.2 s）。
-- 测试：核心套件 **188/188** + Web 套件 **163/163** 全部通过。
+- 测试：核心套件 **190/190** + Web 套件 **163/163** 全部通过。
 
 ## 1. SDK 与引擎池生命周期
 
@@ -270,14 +272,15 @@
   `PredictBatchStreamAsync` 错误隔离测试）、`GptStepBatchTests`（V5 真实权重 B=4/并发 Step 与单步逐位一致）、
   `F32GptStepBatchTests`（v2ProPlus 真实权重 B=3/B=4/并发 Step 与单步逐位一致）、
   `ChineseTextNormalizerTests`/`G2PNormalizationTests`（中文数字日期/时间/单位/货币/百分比/
-  引号/英文 SP/字母 A 读音）、`BertConcurrencyTests`（native RoBERTa 并发编码与串行基线逐位一致）、
+  引号/英文词间不插 SP/全角字母/`嗯` En 映射/字母 A 读音）、`BertConcurrencyTests`
+  （native RoBERTa 并发编码与串行基线逐位一致）、
   `VulkanCfmBatchTests`（B=2/4 变长帧/不同 t 对拍、跨样本零串扰）、`BatchStreamingTests`
   （NDJSON start/item/done、错误项、`?stream=true`、紧凑 JSON）、`OpenAIApiKeyGuardTests`、
   `HealthControllerTests`、`ModelCatalogServiceTests`、`ModelsControllerTests`、`TtsConverterStatusTests`、
   `WebInputValidationTests` 符号链接逃逸用例、`AdminEndpointGuardTests` `fs/avatars` 标注用例、
   `ConcurrentBackendSafetyTests.CfmBackends_CapPooledWorkspaces`。
 - 全量测试（带 `ASTRATTS_V5_MODELS`/`ASTRATTS_V2_MODELS`/`ASTRATTS_SOVITS_MODELS`/`ASTRATTS_SHARED_DIR`）：
-  核心 **188/188** + Web **163/163** 通过；Release 构建 0 错误。
+  核心 **190/190** + Web **163/163** 通过；Release 构建 0 错误。
 - 实机多模型验证（同一 Web 进程同时加载 V5 与 v2ProPlus）：`/api/tts/predict` 对 `v5opt`
   返回 48 kHz WAV、对 `default` 返回 32 kHz WAV；流式 `predict-stream` / `stream/create` /
   `stream/{id}` 对 `v5opt` 均返回 `X-Audio-Sample-Rate: 48000`、对 `default` 均返回 `32000`；
@@ -315,9 +318,9 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    回收；后续可考虑预热列表/定时回收或显式卸载端点。
 3. **前端与 G2P 质量**：per-call CFM workspace 池已限制为 8；G2P/tokenizer 仍由
    `_frontendProcessLock` 串行化，BERT native 编码已改为锁外受控并发（V5 1 路 / V2 4 路）；
-   高并发下 BERT 仍非真批处理。G2P 常见数字/日期/单位/标点/英文 SP 已修复，但多音字/地名/
-   生僻词仍依赖词典（如单县/解县/会稽山/阆中），且尚无 Seed-TTS-Eval 统一评测脚本；后续方案见
-   `docs/G2P.md`（神经多音字消歧 + 评测门禁）。
+   高并发下 BERT 仍非真批处理。G2P 常见数字/日期/单位/标点/全角字母/`嗯` 已修复；Seed-TTS-Eval
+   3508 条目标文本 G2P 覆盖 0 UNK/0 错位，与 pypinyin 段位一致率 99.9%+，抽样 CER/WER 表明主要
+   误差在声学/模型/ASR 而非多音字，神经多音字模型暂不作为默认依赖（详见 `docs/G2P.md` §6）。
 4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
    `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后
    旧缓存依赖 TTL；浏览器 localStorage 中的 key 可被同源 XSS 读取。
