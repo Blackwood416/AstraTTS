@@ -332,16 +332,20 @@ public sealed partial class SafetensorsGptStep
             _pool.BeginSession();
             try
             {
-                // Fuse embedding + initial quantization for layer 0 InProj across B workers.
+                // Fuse embedding + initial quantization for layer 0 InProj across workers.
+                // Loop slots by stride: on low-core hosts (e.g. 3-core macOS ARM64 runners)
+                // _pool.ThreadCount can be smaller than B, so one worker may handle several slots.
                 _pool.Dispatch(tid =>
                 {
-                    if (tid >= B) return;
-                    int tokenBase = (int)inputs[tid].Token * Hidden;
-                    int posBase = ws.Positions[tid] * Hidden;
-                    int hBase = tid * Hidden;
-                    for (int c = 0; c < Hidden; c++)
-                        ws.HiddenBuf[hBase + c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
-                    QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                    for (int b = tid; b < B; b += threads)
+                    {
+                        int tokenBase = (int)inputs[b].Token * Hidden;
+                        int posBase = ws.Positions[b] * Hidden;
+                        int hBase = b * Hidden;
+                        for (int c = 0; c < Hidden; c++)
+                            ws.HiddenBuf[hBase + c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
+                        QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, b * Ffn, out ws.QScale[b], out ws.QZp[b]);
+                    }
                 });
 
                 for (int n = 0; n < Layers; n++)
@@ -364,72 +368,80 @@ public sealed partial class SafetensorsGptStep
                         ws.ProjBuf, Hidden, ws);
                     _pool.Dispatch(tid =>
                     {
-                        if (tid >= B) return;
-                        int hBase = tid * Hidden;
-                        AddInPlaceOffset(ws.HiddenBuf, hBase, ws.ProjBuf, hBase, Hidden);
-                        LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm1Weight, layer.Norm1Bias);
-                        QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                        for (int b = tid; b < B; b += threads)
+                        {
+                            int hBase = b * Hidden;
+                            AddInPlaceOffset(ws.HiddenBuf, hBase, ws.ProjBuf, hBase, Hidden);
+                            LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm1Weight, layer.Norm1Bias);
+                            QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, b * Ffn, out ws.QScale[b], out ws.QZp[b]);
+                        }
                     });
 
                     QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, layer.Linear1, layer.Linear1Bias,
                         ws.InterBuf, Ffn, ws, preQuantized: true);
                     _pool.Dispatch(tid =>
                     {
-                        if (tid >= B) return;
-                        int fBase = tid * Ffn;
-                        ReluInPlaceOffset(ws.InterBuf, fBase, Ffn);
-                        QuantizeTo(ws.InterBuf, fBase, Ffn, ws.QBuf, fBase, out ws.QScale[tid], out ws.QZp[tid]);
+                        for (int b = tid; b < B; b += threads)
+                        {
+                            int fBase = b * Ffn;
+                            ReluInPlaceOffset(ws.InterBuf, fBase, Ffn);
+                            QuantizeTo(ws.InterBuf, fBase, Ffn, ws.QBuf, fBase, out ws.QScale[b], out ws.QZp[b]);
+                        }
                     });
 
                     QuantizedMatMulBatch(ws.InterBuf, Ffn, B, Ffn, layer.Linear2, layer.Linear2Bias,
                         ws.FfBuf, Hidden, ws, preQuantized: true);
                     _pool.Dispatch(tid =>
                     {
-                        if (tid >= B) return;
-                        int hBase = tid * Hidden;
-                        AddInPlaceOffset(ws.HiddenBuf, hBase, ws.FfBuf, hBase, Hidden);
-                        LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm2Weight, layer.Norm2Bias);
-                        QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, tid * Ffn, out ws.QScale[tid], out ws.QZp[tid]);
+                        for (int b = tid; b < B; b += threads)
+                        {
+                            int hBase = b * Hidden;
+                            AddInPlaceOffset(ws.HiddenBuf, hBase, ws.FfBuf, hBase, Hidden);
+                            LayerNormInPlaceOffset(ws.HiddenBuf, hBase, Hidden, layer.Norm2Weight, layer.Norm2Bias);
+                            QuantizeTo(ws.HiddenBuf, hBase, Hidden, ws.QBuf, b * Ffn, out ws.QScale[b], out ws.QZp[b]);
+                        }
                     });
                 }
 
                 QuantizedMatMulBatch(ws.HiddenBuf, Hidden, B, Hidden, _predict, null, ws.LogitsBuf, PredictVocab, ws, preQuantized: true);
 
-                // Parallel top-50 extraction across B workers before ending the spin session.
+                // Parallel top-50 extraction across workers before ending the spin session.
                 _pool.Dispatch(tid =>
                 {
-                    if (tid >= B) return;
-                    var topkValues = new float[TopK];
-                    var topkIndices = new long[TopK];
-                    int usedBase = tid * PredictVocab;
-                    int logitBase = tid * PredictVocab;
-                    Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
-                    for (int k = 0; k < TopK; k++)
+                    for (int b = tid; b < B; b += threads)
                     {
-                        float best = float.NegativeInfinity;
-                        int bestIdx = 0;
-                        for (int j = 0; j < PredictVocab; j++)
+                        var topkValues = new float[TopK];
+                        var topkIndices = new long[TopK];
+                        int usedBase = b * PredictVocab;
+                        int logitBase = b * PredictVocab;
+                        Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
+                        for (int k = 0; k < TopK; k++)
                         {
-                            if (ws.UsedBuf[usedBase + j]) continue;
-                            float v = ws.LogitsBuf[logitBase + j];
-                            if (v > best)
+                            float best = float.NegativeInfinity;
+                            int bestIdx = 0;
+                            for (int j = 0; j < PredictVocab; j++)
                             {
-                                best = v;
-                                bestIdx = j;
+                                if (ws.UsedBuf[usedBase + j]) continue;
+                                float v = ws.LogitsBuf[logitBase + j];
+                                if (v > best)
+                                {
+                                    best = v;
+                                    bestIdx = j;
+                                }
                             }
+                            ws.UsedBuf[usedBase + bestIdx] = true;
+                            topkValues[k] = best;
+                            topkIndices[k] = bestIdx;
                         }
-                        ws.UsedBuf[usedBase + bestIdx] = true;
-                        topkValues[k] = best;
-                        topkIndices[k] = bestIdx;
+                        results[b] = new GptStepOutput
+                        {
+                            TopkValues = topkValues,
+                            TopkIndices = topkIndices,
+                            KNew = ws.KNews[b],
+                            VNew = ws.VNews[b],
+                            WriteIdx = ws.WritePositions[b],
+                        };
                     }
-                    results[tid] = new GptStepOutput
-                    {
-                        TopkValues = topkValues,
-                        TopkIndices = topkIndices,
-                        KNew = ws.KNews[tid],
-                        VNew = ws.VNews[tid],
-                        WriteIdx = ws.WritePositions[tid],
-                    };
                 });
             }
             finally
