@@ -29,7 +29,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
-from v5_ort_util import cfm_feed  # noqa: E402
+from v5_ort_util import V5CfmRunner  # noqa: E402
 
 MEL = 100
 UP = 480
@@ -153,7 +153,12 @@ def main(argv=None) -> int:
         return ort.InferenceSession(str(Path(args.models) / name), so,
                                     providers=["CPUExecutionProvider"])
 
-    encp_sess, cfm_sess, voc_sess = sess("v5_encp.onnx"), sess("cfm_step.onnx"), sess("vocoder_48k.onnx")
+    cfm_so = ort.SessionOptions()
+    cfm_so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    encp_sess = sess("v5_encp.onnx")
+    cfm_runner = V5CfmRunner.from_model_dir(
+        args.models, session_options=cfm_so, temperature=V.V5_TEMPERATURE, mel_channels=MEL)
+    voc_sess = sess("vocoder_48k.onnx")
     pt, pp, spec_np = prompt_tokens.numpy(), prompt_phones.numpy(), refer_spec.numpy()
     replay = {"i": 0}
 
@@ -201,23 +206,7 @@ def main(argv=None) -> int:
             return outs[1]
 
         def cfm(mu, prompt, noise):
-            P, T = prompt.shape[-1], mu.shape[1]
-            x = (noise * V.V5_TEMPERATURE).astype(np.float32)
-            x[:, :P] = 0.0
-            px = np.zeros((MEL, T), np.float32)
-            px[:, :P] = prompt[0]
-            zpx = np.zeros_like(px)
-            step = 1.0 / args.steps
-            for i in range(args.steps):
-                t = np.array([i * step], np.float32)
-                v = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], px[None], t, mu))[0][0]
-                if args.cfg > 1e-5:
-                    vneg = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], zpx[None], t, mu))[0][0]
-                    v = v + (v - vneg) * args.cfg
-                x = x + step * v
-                x[:, :P] = 0.0
-            # 上游: generated = cfm(...)[..., prompt.shape[-1]:]
-            return x[None][..., P:]
+            return cfm_runner.run(mu, prompt, steps=args.steps, cfg=args.cfg, noise=noise)
 
         def voc(mel_np):
             return voc_sess.run(None, {"mel": denorm(torch.from_numpy(mel_np)).numpy()})[0][0, 0]

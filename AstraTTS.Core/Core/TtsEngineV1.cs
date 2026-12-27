@@ -248,11 +248,7 @@ namespace AstraTTS.Core.Core
             // 检测音色切换
             EnsureReferenceLoaded(options.AvatarId, options.ReferenceId);
 
-            // 1. 识别全文语言倾向，为分句处理提供全局上下文
-            var overallMode = LanguageDetector.DetectMode(text);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
-
-            // 2. 切分句子并逐句处理
+            // 1. 切分句子并逐句处理
             string normalized = LanguageDetector.NormalizePunctuation(text);
             var sentences = LanguageDetector.SplitSentences(normalized);
             if (sentences.Count == 0) return new TtsResult { Audio = Array.Empty<float>(), SampleRate = SamplingRate };
@@ -262,8 +258,8 @@ namespace AstraTTS.Core.Core
 
             foreach (var s in sentences)
             {
-                // 3. 前端处理 (G2P + BERT) - 传入全局语言暗示
-                var (res, bertFeat) = ProcessFrontendOptimal(s, options, globalLangHint);
+                // 2. 前端处理 (G2P + BERT)
+                var (res, bertFeat) = ProcessFrontendOptimal(s, options);
                 try
                 {
                     // 转换为 float[,] 以兼容旧引擎接口
@@ -371,14 +367,11 @@ namespace AstraTTS.Core.Core
             var contexts = sentencesText.Select(s => new SentenceContext { Text = s }).ToList();
 
             // 2. 启动并行的前端预取 (BERT + G2P)
-            var overallMode = LanguageDetector.DetectMode(normalized);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
-
             foreach (var ctx in contexts)
             {
                 ctx.PreprocessTask = Task.Run(() =>
                 {
-                    var (res, bertFeat) = ProcessFrontendOptimal(ctx.Text, options, globalLangHint);
+                    var (res, bertFeat) = ProcessFrontendOptimal(ctx.Text, options);
                     ctx.G2p = res;
                     ctx.BertFeat = bertFeat;
                 }, cancellationToken);

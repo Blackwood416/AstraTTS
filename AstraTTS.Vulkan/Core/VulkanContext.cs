@@ -37,6 +37,8 @@ public sealed unsafe class VulkanContext : IDisposable
 
     private bool _disposed;
 
+    private VulkanContext() { }
+
     public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false)
     {
         var ctx = new VulkanContext();
@@ -158,7 +160,16 @@ public sealed unsafe class VulkanContext : IDisposable
             Marshal.FreeCoTaskMem((IntPtr)engineName);
         }
 
-        InstanceApi = VorticeVk.GetApi(Instance);
+        try
+        {
+            InstanceApi = VorticeVk.GetApi(Instance);
+        }
+        catch
+        {
+            DestroyInstanceRaw(Instance);
+            Instance = default;
+            throw;
+        }
 
         uint deviceCount = 0;
         Check(InstanceApi.vkEnumeratePhysicalDevices(out deviceCount), "vkEnumeratePhysicalDevices(count)");
@@ -166,9 +177,9 @@ public sealed unsafe class VulkanContext : IDisposable
         var physical = new VkPhysicalDevice[deviceCount];
         Check(InstanceApi.vkEnumeratePhysicalDevices(physical.AsSpan()), "vkEnumeratePhysicalDevices");
 
-        int chosen = SelectDevice(InstanceApi, physical, deviceIndex);
+        int chosen = SelectDevice(InstanceApi, physical, deviceIndex, appApiVersion);
         PhysicalDevice = physical[chosen];
-        DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen);
+        DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen, appApiVersion);
         if (requirePushDescriptors)
             EnsurePushDescriptorsSupported(DeviceInfo);
 
@@ -228,8 +239,9 @@ public sealed unsafe class VulkanContext : IDisposable
 
             bool hasCoopExt = enabledExts.Contains("VK_KHR_cooperative_matrix");
             bool hasBf16Ext = enabledExts.Contains("VK_KHR_shader_bfloat16");
-            bool api12 = DeviceInfo.ApiVersion >= new VkVersion(1, 2, 0);
-            bool api13 = DeviceInfo.ApiVersion >= new VkVersion(1, 3, 0);
+            VkVersion effectiveVersion = VulkanLoader.MinVersion(DeviceInfo.ApiVersion, appApiVersion);
+            bool api12 = effectiveVersion >= new VkVersion(1, 2, 0);
+            bool api13 = effectiveVersion >= new VkVersion(1, 3, 0);
             VkPhysicalDeviceVulkan11Features f11 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan11Features,
@@ -284,11 +296,13 @@ public sealed unsafe class VulkanContext : IDisposable
             var extNamePtrs = new byte*[enabledExts.Count];
             for (int i = 0; i < enabledExts.Count; i++)
                 extNamePtrs[i] = (byte*)extPtrs[i];
-            fixed (byte** epp = extNamePtrs)
-                deviceCreate.ppEnabledExtensionNames = epp;
-
             VkDevice device = default;
-            VkResult dr = InstanceApi.vkCreateDevice(PhysicalDevice, &deviceCreate, null, &device);
+            VkResult dr;
+            fixed (byte** epp = extNamePtrs)
+            {
+                deviceCreate.ppEnabledExtensionNames = epp;
+                dr = InstanceApi.vkCreateDevice(PhysicalDevice, &deviceCreate, null, &device);
+            }
             if (dr != VkResult.Success)
                 throw new VulkanException($"vkCreateDevice failed: {dr} (extensions: {string.Join(",", enabledExts)})");
             Device = device;
@@ -298,7 +312,16 @@ public sealed unsafe class VulkanContext : IDisposable
             foreach (var p in extPtrs) Marshal.FreeCoTaskMem(p);
         }
 
-        DeviceApi = VorticeVk.GetApi(Instance, Device);
+        try
+        {
+            DeviceApi = VorticeVk.GetApi(Instance, Device);
+        }
+        catch
+        {
+            DestroyDeviceRaw(InstanceApi, Device);
+            Device = default;
+            throw;
+        }
         SupportsPushDescriptors = enabledExts.Contains(PushDescriptorExtension);
         VkQueue queue = default;
         DeviceApi.vkGetDeviceQueue(queueFamily, 0, &queue);
@@ -332,7 +355,7 @@ public sealed unsafe class VulkanContext : IDisposable
         Fence = fence;
     }
 
-    private static int SelectDevice(VkInstanceApi api, VkPhysicalDevice[] devices, int requested)
+    private static int SelectDevice(VkInstanceApi api, VkPhysicalDevice[] devices, int requested, VkVersion instanceApiVersion)
     {
         if (requested >= 0)
         {
@@ -341,7 +364,7 @@ public sealed unsafe class VulkanContext : IDisposable
         }
         var infos = new VulkanDeviceInfo[devices.Length];
         for (int i = 0; i < devices.Length; i++)
-            infos[i] = VulkanDeviceQuery.Describe(api, devices[i], i);
+            infos[i] = VulkanDeviceQuery.Describe(api, devices[i], i, instanceApiVersion);
         return SelectDeviceIndex(infos, requested);
     }
 
@@ -421,6 +444,7 @@ public sealed unsafe class VulkanContext : IDisposable
         };
         VkBuffer buffer = default;
         Check(DeviceApi.vkCreateBuffer(&bci, null, &buffer), "vkCreateBuffer");
+        VkDeviceMemory memory = default;
         try
         {
             VkMemoryRequirements req;
@@ -432,7 +456,6 @@ public sealed unsafe class VulkanContext : IDisposable
                 allocationSize = req.size,
                 memoryTypeIndex = memType,
             };
-            VkDeviceMemory memory = default;
             Check(DeviceApi.vkAllocateMemory(&mai, null, &memory), "vkAllocateMemory");
             Check(DeviceApi.vkBindBufferMemory(buffer, memory, 0), "vkBindBufferMemory");
             return new VulkanBuffer(this, buffer, memory, size, req.size, properties);
@@ -440,6 +463,7 @@ public sealed unsafe class VulkanContext : IDisposable
         catch
         {
             DeviceApi.vkDestroyBuffer(buffer);
+            if (memory.IsNotNull) DeviceApi.vkFreeMemory(memory);
             throw;
         }
     }
@@ -521,6 +545,30 @@ public sealed unsafe class VulkanContext : IDisposable
     {
         if (result != VkResult.Success)
             throw new VulkanException($"{what} failed: {result}");
+    }
+
+    private static void DestroyInstanceRaw(VkInstance instance)
+    {
+        if (instance.IsNull) return;
+        try
+        {
+            var fn = VorticeVk.vkGetInstanceProcAddr(instance, "vkDestroyInstance"u8);
+            if (fn.Value != null)
+                ((delegate* unmanaged<VkInstance, VkAllocationCallbacks*, void>)fn.Value)(instance, null);
+        }
+        catch { }
+    }
+
+    private static void DestroyDeviceRaw(VkInstanceApi instanceApi, VkDevice device)
+    {
+        if (device.IsNull) return;
+        try
+        {
+            var fn = instanceApi.vkGetDeviceProcAddr(device, "vkDestroyDevice");
+            if (fn.Value != null)
+                ((delegate* unmanaged<VkDevice, VkAllocationCallbacks*, void>)fn.Value)(device, null);
+        }
+        catch { }
     }
 
     public void Dispose()
