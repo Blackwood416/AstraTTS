@@ -784,9 +784,16 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         /// </summary>
         public static int GetIdV2(string symbol)
         {
-            if (_dynamicSymbolToId != null && _dynamicSymbolToId.TryGetValue(symbol, out int id))
+            if (_dynamicSymbolToId != null)
             {
-                return id;
+                if (_dynamicSymbolToId.TryGetValue(symbol, out int id))
+                {
+                    return id;
+                }
+                if (_dynamicSymbolToId.TryGetValue("UNK", out int unkId))
+                {
+                    return unkId;
+                }
             }
             // 回退到静态表
             return GetId(symbol);

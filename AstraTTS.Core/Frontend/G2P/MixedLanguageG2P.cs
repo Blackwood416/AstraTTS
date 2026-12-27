@@ -292,7 +292,7 @@ namespace AstraTTS.Core.Frontend.G2P
             };
         }
 
-        private enum Language { Chinese, English, Japanese, Han, Numeric, Punctuation, Symbol, Other }
+        internal enum Language { Chinese, English, Japanese, Han, Numeric, Punctuation, Symbol, Other }
 
         private static bool IsJapaneseLanguageCode(string? langCode)
         {
@@ -321,16 +321,16 @@ namespace AstraTTS.Core.Frontend.G2P
             return false;
         }
 
-        private List<(string segment, Language lang)> SplitByLanguage(string text, Language? preference = null)
+        internal List<(string segment, Language lang)> SplitByLanguage(string text, Language? preference = null)
         {
             var result = new List<(string, Language)>();
             if (string.IsNullOrEmpty(text)) return result;
 
             // 1. 初步脚本识别
             var chars = new List<(char c, Language lang)>();
-            foreach (char c in text)
+            for (int i = 0; i < text.Length; i++)
             {
-                chars.Add((c, DetectCharLanguage(c)));
+                chars.Add((text[i], DetectCharLanguage(text, i)));
             }
             if (chars.Count == 0) return result;
 
@@ -445,11 +445,6 @@ namespace AstraTTS.Core.Frontend.G2P
 
                     if (seg.lang == Language.Numeric)
                     {
-                        if (seg.text.Contains('￥') || seg.text.Contains('¥'))
-                        {
-                            segments[i] = (seg.text, Language.Chinese);
-                            continue;
-                        }
                         bool hasCurrencyPrefix = false;
                         if (i > 0)
                         {
@@ -579,7 +574,8 @@ namespace AstraTTS.Core.Frontend.G2P
 
         private static readonly HashSet<string> NumericUnitSuffixes = new(StringComparer.OrdinalIgnoreCase)
         {
-            "kg", "mg", "km", "cm", "mm", "ml", "mL", "L", "m"
+            "kg", "mg", "km", "cm", "mm", "ml", "mL", "L", "m",
+            "GHz", "MHz", "Hz", "kW"
         };
 
         private static List<(string text, Language lang)> MergeNumericUnits(List<(string text, Language lang)> segments)
@@ -592,14 +588,7 @@ namespace AstraTTS.Core.Frontend.G2P
                 {
                     while (i + 1 < segments.Count)
                     {
-                        // 3kg / 100km / 5mL
-                        if (segments[i + 1].lang == Language.English && NumericUnitSuffixes.Contains(segments[i + 1].text))
-                        {
-                            seg = (seg.text + segments[i + 1].text, Language.Numeric);
-                            i++;
-                            continue;
-                        }
-                        // 100km/h
+                        // 100km/h（必须先于 NumericUnitSuffixes，避免 km 抢先匹配）
                         if (i + 3 < segments.Count &&
                             segments[i + 1].lang == Language.English &&
                             segments[i + 1].text.Equals("km", StringComparison.OrdinalIgnoreCase) &&
@@ -611,6 +600,39 @@ namespace AstraTTS.Core.Frontend.G2P
                             i += 3;
                             continue;
                         }
+                        // 25°C / 77°F
+                        if (i + 2 < segments.Count &&
+                            segments[i + 1].lang == Language.Other &&
+                            segments[i + 1].text == "°" &&
+                            segments[i + 2].lang == Language.English &&
+                            (segments[i + 2].text.Equals("C", StringComparison.OrdinalIgnoreCase) ||
+                             segments[i + 2].text.Equals("F", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            seg = (seg.text + "°" + segments[i + 2].text, Language.Numeric);
+                            i += 2;
+                            continue;
+                        }
+                        // 25℃ / 77℉
+                        if (segments[i + 1].lang == Language.Other &&
+                            segments[i + 1].text.Length > 0 &&
+                            (segments[i + 1].text[0] == '℃' || segments[i + 1].text[0] == '℉'))
+                        {
+                            seg = (seg.text + segments[i + 1].text[0], Language.Numeric);
+                            if (segments[i + 1].text.Length == 1)
+                            {
+                                i++;
+                                continue;
+                            }
+                            segments[i + 1] = (segments[i + 1].text.Substring(1), Language.Other);
+                            break;
+                        }
+                        // 3kg / 100km / 5mL / 2.4GHz / 5kW
+                        if (segments[i + 1].lang == Language.English && NumericUnitSuffixes.Contains(segments[i + 1].text))
+                        {
+                            seg = (seg.text + segments[i + 1].text, Language.Numeric);
+                            i++;
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -619,8 +641,9 @@ namespace AstraTTS.Core.Frontend.G2P
             return merged;
         }
 
-        private Language DetectCharLanguage(char c)
+        private Language DetectCharLanguage(string text, int index)
         {
+            char c = text[index];
             if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) ||
                 (c >= 0x31F0 && c <= 0x31FF) || c == 0x30FC)
                 return Language.Japanese;
@@ -628,7 +651,15 @@ namespace AstraTTS.Core.Frontend.G2P
             if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
                 return Language.Han;
 
-            if (char.IsDigit(c) || c == '.' || c == '￥' || c == '¥') return Language.Numeric;
+            if (c == '.')
+            {
+                bool isDigitBefore = index > 0 && char.IsAsciiDigit(text[index - 1]);
+                bool isDigitAfter = index < text.Length - 1 && char.IsAsciiDigit(text[index + 1]);
+                if (isDigitBefore && isDigitAfter)
+                    return Language.Numeric;
+            }
+
+            if (char.IsDigit(c) || c == '￥' || c == '¥') return Language.Numeric;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Language.English;
             if (c == '$' || c == '£' || c == '€' || c == '@' || c == '&') return Language.English;
 

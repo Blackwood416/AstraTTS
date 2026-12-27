@@ -88,6 +88,33 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void TestSymbols_GetIdV2_FallsBackToDynamicUnk()
+        {
+            var dynamicWithUnk = new Dictionary<string, int>
+            {
+                { "UNK", 777 },
+                { "a", 1 }
+            };
+
+            Symbols.LoadDynamicSymbols(dynamicWithUnk);
+
+            Assert.Equal(1, Symbols.GetIdV2("a"));
+            Assert.Equal(777, Symbols.GetIdV2("UNKNOWN_V2_PHONEME"));
+            // Even if a symbol exists in static V1 _masterList ("SP"), a miss in a loaded V2 table with UNK must return V2 UNK
+            Assert.Equal(777, Symbols.GetIdV2("SP"));
+            Assert.Equal(new long[] { 1, 777, 777 }, Symbols.GetIdsV2(new[] { "a", "SP", "UNKNOWN_V2_PHONEME" }));
+
+            // When dynamic table omits UNK, preserve fallback to static GetId(symbol)
+            var dynamicWithoutUnk = new Dictionary<string, int>
+            {
+                { "CUSTOM_ONLY", 42 }
+            };
+            Symbols.LoadDynamicSymbols(dynamicWithoutUnk);
+            Assert.Equal(42, Symbols.GetIdV2("CUSTOM_ONLY"));
+            Assert.Equal(Symbols.GetId("SP"), Symbols.GetIdV2("SP"));
+        }
+
+        [Fact]
         public void TestV2ModelConfig_LoadsFromDefaultResources()
         {
             string configPath = Path.Combine(ProjectDir, "resources", "models_v2", "default", "config.json");
