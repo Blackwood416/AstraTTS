@@ -103,7 +103,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
         {
             // 简单启发式：如果在句子中发现了过去式时间状语，则将标注为 VBP (或 VB) 的 "read" 修正为 VBD
             string[] pastMarkers = { "yesterday", "ago", "last", "previously", "before" };
-            bool hasPastMarker = tokens.Any(t => pastMarkers.Any(pm => t.Contains(pm, StringComparison.OrdinalIgnoreCase)));
+            bool hasPastMarker = tokens.Any(t => pastMarkers.Any(pm => string.Equals(t, pm, StringComparison.OrdinalIgnoreCase)));
 
             if (hasPastMarker)
             {
