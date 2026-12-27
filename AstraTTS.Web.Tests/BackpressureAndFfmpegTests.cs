@@ -10,6 +10,8 @@ using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Tests
@@ -66,6 +68,14 @@ namespace AstraTTS.Web.Tests
             public void Dispose() { }
         }
 
+        private sealed class FakeHostEnvironment : IHostEnvironment
+        {
+            public string EnvironmentName { get; set; } = Environments.Production;
+            public string ApplicationName { get; set; } = "AstraTTS.Web.Tests";
+            public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        }
+
         private sealed class StartedResponseFeature : IHttpResponseFeature
         {
             public int StatusCode { get; set; } = 200;
@@ -82,7 +92,8 @@ namespace AstraTTS.Web.Tests
         {
             var middleware = new TtsExceptionMiddleware(
                 _ => throw new TtsQueueFullException(maxQueueDepth: 8, retryAfterSeconds: 3),
-                NullLogger<TtsExceptionMiddleware>.Instance);
+                NullLogger<TtsExceptionMiddleware>.Instance,
+                new FakeHostEnvironment());
 
             var ctx = new DefaultHttpContext();
             var body = new MemoryStream();
@@ -105,7 +116,8 @@ namespace AstraTTS.Web.Tests
         {
             var middleware = new TtsExceptionMiddleware(
                 _ => throw new TtsQueueTimeoutException(250),
-                NullLogger<TtsExceptionMiddleware>.Instance);
+                NullLogger<TtsExceptionMiddleware>.Instance,
+                new FakeHostEnvironment());
 
             var ctx = new DefaultHttpContext();
             var body = new MemoryStream();
@@ -127,7 +139,8 @@ namespace AstraTTS.Web.Tests
         {
             var middleware = new TtsExceptionMiddleware(
                 _ => throw new TtsQueueFullException(maxQueueDepth: 1, retryAfterSeconds: 2),
-                NullLogger<TtsExceptionMiddleware>.Instance);
+                NullLogger<TtsExceptionMiddleware>.Instance,
+                new FakeHostEnvironment());
 
             var features = new FeatureCollection();
             var startedFeature = new StartedResponseFeature();
@@ -522,7 +535,8 @@ namespace AstraTTS.Web.Tests
         {
             var middleware = new TtsExceptionMiddleware(
                 async ctx => await action(ctx),
-                NullLogger<TtsExceptionMiddleware>.Instance);
+                NullLogger<TtsExceptionMiddleware>.Instance,
+                new FakeHostEnvironment());
 
             var http = new DefaultHttpContext();
             var body = new MemoryStream();

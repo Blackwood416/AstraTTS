@@ -14,6 +14,16 @@ namespace AstraTTS.Core.Frontend.G2P.Common
     }
 
     /// <summary>
+    /// 文本字符区间与输出音素区间的显式对齐信息，用于 BERT 字符偏移对齐。
+    /// </summary>
+    public readonly record struct PhoneSpan(
+        int CharStart,
+        int CharEnd,
+        int PhoneStart,
+        int PhoneCount,
+        bool ZeroBert = false);
+
+    /// <summary>
     /// 语言片段信息，用于分段 BERT 处理
     /// </summary>
     public struct LanguageSegment
@@ -28,6 +38,8 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         public int PhoneCount;
         /// <summary>该片段的 Word2Ph 数组</summary>
         public int[] Word2Ph;
+        /// <summary>可选的字符区间到片段内音素区间的显式映射</summary>
+        public PhoneSpan[]? PhoneSpans;
     }
 
     public struct G2PResult
@@ -48,6 +60,11 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         /// 用于分段 BERT 处理。
         /// </summary>
         public List<LanguageSegment>? Segments;
+
+        /// <summary>
+        /// 可选的字符区间到音素区间的显式映射（相对于 NormalizedText 与 Phones）。
+        /// </summary>
+        public PhoneSpan[]? PhoneSpans;
     }
 
     public interface IG2P

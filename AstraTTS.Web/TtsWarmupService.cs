@@ -3,7 +3,7 @@ using Microsoft.Extensions.Hosting;
 
 namespace AstraTTS.Web
 {
-    public class TtsWarmupService : IHostedService
+    public class TtsWarmupService : BackgroundService
     {
         private readonly AstraTtsSdk _sdk;
 
@@ -12,13 +12,23 @@ namespace AstraTTS.Web
             _sdk = sdk;
         }
 
-        public async Task StartAsync(CancellationToken cancellationToken)
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            await Task.Yield();
             Console.WriteLine("[AstraTTS] Starting SDK Initialization...");
-            await _sdk.InitializeAsync();
-            Console.WriteLine("[AstraTTS] SDK Initialized Successfully.");
+            try
+            {
+                await Task.Run(() => _sdk.InitializeAsync(), stoppingToken);
+                Console.WriteLine("[AstraTTS] SDK Initialized Successfully.");
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // Graceful shutdown
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[AstraTTS] SDK Initialization failed (server remains alive for /healthz and WebUI configuration): {ex.Message}");
+            }
         }
-
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 }

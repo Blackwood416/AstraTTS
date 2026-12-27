@@ -12,12 +12,17 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.2" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
+    <!-- 显式固定传递依赖的安全版本，修复 GHSA-v5pm-xwqc-g5wc -->
+    <PackageReference Include="Microsoft.OpenApi" Version="2.13.1" />
     <PackageReference Include="Scalar.AspNetCore" Version="2.12.30" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="AstraTTS.Web.Tests" />
   </ItemGroup>
 

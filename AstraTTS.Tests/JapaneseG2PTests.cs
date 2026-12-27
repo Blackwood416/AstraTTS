@@ -217,6 +217,202 @@ namespace AstraTTS.Tests
             Assert.Equal(",", JapaneseTextNormalizer.PostReplacePunctuation("、"));
             Assert.Equal("!", JapaneseTextNormalizer.PostReplacePunctuation("！"));
             Assert.Equal("?", JapaneseTextNormalizer.PostReplacePunctuation("？"));
+            Assert.Equal("…", JapaneseTextNormalizer.PostReplacePunctuation("…"));
+        }
+
+        [Theory]
+        [InlineData("3.14", "3点14")]
+        [InlineData("50.5%", "50点5パーセント")]
+        [InlineData("1,000円", "1000円")]
+        [InlineData("12,345,678", "12345678")]
+        [InlineData("￥1,000", "1000円")]
+        [InlineData("¥500", "500円")]
+        [InlineData("￥1,000円", "1000円")]
+        [InlineData("$12.50", "12点50ドル")]
+        [InlineData("10:30", "10時30分")]
+        [InlineData("09:05", "9時5分")]
+        [InlineData("10:00", "10時")]
+        [InlineData("10:30:15", "10時30分15秒")]
+        [InlineData("-5℃", "マイナス5度")]
+        [InlineData("気温は-3.5℃です。", "気温はマイナス3点5度です。")]
+        public void Normalize_NumericCurrencyTimeAndTemperature_FormatsCorrectly(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("v1.2.3", "v1.2.3")]
+        [InlineData("1.2.3", "1.2.3")]
+        [InlineData("99:99", "99:99")]
+        [InlineData("10:30:45:99", "10:30:45:99")]
+        [InlineData("1,23", "1,23")]
+        [InlineData("GPT-4", "GPT-4")]
+        public void Normalize_VersionStringsMalformedColonsAndDigitPunctuation_PreservedWithoutFullWidthPauses(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+            Assert.DoesNotContain("。", result);
+            Assert.DoesNotContain("、", result);
+            Assert.DoesNotContain("：", result);
+        }
+    }
+
+    /// <summary>
+    /// 日语 G2P 确定性单元测试（不依赖外部 OpenJTalk 词典文件）
+    /// </summary>
+    public class JapaneseG2PLifecycleAndPhoneticsTests
+    {
+        private static string[] MakeLabels(params string[] phonemes)
+        {
+            var labels = new System.Collections.Generic.List<string>(phonemes.Length + 2)
+            {
+                "xx^xx-sil+a=i/A:xx"
+            };
+            foreach (var p in phonemes)
+            {
+                labels.Add($"xx^xx-{p}+a=i/A:xx");
+            }
+            labels.Add("xx^xx-sil+xx=xx/A:xx");
+            return labels.ToArray();
+        }
+
+        [Fact]
+        public void Process_PreservesSentencePunctuationProsody()
+        {
+            using var g2p = new JapaneseG2P(clause => clause switch
+            {
+                "元気ですか" => MakeLabels("g", "e", "N", "k", "i", "d", "e", "s", "U", "k", "a"),
+                "はい" => MakeLabels("h", "a", "i"),
+                "本当" => MakeLabels("h", "o", "N", "t", "o", "o"),
+                _ => MakeLabels("a")
+            });
+
+            var result = g2p.Process("元気ですか？はい、本当…！");
+
+            Assert.Contains("?", result.Phones);
+            Assert.Contains(",", result.Phones);
+            Assert.Contains("…", result.Phones);
+            Assert.Contains("!", result.Phones);
+            Assert.Equal("!", result.Phones[^1]);
+            Assert.Equal(result.Phones.Count, result.PhoneIds.Length);
+            Assert.Equal(result.Phones.Count, result.Word2Ph.Length);
+            Assert.DoesNotContain((long)Symbols.GetId("UNK"), result.PhoneIds);
+        }
+
+        [Fact]
+        public void Process_PunctuationFreeSegment_DoesNotEmitExtraPunctuation()
+        {
+            // MixedLanguageG2P routes punctuation segments separately; JapaneseG2P must not emit extra punctuation for plain text
+            using var g2p = new JapaneseG2P(_ => MakeLabels("k", "o", "N", "n", "i", "ch", "i", "w", "a"));
+
+            var result = g2p.Process("こんにちは");
+
+            Assert.Equal(new[] { "k", "o", "N", "n", "i", "ch", "i", "w", "a" }, result.Phones);
+            Assert.DoesNotContain(".", result.Phones);
+            Assert.DoesNotContain(",", result.Phones);
+            Assert.DoesNotContain("!", result.Phones);
+            Assert.DoesNotContain("?", result.Phones);
+        }
+
+        [Fact]
+        public void Process_ExpandsLoanwordPalatalizedPhonemes_TyFyVy_ToValidSymbols()
+        {
+            // Simulate OpenJTalk labels for loanwords containing ty (パーティー), fy (フュージョン), vy (ヴュ)
+            using var g2p = new JapaneseG2P(_ => MakeLabels("p", "a", "a", "ty", "i", "i", "fy", "u", "vy", "u"));
+
+            var result = g2p.Process("パーティーフュヴュ");
+
+            Assert.Equal(new[] { "p", "a", "a", "t", "y", "i", "i", "f", "y", "u", "v", "y", "u" }, result.Phones);
+            Assert.DoesNotContain("ty", result.Phones);
+            Assert.DoesNotContain("fy", result.Phones);
+            Assert.DoesNotContain("vy", result.Phones);
+
+            long unkId = Symbols.GetId("UNK");
+            Assert.All(result.PhoneIds, id => Assert.NotEqual(unkId, id));
+        }
+
+        [Fact]
+        public void Process_InSentenceCustomDict_UsesLongestMatchAndSplicesWithOpenJTalk()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_longest_{Guid.NewGuid():N}.txt");
+            try
+            {
+                File.WriteAllText(tempDict, "アストラ\ta s u\nアストラTTS\ta s u t i i\n");
+                using var g2p = new JapaneseG2P(clause => clause switch
+                {
+                    "今日は" => MakeLabels("k", "y", "o", "o", "w", "a"),
+                    "と" => MakeLabels("t", "o"),
+                    "を使います" => MakeLabels("o", "ts", "u", "k", "a", "i", "m", "a", "s", "u"),
+                    _ => MakeLabels("a")
+                }, tempDict);
+
+                var result = g2p.Process("今日はアストラTTSとアストラを使います！");
+
+                Assert.Equal(
+                    new[] { "k", "y", "o", "o", "w", "a", "a", "s", "u", "t", "i", "i", "t", "o", "a", "s", "u", "o", "ts", "u", "k", "a", "i", "m", "a", "s", "u", "!" },
+                    result.Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Process_InstanceCache_IsIsolatedBetweenInstancesAndReturnsFreshCopies()
+        {
+            int callsA = 0;
+            int callsB = 0;
+
+            using var g2pA = new JapaneseG2P(_ => { callsA++; return MakeLabels("a", "i"); });
+            using var g2pB = new JapaneseG2P(_ => { callsB++; return MakeLabels("u", "e"); });
+
+            var firstA = g2pA.Process("あい");
+            var firstB = g2pB.Process("あい");
+
+            // Instances must not share cache entries
+            Assert.Equal(new[] { "a", "i" }, firstA.Phones);
+            Assert.Equal(new[] { "u", "e" }, firstB.Phones);
+            Assert.Equal(1, callsA);
+            Assert.Equal(1, callsB);
+
+            // Mutating returned collections must not corrupt cached entries
+            firstA.Phones.Add("z");
+            firstA.PhoneIds[0] = -999;
+            firstA.Word2Ph[0] = 999;
+
+            var secondA = g2pA.Process("あい");
+            Assert.Equal(1, callsA); // served from instance cache
+            Assert.Equal(new[] { "a", "i" }, secondA.Phones);
+            Assert.NotEqual(-999, secondA.PhoneIds[0]);
+            Assert.Equal(1, secondA.Word2Ph[0]);
+            Assert.NotSame(firstA.Phones, secondA.Phones);
+            Assert.NotSame(firstA.PhoneIds, secondA.PhoneIds);
+            Assert.NotSame(firstA.Word2Ph, secondA.Word2Ph);
+        }
+
+        [Fact]
+        public void Process_UninitializedOrDisposed_ReturnsFallbackSP()
+        {
+            // Uninitialized instance via internal constructor
+            using var uninitialized = new JapaneseG2P(_ => MakeLabels("a"), initialized: false);
+            var uninitResult = uninitialized.Process("こんにちは");
+            Assert.Equal(new[] { "SP" }, uninitResult.Phones);
+
+            // Uninitialized instance via missing dictionary path
+            using var missingDict = new JapaneseG2P(Path.Combine(Path.GetTempPath(), $"nonexistent_dic_{Guid.NewGuid():N}"));
+            var missingResult = missingDict.Process("こんにちは");
+            Assert.Equal(new[] { "SP" }, missingResult.Phones);
+
+            // Post-dispose fallback even after warming cache
+            var g2p = new JapaneseG2P(_ => MakeLabels("k", "o", "N"));
+            var beforeDispose = g2p.Process("こん");
+            Assert.Equal(new[] { "k", "o", "N" }, beforeDispose.Phones);
+
+            g2p.Dispose();
+            var afterDispose = g2p.Process("こん");
+            Assert.Equal(new[] { "SP" }, afterDispose.Phones);
         }
     }
 
