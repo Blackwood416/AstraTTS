@@ -452,16 +452,12 @@ namespace AstraTTS.Core.Core
         {
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
-            // 识别全文语言倾向
-            var overallMode = LanguageDetector.DetectMode(text);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
-
             return await Task.Run(() =>
             {
                 _engine.Stats.Reset();
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
-                var (res, phoneIds, bertFeat) = ProcessFrontend(text, options, globalLangHint);
+                var (res, phoneIds, bertFeat) = ProcessFrontend(text, options);
                 _engine.Stats.FrontendMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
                 var semanticTokens = _engine.InferTokens(
@@ -505,11 +501,8 @@ namespace AstraTTS.Core.Core
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
             _engine.Stats.Reset();
-            // 识别全文语言倾向
-            var overallMode = LanguageDetector.DetectMode(text);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
 
-            var (res, phoneIds, bertFeat) = ProcessFrontend(text, options, globalLangHint);
+            var (res, phoneIds, bertFeat) = ProcessFrontend(text, options);
 
             // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
             // 这里不再单独退化为整句合成。
@@ -559,9 +552,7 @@ namespace AstraTTS.Core.Core
             {
                 res = g2p.Process(normalized, explicitLanguage, options.G2PPriorityMode);
 
-                var mode = LanguageDetector.DetectMode(res.NormalizedText);
-                if ((mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
-                    && _bert != null && res.Segments != null)
+                if (_bert != null && res.Segments != null)
                 {
                     foreach (var seg in res.Segments)
                     {
