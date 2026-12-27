@@ -1,0 +1,631 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Web.Controllers;
+using AstraTTS.Web.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+
+namespace AstraTTS.Web.Tests
+{
+    public class TtsConverterLifecycleTests
+    {
+        private static readonly string[] V2RequiredSafetensors =
+        {
+            "ssl.safetensors",
+            "bert.safetensors",
+            "gpt_encoder.safetensors",
+            "gpt_step.safetensors",
+            "vq_encoder.safetensors",
+            "sovits.safetensors"
+        };
+
+        private static readonly string[] V5RequiredSafetensors =
+        {
+            "ssl.safetensors",
+            "bert.safetensors",
+            "gpt_encoder.safetensors",
+            "gpt_step.safetensors",
+            "vq_encoder.safetensors",
+            "v5_frontend.safetensors",
+            "cfm_cond.safetensors",
+            "cfm_step.safetensors",
+            "v5_encp.safetensors",
+            "vocoder.safetensors"
+        };
+
+        private sealed record SseEvent(string Type, string Data, string? Status);
+
+        private sealed class ContentionDetectingStream : Stream
+        {
+            private readonly MemoryStream _inner = new();
+            private int _activeWriters;
+            public int ConcurrentWriteViolations => Volatile.Read(ref _concurrentWriteViolations);
+            private int _concurrentWriteViolations;
+
+            public string ReadAllUtf8() => Encoding.UTF8.GetString(_inner.ToArray());
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _inner.Length;
+            public override long Position
+            {
+                get => _inner.Position;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                {
+                    Interlocked.Increment(ref _concurrentWriteViolations);
+                    Interlocked.Decrement(ref _activeWriters);
+                    throw new InvalidOperationException("Concurrent write detected on response stream.");
+                }
+                try
+                {
+                    _inner.Write(buffer, offset, count);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+
+            public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                {
+                    Interlocked.Increment(ref _concurrentWriteViolations);
+                    Interlocked.Decrement(ref _activeWriters);
+                    throw new InvalidOperationException("Concurrent WriteAsync detected on response stream.");
+                }
+                try
+                {
+                    await _inner.WriteAsync(buffer, cancellationToken);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+
+            public override async Task FlushAsync(CancellationToken cancellationToken)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                {
+                    Interlocked.Increment(ref _concurrentWriteViolations);
+                    Interlocked.Decrement(ref _activeWriters);
+                    throw new InvalidOperationException("Concurrent FlushAsync detected on response stream.");
+                }
+                try
+                {
+                    await _inner.FlushAsync(cancellationToken);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+        }
+
+        private sealed class ConverterTestFixture : IDisposable
+        {
+            public string Root { get; }
+            public string ResourcesDir { get; }
+            public string ConverterDir { get; }
+            public string CkptPath { get; }
+            public string PthPath { get; }
+            public string VocoderPath { get; }
+            public string PythonExecutable { get; }
+            public TTSConfig Config { get; }
+
+            public ConverterTestFixture(string v2ScriptBody)
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-conv-lifecycle-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                ConverterDir = Path.Combine(Root, "tools", "converter");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v2", "default"));
+                Directory.CreateDirectory(ConverterDir);
+
+                CkptPath = Path.Combine(Root, "gpt.ckpt");
+                PthPath = Path.Combine(Root, "sovits.pth");
+                VocoderPath = Path.Combine(Root, "vocoder.pth");
+                File.WriteAllText(CkptPath, "ckpt");
+                File.WriteAllText(PthPath, "pth");
+                File.WriteAllText(VocoderPath, "vocoder");
+
+                File.WriteAllText(Path.Combine(ConverterDir, "v2_converter.py"), v2ScriptBody);
+
+                PythonExecutable = ResolvePythonExecutable();
+                Config = new TTSConfig
+                {
+                    ResourcesDir = ResourcesDir,
+                    ConverterPython = PythonExecutable
+                };
+            }
+
+            public void Dispose()
+            {
+                try { Directory.Delete(Root, recursive: true); } catch { /* ignore */ }
+            }
+        }
+
+        private static string ResolvePythonExecutable()
+        {
+            var candidates = OperatingSystem.IsWindows()
+                ? new[] { "python.exe", "python3.exe" }
+                : new[] { "python3", "python" };
+
+            var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                foreach (var name in candidates)
+                {
+                    var full = Path.Combine(dir, name);
+                    if (File.Exists(full))
+                        return full;
+                }
+            }
+
+            return OperatingSystem.IsWindows() ? "python" : "python3";
+        }
+
+        private static List<SseEvent> ParseSseEvents(string sseText)
+        {
+            var events = new List<SseEvent>();
+            var normalized = sseText.Replace("\r\n", "\n");
+            foreach (var block in normalized.Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
+            {
+                var dataLine = block.Split('\n')
+                    .FirstOrDefault(l => l.StartsWith("data:", StringComparison.Ordinal));
+                if (dataLine == null) continue;
+                var json = dataLine.Substring(5).TrimStart();
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                var type = root.GetProperty("type").GetString() ?? "";
+                var data = root.GetProperty("data").GetString() ?? "";
+                string? status = root.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.String
+                    ? st.GetString()
+                    : null;
+                events.Add(new SseEvent(type, data, status));
+            }
+            return events;
+        }
+
+        private static (TtsController Controller, ContentionDetectingStream Body) CreateController(
+            AstraTtsSdk sdk,
+            CancellationToken requestAborted = default)
+        {
+            var body = new ContentionDetectingStream();
+            var httpContext = new DefaultHttpContext
+            {
+                RequestAborted = requestAborted
+            };
+            httpContext.Response.Body = body;
+
+            var controller = new TtsController(sdk, new StreamSessionManager())
+            {
+                ControllerContext = new ControllerContext { HttpContext = httpContext }
+            };
+            return (controller, body);
+        }
+
+        [Fact]
+        public async Task ConverterRun_HeavyInterleavedStdoutAndStderr_SerializesSseWritesWithoutContention()
+        {
+            var script = """
+                import os, sys, threading
+
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sovits.safetensors','sv_emb.npy']:
+                    with open(os.path.join(out_dir, f), 'wb') as fh:
+                        fh.write(b'ok')
+
+                def emit(stream, prefix):
+                    for i in range(150):
+                        stream.write(f'{prefix}-{i}\n')
+                        stream.flush()
+
+                t1 = threading.Thread(target=emit, args=(sys.stdout, 'OUT'))
+                t2 = threading.Thread(target=emit, args=(sys.stderr, 'ERR'))
+                t1.start(); t2.start()
+                t1.join(); t2.join()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            await controller.ConverterRun(
+                ckpt: fixture.CkptPath,
+                pth: fixture.PthPath,
+                avatarId: "stress_avatar",
+                format: "v2");
+
+            Assert.Equal(0, body.ConcurrentWriteViolations);
+
+            var events = ParseSseEvents(body.ReadAllUtf8());
+            Assert.Equal(150, events.Count(e => e.Type == "log" && e.Data.StartsWith("OUT-")));
+            Assert.Equal(150, events.Count(e => e.Type == "warn" && e.Data.StartsWith("ERR-")));
+            Assert.Contains(events, e => e.Type == "success");
+            Assert.Equal("done", events[^1].Type);
+            Assert.Equal("success", events[^1].Status);
+        }
+
+        [Fact]
+        public async Task ConverterRun_RequestAborted_KillsProcessTreeQuicklyAndReleasesDirectoryLock()
+        {
+            var childPidFile = Path.Combine(Path.GetTempPath(), "astratts-child-pid-" + Guid.NewGuid().ToString("N") + ".txt");
+            var script = $$"""
+                import os, subprocess, sys, time
+
+                pid_file = {{JsonSerializer.Serialize(childPidFile)}}
+                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+                with open(pid_file, 'w') as fh:
+                    fh.write(f'{os.getpid()},{child.pid}')
+                print('READY', flush=True)
+                time.sleep(60)
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            using var cts = new CancellationTokenSource();
+            var (controller, _) = CreateController(sdk, cts.Token);
+
+            try
+            {
+                var runTask = controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "cancel_avatar",
+                    format: "v2");
+
+                // Wait until child process is spawned and PIDs are written
+                var sw = Stopwatch.StartNew();
+                while (!File.Exists(childPidFile) && sw.Elapsed < TimeSpan.FromSeconds(10))
+                {
+                    await Task.Delay(50);
+                }
+                Assert.True(File.Exists(childPidFile), "Converter script did not write PID file in time.");
+
+                var pids = File.ReadAllText(childPidFile).Trim().Split(',');
+                int parentPid = int.Parse(pids[0]);
+                int childPid = int.Parse(pids[1]);
+
+                var cancelWatch = Stopwatch.StartNew();
+                cts.Cancel();
+
+                // ConverterRun must finish cleanly (no unhandled OperationCanceledException/ObjectDisposedException)
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(cancelWatch.Elapsed < TimeSpan.FromSeconds(5), $"Cancellation took too long: {cancelWatch.Elapsed}");
+
+                // Verify both parent and child processes exited within 5 seconds
+                bool IsAlive(int pid)
+                {
+                    try
+                    {
+                        using var p = Process.GetProcessById(pid);
+                        return !p.HasExited;
+                    }
+                    catch (ArgumentException)
+                    {
+                        return false;
+                    }
+                }
+
+                while ((IsAlive(parentPid) || IsAlive(childPid)) && cancelWatch.Elapsed < TimeSpan.FromSeconds(5))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.False(IsAlive(parentPid), "Parent Python process was not terminated.");
+                Assert.False(IsAlive(childPid), "Child Python process in process tree was not terminated.");
+
+                // Verify the directory lock was released immediately by running a quick follow-up conversion
+                File.WriteAllText(Path.Combine(fixture.ConverterDir, "v2_converter.py"), """
+                    import os, sys
+                    out_dir = sys.argv[sys.argv.index('--out') + 1]
+                    os.makedirs(out_dir, exist_ok=True)
+                    for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sovits.safetensors','sv_emb.npy']:
+                        open(os.path.join(out_dir, f), 'wb').close()
+                    """);
+
+                var (controller2, body2) = CreateController(sdk);
+                await controller2.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "cancel_avatar",
+                    format: "v2");
+
+                var events2 = ParseSseEvents(body2.ReadAllUtf8());
+                Assert.Contains(events2, e => e.Type == "success");
+                Assert.Equal("success", events2[^1].Status);
+            }
+            finally
+            {
+                try { File.Delete(childPidFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_OverlappingRequestsForSameTargetDirectory_SecondFailsFastAndFirstCompletes()
+        {
+            var readyFile = Path.Combine(Path.GetTempPath(), "astratts-lock-ready-" + Guid.NewGuid().ToString("N"));
+            var releaseFile = Path.Combine(Path.GetTempPath(), "astratts-lock-release-" + Guid.NewGuid().ToString("N"));
+            var script = $$"""
+                import os, sys, time
+
+                ready = {{JsonSerializer.Serialize(readyFile)}}
+                release = {{JsonSerializer.Serialize(releaseFile)}}
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                open(ready, 'w').close()
+                deadline = time.time() + 15
+                while not os.path.exists(release) and time.time() < deadline:
+                    time.sleep(0.05)
+                for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sovits.safetensors','sv_emb.npy']:
+                    with open(os.path.join(out_dir, f), 'wb') as fh:
+                        fh.write(b'ok')
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller1, body1) = CreateController(sdk);
+            var (controller2, body2) = CreateController(sdk);
+
+            try
+            {
+                var run1 = controller1.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "shared_avatar",
+                    format: "v2");
+
+                var sw = Stopwatch.StartNew();
+                while (!File.Exists(readyFile) && sw.Elapsed < TimeSpan.FromSeconds(10))
+                {
+                    await Task.Delay(50);
+                }
+                Assert.True(File.Exists(readyFile));
+
+                // Second request targeting the same models_v2/shared_avatar directory must fail fast
+                await controller2.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "shared_avatar",
+                    format: "v2");
+
+                var events2 = ParseSseEvents(body2.ReadAllUtf8());
+                Assert.Contains(events2, e => e.Type == "error" && e.Data.Contains("models_v2/shared_avatar"));
+                Assert.DoesNotContain(events2, e => e.Type == "success");
+                Assert.Equal("done", events2[^1].Type);
+                Assert.Equal("error", events2[^1].Status);
+
+                // Release first run and verify it completes cleanly
+                File.WriteAllText(releaseFile, "go");
+                await run1.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var events1 = ParseSseEvents(body1.ReadAllUtf8());
+                Assert.Contains(events1, e => e.Type == "success");
+                Assert.Equal("done", events1[^1].Type);
+                Assert.Equal("success", events1[^1].Status);
+            }
+            finally
+            {
+                try { File.Delete(readyFile); } catch { /* ignore */ }
+                try { File.Delete(releaseFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2MissingSafetensors_EmitsErrorWithoutSuccessRefsDirOrCacheInvalidation()
+        {
+            // Exit 0, but omit sovits.safetensors
+            var script = """
+                import os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sv_emb.npy']:
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
+            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+                new ModelCatalogEntry("sentinel", "v2", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
+                DateTimeOffset.UtcNow.AddMinutes(5));
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "incomplete_v2",
+                    format: "v2");
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sovits.safetensors"));
+                Assert.DoesNotContain(events, e => e.Type == "success");
+                Assert.DoesNotContain(events, e => e.Type == "refs_dir");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("error", events[^1].Status);
+
+                var refsDir = Path.Combine(fixture.Config.AvatarsDir, "incomplete_v2", "references");
+                Assert.False(Directory.Exists(refsDir));
+                Assert.True(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
+            }
+            finally
+            {
+                ModelCatalogService.SharedCache.Entries.TryRemove(sentinelKey, out _);
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V5MissingSvEmb_EmitsErrorWithoutSuccessOrRefsDir()
+        {
+            // Exit 0 with all v5 safetensors, but missing sv_emb.npy
+            var filesJson = JsonSerializer.Serialize(V5RequiredSafetensors);
+            var script = $$"""
+                import json, os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            await controller.ConverterRun(
+                ckpt: null,
+                pth: fixture.PthPath,
+                avatarId: "missing_sv_emb_v5",
+                format: "v5",
+                vocoder: fixture.VocoderPath,
+                modelVersion: "v5turbo");
+
+            var events = ParseSseEvents(body.ReadAllUtf8());
+            Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sv_emb.npy"));
+            Assert.DoesNotContain(events, e => e.Type == "success");
+            Assert.DoesNotContain(events, e => e.Type == "refs_dir");
+            Assert.Equal("done", events[^1].Type);
+            Assert.Equal("error", events[^1].Status);
+
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "missing_sv_emb_v5", "references");
+            Assert.False(Directory.Exists(refsDir));
+        }
+
+        [Fact]
+        public async Task ConverterRun_V5CompleteOutputs_VerifiesBeforeSuccessCreatesRefsDirAndInvalidatesCatalogCache()
+        {
+            var filesJson = JsonSerializer.Serialize(V5RequiredSafetensors.Append("sv_emb.npy").ToArray());
+            var script = $$"""
+                import json, os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
+            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+                new ModelCatalogEntry("sentinel", "v5", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
+                DateTimeOffset.UtcNow.AddMinutes(5));
+
+            await controller.ConverterRun(
+                ckpt: null,
+                pth: fixture.PthPath,
+                avatarId: "complete_v5",
+                format: "v5",
+                vocoder: fixture.VocoderPath,
+                modelVersion: "v5turbo");
+
+            var events = ParseSseEvents(body.ReadAllUtf8());
+            int verifiedInfoIdx = events.FindIndex(e => e.Type == "info" && e.Data.Contains("校验通过"));
+            int successIdx = events.FindIndex(e => e.Type == "success");
+            int refsIdx = events.FindIndex(e => e.Type == "refs_dir");
+            int doneIdx = events.FindIndex(e => e.Type == "done");
+
+            Assert.True(verifiedInfoIdx >= 0, "Expected verification info event.");
+            Assert.True(successIdx > verifiedInfoIdx, "Expected success event after verification info event.");
+            Assert.True(refsIdx > successIdx, "Expected refs_dir event after success event.");
+            Assert.Equal(events.Count - 1, doneIdx);
+            Assert.Equal("success", events[doneIdx].Status);
+
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "complete_v5", "references");
+            Assert.True(Directory.Exists(refsDir));
+            Assert.False(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
+        }
+
+        [Fact]
+        public async Task ProbeConverterDeps_UsesCacheUntilRefreshTtlExpiryOrClear()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "astratts-probe-cache-" + Guid.NewGuid().ToString("N"));
+            var resourcesDir = Path.Combine(root, "resources");
+            var converterDir = Path.Combine(root, "tools", "converter");
+            Directory.CreateDirectory(resourcesDir);
+            Directory.CreateDirectory(converterDir);
+
+            var counterFile = Path.Combine(root, "probe_count.txt");
+            var fakePython = OperatingSystem.IsWindows()
+                ? Path.Combine(converterDir, "fake_python.cmd")
+                : Path.Combine(converterDir, "fake_python.sh");
+
+            if (OperatingSystem.IsWindows())
+            {
+                File.WriteAllText(fakePython, $$"""
+                    @echo off
+                    echo x>>"{{counterFile}}"
+                    echo {"torch":true,"onnx":true,"onnxruntime":false,"numpy":true,"safetensors":true,"transformers":true,"librosa":true,"soundfile":true,"x_transformers":true}
+                    """);
+            }
+            else
+            {
+                File.WriteAllText(fakePython, $$"""
+                    #!/bin/sh
+                    echo x >> "{{counterFile}}"
+                    echo '{"torch":true,"onnx":true,"onnxruntime":false,"numpy":true,"safetensors":true,"transformers":true,"librosa":true,"soundfile":true,"x_transformers":true}'
+                    """);
+                File.SetUnixFileMode(fakePython,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            try
+            {
+                var config = new TTSConfig { ResourcesDir = resourcesDir, ConverterPython = fakePython };
+                using var sdk = new AstraTtsSdk(config);
+                var (controller, _) = CreateController(sdk);
+
+                int ReadCount() => File.Exists(counterFile) ? File.ReadAllLines(counterFile).Length : 0;
+
+                // 1st call probes
+                var r1 = Assert.IsType<OkObjectResult>(await controller.ProbeConverterDeps());
+                Assert.Equal(1, ReadCount());
+                var json1 = JsonSerializer.Serialize(r1.Value);
+                Assert.Contains("\"onnxruntime\":false", json1);
+
+                // 2nd call hits cache
+                _ = Assert.IsType<OkObjectResult>(await controller.ProbeConverterDeps());
+                Assert.Equal(1, ReadCount());
+
+                // refresh=true bypasses cache
+                _ = Assert.IsType<OkObjectResult>(await controller.ProbeConverterDeps(refresh: true));
+                Assert.Equal(2, ReadCount());
+
+                // TTL expiration forces re-probe
+                Assert.True(TtsController.TrySetConverterDepCacheExpiresAtForTest(fakePython, DateTimeOffset.UtcNow.AddSeconds(-1)));
+                _ = Assert.IsType<OkObjectResult>(await controller.ProbeConverterDeps());
+                Assert.Equal(3, ReadCount());
+
+                // ClearConverterDepCache forces re-probe
+                TtsController.ClearConverterDepCache();
+                _ = Assert.IsType<OkObjectResult>(await controller.ProbeConverterDeps());
+                Assert.Equal(4, ReadCount());
+            }
+            finally
+            {
+                try { Directory.Delete(root, recursive: true); } catch { /* ignore */ }
+            }
+        }
+    }
+}

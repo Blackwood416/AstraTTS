@@ -20,4 +20,8 @@
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Web.Tests" />
+  </ItemGroup>
+
 </Project>

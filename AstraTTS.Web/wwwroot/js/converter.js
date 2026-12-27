@@ -11,6 +11,28 @@ const Converter = {
 
     status: null,
     deps: null,
+    isRunning: false,
+    activeController: null,
+    cancelledByUser: false,
+
+    escapeHtml(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    },
+
+    appendLog(text, className = 'log-line') {
+        const logEl = document.getElementById('converter-log');
+        if (!logEl) return;
+        const div = document.createElement('div');
+        div.className = className;
+        div.textContent = text == null ? '' : String(text);
+        logEl.appendChild(div);
+        logEl.scrollTop = logEl.scrollHeight;
+    },
 
     init() {
         this.checkEnv();
@@ -27,6 +49,15 @@ const Converter = {
         document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
         this.onFormatChange();
         document.getElementById('conv-start-btn').addEventListener('click', () => this.start());
+        const cancelBtn = document.getElementById('conv-cancel-btn');
+        if (cancelBtn) cancelBtn.addEventListener('click', () => this.cancel());
+        const refreshBtn = document.getElementById('conv-env-refresh-btn');
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', () => {
+                if (this.status) this.probeDeps(true);
+                else this.checkEnv(true);
+            });
+        }
 
         document.getElementById('fp-confirm').addEventListener('click', () => {
             if (this.fpSelectedFile && this.fpCallback) this.fpCallback(this.fpSelectedFile);
@@ -44,16 +75,17 @@ const Converter = {
         });
     },
 
-    async checkEnv() {
+    async checkEnv(refresh = false) {
         const el = document.getElementById('converter-env-status');
         if (!el) return;
         try {
             const r = await fetch('/api/tts/converter/status');
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
             this.status = await r.json();
             this.renderEnvStatus();
-            this.probeDeps();
+            await this.probeDeps(refresh);
         } catch (e) {
-            el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${e.message}</span>`;
+            el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${this.escapeHtml(e.message)}</span>`;
         }
     },
 
@@ -62,38 +94,66 @@ const Converter = {
         const s = this.status;
         if (!el || !s) return;
 
+        const pythonPath = (this.deps && this.deps.pythonPath) ? this.deps.pythonPath : s.pythonPath;
         const lines = [];
-        lines.push(`<div>Python: <code>${s.pythonPath}</code></div>`);
+        lines.push(`<div>Python: <code>${this.escapeHtml(pythonPath)}</code></div>`);
         lines.push(s.v1?.available
             ? '<span style="color:#22c55e">✓ V1 转换可用</span>'
             : `<span style="color:#ef4444">⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）</span>`);
         lines.push(s.v2?.available
             ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）</span>'
-            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates} 缺失）</span>`);
+            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${this.escapeHtml(s.v2?.templates)} 缺失）</span>`);
 
         if (this.deps && this.deps.modules) {
-            const need = ['torch', 'onnx', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
+            const need = ['torch', 'onnx', 'onnxruntime', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
             const missing = need.filter(m => !this.deps.modules[m]);
             if (missing.length) {
-                lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}` +
+                lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${this.escapeHtml(missing.join(', '))}` +
                            `（需装到与上方同一个 Python 环境）</span>`);
             } else {
                 lines.push('<span style="color:#22c55e">✓ v5 导出依赖完整</span>');
             }
         } else if (this.deps && this.deps.error) {
-            lines.push(`<span style="color:#f59e0b">⚠ 依赖探测失败: ${this.deps.error}</span>`);
+            lines.push(`<span style="color:#f59e0b">⚠ 依赖探测失败: ${this.escapeHtml(this.deps.error)}</span>`);
         }
 
         el.innerHTML = lines.join('<br/>');
     },
 
-    async probeDeps() {
+    async probeDeps(refresh = false) {
+        const refreshBtn = document.getElementById('conv-env-refresh-btn');
+        if (refreshBtn) refreshBtn.disabled = true;
         try {
+            const params = new URLSearchParams();
             const py = document.getElementById('conv-python').value.trim();
-            const r = await fetch('/api/tts/converter/probe' + (py ? '?python=' + encodeURIComponent(py) : ''));
-            this.deps = await r.json();
+            if (py) params.set('python', py);
+            if (refresh) params.set('refresh', 'true');
+            const qs = params.toString();
+            const r = await fetch('/api/tts/converter/probe' + (qs ? '?' + qs : ''));
+            let payload = null;
+            try { payload = await r.json(); } catch { /* ignore JSON parse error */ }
+            if (!r.ok) {
+                const msg = (payload && (payload.error || payload.message)) || `HTTP ${r.status}`;
+                this.deps = {
+                    pythonPath: (payload && payload.pythonPath) || py || this.status?.pythonPath,
+                    modules: null,
+                    error: msg
+                };
+            } else {
+                this.deps = payload;
+            }
             this.renderEnvStatus();
-        } catch (e) { /* 探测失败不影响主流程 */ }
+        } catch (e) {
+            const py = document.getElementById('conv-python')?.value.trim();
+            this.deps = {
+                pythonPath: py || this.status?.pythonPath,
+                modules: null,
+                error: (e && e.message) ? e.message : '探测请求失败'
+            };
+            this.renderEnvStatus();
+        } finally {
+            if (refreshBtn) refreshBtn.disabled = false;
+        }
     },
 
     onFormatChange() {
@@ -174,7 +234,18 @@ const Converter = {
         } catch (err) { console.error(err); list.innerHTML = '<div class="error">读取失败</div>'; }
     },
 
+    cancel() {
+        if (!this.isRunning || !this.activeController) return;
+        this.cancelledByUser = true;
+        const cancelBtn = document.getElementById('conv-cancel-btn');
+        if (cancelBtn) cancelBtn.disabled = true;
+        this.appendLog('正在取消转换任务...', 'log-warn');
+        this.activeController.abort();
+    },
+
     async start() {
+        if (this.isRunning) return;
+
         const sel = document.getElementById('conv-format').value;
         const isV1 = sel === 'v1';
         const isV5 = sel === 'v5turbo' || sel === 'v5dev';
@@ -189,10 +260,26 @@ const Converter = {
         if (!isV5 && !ckpt) return App.showToast('请选择 GPT 权重文件 (.ckpt)', 'error');
         if (isV5 && !vocoder) return App.showToast('v5 转换需要选择 48 kHz 声码器权重 (.pth)', 'error');
 
+        const startBtn = document.getElementById('conv-start-btn');
+        const cancelBtn = document.getElementById('conv-cancel-btn');
+        const postActions = document.getElementById('converter-post-actions');
+        const importHint = document.getElementById('import-hint');
+
+        this.isRunning = true;
+        this.cancelledByUser = false;
+        App.state.lastConverterRefsDir = null;
+        if (startBtn) startBtn.disabled = true;
+        if (cancelBtn) {
+            cancelBtn.style.display = 'inline-flex';
+            cancelBtn.disabled = false;
+        }
+
         document.getElementById('converter-log').textContent = '';
         document.getElementById('converter-timer').style.display = 'block';
-        document.getElementById('converter-post-actions').style.display = 'none';
-        const logEl = document.getElementById('converter-log');
+        document.getElementById('conv-time-val').textContent = '00:00';
+        if (postActions) postActions.style.display = 'none';
+        if (importHint) importHint.style.display = 'none';
+
         const startTime = Date.now();
         const timerTask = setInterval(() => {
             const s = Math.floor((Date.now() - startTime) / 1000);
@@ -223,34 +310,47 @@ const Converter = {
             if (!isV1 && py) query.set('python', py);
 
             const controller = new AbortController();
+            this.activeController = controller;
+            let verifiedSuccess = false;
+            let sawError = false;
+
             const onSseEvent = (payload) => {
                 try {
                     const msg = JSON.parse(payload);
-                    const { type, data } = msg;
+                    const { type, data, status } = msg;
 
                     if (type === 'done') {
                         controller.abort();
                         clearInterval(timerTask);
-                        document.getElementById('converter-post-actions').style.display = 'flex';
-                        document.getElementById('import-hint').style.display = 'block';
+                        const isSuccess = status === 'success' || (status === undefined && verifiedSuccess && !sawError);
+                        if (isSuccess && verifiedSuccess && !sawError) {
+                            if (postActions) postActions.style.display = 'flex';
+                            if (importHint) importHint.style.display = 'block';
+                        } else {
+                            if (postActions) postActions.style.display = 'none';
+                            if (importHint) importHint.style.display = 'none';
+                        }
                         return;
                     }
 
-                    if (type === 'log') {
-                        logEl.innerHTML += `<div>${data}</div>`;
+                    if (type === 'info') {
+                        this.appendLog(data, 'log-info');
+                    } else if (type === 'log') {
+                        this.appendLog(data, 'log-line');
                     } else if (type === 'warn') {
-                        logEl.innerHTML += `<div class="log-warn">${data}</div>`;
+                        this.appendLog(data, 'log-warn');
                     } else if (type === 'error') {
-                        logEl.innerHTML += `<div class="log-err">${data}</div>`;
+                        sawError = true;
+                        this.appendLog(data, 'log-error');
                         App.showToast('转换过程出错', 'error');
                     } else if (type === 'success') {
+                        verifiedSuccess = true;
+                        this.appendLog(data, 'log-success');
                         App.showToast('模型转换成功');
                     } else if (type === 'refs_dir') {
                         // 后端返回的是绝对路径，前端保持记录以便打开
                         App.state.lastConverterRefsDir = data;
                     }
-
-                    logEl.scrollTop = logEl.scrollHeight;
                 } catch (err) {
                     console.error('SSE Error:', err, payload);
                 }
@@ -259,13 +359,27 @@ const Converter = {
             try {
                 await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, { signal: controller.signal });
             } catch (err) {
-                if (!err || err.name !== 'AbortError') throw err;
-            } finally {
-                clearInterval(timerTask);
+                if (err && err.name === 'AbortError') {
+                    if (this.cancelledByUser) {
+                        this.appendLog('转换任务已取消。', 'log-warn');
+                        App.showToast('转换已取消', 'info');
+                    }
+                } else {
+                    throw err;
+                }
             }
         } catch (err) {
-            clearInterval(timerTask);
             App.showToast(err && err.isAdminAuthError ? err.message : ('启动转换失败: ' + (err && err.message ? err.message : err)), 'error');
+        } finally {
+            clearInterval(timerTask);
+            this.isRunning = false;
+            this.activeController = null;
+            this.cancelledByUser = false;
+            if (startBtn) startBtn.disabled = false;
+            if (cancelBtn) {
+                cancelBtn.style.display = 'none';
+                cancelBtn.disabled = false;
+            }
         }
     }
 };
