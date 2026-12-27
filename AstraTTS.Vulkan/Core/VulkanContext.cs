@@ -17,6 +17,8 @@ public sealed class VulkanException : Exception
 /// </summary>
 public sealed unsafe class VulkanContext : IDisposable
 {
+    public const string PushDescriptorExtension = "VK_KHR_push_descriptor";
+
     public VkInstance Instance { get; private set; }
     public VkInstanceApi InstanceApi { get; private set; } = null!;
     public VkPhysicalDevice PhysicalDevice { get; private set; }
@@ -35,12 +37,12 @@ public sealed unsafe class VulkanContext : IDisposable
 
     private bool _disposed;
 
-    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false)
+    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false)
     {
         var ctx = new VulkanContext();
         try
         {
-            ctx.Initialize(deviceIndex, enableValidation);
+            ctx.Initialize(deviceIndex, enableValidation, requirePushDescriptors);
             return ctx;
         }
         catch
@@ -50,7 +52,16 @@ public sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    private void Initialize(int deviceIndex, bool enableValidation)
+    internal static void EnsurePushDescriptorsSupported(VulkanDeviceInfo deviceInfo)
+    {
+        if (!deviceInfo.Extensions.Contains(PushDescriptorExtension))
+        {
+            throw new VulkanException(
+                $"Vulkan device '{deviceInfo.Name}' (index {deviceInfo.DeviceIndex}) does not support required extension {PushDescriptorExtension} for multi-dispatch model graphs.");
+        }
+    }
+
+    private void Initialize(int deviceIndex, bool enableValidation, bool requirePushDescriptors)
     {
         if (!VulkanLoader.TryInitialize(out string loader, out VkResult init))
             throw new VulkanException(
@@ -158,6 +169,8 @@ public sealed unsafe class VulkanContext : IDisposable
         int chosen = SelectDevice(InstanceApi, physical, deviceIndex);
         PhysicalDevice = physical[chosen];
         DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen);
+        if (requirePushDescriptors)
+            EnsurePushDescriptorsSupported(DeviceInfo);
 
         // Choose a compute queue family. Prefer Graphics|Compute (RCS): on Intel DG2/A770
         // the pure-compute CCS family (QueueFamily=1) has a driver stall between
@@ -192,8 +205,8 @@ public sealed unsafe class VulkanContext : IDisposable
             enabledExts.Add("VK_KHR_cooperative_matrix");
         if (DeviceInfo.Extensions.Contains("VK_KHR_shader_bfloat16"))
             enabledExts.Add("VK_KHR_shader_bfloat16");
-        if (DeviceInfo.Extensions.Contains("VK_KHR_push_descriptor"))
-            enabledExts.Add("VK_KHR_push_descriptor");
+        if (DeviceInfo.Extensions.Contains(PushDescriptorExtension))
+            enabledExts.Add(PushDescriptorExtension);
         if (DeviceInfo.Extensions.Contains("VK_KHR_portability_subset"))
             enabledExts.Add("VK_KHR_portability_subset");
         // These are core in 1.2/1.3, but enabling when exposed is harmless and documents intent.
@@ -286,7 +299,7 @@ public sealed unsafe class VulkanContext : IDisposable
         }
 
         DeviceApi = VorticeVk.GetApi(Instance, Device);
-        SupportsPushDescriptors = enabledExts.Contains("VK_KHR_push_descriptor");
+        SupportsPushDescriptors = enabledExts.Contains(PushDescriptorExtension);
         VkQueue queue = default;
         DeviceApi.vkGetDeviceQueue(queueFamily, 0, &queue);
         if (queue.IsNull) throw new VulkanException("vkGetDeviceQueue returned null queue");
@@ -326,12 +339,28 @@ public sealed unsafe class VulkanContext : IDisposable
             if (requested >= devices.Length) throw new VulkanException($"VulkanDeviceIndex {requested} out of range (count={devices.Length})");
             return requested;
         }
-        int best = -1;
-        int bestScore = int.MinValue;
+        var infos = new VulkanDeviceInfo[devices.Length];
         for (int i = 0; i < devices.Length; i++)
+            infos[i] = VulkanDeviceQuery.Describe(api, devices[i], i);
+        return SelectDeviceIndex(infos, requested);
+    }
+
+    internal static int SelectDeviceIndex(IReadOnlyList<VulkanDeviceInfo> devices, int requested)
+    {
+        if (devices.Count == 0) throw new VulkanException("No Vulkan physical devices");
+        if (requested >= 0)
         {
-            var info = VulkanDeviceQuery.Describe(api, devices[i], i);
+            if (requested >= devices.Count) throw new VulkanException($"VulkanDeviceIndex {requested} out of range (count={devices.Count})");
+            return requested;
+        }
+        int best = -1;
+        bool bestHasPushDescriptors = false;
+        int bestScore = int.MinValue;
+        for (int i = 0; i < devices.Count; i++)
+        {
+            var info = devices[i];
             if (!info.QueueFamilies.Any(q => (q.Flags & VkQueueFlags.Compute) != 0)) continue;
+            bool hasPushDescriptors = info.Extensions.Contains(PushDescriptorExtension);
             int score = info.DeviceType switch
             {
                 VkPhysicalDeviceType.DiscreteGpu => 1000,
@@ -343,7 +372,14 @@ public sealed unsafe class VulkanContext : IDisposable
             score += (int)Math.Min(24, info.MemoryHeaps.Where(h => (h.Flags & VkMemoryHeapFlags.DeviceLocal) != 0).Sum(h => (long)h.Size) / (1024L * 1024 * 1024)) * 10;
             if (info.HasCooperativeMatrix) score += 50;
             if (info.HasBfloat16CoopMat) score += 100;
-            if (score > bestScore) { bestScore = score; best = i; }
+            if (best < 0
+                || (hasPushDescriptors && !bestHasPushDescriptors)
+                || (hasPushDescriptors == bestHasPushDescriptors && score > bestScore))
+            {
+                best = i;
+                bestHasPushDescriptors = hasPushDescriptors;
+                bestScore = score;
+            }
         }
         if (best < 0) throw new VulkanException("No suitable Vulkan compute device");
         return best;

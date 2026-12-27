@@ -76,6 +76,38 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
+        /// 当前已初始化的模型池中是否至少有一个活跃的 Vulkan 后端。
+        /// </summary>
+        public bool IsVulkanActive
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    ThrowIfDisposed();
+                    return _router!.IsVulkanActive;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 获取当前实际生效的执行设备名称（V1 为 "ONNX Runtime"，V2 仅在至少有一个活跃 Vulkan 后端时为 "Vulkan/CPU"，否则为 "CPU"）。
+        /// </summary>
+        public string ActiveDevice
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    ThrowIfDisposed();
+                    if (!_config.UseEngineV2)
+                        return "ONNX Runtime";
+                    return _router!.IsVulkanActive ? "Vulkan/CPU" : "CPU";
+                }
+            }
+        }
+
+        /// <summary>
         /// 获取当前生效的配置。
         /// </summary>
         public TTSConfig Config

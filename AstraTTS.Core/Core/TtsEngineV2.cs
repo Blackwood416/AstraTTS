@@ -63,6 +63,8 @@ namespace AstraTTS.Core.Core
         private int _disposed;
 
         public int SamplingRate => _engine.SamplingRate;
+        public bool IsVulkanActive => _engine.HasActiveVulkanBackend;
+        public string ActiveDevice => _engine.ActiveDevice;
 
         public async Task LoadAsync(TTSConfig config)
         {

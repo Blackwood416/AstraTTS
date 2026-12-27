@@ -129,6 +129,26 @@ namespace AstraTTS.Core.Core
             }
         }
 
+        /// <summary>所有已初始化模型池中是否至少有一个活跃的 Vulkan 后端。</summary>
+        public bool IsVulkanActive
+        {
+            get
+            {
+                List<PoolSlot> slots;
+                lock (_gate)
+                {
+                    slots = _pools.Values.ToList();
+                }
+
+                foreach (var slot in slots)
+                {
+                    if (slot.Initialized && slot.Pool.IsInitialized && slot.Pool.IsVulkanActive)
+                        return true;
+                }
+                return false;
+            }
+        }
+
         /// <summary>
         /// 采样率。优先取默认模型池；默认池尚未初始化时取任意已初始化池；都没有时返回 32000。
         /// </summary>

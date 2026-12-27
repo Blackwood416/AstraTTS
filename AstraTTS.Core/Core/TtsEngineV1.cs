@@ -47,6 +47,8 @@ namespace AstraTTS.Core.Core
         private readonly object _referenceLock = new();
 
         public int SamplingRate => 32000;
+        public bool IsVulkanActive => false;
+        public string ActiveDevice => "ONNX Runtime";
 
         public async Task LoadAsync(TTSConfig config)
         {
