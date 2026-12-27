@@ -103,7 +103,8 @@ namespace AstraTTS.Tests
 
             var executionOrder = new ConcurrentQueue<string>();
             var firstTwoEntered = new CountdownEvent(2);
-            var releaseFirstTwo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int startedCount = 0;
 
             using var sdk = new AstraTtsSdk(config, _ => new GatedEngine(
@@ -111,10 +112,15 @@ namespace AstraTTS.Tests
                 {
                     executionOrder.Enqueue("batch:" + text);
                     int n = Interlocked.Increment(ref startedCount);
-                    if (n <= 2)
+                    if (n == 1)
                     {
                         firstTwoEntered.Signal();
-                        await releaseFirstTwo.Task;
+                        await releaseFirst.Task;
+                    }
+                    else if (n == 2)
+                    {
+                        firstTwoEntered.Signal();
+                        await releaseSecond.Task;
                     }
                 },
                 onPredictStream: (text, _) =>
@@ -154,11 +160,15 @@ namespace AstraTTS.Tests
             Assert.Equal(1, snapshot.HighPriorityQueueDepth);
             Assert.Equal(2, snapshot.NormalPriorityQueueDepth);
 
-            // Release the two active batch items; the High priority stream must take the next slot ahead of queued batch items.
-            releaseFirstTwo.SetResult();
+            // Release one of the two active batch items while keeping the second engine held;
+            // the High priority stream must acquire this freed slot ahead of the 2 queued Normal batch workers.
+            releaseFirst.SetResult();
 
-            var streamChunks = await streamTask;
+            var streamChunks = await streamTask.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Single(streamChunks);
+
+            // Release the second active batch item so the remaining batch items complete.
+            releaseSecond.SetResult();
 
             var batchResults = await batchTask;
             Assert.Equal(32, batchResults.Length);
@@ -166,7 +176,7 @@ namespace AstraTTS.Tests
 
             var order = executionOrder.ToArray();
             int streamIdx = Array.IndexOf(order, "stream:interactive");
-            Assert.InRange(streamIdx, 2, 3); // Immediately after the initial 2 in-flight batch items
+            Assert.Equal(2, streamIdx); // Immediately after the initial 2 in-flight batch items
         }
 
         [Fact]
