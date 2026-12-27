@@ -353,6 +353,7 @@ def main():
             verify=not args.no_verify,
             ckpt=preloaded,
             precision=args.precision or "fp16-weights",
+            gpt_path=args.gpt,
         )
         if not args.no_native:
             from native_safetensors import convert_model as convert_native

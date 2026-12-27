@@ -54,13 +54,14 @@ Generator (48 kHz 声码器)       57.8 MB 权重
 ## 3. 转换入口
 
 ```powershell
-# v5turbo / v5dev（推荐：显式声明版本）
+# v5turbo / v5dev（推荐：显式声明版本；可选传 --gpt 注入微调 GPT 权重）
 python tools\converter\v2_converter.py `
     --sovits  test_models\gsv-v5-pretrained\s2Gv5turbo.pth `
     --vocoder test_models\gsv-v5-pretrained\vocoder.pth `
     --out     resources\models_v2\v5turbo `
     --model_version v5turbo `
     --templates resources\models_v2\default
+    # 如需保留微调角色的自定义 GPT 韵律，追加：--gpt <custom_gpt.ckpt>
 
 # v2ProPlus（原路径不变）
 python tools\converter\v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <dir>
@@ -484,10 +485,15 @@ powershell -ExecutionPolicy Bypass -File tools\v5_acceptance.ps1
    需要逐执行提供器（DirectML 需要 C# 侧验证）重新评估。
 2. **`v5dev` 无公开权重**：导出器完全支持（32 步 / CFG 1.30），且与 `v5turbo` 导出的图完全相同，
    但尚未在真实 `s2Gv5dev.pth` 上做音频验收。
-3. **GPT 复用**：`--gpt` 对 v5 可省略，共享 `gpt_encoder/gpt_step/bert/ssl/sv_emb` 会从
-   `--templates` 复制。上游 GPT-SoVITS 的 T2S GPT 在 v2/v3/v4/v5 之间是同一个模型，
-   v5 只换 SoVITS + 声码器；但**符号表必须一致**（v5 checkpoint 的 `symbol_to_id`
-   与 `resources/models_v2/default/config.json` 实测完全相同，732 条）。
+3. **GPT 自定义注入与共享回退**：上游 GPT-SoVITS 的 T2S GPT 在 v2/v3/v4/v5 之间共享同一架构与
+   732 条 `symbol_to_id` 符号表（与 `resources/models_v2/default/config.json` 实测完全一致）。
+   - **省略 `--gpt`（共享回退）**：`gpt_encoder.onnx` / `gpt_step.onnx` 与 `bert/ssl/sv_emb` 会直接从
+     `--templates` 复制，`config.json` 的 `export_options.weights.gpt_source` 记录为 `"shared_template"`；
+   - **传入 `--gpt <ckpt>`（自定义注入）**：转换器会先校验 `.ckpt` 完整性、732 条 `symbol_to_id` 兼容性
+     （若存在）以及模板 `gpt_step.onnx` 未经 INT8 量化，再将自定义权重注入 `gpt_encoder.onnx` 与
+     `gpt_step.onnx` 并由 `native_safetensors.py` 生成对应的 `.safetensors`；`config.json` 的
+     `export_options.weights` 会记录 `gpt_source: "custom"`、`gpt` 文件名及 `gpt_sha256`。
+     若需对注入后的 `gpt_step.onnx` 做 INT8/slot 优化，可另行运行 `tools/v5_optimize_gpt.py`。
 4. **不生成 `sovits.onnx`**：v5 模型目录里没有也不应该有 `sovits.onnx`；
    引擎在 `IsV5` 时不会尝试加载它。
 5. **参考音频长度**：上游要求 3~10 s（`48000 ≤ len(16k) ≤ 160000`）。
