@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -283,14 +284,26 @@ namespace AstraTTS.Core.Core
             }
 
             var opt = PrepareOptions(options, config, avatarId, referenceId);
-            using var lease = await router.LeaseAsync(opt.AvatarId, cancellationToken).ConfigureAwait(false);
+            using var lease = await router.LeaseAsync(opt.AvatarId, EngineLeasePriority.Normal, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             return await lease.Engine.PredictAsync(text, opt).ConfigureAwait(false);
         }
 
+        private int ResolveBatchConcurrency()
+        {
+            lock (_lock)
+            {
+                ThrowIfDisposed();
+                return _config.MaxBatchConcurrency > 0
+                    ? _config.MaxBatchConcurrency
+                    : Math.Max(1, _router!.Capacity);
+            }
+        }
+
         /// <summary>
         /// 并发执行多个请求并隔离单项失败。底层通过池容量并发，共享后端会自动批处理 gpt_step；
-        /// 结果顺序与输入 items 一致。
+        /// 单次调用受 <see cref="TTSConfig.MaxBatchConcurrency"/>（默认 PoolCapacity）限制扇出，
+        /// 避免大批量请求瞬间打满等待队列。结果顺序与输入 items 一致。
         /// </summary>
         public async Task<TtsBatchItemResult[]> PredictBatchAsync(
             IReadOnlyList<TtsBatchRequestItem> items,
@@ -298,20 +311,61 @@ namespace AstraTTS.Core.Core
         {
             if (items == null) throw new ArgumentNullException(nameof(items));
             if (items.Count == 0) return Array.Empty<TtsBatchItemResult>();
-
-            var tasks = new Task<TtsBatchItemResult>[items.Count];
             for (int i = 0; i < items.Count; i++)
             {
-                int index = i;
-                var item = items[i] ?? throw new ArgumentNullException(nameof(items), "batch item is null");
-                tasks[index] = RunBatchItemAsync(index, item, cancellationToken);
+                if (items[i] == null)
+                    throw new ArgumentNullException(nameof(items), "batch item is null");
             }
-            return await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            int maxConcurrency = ResolveBatchConcurrency();
+            int workerCount = Math.Min(maxConcurrency, items.Count);
+            var results = new TtsBatchItemResult[items.Count];
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var ct = linkedCts.Token;
+            int nextIndex = -1;
+            Exception? backpressureFailure = null;
+
+            var workers = new Task[workerCount];
+            for (int w = 0; w < workerCount; w++)
+            {
+                workers[w] = Task.Run(async () =>
+                {
+                    while (true)
+                    {
+                        int index = Interlocked.Increment(ref nextIndex);
+                        if (index >= items.Count) break;
+                        try
+                        {
+                            results[index] = await RunBatchItemAsync(index, items[index], ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is TtsQueueFullException or TtsQueueTimeoutException)
+                        {
+                            Interlocked.CompareExchange(ref backpressureFailure, ex, null);
+                            linkedCts.Cancel();
+                            throw;
+                        }
+                    }
+                }, CancellationToken.None);
+            }
+
+            try
+            {
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (backpressureFailure != null && !cancellationToken.IsCancellationRequested)
+                    ExceptionDispatchInfo.Capture(backpressureFailure).Throw();
+                throw;
+            }
+
+            return results;
         }
 
         /// <summary>
         /// 流式执行多项请求：每项完成立即产出（完成顺序，不保证输入顺序），单项失败以结果项隔离，
         /// 取消令牌会取消排队中的租约等待并终止枚举。
+        /// 单次调用受 <see cref="TTSConfig.MaxBatchConcurrency"/>（默认 PoolCapacity）限制扇出。
         /// </summary>
         public async IAsyncEnumerable<TtsBatchItemResult> PredictBatchStreamAsync(
             IReadOnlyList<TtsBatchRequestItem> items,
@@ -325,6 +379,8 @@ namespace AstraTTS.Core.Core
                     throw new ArgumentNullException(nameof(items), "batch item is null");
             }
 
+            int maxConcurrency = ResolveBatchConcurrency();
+            int workerCount = Math.Min(maxConcurrency, items.Count);
             var channel = Channel.CreateUnbounded<TtsBatchItemResult>(new UnboundedChannelOptions
             {
                 SingleReader = true,
@@ -332,19 +388,43 @@ namespace AstraTTS.Core.Core
             });
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var ct = linkedCts.Token;
-            var tasks = new Task[items.Count];
-            for (int i = 0; i < items.Count; i++)
+            int nextIndex = -1;
+            Exception? backpressureFailure = null;
+
+            var workers = new Task[workerCount];
+            for (int w = 0; w < workerCount; w++)
             {
-                int index = i;
-                var item = items[i];
-                tasks[index] = RunBatchItemToChannelAsync(index, item, channel.Writer, ct);
+                workers[w] = Task.Run(async () =>
+                {
+                    while (true)
+                    {
+                        int index = Interlocked.Increment(ref nextIndex);
+                        if (index >= items.Count) break;
+                        try
+                        {
+                            await RunBatchItemToChannelAsync(index, items[index], channel.Writer, ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is TtsQueueFullException or TtsQueueTimeoutException)
+                        {
+                            Interlocked.CompareExchange(ref backpressureFailure, ex, null);
+                            linkedCts.Cancel();
+                            throw;
+                        }
+                    }
+                }, CancellationToken.None);
             }
 
-            _ = Task.WhenAll(tasks).ContinueWith(t =>
+            _ = Task.WhenAll(workers).ContinueWith(t =>
             {
-                if (t.IsCanceled) channel.Writer.TryComplete(new OperationCanceledException(ct));
-                else if (t.IsFaulted) channel.Writer.TryComplete(t.Exception!.GetBaseException());
-                else channel.Writer.TryComplete();
+                var bp = Volatile.Read(ref backpressureFailure);
+                if (bp != null && !cancellationToken.IsCancellationRequested)
+                    channel.Writer.TryComplete(bp);
+                else if (t.IsCanceled)
+                    channel.Writer.TryComplete(new OperationCanceledException(ct));
+                else if (t.IsFaulted)
+                    channel.Writer.TryComplete(t.Exception!.GetBaseException());
+                else
+                    channel.Writer.TryComplete();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
             try
@@ -373,6 +453,10 @@ namespace AstraTTS.Core.Core
             {
                 // 取消由 Channel 完成状态传播给枚举方。
             }
+            catch (Exception ex) when (ex is TtsQueueFullException or TtsQueueTimeoutException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 writer.TryWrite(new TtsBatchItemResult(index, item.Text, false, null, ex.Message));
@@ -389,6 +473,14 @@ namespace AstraTTS.Core.Core
                 return new TtsBatchItemResult(index, item.Text, true, result, null);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (TtsQueueFullException)
+            {
+                throw;
+            }
+            catch (TtsQueueTimeoutException)
             {
                 throw;
             }
@@ -422,7 +514,7 @@ namespace AstraTTS.Core.Core
             }
 
             var opt = PrepareOptions(options, config, avatarId, referenceId);
-            using var lease = await router.LeaseAsync(opt.AvatarId, cancellationToken).ConfigureAwait(false);
+            using var lease = await router.LeaseAsync(opt.AvatarId, EngineLeasePriority.High, cancellationToken).ConfigureAwait(false);
             await foreach (var chunk in lease.Engine.PredictStreamAsync(text, opt, cancellationToken).ConfigureAwait(false))
             {
                 yield return chunk;

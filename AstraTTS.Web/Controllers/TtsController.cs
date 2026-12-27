@@ -482,16 +482,20 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
-            Response.ContentType = "audio/pcm";
-            Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
-            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
-            Response.Headers.Append("X-Audio-Channels", "1");
-            Response.Headers.Append("X-Audio-Format", "f32le");
-
+            bool headersWritten = false;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(text, options, avatarId, referenceId, streamToken))
                 {
+                    if (!headersWritten)
+                    {
+                        headersWritten = true;
+                        Response.ContentType = "audio/pcm";
+                        Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
+                        Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
+                        Response.Headers.Append("X-Audio-Channels", "1");
+                        Response.Headers.Append("X-Audio-Format", "f32le");
+                    }
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);
                     await Response.Body.WriteAsync(bytes, streamToken);

@@ -33,7 +33,9 @@ namespace AstraTTS.Core.Core
         int ActiveLeases,
         int AvailableEngines,
         int Capacity,
-        DateTimeOffset LastUsedUtc);
+        DateTimeOffset LastUsedUtc,
+        int HighPriorityQueueDepth = 0,
+        int NormalPriorityQueueDepth = 0);
 
     /// <summary>
     /// 按音色/请求路由到不同模型目录的引擎池路由器。
@@ -198,13 +200,22 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
-        /// 按音色 ID 租借对应模型池的引擎实例。使用完毕后需 Dispose 返回的 Lease。
+        /// 按音色 ID 租借对应模型池的引擎实例（默认 Normal 优先级）。使用完毕后需 Dispose 返回的 Lease。
         /// </summary>
         /// <param name="avatarId">
         /// 音色 ID（可选）。null/空白时使用 config.DefaultAvatarId。
         /// 未知音色会路由到默认模型池，以便引擎按既有逻辑抛出音色校验错误。
         /// </param>
-        public async Task<EngineLease> LeaseAsync(string? avatarId = null, CancellationToken cancellationToken = default)
+        public Task<EngineLease> LeaseAsync(string? avatarId = null, CancellationToken cancellationToken = default)
+            => LeaseAsync(avatarId, EngineLeasePriority.Normal, cancellationToken);
+
+        /// <summary>
+        /// 按音色 ID 与优先级租借对应模型池的引擎实例。使用完毕后需 Dispose 返回的 Lease。
+        /// </summary>
+        public async Task<EngineLease> LeaseAsync(
+            string? avatarId,
+            EngineLeasePriority priority,
+            CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
@@ -215,7 +226,7 @@ namespace AstraTTS.Core.Core
             try
             {
                 await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-                return await slot.Pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
+                return await slot.Pool.LeaseAsync(priority, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -252,16 +263,22 @@ namespace AstraTTS.Core.Core
             {
                 return _pools.Values
                     .OrderBy(s => s.Key, StringComparer.Ordinal)
-                    .Select(s => new ModelPoolStatus(
-                        s.Key,
-                        s.ModelId,
-                        s.UseEngineV2,
-                        s.Initialized && s.Pool.IsInitialized,
-                        s.Initialized && s.Pool.IsInitialized ? s.Pool.SamplingRate : null,
-                        s.Pool.ActiveLeases,
-                        s.Pool.Available,
-                        s.Pool.Capacity,
-                        new DateTimeOffset(DateTime.SpecifyKind(s.LastUsedUtc, DateTimeKind.Utc))))
+                    .Select(s =>
+                    {
+                        var metrics = s.Pool.GetMetricsSnapshot();
+                        return new ModelPoolStatus(
+                            s.Key,
+                            s.ModelId,
+                            s.UseEngineV2,
+                            s.Initialized && s.Pool.IsInitialized,
+                            s.Initialized && s.Pool.IsInitialized ? s.Pool.SamplingRate : null,
+                            metrics.ActiveLeases,
+                            metrics.Available,
+                            s.Pool.Capacity,
+                            new DateTimeOffset(DateTime.SpecifyKind(s.LastUsedUtc, DateTimeKind.Utc)),
+                            metrics.HighQueueDepth,
+                            metrics.NormalQueueDepth);
+                    })
                     .ToList();
             }
         }
@@ -505,6 +522,12 @@ namespace AstraTTS.Core.Core
                 GraphOptimizationLevel = source.GraphOptimizationLevel,
                 IntraOpAllowSpinning = source.IntraOpAllowSpinning,
                 PoolCapacity = source.PoolCapacity,
+                MaxQueueDepth = source.MaxQueueDepth,
+                QueueTimeoutMs = source.QueueTimeoutMs,
+                QueueRetryAfterSeconds = source.QueueRetryAfterSeconds,
+                MaxConsecutiveHighPriorityLeases = source.MaxConsecutiveHighPriorityLeases,
+                MaxBatchConcurrency = source.MaxBatchConcurrency,
+                MaxConcurrentFfmpeg = source.MaxConcurrentFfmpeg,
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
                 GptStepBatchSize = source.GptStepBatchSize,

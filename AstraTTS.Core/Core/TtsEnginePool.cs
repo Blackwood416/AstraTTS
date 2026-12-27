@@ -12,11 +12,28 @@ namespace AstraTTS.Core.Core
     /// </summary>
     public class TtsEnginePool : IDisposable
     {
+        private sealed class LeaseWaiter
+        {
+            public LeaseWaiter(EngineLeasePriority priority)
+            {
+                Priority = priority;
+                Tcs = new TaskCompletionSource<EngineLease>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            public EngineLeasePriority Priority { get; }
+            public TaskCompletionSource<EngineLease> Tcs { get; }
+            public LinkedListNode<LeaseWaiter>? Node { get; set; }
+            public bool Completed { get; set; }
+            public CancellationTokenRegistration CancelRegistration { get; set; }
+            public Timer? TimeoutTimer { get; set; }
+        }
+
         private readonly TTSConfig _config;
         private readonly Func<TTSConfig, ITtsEngine> _engineFactory;
         private readonly int _capacity;
-        private readonly ConcurrentStack<ITtsEngine> _pool = new();
-        private readonly SemaphoreSlim _semaphore;
+        private readonly Stack<ITtsEngine> _pool = new();
+        private readonly LinkedList<LeaseWaiter> _highQueue = new();
+        private readonly LinkedList<LeaseWaiter> _normalQueue = new();
         private readonly SemaphoreSlim _initLock = new(1, 1);
         private readonly object _stateLock = new();
         private readonly List<ITtsEngine> _retired = new();
@@ -24,6 +41,7 @@ namespace AstraTTS.Core.Core
         private volatile bool _isInitialized;
         private volatile bool _disposed;
         private int _activeLeases;
+        private int _consecutiveHighGrants;
 
         public TtsEnginePool(TTSConfig config)
             : this(config, null)
@@ -38,7 +56,6 @@ namespace AstraTTS.Core.Core
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _engineFactory = engineFactory ?? CreateEngine;
             _capacity = Math.Max(1, config.PoolCapacity);
-            _semaphore = new SemaphoreSlim(_capacity, _capacity);
         }
 
         /// <summary>池容量。</summary>
@@ -57,6 +74,32 @@ namespace AstraTTS.Core.Core
         public int Available
         {
             get { lock (_stateLock) return _pool.Count; }
+        }
+
+        /// <summary>当前 High 优先级等待队列长度。</summary>
+        public int HighQueueDepth
+        {
+            get { lock (_stateLock) return _highQueue.Count; }
+        }
+
+        /// <summary>当前 Normal 优先级等待队列长度。</summary>
+        public int NormalQueueDepth
+        {
+            get { lock (_stateLock) return _normalQueue.Count; }
+        }
+
+        /// <summary>当前等待队列总长度（High + Normal）。</summary>
+        public int QueuedWaiters
+        {
+            get { lock (_stateLock) return _highQueue.Count + _normalQueue.Count; }
+        }
+
+        internal (int ActiveLeases, int Available, int HighQueueDepth, int NormalQueueDepth) GetMetricsSnapshot()
+        {
+            lock (_stateLock)
+            {
+                return (_activeLeases, _pool.Count, _highQueue.Count, _normalQueue.Count);
+            }
         }
 
         /// <summary>
@@ -145,47 +188,86 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
-        /// 租借一个引擎实例。使用完毕后需 Dispose 返回的 Lease。
+        /// 租借一个引擎实例（默认 Normal 优先级）。使用完毕后需 Dispose 返回的 Lease。
         /// </summary>
-        public async Task<EngineLease> LeaseAsync(CancellationToken cancellationToken = default)
+        public Task<EngineLease> LeaseAsync(CancellationToken cancellationToken = default)
+            => LeaseAsync(EngineLeasePriority.Normal, cancellationToken);
+
+        /// <summary>
+        /// 按指定优先级租借一个引擎实例。使用完毕后需 Dispose 返回的 Lease。
+        /// 池空闲时零等待直通；池满时进入双优先级等待队列并受 MaxQueueDepth / QueueTimeoutMs 约束。
+        /// </summary>
+        public async Task<EngineLease> LeaseAsync(EngineLeasePriority priority, CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_isInitialized) await InitializeAsync().ConfigureAwait(false);
             ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
 
-            await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            LeaseWaiter? waiter = null;
+            lock (_stateLock)
             {
-                lock (_stateLock)
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (_pool.Count > 0)
                 {
-                    ThrowIfDisposed();
-                    if (_pool.TryPop(out var engine))
-                    {
-                        _activeLeases++;
-                        return new EngineLease(this, engine);
-                    }
+                    var engine = _pool.Pop();
+                    _activeLeases++;
+                    return new EngineLease(this, engine);
                 }
 
-                // 理论上由于信号量控制，这里不应该发生
-                throw new InvalidOperationException("池中无可用引擎且无法创建。");
+                int maxQueueDepth = _config.MaxQueueDepth;
+                if (maxQueueDepth >= 0 && (_highQueue.Count + _normalQueue.Count) >= maxQueueDepth)
+                {
+                    throw new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds);
+                }
+
+                waiter = new LeaseWaiter(priority);
+                var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
+                waiter.Node = queue.AddLast(waiter);
             }
-            catch
+
+            if (cancellationToken.CanBeCanceled)
             {
-                SafeRelease();
-                throw;
+                waiter.CancelRegistration = cancellationToken.Register(static state =>
+                {
+                    var (pool, w, ct) = ((TtsEnginePool, LeaseWaiter, CancellationToken))state!;
+                    pool.CancelWaiter(w, ct);
+                }, (this, waiter, cancellationToken));
+            }
+
+            int timeoutMs = _config.QueueTimeoutMs;
+            if (timeoutMs > 0)
+            {
+                waiter.TimeoutTimer = new Timer(static state =>
+                {
+                    var (pool, w) = ((TtsEnginePool, LeaseWaiter))state!;
+                    pool.TimeoutWaiter(w);
+                }, (this, waiter), timeoutMs, Timeout.Infinite);
+            }
+
+            try
+            {
+                return await waiter.Tcs.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                waiter.CancelRegistration.Dispose();
+                waiter.TimeoutTimer?.Dispose();
             }
         }
 
         internal void Return(ITtsEngine engine)
         {
-            bool disposed;
+            LeaseWaiter? nextWaiter = null;
             List<ITtsEngine>? toDispose = null;
             lock (_stateLock)
             {
-                disposed = _disposed;
-                if (_activeLeases > 0) _activeLeases--;
-                if (disposed)
+                if (_disposed)
                 {
+                    if (_activeLeases > 0) _activeLeases--;
                     // 池已销毁：不能立即释放模板（可能被其他共享租约使用），
                     // 等所有租约归还后一起释放。
                     _retired.Add(engine);
@@ -197,7 +279,13 @@ namespace AstraTTS.Core.Core
                 }
                 else
                 {
-                    _pool.Push(engine);
+                    nextWaiter = TryDequeueNextWaiterLocked();
+                    if (nextWaiter == null)
+                    {
+                        if (_activeLeases > 0) _activeLeases--;
+                        _pool.Push(engine);
+                    }
+                    // 直接移交给 nextWaiter 时 _activeLeases 保持不变（归还 -1，新租约 +1）。
                 }
             }
 
@@ -208,22 +296,94 @@ namespace AstraTTS.Core.Core
                     try { item.Dispose(); } catch { /* best effort */ }
                 }
             }
-            else if (!disposed)
+            else if (nextWaiter != null)
             {
-                SafeRelease();
-            }
-
-            if (disposed && toDispose != null)
-            {
-                // 所有租约已归还：唤醒仍阻塞在 WaitAsync 上的调用方（它们会收到 ObjectDisposedException）。
-                try { _semaphore.Dispose(); } catch (ObjectDisposedException) { }
+                if (!nextWaiter.Tcs.TrySetResult(new EngineLease(this, engine)))
+                {
+                    // 防御性分支：正常情况下 waiter.Completed 已在锁内标记，不会发生。
+                    Return(engine);
+                }
             }
         }
 
-        private void SafeRelease()
+        private LeaseWaiter? TryDequeueNextWaiterLocked()
         {
-            try { _semaphore.Release(); }
-            catch (ObjectDisposedException) { /* pool disposed */ }
+            bool hasHigh = _highQueue.Count > 0;
+            bool hasNormal = _normalQueue.Count > 0;
+            if (!hasHigh && !hasNormal)
+            {
+                _consecutiveHighGrants = 0;
+                return null;
+            }
+
+            int maxConsecutiveHigh = Math.Max(1, _config.MaxConsecutiveHighPriorityLeases);
+            bool pickHigh;
+            if (hasHigh && hasNormal)
+            {
+                pickHigh = _consecutiveHighGrants < maxConsecutiveHigh;
+            }
+            else
+            {
+                pickHigh = hasHigh;
+            }
+
+            var queue = pickHigh ? _highQueue : _normalQueue;
+            var node = queue.First!;
+            queue.RemoveFirst();
+            var waiter = node.Value;
+            waiter.Node = null;
+            waiter.Completed = true;
+
+            if (pickHigh)
+                _consecutiveHighGrants = hasNormal ? _consecutiveHighGrants + 1 : 0;
+            else
+                _consecutiveHighGrants = 0;
+
+            return waiter;
+        }
+
+        private void CancelWaiter(LeaseWaiter waiter, CancellationToken ct)
+        {
+            bool removed = false;
+            lock (_stateLock)
+            {
+                if (!waiter.Completed)
+                {
+                    waiter.Completed = true;
+                    RemoveWaiterLocked(waiter);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+                waiter.Tcs.TrySetCanceled(ct);
+        }
+
+        private void TimeoutWaiter(LeaseWaiter waiter)
+        {
+            bool removed = false;
+            lock (_stateLock)
+            {
+                if (!waiter.Completed)
+                {
+                    waiter.Completed = true;
+                    RemoveWaiterLocked(waiter);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+                waiter.Tcs.TrySetException(new TtsQueueTimeoutException(_config.QueueTimeoutMs));
+        }
+
+        private void RemoveWaiterLocked(LeaseWaiter waiter)
+        {
+            var node = waiter.Node;
+            if (node == null) return;
+            var queue = waiter.Priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
+            if (node.List == queue)
+                queue.Remove(node);
+            waiter.Node = null;
         }
 
         private void ThrowIfDisposed()
@@ -235,6 +395,7 @@ namespace AstraTTS.Core.Core
         public void Dispose()
         {
             List<ITtsEngine>? toDispose = null;
+            List<LeaseWaiter>? abortedWaiters = null;
             lock (_stateLock)
             {
                 if (_disposed) return;
@@ -242,13 +403,28 @@ namespace AstraTTS.Core.Core
                 _isInitialized = false;
                 _templateEngine = null;
 
-                while (_pool.TryPop(out var engine))
-                    _retired.Add(engine);
+                if (_highQueue.Count > 0 || _normalQueue.Count > 0)
+                {
+                    abortedWaiters = new List<LeaseWaiter>(_highQueue.Count + _normalQueue.Count);
+                    DrainQueueLocked(_highQueue, abortedWaiters);
+                    DrainQueueLocked(_normalQueue, abortedWaiters);
+                }
+
+                while (_pool.Count > 0)
+                    _retired.Add(_pool.Pop());
 
                 if (_activeLeases == 0 && _retired.Count > 0)
                 {
                     toDispose = new List<ITtsEngine>(_retired);
                     _retired.Clear();
+                }
+            }
+
+            if (abortedWaiters != null)
+            {
+                foreach (var waiter in abortedWaiters)
+                {
+                    waiter.Tcs.TrySetException(new ObjectDisposedException(nameof(TtsEnginePool)));
                 }
             }
 
@@ -259,11 +435,19 @@ namespace AstraTTS.Core.Core
                     try { engine.Dispose(); } catch { /* best effort */ }
                 }
             }
+        }
 
-            // 有在途租约时不销毁信号量：等待中的 LeaseAsync 会在获得许可后
-            // 检查 _disposed 并退出；归还路径不再 Release。
-            if (_activeLeases == 0)
-                _semaphore.Dispose();
+        private static void DrainQueueLocked(LinkedList<LeaseWaiter> queue, List<LeaseWaiter> target)
+        {
+            while (queue.First != null)
+            {
+                var node = queue.First;
+                queue.RemoveFirst();
+                var waiter = node.Value;
+                waiter.Node = null;
+                waiter.Completed = true;
+                target.Add(waiter);
+            }
         }
 
         public int SamplingRate => _templateEngine?.SamplingRate ?? 32000;

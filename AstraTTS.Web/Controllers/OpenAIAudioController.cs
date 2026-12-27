@@ -1,8 +1,11 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Utils;
 using AstraTTS.Web.Middleware;
+using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Mvc;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -45,16 +48,34 @@ namespace AstraTTS.Web.Controllers
     {
         private readonly AstraTtsSdk _sdk;
         private readonly ILogger<OpenAIAudioController> _logger;
+        private readonly FfmpegProcessLimiter _ffmpegLimiter;
+        private readonly Func<int, string, ProcessStartInfo>? _ffmpegProcessStartInfoFactory;
+
+        private static readonly ConditionalWeakTable<AstraTtsSdk, FfmpegProcessLimiter> FallbackLimiters = new();
 
         private static readonly HashSet<string> StandardVoices = new(StringComparer.OrdinalIgnoreCase)
         {
             "alloy", "echo", "fable", "onyx", "nova", "shimmer", "ash", "sage", "coral"
         };
 
-        public OpenAIAudioController(AstraTtsSdk sdk, ILogger<OpenAIAudioController> logger)
+        public OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            FfmpegProcessLimiter? ffmpegLimiter = null)
+            : this(sdk, logger, ffmpegLimiter, null)
+        {
+        }
+
+        internal OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            FfmpegProcessLimiter? ffmpegLimiter,
+            Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory)
         {
             _sdk = sdk;
             _logger = logger;
+            _ffmpegLimiter = ffmpegLimiter ?? FallbackLimiters.GetValue(sdk, s => new FfmpegProcessLimiter(s));
+            _ffmpegProcessStartInfoFactory = ffmpegProcessStartInfoFactory;
         }
 
         [HttpGet("models")]
@@ -120,8 +141,20 @@ namespace AstraTTS.Web.Controllers
             }
             catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
                 return new EmptyResult();
+            }
+            catch (TtsQueueFullException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                return OpenAIError(429, ex.Message, "rate_limit_error", null);
+            }
+            catch (TtsQueueTimeoutException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                return OpenAIError(503, ex.Message, "server_error", null);
             }
             catch (TtsValidationException ex)
             {
@@ -162,7 +195,7 @@ namespace AstraTTS.Web.Controllers
                         extension = "pcm";
                         break;
                     default:
-                        payload = await EncodeWithFfmpegAsync(audio24k, 24000, format);
+                        payload = await EncodeWithFfmpegAsync(audio24k, 24000, format, HttpContext.RequestAborted);
                         contentType = format switch
                         {
                             "mp3" => "audio/mpeg",
@@ -175,9 +208,27 @@ namespace AstraTTS.Web.Controllers
                         break;
                 }
             }
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            {
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
+                return new EmptyResult();
+            }
+            catch (TtsQueueFullException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                return OpenAIError(429, ex.Message, "rate_limit_error", null);
+            }
+            catch (TtsQueueTimeoutException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                return OpenAIError(503, ex.Message, "server_error", null);
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] encoding failed for format {Format}", format);
+                if (Response.HasStarted) return new EmptyResult();
                 return OpenAIError(500, ex.Message, "server_error", "response_format");
             }
 
@@ -247,7 +298,67 @@ namespace AstraTTS.Web.Controllers
             return ms.ToArray();
         }
 
-        private static async Task<byte[]> EncodeWithFfmpegAsync(float[] samples, int sampleRate, string format)
+        private async Task<byte[]> EncodeWithFfmpegAsync(
+            float[] samples,
+            int sampleRate,
+            string format,
+            CancellationToken cancellationToken)
+        {
+            ProcessStartInfo psi = _ffmpegProcessStartInfoFactory != null
+                ? _ffmpegProcessStartInfoFactory(sampleRate, format)
+                : BuildFfmpegStartInfo(sampleRate, format);
+
+            using var slot = await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("failed to start ffmpeg");
+            using var killReg = cancellationToken.Register(() => TryKillProcess(proc));
+
+            // 输入 f32le：不能直接写 16-bit PCM，按 float32 LE 写入。
+            var f32 = new byte[samples.Length * 4];
+            Buffer.BlockCopy(samples, 0, f32, 0, f32.Length);
+
+            var stdoutTask = Task.Run(async () =>
+            {
+                using var ms = new MemoryStream();
+                await proc.StandardOutput.BaseStream.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
+                return ms.ToArray();
+            }, CancellationToken.None);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+
+            try
+            {
+                try
+                {
+                    await proc.StandardInput.BaseStream.WriteAsync(f32, cancellationToken).ConfigureAwait(false);
+                    proc.StandardInput.Close();
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    /* ffmpeg may close stdin early on error */
+                }
+
+                await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                var stderr = await stderrTask.ConfigureAwait(false);
+                var output = await stdoutTask.ConfigureAwait(false);
+                if (proc.ExitCode != 0 || output.Length == 0)
+                    throw new InvalidOperationException(
+                        $"ffmpeg failed ({proc.ExitCode}): {(stderr.Length > 300 ? stderr[..300] : stderr)}");
+                return output;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                TryKillProcess(proc);
+                try { proc.WaitForExit(1000); } catch { /* best effort */ }
+                throw;
+            }
+        }
+
+        private static ProcessStartInfo BuildFfmpegStartInfo(int sampleRate, string format)
         {
             string? ffmpeg = FindFfmpeg();
             if (ffmpeg == null)
@@ -288,33 +399,20 @@ namespace AstraTTS.Web.Controllers
                 CreateNoWindow = true
             };
             foreach (var a in args) psi.ArgumentList.Add(a);
+            return psi;
+        }
 
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("failed to start ffmpeg");
-            // 输入 f32le：不能直接写 16-bit PCM，按 float32 LE 写入。
-            var f32 = new byte[samples.Length * 4];
-            Buffer.BlockCopy(samples, 0, f32, 0, f32.Length);
-
-            var stdoutTask = Task.Run(async () =>
-            {
-                using var ms = new MemoryStream();
-                await proc.StandardOutput.BaseStream.CopyToAsync(ms);
-                return ms.ToArray();
-            });
-            var stderrTask = proc.StandardError.ReadToEndAsync();
+        private static void TryKillProcess(Process proc)
+        {
             try
             {
-                await proc.StandardInput.BaseStream.WriteAsync(f32);
-                proc.StandardInput.Close();
+                if (!proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
             }
-            catch { /* ffmpeg may close stdin early on error */ }
-
-            await proc.WaitForExitAsync();
-            var stderr = await stderrTask;
-            var output = await stdoutTask;
-            if (proc.ExitCode != 0 || output.Length == 0)
-                throw new InvalidOperationException(
-                    $"ffmpeg failed ({proc.ExitCode}): {(stderr.Length > 300 ? stderr[..300] : stderr)}");
-            return output;
+            catch
+            {
+                /* process may have already exited */
+            }
         }
 
         private static string? FindFfmpeg()
