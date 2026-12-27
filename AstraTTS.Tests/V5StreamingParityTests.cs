@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
@@ -226,6 +227,185 @@ namespace AstraTTS.Tests
                 Assert.True(cos > 0.99 && rms < 0.01,
                     $"C# native V5 流式合成与参考链路偏差过大 cos={cos:F6} rms={rms:E3} (maxabs={maxAbs:E3} @ {worst})");
                 Assert.Equal(actual.Length, synth.EmittedSamples);
+            }
+            finally
+            {
+                engine.Dispose();
+            }
+        }
+
+        private sealed class FakeV5Encp : IV5Encp
+        {
+            public int ComputeCalls { get; private set; }
+            public string ComputeBackend => "Fake";
+
+            public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen)
+            {
+                ComputeCalls++;
+                int refFrames = promptSemantic.Length * 4;
+                int todoFrames = targetSemantic.Length * 4;
+                return (new float[512 * refFrames], refFrames, new float[512 * todoFrames], todoFrames, new float[512]);
+            }
+        }
+
+        private sealed class FakeV5CfmCondition : IV5CfmCondition
+        {
+            public string ComputeBackend => "Fake";
+
+            public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+                => (new float[frames * 1024], new float[frames * 1024]);
+        }
+
+        private sealed class FakeV5CfmStep : IV5CfmStep
+        {
+            public string ComputeBackend => "Fake";
+
+            public float[] Step(float[] x, int frames, float t, float[] staticCond)
+                => new float[100 * frames];
+        }
+
+        private sealed class FakeV5Vocoder : IV5Vocoder
+        {
+            private readonly int _upsample;
+            public FakeV5Vocoder(int upsample) => _upsample = upsample;
+            public string ComputeBackend => "Fake";
+
+            public float[] Synthesize(float[] deNormalizedMel, int frames)
+            {
+                var audio = new float[frames * _upsample];
+                for (int i = 0; i < audio.Length; i++)
+                    audio[i] = (i + 1) * 1e-4f;
+                return audio;
+            }
+        }
+
+        private static (InferenceEngineV2 Engine, FakeV5Encp Encp, V5PromptState Prompt) CreateFakeV5Engine()
+        {
+            static void SetPrivateField(object target, string name, object value)
+            {
+                var field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new InvalidOperationException($"Missing field {name}");
+                field.SetValue(target, value);
+            }
+
+            var engine = new InferenceEngineV2();
+            var encp = new FakeV5Encp();
+            SetPrivateField(engine, "_isV5", true);
+            SetPrivateField(engine, "_v5EncpBackend", encp);
+            SetPrivateField(engine, "_cfmCondBackend", new FakeV5CfmCondition());
+            SetPrivateField(engine, "_v5CfmStepBackend", new FakeV5CfmStep());
+            SetPrivateField(engine, "_v5VocoderBackend", new FakeV5Vocoder(engine.V5Config.VocoderUpsample));
+            engine.NoiseSource = len => new float[len];
+
+            const int promptTokens = 4;
+            int refFrames = promptTokens * engine.V5Config.SemanticFramesPerToken;
+            var prompt = new V5PromptState(
+                promptSemantic: new long[promptTokens],
+                promptPhones: new long[] { 1, 2, 3, 4 },
+                referSpec: new float[1025 * 4],
+                referSpecLen: 4,
+                referMel: new float[engine.V5Config.MelChannels * refFrames],
+                referMelFrames: refFrames);
+
+            return (engine, encp, prompt);
+        }
+
+        [Fact]
+        public void V5Streaming_PostEosPush_SkipsRunV5Encp()
+        {
+            var (engine, encp, prompt) = CreateFakeV5Engine();
+            try
+            {
+                int upsample = engine.V5Config.VocoderUpsample;
+                var options = new V5StreamOptions
+                {
+                    CoreFrames = 8,
+                    MaxCoreFrames = 8,
+                    LookaheadFrames = 4,
+                    HoldbackFrames = 0,
+                    OverlapFrames = 2,
+                    LeftContextFrames = 4,
+                    SampleSteps = 4,
+                    CfgRate = 0f
+                };
+                var synth = engine.CreateV5Streaming(new long[] { 10, 11, 12 }, options, prompt);
+                Assert.Equal(1, encp.ComputeCalls);
+                Assert.Equal(1, engine.Stats.EncpCalls);
+
+                var tokens = new long[] { 1, 2, 3, 4, 5, 6 }; // 24 frames
+                var firstFinish = synth.Push(tokens, finished: true);
+                Assert.NotEmpty(firstFinish);
+                Assert.Equal(2, encp.ComputeCalls);
+                Assert.Equal(2, engine.Stats.EncpCalls);
+                Assert.Equal(24, synth.Cursor);
+                Assert.Equal(24L * upsample, synth.EmittedSamples);
+
+                // Post-loop tail flush call with identical tokens must skip RunV5Encp completely.
+                var secondFinish = synth.Push(tokens, finished: true);
+                Assert.Empty(secondFinish);
+                Assert.Equal(2, encp.ComputeCalls);
+                Assert.Equal(2, engine.Stats.EncpCalls);
+                Assert.Equal(24, synth.Cursor);
+                Assert.Equal(24L * upsample, synth.EmittedSamples);
+            }
+            finally
+            {
+                engine.Dispose();
+            }
+        }
+
+        [Fact]
+        public void V5Streaming_NonFinalPushAtExactEnd_FinalPushFlushesPendingWithoutEncp()
+        {
+            var (engine, encp, prompt) = CreateFakeV5Engine();
+            try
+            {
+                int upsample = engine.V5Config.VocoderUpsample;
+                var options = new V5StreamOptions
+                {
+                    CoreFrames = 8,
+                    MaxCoreFrames = 8,
+                    LookaheadFrames = 0,
+                    HoldbackFrames = 0,
+                    OverlapFrames = 2,
+                    LeftContextFrames = 4,
+                    SampleSteps = 4,
+                    CfgRate = 0f
+                };
+                var synth = engine.CreateV5Streaming(new long[] { 10, 11 }, options, prompt);
+                Assert.Equal(1, encp.ComputeCalls);
+
+                // 2 tokens = 8 frames: matches CoreFrames exactly with lookahead=0, holdback=0.
+                // Non-final Push emits 6 frames and holds the last 2 overlap frames in _pending.
+                var tokens = new long[] { 1, 2 };
+                var nonFinal = synth.Push(tokens, finished: false);
+                Assert.Single(nonFinal);
+                Assert.Equal(6 * upsample, nonFinal[0].Length);
+                Assert.Equal(8, synth.Cursor);
+                Assert.Equal(6L * upsample, synth.EmittedSamples);
+                Assert.Equal(2, encp.ComputeCalls);
+
+                // Final Push with no additional tokens must skip RunV5Encp AND flush _pending tail samples.
+                var tailBlocks = synth.Push(tokens, finished: true);
+                Assert.Single(tailBlocks);
+                Assert.Equal(2 * upsample, tailBlocks[0].Length);
+                Assert.Equal(2, encp.ComputeCalls);
+                Assert.Equal(2, engine.Stats.EncpCalls);
+                Assert.Equal(8L * upsample, synth.EmittedSamples);
+
+                // Verify exact tail sample values preserved from FakeV5Vocoder.
+                int tailStartIdx = 6 * upsample;
+                for (int i = 0; i < tailBlocks[0].Length; i++)
+                    Assert.Equal((tailStartIdx + i + 1) * 1e-4f, tailBlocks[0][i]);
+
+                // Subsequent redundant final Push returns empty and still skips RunV5Encp.
+                var redundant = synth.Push(tokens, finished: true);
+                Assert.Empty(redundant);
+                Assert.Equal(2, encp.ComputeCalls);
+                Assert.Equal(8L * upsample, synth.EmittedSamples);
             }
             finally
             {

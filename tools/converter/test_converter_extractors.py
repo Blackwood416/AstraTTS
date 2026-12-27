@@ -355,7 +355,7 @@ class CfmStepExtractorTests(unittest.TestCase):
         nodes.append(_const_node("c_tf", "/time_embed/time_embed/Constant_2_output_0", np.ones((1, 128), dtype=np.float32)))
         nodes.append(_const_node("c_rf", "/Constant_8_output_0", np.ones((32,), dtype=np.float32)))
 
-        w_dtype = np.float32 if bad_dtype else np.float16
+        w_dtype = np.int32 if bad_dtype else np.float16
         add_fp16("dit.time_embed.time_mlp.0.weight__fp16", np.zeros((1024, 256), dtype=w_dtype))
         add_fp16("dit.time_embed.time_mlp.0.bias__fp16", np.zeros((1024,), dtype=np.float16))
         add_fp16("dit.time_embed.time_mlp.2.weight__fp16", np.zeros((1024, 1024), dtype=np.float16))
@@ -411,10 +411,10 @@ class CfmStepExtractorTests(unittest.TestCase):
             self.assertEqual(meta["schema"], "astratts-cfm-step-inference-v1")
             self.assertEqual(meta["component"], "cfm_step")
 
-    def test_rejects_non_fp16_initializer(self) -> None:
+    def test_rejects_non_float_initializer(self) -> None:
         with mock.patch.multiple(cfm_step_safetensors, BLOCKS=1, FFN=8):
             src = self._build_graph(self.root / "cfm_step_bad.onnx", blocks=1, ffn=8, bad_dtype=True)
-            with self.assertRaisesRegex(ValueError, "expected FP16"):
+            with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
                 _run_cli(cfm_step_safetensors, src, self.root / "bad.safetensors")
 
 

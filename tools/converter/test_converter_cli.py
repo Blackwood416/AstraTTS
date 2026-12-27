@@ -54,6 +54,9 @@ class _FakeTensor:
     def contiguous(self) -> "_FakeTensor":
         return _FakeTensor(np.ascontiguousarray(self._arr))
 
+    def float(self) -> "_FakeTensor":
+        return _FakeTensor(self._arr.astype(np.float32))
+
     def numpy(self) -> np.ndarray:
         return self._arr
 
@@ -437,10 +440,16 @@ class V5VocoderSafetensorsMockTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected shape"):
                 voc.validate_state(bad_shape)
 
-            # Wrong dtype -> ValueError
+            # FP16 floating weights are accepted and cast to FP32
+            fp16_state = dict(state)
+            fp16_state["conv_post.bias"] = _FakeTensor(np.zeros((1,), dtype=np.float16))
+            validated_fp16 = voc.validate_state(fp16_state)
+            self.assertEqual(validated_fp16["conv_post.bias"].dtype, np.float32)
+
+            # Non-floating dtype -> ValueError
             bad_dtype = dict(state)
-            bad_dtype["conv_post.bias"] = _FakeTensor(np.zeros((1,), dtype=np.float16))
-            with self.assertRaisesRegex(ValueError, "requires F32"):
+            bad_dtype["conv_post.bias"] = _FakeTensor(np.zeros((1,), dtype=np.int32))
+            with self.assertRaisesRegex(ValueError, "requires FP16/BF16/FP32"):
                 voc.validate_state(bad_dtype)
 
             # Missing key -> ValueError
