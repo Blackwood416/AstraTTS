@@ -280,12 +280,6 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
     {
-        lock (_runtime.ExecutionLock)
-            return EncodeCore(phonemeIds, prompts, bertFeature);
-    }
-
-    private GptEncoderOutput EncodeCore(long[] phonemeIds, long[] prompts, float[] bertFeature)
-    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanGptEncoder));
         if (phonemeIds == null) throw new ArgumentNullException(nameof(phonemeIds));
         if (prompts == null) throw new ArgumentNullException(nameof(prompts));
@@ -331,6 +325,10 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
         var ctx = _runtime.Context;
         var api = ctx.DeviceApi;
+        int validElems = l * Hidden;
+        int padElems = (rows - l) * Hidden;
+        int maxDop = Math.Min(8, Environment.ProcessorCount);
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
             EnsureWorkspace(t, l);
@@ -428,13 +426,10 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
             rec.EndAndWait();
 
-            // Copy logits + scatter compact [24, L, 512] -> [24, rows, 512] with explicit padding zero.
+            // Copy logits + valid [24, L, 512] slices out of persistent download staging while locked.
             new ReadOnlySpan<float>(_downloadPtr, PredictVocab).CopyTo(logits);
             nint kSrcBase = (nint)((byte*)_downloadPtr + kDlOff);
             nint vSrcBase = (nint)((byte*)_downloadPtr + vDlOff);
-            int validElems = l * Hidden;
-            int padElems = (rows - l) * Hidden;
-            int maxDop = Math.Min(8, Environment.ProcessorCount);
             Parallel.For(0, Layers, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, n =>
             {
                 int srcOff = n * validElems;
@@ -443,11 +438,16 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
                 var vSrc = new ReadOnlySpan<float>((float*)vSrcBase + srcOff, validElems);
                 kSrc.CopyTo(kCache.AsSpan(dstOff, validElems));
                 vSrc.CopyTo(vCache.AsSpan(dstOff, validElems));
-                if (padElems > 0)
-                {
-                    Array.Clear(kCache, dstOff + validElems, padElems);
-                    Array.Clear(vCache, dstOff + validElems, padElems);
-                }
+            });
+        }
+
+        if (padElems > 0)
+        {
+            Parallel.For(0, Layers, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, n =>
+            {
+                int dstOff = n * rows * Hidden;
+                Array.Clear(kCache, dstOff + validElems, padElems);
+                Array.Clear(vCache, dstOff + validElems, padElems);
             });
         }
 

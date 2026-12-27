@@ -396,7 +396,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 (uint)(conv.TapStrideBytes / 4), (uint)activation, leakySlope);
             return;
         }
-        if (activation == VulkanActivation.None && conv.InC % 16 == 0)
+        if (activation == VulkanActivation.None && conv.InC % 16 == 0 && conv.OutC % 4 == 0)
         {
             float slope = conv.Kernel == 1 ? 1f : leakySlope;
             VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
@@ -622,29 +622,31 @@ public sealed class VulkanSovits : ISovits, IDisposable
             for (int c = 0; c < 704; c++)
                 specTM[t * 704 + c] = referSpec[c * frames + t];
         }
-
-        var ws = AllocWs(new ulong[]
-        {
-            (ulong)frames * 704,     // 0 spec
-            (ulong)frames * 128,     // 1 h
-            (ulong)frames * 256,     // 2 tmp (temporal out)
-            (ulong)frames * 128,     // 3 q
-            (ulong)frames * 128,     // 4 k
-            (ulong)frames * 128,     // 5 v
-            (ulong)frames * 128,     // 6 attn
-            (ulong)frames * 128,     // 7 proj
-            (ulong)frames * 1024,    // 8 feats
-            (ulong)frames * 1024,    // 9 convTmp
-            (ulong)(frames + 4) * 128, // 10 padded (temporal k5)
-            64,                      // 11 dummy
-        });
-        var spec = ws[0]; var h = ws[1]; var tmp = ws[2];
-        var q = ws[3]; var k = ws[4]; var v = ws[5]; var attn = ws[6]; var proj = ws[7];
-        var feats = ws[8]; var convTmp = ws[9]; var padded = ws[10]; var dummy = ws[11];
+        var featsCpu = new float[frames * 1024];
 
         var ctx = _runtime.Context;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            var ws = AllocWs(new ulong[]
+            {
+                (ulong)frames * 704,     // 0 spec
+                (ulong)frames * 128,     // 1 h
+                (ulong)frames * 256,     // 2 tmp (temporal out)
+                (ulong)frames * 128,     // 3 q
+                (ulong)frames * 128,     // 4 k
+                (ulong)frames * 128,     // 5 v
+                (ulong)frames * 128,     // 6 attn
+                (ulong)frames * 128,     // 7 proj
+                (ulong)frames * 1024,    // 8 feats
+                (ulong)frames * 1024,    // 9 convTmp
+                (ulong)(frames + 4) * 128, // 10 padded (temporal k5)
+                64,                      // 11 dummy
+            });
+            var spec = ws[0]; var h = ws[1]; var tmp = ws[2];
+            var q = ws[3]; var k = ws[4]; var v = ws[5]; var attn = ws[6]; var proj = ws[7];
+            var feats = ws[8]; var convTmp = ws[9]; var padded = ws[10]; var dummy = ws[11];
+
             var rec = _recorder;
             rec.Begin();
             _staging.Begin();
@@ -671,19 +673,19 @@ public sealed class VulkanSovits : ISovits, IDisposable
             _staging.Download(rec, feats, frames * 1024 * 4);
             rec.EndAndWait();
 
-            var featsCpu = new float[frames * 1024];
             _staging.ReadDownload(MemoryMarshal.AsBytes(featsCpu.AsSpan()));
-            var sum = new double[1024];
-            for (int t = 0; t < frames; t++)
-            {
-                int off = t * 1024;
-                for (int c = 0; c < 1024; c++) sum[c] += featsCpu[off + c];
-            }
-            double inv = 1.0 / frames;
-            var ge = new float[1024];
-            for (int c = 0; c < 1024; c++) ge[c] = (float)(sum[c] * inv);
-            return ge;
         }
+
+        var sum = new double[1024];
+        for (int t = 0; t < frames; t++)
+        {
+            int off = t * 1024;
+            for (int c = 0; c < 1024; c++) sum[c] += featsCpu[off + c];
+        }
+        double inv = 1.0 / frames;
+        var ge = new float[1024];
+        for (int c = 0; c < 1024; c++) ge[c] = (float)(sum[c] * inv);
+        return ge;
     }
 
     private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb)
@@ -740,27 +742,28 @@ public sealed class VulkanSovits : ISovits, IDisposable
             Array.Copy(_textEmbedding, (int)id * Hidden, textTM, i * Hidden, Hidden);
         }
 
-        var ws = AllocWs(new ulong[]
-        {
-            (ulong)p * Hidden,             // 0 x
-            (ulong)p * Hidden,             // 1 tq
-            (ulong)p * Hidden,             // 2 tk
-            (ulong)p * Hidden,             // 3 tv
-            (ulong)p * Hidden,             // 4 tAttn
-            (ulong)p * Hidden,             // 5 ty
-            (ulong)p * Hidden,             // 6 tNorm
-            (ulong)p * 768,                // 7 tFf
-            (ulong)p * 768,                // 8 convTmp
-            (ulong)(p + 2) * 768,          // 9 padded
-            64,                            // 10 dummy
-        });
-        var x = ws[0]; var tq = ws[1]; var tk = ws[2]; var tv = ws[3]; var tAttn = ws[4];
-        var ty = ws[5]; var tNorm = ws[6]; var tFf = ws[7]; var convTmp = ws[8]; var padded = ws[9]; var dummy = ws[10];
-
+        var result = new float[p * Hidden];
         var ctx = _runtime.Context;
-        float[] result;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            var ws = AllocWs(new ulong[]
+            {
+                (ulong)p * Hidden,             // 0 x
+                (ulong)p * Hidden,             // 1 tq
+                (ulong)p * Hidden,             // 2 tk
+                (ulong)p * Hidden,             // 3 tv
+                (ulong)p * Hidden,             // 4 tAttn
+                (ulong)p * Hidden,             // 5 ty
+                (ulong)p * Hidden,             // 6 tNorm
+                (ulong)p * 768,                // 7 tFf
+                (ulong)p * 768,                // 8 convTmp
+                (ulong)(p + 2) * 768,          // 9 padded
+                64,                            // 10 dummy
+            });
+            var x = ws[0]; var tq = ws[1]; var tk = ws[2]; var tv = ws[3]; var tAttn = ws[4];
+            var ty = ws[5]; var tNorm = ws[6]; var tFf = ws[7]; var convTmp = ws[8]; var padded = ws[9]; var dummy = ws[10];
+
             var rec = _recorder;
             rec.Begin();
             _staging.Begin();
@@ -768,7 +771,6 @@ public sealed class VulkanSovits : ISovits, IDisposable
             RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
             _staging.Download(rec, x, p * Hidden * 4);
             rec.EndAndWait();
-            result = new float[p * Hidden];
             _staging.ReadDownload(MemoryMarshal.AsBytes(result.AsSpan()));
         }
         lock (_cacheLock)
@@ -800,45 +802,46 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
 
         int maxCF = Math.Max(frames, p);
-        var ws = AllocWs(new ulong[]
-        {
-            (ulong)frames * 768,           // 0 qTM
-            (ulong)frames * Hidden,        // 1 y
-            (ulong)p * Hidden,             // 2 text
-            (ulong)maxCF * Hidden,         // 3 tq
-            (ulong)maxCF * Hidden,         // 4 tk
-            (ulong)maxCF * Hidden,         // 5 tv
-            (ulong)maxCF * Hidden,         // 6 tAttn
-            (ulong)maxCF * Hidden,         // 7 ty
-            (ulong)maxCF * Hidden,         // 8 tNorm
-            (ulong)maxCF * 768,            // 9 tFf
-            (ulong)maxCF * 768,            // 10 convTmp
-            (ulong)(maxCF + 2) * 768,      // 11 padded
-            (ulong)frames * 512,           // 12 cPre
-            (ulong)p * 512,                // 13 textPre
-            (ulong)frames * 512,           // 14 dq
-            (ulong)p * 512,                // 15 dk
-            (ulong)p * 512,                // 16 dv
-            (ulong)frames * 512,           // 17 dAttn
-            (ulong)frames * 512,           // 18 crossO
-            (ulong)frames * 512,           // 19 mrte
-            (ulong)frames * 384,           // 20 stats
-            512,                           // 21 ge512
-            1024,                          // 22 ge1024
-            64,                            // 23 dummy
-        });
-        var q = ws[0]; var y = ws[1]; var text = ws[2];
-        var tq = ws[3]; var tk = ws[4]; var tv = ws[5]; var tAttn = ws[6];
-        var ty = ws[7]; var tNorm = ws[8]; var tFf = ws[9]; var convTmp = ws[10]; var padded = ws[11];
-        var cPre = ws[12]; var textPre = ws[13]; var dq = ws[14]; var dk = ws[15]; var dv = ws[16];
-        var dAttn = ws[17]; var crossO = ws[18]; var mrte = ws[19]; var stats = ws[20];
-        var ge512Slice = ws[21]; var ge1024Slice = ws[22]; var dummy = ws[23];
-
-        float[] zTM;
+        var statsCpu = new float[frames * 384];
         var ctx = _runtime.Context;
         long ta = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            var ws = AllocWs(new ulong[]
+            {
+                (ulong)frames * 768,           // 0 qTM
+                (ulong)frames * Hidden,        // 1 y
+                (ulong)p * Hidden,             // 2 text
+                (ulong)maxCF * Hidden,         // 3 tq
+                (ulong)maxCF * Hidden,         // 4 tk
+                (ulong)maxCF * Hidden,         // 5 tv
+                (ulong)maxCF * Hidden,         // 6 tAttn
+                (ulong)maxCF * Hidden,         // 7 ty
+                (ulong)maxCF * Hidden,         // 8 tNorm
+                (ulong)maxCF * 768,            // 9 tFf
+                (ulong)maxCF * 768,            // 10 convTmp
+                (ulong)(maxCF + 2) * 768,      // 11 padded
+                (ulong)frames * 512,           // 12 cPre
+                (ulong)p * 512,                // 13 textPre
+                (ulong)frames * 512,           // 14 dq
+                (ulong)p * 512,                // 15 dk
+                (ulong)p * 512,                // 16 dv
+                (ulong)frames * 512,           // 17 dAttn
+                (ulong)frames * 512,           // 18 crossO
+                (ulong)frames * 512,           // 19 mrte
+                (ulong)frames * 384,           // 20 stats
+                512,                           // 21 ge512
+                1024,                          // 22 ge1024
+                64,                            // 23 dummy
+            });
+            var q = ws[0]; var y = ws[1]; var text = ws[2];
+            var tq = ws[3]; var tk = ws[4]; var tv = ws[5]; var tAttn = ws[6];
+            var ty = ws[7]; var tNorm = ws[8]; var tFf = ws[9]; var convTmp = ws[10]; var padded = ws[11];
+            var cPre = ws[12]; var textPre = ws[13]; var dq = ws[14]; var dk = ws[15]; var dv = ws[16];
+            var dAttn = ws[17]; var crossO = ws[18]; var mrte = ws[19]; var stats = ws[20];
+            var ge512Slice = ws[21]; var ge1024Slice = ws[22]; var dummy = ws[23];
+
             var rec = _recorder;
             rec.Begin();
             ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textEnc.Length * 4UL) + Align256((ulong)ge512.Length * 4UL);
@@ -867,58 +870,61 @@ public sealed class VulkanSovits : ISovits, IDisposable
             _staging.Download(rec, stats, frames * 384 * 4);
             rec.EndAndWait();
 
-            var statsCpu = new float[frames * 384];
             _staging.ReadDownload(MemoryMarshal.AsBytes(statsCpu.AsSpan()));
-            zTM = new float[frames * Hidden];
-            if (noiseScale != 0f)
+        }
+
+        var zTM = new float[frames * Hidden];
+        if (noiseScale != 0f)
+        {
+            var noise = perFrameNoise
+                ? GaussianNoiseFrames(frameOffset, frames, Hidden)
+                : GaussianNoise(frames * Hidden, 0x5EED1234UL);
+            for (int t = 0; t < frames; t++)
             {
-                var noise = perFrameNoise
-                    ? GaussianNoiseFrames(frameOffset, frames, Hidden)
-                    : GaussianNoise(frames * Hidden, 0x5EED1234UL);
-                for (int t = 0; t < frames; t++)
+                int sBase = t * 384;
+                int zBase = t * Hidden;
+                for (int c = 0; c < Hidden; c++)
                 {
-                    int sBase = t * 384;
-                    int zBase = t * Hidden;
-                    for (int c = 0; c < Hidden; c++)
-                    {
-                        float n = perFrameNoise ? noise[zBase + c] : noise[c * frames + t];
-                        float logVar = statsCpu[sBase + Hidden + c];
-                        zTM[zBase + c] = statsCpu[sBase + c] + n * MathF.Exp(logVar) * noiseScale;
-                    }
+                    float n = perFrameNoise ? noise[zBase + c] : noise[c * frames + t];
+                    float logVar = statsCpu[sBase + Hidden + c];
+                    zTM[zBase + c] = statsCpu[sBase + c] + n * MathF.Exp(logVar) * noiseScale;
                 }
             }
-            else
-            {
-                for (int t = 0; t < frames; t++)
-                    Array.Copy(statsCpu, t * 384, zTM, t * Hidden, Hidden);
-            }
-            if (_timing)
-                Console.WriteLine($"[sovits-vk-encp] graphA+noise={System.Diagnostics.Stopwatch.GetElapsedTime(ta).TotalMilliseconds:F1}ms frames={frames}");
         }
+        else
+        {
+            for (int t = 0; t < frames; t++)
+                Array.Copy(statsCpu, t * 384, zTM, t * Hidden, Hidden);
+        }
+        if (_timing)
+            Console.WriteLine($"[sovits-vk-encp] graphA+noise={System.Diagnostics.Stopwatch.GetElapsedTime(ta).TotalMilliseconds:F1}ms frames={frames}");
+
+        var zOut = new float[frames * Hidden];
         long tf = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Flow reverse: 4 blocks, each preceded by FlipChannels.
-        var fws = AllocWs(new ulong[]
-        {
-            (ulong)frames * Hidden,        // 0 z
-            (ulong)frames * 96,            // 1 x0
-            (ulong)frames * Hidden,        // 2 h
-            (ulong)frames * Hidden,        // 3 out
-            (ulong)frames * 384,           // 4 xIn
-            (ulong)frames * Hidden,        // 5 acts
-            (ulong)frames * 384,           // 6 rs
-            (ulong)frames * 96,            // 7 postOut
-            1024,                          // 8 ge1024
-            1536,                          // 9 g
-            Math.Max((ulong)frames * 384, 1536UL), // 10 convTmp
-            (ulong)(frames + 4) * Hidden,  // 11 padded
-        });
-        var z = fws[0]; var x0 = fws[1]; var h = fws[2]; var outBuf = fws[3];
-        var xIn = fws[4]; var acts = fws[5]; var rs = fws[6]; var postOut = fws[7];
-        var geIn = fws[8]; var gBuf = fws[9]; var fConvTmp = fws[10]; var fPadded = fws[11];
-
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            var fws = AllocWs(new ulong[]
+            {
+                (ulong)frames * Hidden,        // 0 z
+                (ulong)frames * 96,            // 1 x0
+                (ulong)frames * Hidden,        // 2 h
+                (ulong)frames * Hidden,        // 3 out
+                (ulong)frames * 384,           // 4 xIn
+                (ulong)frames * Hidden,        // 5 acts
+                (ulong)frames * 384,           // 6 rs
+                (ulong)frames * 96,            // 7 postOut
+                1024,                          // 8 ge1024
+                1536,                          // 9 g
+                Math.Max((ulong)frames * 384, 1536UL), // 10 convTmp
+                (ulong)(frames + 4) * Hidden,  // 11 padded
+            });
+            var z = fws[0]; var x0 = fws[1]; var h = fws[2]; var outBuf = fws[3];
+            var xIn = fws[4]; var acts = fws[5]; var rs = fws[6]; var postOut = fws[7];
+            var geIn = fws[8]; var gBuf = fws[9]; var fConvTmp = fws[10]; var fPadded = fws[11];
+
             var rec = _recorder;
             rec.Begin();
             ulong upReserve = Align256((ulong)zTM.Length * 4UL) + Align256((ulong)ge1024.Length * 4UL);
@@ -952,12 +958,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
             }
             _staging.Download(rec, z, frames * Hidden * 4);
             rec.EndAndWait();
-            var zOut = new float[frames * Hidden];
             _staging.ReadDownload(MemoryMarshal.AsBytes(zOut.AsSpan()));
-            if (_timing)
-                Console.WriteLine($"[sovits-vk-flow] flow={System.Diagnostics.Stopwatch.GetElapsedTime(tf).TotalMilliseconds:F1}ms frames={frames}");
-            return zOut;
         }
+        if (_timing)
+            Console.WriteLine($"[sovits-vk-flow] flow={System.Diagnostics.Stopwatch.GetElapsedTime(tf).TotalMilliseconds:F1}ms frames={frames}");
+        return zOut;
     }
 
     // ---------------------------------------------------------------- decoder
@@ -995,27 +1000,29 @@ public sealed class VulkanSovits : ISovits, IDisposable
         int postPadded = checked((outFramesFinal + 2 * postPad) * 24);
         if (postPadded > maxPadded) maxPadded = postPadded;
 
-        var ws = AllocWs(new ulong[]
-        {
-            (ulong)frames * Hidden,        // 0 zIn
-            1024,                          // 1 geIn
-            (ulong)maxLen,                 // 2 A
-            (ulong)maxLen,                 // 3 U
-            (ulong)maxLen,                 // 4 B1
-            (ulong)maxLen,                 // 5 temp
-            (ulong)maxLen,                 // 6 convTmp
-            (ulong)maxLen,                 // 7 resAlt
-            (ulong)maxPadded,              // 8 padded
-            (ulong)outFramesFinal,         // 9 postOut
-            768,                           // 10 cond
-        });
-        var zIn = ws[0]; var geIn = ws[1]; var A = ws[2]; var U = ws[3]; var B1 = ws[4];
-        var temp = ws[5]; var convTmp = ws[6]; var resAlt = ws[7]; var padded = ws[8];
-        var postOut = ws[9]; var cond = ws[10];
-
+        var audio = new float[outFramesFinal];
         var ctx = _runtime.Context;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            var ws = AllocWs(new ulong[]
+            {
+                (ulong)frames * Hidden,        // 0 zIn
+                1024,                          // 1 geIn
+                (ulong)maxLen,                 // 2 A
+                (ulong)maxLen,                 // 3 U
+                (ulong)maxLen,                 // 4 B1
+                (ulong)maxLen,                 // 5 temp
+                (ulong)maxLen,                 // 6 convTmp
+                (ulong)maxLen,                 // 7 resAlt
+                (ulong)maxPadded,              // 8 padded
+                (ulong)outFramesFinal,         // 9 postOut
+                768,                           // 10 cond
+            });
+            var zIn = ws[0]; var geIn = ws[1]; var A = ws[2]; var U = ws[3]; var B1 = ws[4];
+            var temp = ws[5]; var convTmp = ws[6]; var resAlt = ws[7]; var padded = ws[8];
+            var postOut = ws[9]; var cond = ws[10];
+
             var rec = _recorder;
             rec.Begin();
             ulong upReserve = Align256((ulong)zTM.Length * 4UL) + Align256((ulong)ge1024.Length * 4UL);
@@ -1060,22 +1067,14 @@ public sealed class VulkanSovits : ISovits, IDisposable
             _staging.Download(rec, postOut, outFramesFinal * 4);
             rec.EndAndWait();
 
-            var audio = new float[outFramesFinal];
             _staging.ReadDownload(MemoryMarshal.AsBytes(audio.AsSpan()));
-            return audio;
         }
+        return audio;
     }
 
     // ---------------------------------------------------------------- public API
 
     public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
-        float[]? svEmb, float noiseScale)
-    {
-        lock (_runtime.ExecutionLock)
-            return SynthesizeCore(codes, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
-    }
-
-    private float[] SynthesizeCore(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
@@ -1187,12 +1186,6 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
 
         public float[] Push(long[] newCodes, bool isFinal)
-        {
-            lock (_owner.ExecutionLock)
-                return PushCore(newCodes, isFinal);
-        }
-
-        private float[] PushCore(long[] newCodes, bool isFinal)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
             int newLen = newCodes?.Length ?? 0;

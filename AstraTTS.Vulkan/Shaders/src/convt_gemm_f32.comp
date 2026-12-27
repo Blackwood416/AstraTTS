@@ -1,29 +1,30 @@
 #version 460
 
-// Tiled F32 ConvTranspose1d via per-(phase, tap) GEMM with fused input leaky/zero-pad,
-// bias on first tap, and phase-strided output rows.
-//   push_constant: uint M(T_in), N(C_out), K(C_in), phase, stride; int rowOffset;
-//                  uint accumulate; float slope
+// Fused F32 vec4 ConvTranspose1d across all phases (WorkGroupID.z) and taps (inner loop).
+// Uses non-transposed shared vec4 sA[64][5] and sB[16][16] (9 KB SLM, matching gemm_f32_vec4_full).
+// Requires T_out == T_in * stride, C_in % 4 == 0, C_out % 4 == 0, and 16-byte aligned buffer offsets.
+// Handles arbitrary M(T_in) >= 1, N(C_out) % 4 == 0, K(C_in) % 4 == 0.
+//   push_constant (28 B): uint M(T_in), N(C_out), K(C_in), stride, padding, taps; float slope
 //   binding 0: X [T_in, C_in] raw input (bounds + leaky applied on load)
-//   binding 1: W [C_in, C_out] row-major (one phase/tap slice)
-//   binding 2: Y [T_out, C_out] output; row = n*stride + phase
-//   binding 3: Bias [C_out]
-//   dispatch: (ceil(N / 64), ceil(M / 64), 1)
-// Weight slice base = ((phase * taps + tap) * C_in * C_out); rowOffset = inOff(phase) - tap.
+//   binding 1: W [stride, taps, C_in, C_out] row-major
+//   binding 2: Bias [C_out]
+//   binding 3: Y [T_out, C_out] output; row = n*stride + phase
+//   dispatch: (ceil(N / 64), ceil(M / 64), stride)
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(set = 0, binding = 0) readonly buffer X { float xData[]; };
-layout(set = 0, binding = 1) readonly buffer W { float wData[]; };
-layout(set = 0, binding = 2) buffer Y { float yData[]; };
-layout(set = 0, binding = 3) readonly buffer Bias { float biasData[]; };
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer W { vec4 wVec[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { vec4 bVec[]; };
+layout(set = 0, binding = 3) buffer Y { vec4 yVec[]; };
 layout(push_constant) uniform PC {
-    uint M; uint N; uint K; uint phase; uint stride; int rowOffset;
-    uint accumulate; float slope;
+    uint M; uint N; uint K; uint stride; uint padding; uint taps; float slope;
 } pc;
 
-shared float sA[16][65];
+shared vec4 sA[64][5];
 shared vec4 sB[16][16];
 
-float leaky(float v) { return v < 0.0 ? v * pc.slope : v; }
+vec4 leaky4(vec4 v) {
+    return mix(v, v * pc.slope, lessThan(v, vec4(0.0)));
+}
 
 void main() {
     uint tx = gl_LocalInvocationID.x;
@@ -31,123 +32,111 @@ void main() {
     uint tid = ty * 16u + tx;
     uint blockRow = gl_WorkGroupID.y * 64u;
     uint blockCol = gl_WorkGroupID.x * 64u;
+    uint col4Base = blockCol >> 2u;
+    uint phase = gl_WorkGroupID.z;
+
+    uint K4 = pc.K >> 2u;
+    uint N4 = pc.N >> 2u;
+    uint rb = ty * 4u;
+
+    uint ar = tid >> 2u;
+    uint ac4 = tid & 3u;
+    uint br = tid >> 4u;
+    uint bc4 = tid & 15u;
+
     bool fullRows = blockRow + 64u <= pc.M;
     bool fullCols = blockCol + 64u <= pc.N;
-    bool fullTile = fullRows && fullCols;
-    bool rowFast = (int(blockRow) + pc.rowOffset >= 0) &&
-                   (int(blockRow + 63u) + pc.rowOffset < int(pc.M));
+
+    uint k0Phase = (phase + pc.padding) % pc.stride;
+    int inOff = int((phase + pc.padding - k0Phase) / pc.stride);
+    uint tapStride4 = pc.K * N4;
 
     vec4 acc0 = vec4(0.0);
     vec4 acc1 = vec4(0.0);
     vec4 acc2 = vec4(0.0);
     vec4 acc3 = vec4(0.0);
 
-    uint rb = ty * 4u;
-    uint cb = tx * 4u;
+    for (uint j = 0u; j < pc.taps; j++) {
+        int rowOffset = inOff - int(j);
+        uint wTapBase4 = (phase * pc.taps + j) * tapStride4;
+        bool rowFast = (int(blockRow) + rowOffset >= 0) &&
+                       (int(blockRow + 63u) + rowOffset < int(pc.M));
+        int rawRow = int(blockRow + ar) + rowOffset;
+        uint grA = blockRow + ar;
+        bool validRowA = (grA < pc.M) && (rawRow >= 0) && (rawRow < int(pc.M));
+        uint aRowBase = validRowA ? (uint(rawRow) * K4 + ac4) : 0u;
+        uint gc4B = col4Base + bc4;
+        bool validColB = gc4B < N4;
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-        if (fullRows && rowFast && k0 + 16u <= pc.K) {
-            {
-                uint r = tid >> 2u;
-                uint c = (tid & 3u) << 2u;
-                int rawRow = int(blockRow + r) + pc.rowOffset;
-                uint base = uint(rawRow) * pc.K + k0 + c;
-                sA[c][r]      = leaky(xData[base]);
-                sA[c + 1u][r] = leaky(xData[base + 1u]);
-                sA[c + 2u][r] = leaky(xData[base + 2u]);
-                sA[c + 3u][r] = leaky(xData[base + 3u]);
-            }
-        } else {
-            for (uint i = 0u; i < 4u; i++) {
-                uint idx = tid + i * 256u;
-                uint r = idx >> 4u;
-                uint c = idx & 15u;
-                uint gr = blockRow + r;
-                uint gk = k0 + c;
-                int rawRow = int(gr) + pc.rowOffset;
-                float v = 0.0;
-                if (gr < pc.M && gk < pc.K && rawRow >= 0 && rawRow < int(pc.M))
-                    v = leaky(xData[uint(rawRow) * pc.K + gk]);
-                sA[c][r] = v;
-            }
-        }
-        if (fullCols && k0 + 16u <= pc.K) {
-            uint r = tid >> 4u;
-            uint c4 = tid & 15u;
-            uint base = (k0 + r) * pc.N + blockCol + (c4 << 2u);
-            sB[r][c4] = vec4(wData[base], wData[base + 1u], wData[base + 2u], wData[base + 3u]);
-        } else {
-            uint r = tid >> 4u;
-            uint c4 = tid & 15u;
-            uint gk = k0 + r;
-            uint gc = blockCol + (c4 << 2u);
-            if (gk < pc.K && gc + 3u < pc.N) {
-                uint base = gk * pc.N + gc;
-                sB[r][c4] = vec4(wData[base], wData[base + 1u], wData[base + 2u], wData[base + 3u]);
-            } else if (gk < pc.K && gc < pc.N) {
-                uint base = gk * pc.N + gc;
-                float v0 = wData[base];
-                float v1 = (gc + 1u < pc.N) ? wData[base + 1u] : 0.0;
-                float v2 = (gc + 2u < pc.N) ? wData[base + 2u] : 0.0;
-                float v3 = (gc + 3u < pc.N) ? wData[base + 3u] : 0.0;
-                sB[r][c4] = vec4(v0, v1, v2, v3);
+        for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+            bool fullK = k0 + 16u <= pc.K;
+            uint k04 = k0 >> 2u;
+
+            if (fullRows && rowFast && fullK) {
+                sA[ar][ac4] = leaky4(xVec[aRowBase + k04]);
             } else {
-                sB[r][c4] = vec4(0.0);
+                uint gk4 = k04 + ac4;
+                sA[ar][ac4] = (validRowA && gk4 < K4) ? leaky4(xVec[aRowBase + k04]) : vec4(0.0);
             }
-        }
-        barrier();
 
-        for (uint kk = 0u; kk < 16u; kk++) {
-            vec4 bv = sB[kk][tx];
-            acc0 = fma(vec4(sA[kk][rb]),      bv, acc0);
-            acc1 = fma(vec4(sA[kk][rb + 1u]), bv, acc1);
-            acc2 = fma(vec4(sA[kk][rb + 2u]), bv, acc2);
-            acc3 = fma(vec4(sA[kk][rb + 3u]), bv, acc3);
+            if (fullCols && fullK) {
+                sB[br][bc4] = wVec[wTapBase4 + (k0 + br) * N4 + gc4B];
+            } else {
+                uint gk = k0 + br;
+                sB[br][bc4] = (gk < pc.K && validColB) ? wVec[wTapBase4 + gk * N4 + gc4B] : vec4(0.0);
+            }
+
+            barrier();
+
+            for (uint kk4 = 0u; kk4 < 4u; kk4++) {
+                vec4 av0 = sA[rb][kk4];
+                vec4 av1 = sA[rb + 1u][kk4];
+                vec4 av2 = sA[rb + 2u][kk4];
+                vec4 av3 = sA[rb + 3u][kk4];
+                uint kb = kk4 << 2u;
+
+                vec4 bv0 = sB[kb][tx];
+                acc0 = fma(vec4(av0.x), bv0, acc0);
+                acc1 = fma(vec4(av1.x), bv0, acc1);
+                acc2 = fma(vec4(av2.x), bv0, acc2);
+                acc3 = fma(vec4(av3.x), bv0, acc3);
+
+                vec4 bv1 = sB[kb + 1u][tx];
+                acc0 = fma(vec4(av0.y), bv1, acc0);
+                acc1 = fma(vec4(av1.y), bv1, acc1);
+                acc2 = fma(vec4(av2.y), bv1, acc2);
+                acc3 = fma(vec4(av3.y), bv1, acc3);
+
+                vec4 bv2 = sB[kb + 2u][tx];
+                acc0 = fma(vec4(av0.z), bv2, acc0);
+                acc1 = fma(vec4(av1.z), bv2, acc1);
+                acc2 = fma(vec4(av2.z), bv2, acc2);
+                acc3 = fma(vec4(av3.z), bv2, acc3);
+
+                vec4 bv3 = sB[kb + 3u][tx];
+                acc0 = fma(vec4(av0.w), bv3, acc0);
+                acc1 = fma(vec4(av1.w), bv3, acc1);
+                acc2 = fma(vec4(av2.w), bv3, acc2);
+                acc3 = fma(vec4(av3.w), bv3, acc3);
+            }
+
+            barrier();
         }
-        barrier();
     }
 
     uint rowBase = blockRow + rb;
-    uint colBase = blockCol + cb;
-    bool add = pc.accumulate != 0u;
-    if (fullTile) {
-        vec4 b = add ? vec4(0.0) : vec4(biasData[colBase], biasData[colBase + 1u],
-                                        biasData[colBase + 2u], biasData[colBase + 3u]);
-        uint outRow0 = (rowBase + 0u) * pc.stride + pc.phase;
-        uint outRow1 = (rowBase + 1u) * pc.stride + pc.phase;
-        uint outRow2 = (rowBase + 2u) * pc.stride + pc.phase;
-        uint outRow3 = (rowBase + 3u) * pc.stride + pc.phase;
-        uint base0 = outRow0 * pc.N + colBase;
-        uint base1 = outRow1 * pc.N + colBase;
-        uint base2 = outRow2 * pc.N + colBase;
-        uint base3 = outRow3 * pc.N + colBase;
-        if (add) {
-            yData[base0] += acc0.x; yData[base0 + 1u] += acc0.y; yData[base0 + 2u] += acc0.z; yData[base0 + 3u] += acc0.w;
-            yData[base1] += acc1.x; yData[base1 + 1u] += acc1.y; yData[base1 + 2u] += acc1.z; yData[base1 + 3u] += acc1.w;
-            yData[base2] += acc2.x; yData[base2 + 1u] += acc2.y; yData[base2 + 2u] += acc2.z; yData[base2 + 3u] += acc2.w;
-            yData[base3] += acc3.x; yData[base3 + 1u] += acc3.y; yData[base3 + 2u] += acc3.z; yData[base3 + 3u] += acc3.w;
-        } else {
-            vec4 r0 = acc0 + b, r1 = acc1 + b, r2 = acc2 + b, r3 = acc3 + b;
-            yData[base0] = r0.x; yData[base0 + 1u] = r0.y; yData[base0 + 2u] = r0.z; yData[base0 + 3u] = r0.w;
-            yData[base1] = r1.x; yData[base1 + 1u] = r1.y; yData[base1 + 2u] = r1.z; yData[base1 + 3u] = r1.w;
-            yData[base2] = r2.x; yData[base2 + 1u] = r2.y; yData[base2 + 2u] = r2.z; yData[base2 + 3u] = r2.w;
-            yData[base3] = r3.x; yData[base3 + 1u] = r3.y; yData[base3 + 2u] = r3.z; yData[base3 + 3u] = r3.w;
-        }
-    } else {
-        vec4 rows[4] = vec4[4](acc0, acc1, acc2, acc3);
-        for (uint r = 0u; r < 4u; r++) {
-            uint gr = rowBase + r;
-            if (gr >= pc.M) continue;
-            uint outRow = gr * pc.stride + pc.phase;
-            uint base = outRow * pc.N + colBase;
-            vec4 rv = rows[r];
-            for (uint c = 0u; c < 4u; c++) {
-                uint gc = colBase + c;
-                if (gc >= pc.N) continue;
-                float v = rv[c];
-                if (add) yData[base + c] += v;
-                else yData[base + c] = v + biasData[gc];
-            }
-        }
+    uint col4 = col4Base + tx;
+    if (fullRows && fullCols) {
+        vec4 b = bVec[col4];
+        yVec[((rowBase + 0u) * pc.stride + phase) * N4 + col4] = acc0 + b;
+        yVec[((rowBase + 1u) * pc.stride + phase) * N4 + col4] = acc1 + b;
+        yVec[((rowBase + 2u) * pc.stride + phase) * N4 + col4] = acc2 + b;
+        yVec[((rowBase + 3u) * pc.stride + phase) * N4 + col4] = acc3 + b;
+    } else if (col4 < N4) {
+        vec4 b = bVec[col4];
+        if (rowBase < pc.M)      yVec[((rowBase + 0u) * pc.stride + phase) * N4 + col4] = acc0 + b;
+        if (rowBase + 1u < pc.M) yVec[((rowBase + 1u) * pc.stride + phase) * N4 + col4] = acc1 + b;
+        if (rowBase + 2u < pc.M) yVec[((rowBase + 2u) * pc.stride + phase) * N4 + col4] = acc2 + b;
+        if (rowBase + 3u < pc.M) yVec[((rowBase + 3u) * pc.stride + phase) * N4 + col4] = acc3 + b;
     }
 }

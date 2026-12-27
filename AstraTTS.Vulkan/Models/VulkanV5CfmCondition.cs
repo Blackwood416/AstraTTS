@@ -213,12 +213,6 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
 
     public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
     {
-        lock (_runtime.ExecutionLock)
-            return ComputeCore(promptX, frames, condition);
-    }
-
-    private (float[] Static, float[] NegativeStatic) ComputeCore(float[] promptX, int frames, float[] condition)
-    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5CfmCondition));
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)
@@ -226,16 +220,20 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         if (condition.Length != frames * Channels)
             throw new ArgumentException($"condition expects [{frames},{Channels}] = {frames * Channels} values, got {condition.Length}");
 
+        var melT = new float[frames * MelChannels];
+        for (int c = 0; c < MelChannels; c++)
+        {
+            int src = c * frames;
+            for (int i = 0; i < frames; i++) melT[i * MelChannels + c] = promptX[src + i];
+        }
+        var negative = new float[frames * Hidden];
+        var staticOut = new float[frames * Hidden];
+
         var ctx = _runtime.Context;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
             EnsureWorkspace(frames);
-            var melT = new float[frames * MelChannels];
-            for (int c = 0; c < MelChannels; c++)
-            {
-                int src = c * frames;
-                for (int i = 0; i < frames; i++) melT[i * MelChannels + c] = promptX[src + i];
-            }
 
             var rec = _recorder;
             rec.Begin();
@@ -271,12 +269,10 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
             _staging.Download(rec, _staticOut, frames * Hidden * 4);
             rec.EndAndWait();
 
-            var negative = new float[frames * Hidden];
-            var staticOut = new float[frames * Hidden];
             _staging.ReadDownload(MemoryMarshal.AsBytes(negative.AsSpan()), 0);
             _staging.ReadDownload(MemoryMarshal.AsBytes(staticOut.AsSpan()), 1);
-            return (staticOut, negative);
         }
+        return (staticOut, negative);
     }
 
     public void Dispose()

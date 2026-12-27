@@ -51,6 +51,8 @@ public static class VulkanVocoderOps
         VulkanBufferSlice residual, VulkanBufferSlice y, uint frames, uint inC, uint outC, uint kernel, uint dilation, uint pad,
         uint tapStrideFloats, bool addResidual, float slope)
     {
+        if ((inC & 15u) != 0u || (outC & 3u) != 0u || (tapStrideFloats & 3u) != 0u)
+            throw new ArgumentException($"conv1d_gemm_f32 requires inC%16==0, outC%4==0, tapStrideFloats%4==0, got inC={inC}, outC={outC}, tapStrideFloats={tapStrideFloats}");
         uint k = checked(kernel * inC);
         r.Dispatch("conv1d_gemm_f32", 40, 5, new[] { x, weight, bias, residual, y },
             VulkanCfmOps.Push(frames, outC, k, inC, kernel, dilation, pad, tapStrideFloats,
@@ -69,7 +71,9 @@ public static class VulkanVocoderOps
     public static void ConvT(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice w, VulkanBufferSlice bias,
         VulkanBufferSlice y, uint tIn, uint tOut, uint cIn, uint cOut, uint stride, uint padding, uint taps, float slope)
     {
-        if (tOut != tIn * stride)
+        bool vec4Aligned = (cIn & 3u) == 0u && (cOut & 3u) == 0u
+            && ((x.Offset | w.Offset | bias.Offset | y.Offset) & 15UL) == 0UL;
+        if (tOut != tIn * stride || !vec4Aligned)
         {
             uint total = checked(tOut * cOut);
             r.Dispatch("vocoder_convt_f32", 32, 4, new[] { x, w, bias, y },
@@ -77,22 +81,9 @@ public static class VulkanVocoderOps
                 (total + 255) / 256);
             return;
         }
-        ulong tapBytes = (ulong)cIn * (ulong)cOut * 4UL;
-        for (uint phase = 0u; phase < stride; phase++)
-        {
-            uint k0 = (phase + padding) % stride;
-            int inOff = (int)((phase + padding - k0) / stride);
-            for (uint j = 0u; j < taps; j++)
-            {
-                int rowOffset = inOff - (int)j;
-                var wSlice = new VulkanBufferSlice(w.Buffer,
-                    w.Offset + (ulong)(phase * taps + j) * tapBytes, tapBytes);
-                r.Dispatch("convt_gemm_f32", 32, 4, new[] { x, wSlice, y, bias },
-                    VulkanCfmOps.Push(tIn, cOut, cIn, phase, stride, unchecked((uint)rowOffset),
-                        j == 0u ? 0u : 1u, VulkanCfmOps.F32Bits(slope)),
-                    (cOut + 63) / 64, (tIn + 63) / 64, 1);
-            }
-        }
+        r.Dispatch("convt_gemm_f32", 28, 4, new[] { x, w, bias, y },
+            VulkanCfmOps.Push(tIn, cOut, cIn, stride, padding, taps, VulkanCfmOps.F32Bits(slope)),
+            (cOut + 63) / 64, (tIn + 63) / 64, stride);
     }
 
     public static void AddInPlace(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, uint count)

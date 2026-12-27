@@ -74,6 +74,17 @@ public static class VulkanCfmOps
         }
     }
 
+    public static void CfmMatVecBiasFp16W(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k, bool applySilu, uint subgroupSize)
+    {
+        if (subgroupSize < 8 || subgroupSize > 64 || (k & 3u) != 0u)
+            throw new NotSupportedException($"CfmMatVecBiasFp16W requires subgroupSize in [8,64] and k%4==0, got subgroupSize={subgroupSize}, k={k}.");
+        uint sgPerWg = 256u / subgroupSize;
+        uint gx = (n + sgPerWg - 1u) / sgPerWg;
+        r.Dispatch("cfm_matvec_bias_fp16w_f32", 12, 4, new[] { w, x, bias, y },
+            Push(n, k, applySilu ? 1u : 0u), gx);
+    }
+
     public static void PadF32ToFp16(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst,
         uint m, uint k, uint mPadded, uint kPadded)
     {
@@ -236,6 +247,19 @@ public static class VulkanCfmOps
                     barrierAfter: u + 1 == uCount);
             }
         }
+    }
+
+    public static void CfmMatVecBiasBatchFp16W(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
+        VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k, uint uCount, bool applySilu, uint subgroupSize)
+    {
+        if (uCount == 0 || uCount > 4)
+            throw new ArgumentOutOfRangeException(nameof(uCount), $"uCount must be in [1, 4], got {uCount}");
+        if (subgroupSize < 8 || subgroupSize > 64 || (k & 3u) != 0u)
+            throw new NotSupportedException($"CfmMatVecBiasBatchFp16W requires subgroupSize in [8,64] and k%4==0, got subgroupSize={subgroupSize}, k={k}.");
+        uint sgPerWg = 256u / subgroupSize;
+        uint gx = (n + sgPerWg - 1u) / sgPerWg;
+        r.Dispatch("cfm_matvec_bias_batch_fp16w_f32", 16, 4, new[] { w, x, bias, y },
+            Push(n, k, uCount, applySilu ? 1u : 0u), gx);
     }
 
     public static void CfmGroupedConv31Batch(VulkanGraphRecorder r, VulkanBufferSlice input, VulkanBufferSlice weight,

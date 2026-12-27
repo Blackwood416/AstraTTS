@@ -334,24 +334,20 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
 
     public float[] Synthesize(float[] deNormalizedMel, int frames)
     {
-        lock (_runtime.ExecutionLock)
-            return SynthesizeCore(deNormalizedMel, frames);
-    }
-
-    private float[] SynthesizeCore(float[] deNormalizedMel, int frames)
-    {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Vocoder));
         if (frames <= 0 || deNormalizedMel.Length != 100 * frames)
             throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");
+        int outLen = checked(frames * 480);
         var melTM = new float[frames * 100];
         for (int c = 0; c < 100; c++)
         {
             int src = c * frames;
             for (int i = 0; i < frames; i++) melTM[i * 100 + c] = deNormalizedMel[src + i];
         }
+        var output = new float[outLen];
 
         var ctx = _runtime.Context;
-        float[] output;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
             EnsureWorkspace(frames);
@@ -394,7 +390,6 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                 curCh = outCh;
             }
 
-            int outLen = checked(frames * 480);
             if (curFrames != outLen || curCh != 16)
                 throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
             // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
@@ -402,7 +397,6 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
             _staging.Download(rec, _postOut, outLen * 4);
             rec.EndAndWait();
 
-            output = new float[outLen];
             _staging.ReadDownload(MemoryMarshal.AsBytes(output.AsSpan()));
         }
         return output;
