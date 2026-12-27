@@ -187,44 +187,7 @@ namespace AstraTTS.Tests
                 string polyPath = Path.Combine(_tempDir, "poly_" + Guid.NewGuid().ToString("N") + ".json");
                 File.WriteAllText(polyPath, polyphonicJson);
 
-                return new ChineseG2P(_vocabPath, _dictPath, customPath, polyPath, ResolveJiebaDir());
-            }
-
-            private string ResolveJiebaDir()
-            {
-                string repoJieba = Path.Combine(DictDir, "jieba");
-                if (Directory.Exists(repoJieba) && File.Exists(Path.Combine(repoJieba, "pos_prob_start.json")))
-                    return repoJieba;
-
-                string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-                string jiebaPkgRoot = Path.Combine(nugetRoot, "jieba.net");
-                if (Directory.Exists(jiebaPkgRoot))
-                {
-                    foreach (var verDir in Directory.GetDirectories(jiebaPkgRoot).OrderByDescending(d => d))
-                    {
-                        string resDir = Path.Combine(verDir, "Resources");
-                        if (File.Exists(Path.Combine(resDir, "pos_prob_start.json")))
-                            return resDir;
-                    }
-                }
-
-                string minimalJieba = Path.Combine(_tempDir, "jieba");
-                Directory.CreateDirectory(minimalJieba);
-                File.WriteAllLines(Path.Combine(minimalJieba, "dict.txt"), new[]
-                {
-                    "土地 100 n", "获得 100 v", "金额 100 n", "网吧 100 n", "哈哈 100 o", "落地 100 v",
-                    "一三八 100 m", "一二三 100 m", "一百 100 m", "一万 100 m", "三个 100 m",
-                    "不 100 d", "去 100 v", "不去 100 v", "重要 100 a", "我 100 r", "很 100 d", "好 100 a",
-                    "银行 100 n",
-                });
-                File.WriteAllText(Path.Combine(minimalJieba, "prob_trans.json"), "{\"B\":{\"E\":0,\"M\":0},\"E\":{\"B\":0,\"S\":0},\"M\":{\"E\":0,\"M\":0},\"S\":{\"B\":0,\"S\":0}}");
-                File.WriteAllText(Path.Combine(minimalJieba, "prob_emit.json"), "{\"B\":{},\"E\":{},\"M\":{},\"S\":{}}");
-                File.WriteAllText(Path.Combine(minimalJieba, "pos_prob_start.json"), "{\"S-n\":0}");
-                File.WriteAllText(Path.Combine(minimalJieba, "pos_prob_trans.json"), "{\"S-n\":{\"S-n\":0}}");
-                File.WriteAllText(Path.Combine(minimalJieba, "pos_prob_emit.json"), "{\"S-n\":{}}");
-                File.WriteAllText(Path.Combine(minimalJieba, "char_state_tab.json"), "{}");
-                return minimalJieba;
+                return new ChineseG2P(_vocabPath, _dictPath, customPath, polyPath, TestJiebaResources.ResolveDictDir());
             }
 
             public void Dispose()

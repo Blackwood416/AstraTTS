@@ -454,7 +454,7 @@ namespace AstraTTS.Tests
             string vocabPath = Path.Combine(_tempDir, "opencpop-strict.txt");
             string dictPath = Path.Combine(_tempDir, "mandarin_pinyin.dict");
             string polyPath = Path.Combine(_tempDir, "polyphonic.json");
-            string jiebaDir = ResolveOrCreateJiebaDir(_tempDir);
+            string jiebaDir = TestJiebaResources.ResolveDictDir();
             File.WriteAllText(vocabPath, "ni\tn i\nhao\th ao\nshi\tsh ir\njie\tj ie\n", Utf8NoBom);
             File.WriteAllText(dictPath, "你\tni3\n好\thao3\n世\tshi4\n界\tjie4\n你好\tni3 hao3\n世界\tshi4 jie4\n", Utf8NoBom);
             File.WriteAllText(polyPath, "{}", Utf8NoBom);
@@ -480,29 +480,6 @@ namespace AstraTTS.Tests
             var shiSpan = ellipsisRes.PhoneSpans.First(s => ellipsisRes.NormalizedText[s.CharStart..s.CharEnd] == "世");
             Assert.False(shiSpan.ZeroBert);
             Assert.Equal("sh", ellipsisRes.Phones[shiSpan.PhoneStart]);
-        }
-
-        private static string ResolveOrCreateJiebaDir(string tempDir)
-        {
-            string projectDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-            string repoJieba = Path.Combine(projectDir, "resources", "shared", "g2p", "dicts", "chinese", "jieba");
-            if (Directory.Exists(repoJieba)) return repoJieba;
-
-            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-            string nugetJieba = Path.Combine(nugetRoot, "jieba.net", "0.42.2", "Resources");
-            if (Directory.Exists(nugetJieba)) return nugetJieba;
-
-            string minimalDir = Path.Combine(tempDir, "jieba");
-            Directory.CreateDirectory(minimalDir);
-            File.WriteAllText(Path.Combine(minimalDir, "dict.txt"), "你好 100 l\n世界 100 n\n你 50 r\n好 50 a\n世 50 n\n界 50 n\n", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "pos_prob_start.json"), "{\"('B', 'n')\": -1.0, \"('S', 'n')\": -1.0, \"('E', 'n')\": -1.0, \"('M', 'n')\": -1.0}", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "pos_prob_trans.json"), "{}", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "pos_prob_emit.json"), "{}", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "char_state_tab.json"), "{}", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "prob_emit.json"), "{}", Utf8NoBom);
-            File.WriteAllText(Path.Combine(minimalDir, "prob_trans.json"), "{}", Utf8NoBom);
-            return minimalDir;
         }
 
         [Fact]
