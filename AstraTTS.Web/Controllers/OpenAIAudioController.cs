@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Text.Json.Serialization;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Utils;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -82,6 +84,7 @@ namespace AstraTTS.Web.Controllers
         }
 
         [HttpPost("audio/speech")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Speech([FromBody] OpenAISpeechRequest? request)
         {
             if (request == null || string.IsNullOrWhiteSpace(request.Input))
