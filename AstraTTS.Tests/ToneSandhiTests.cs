@@ -21,6 +21,38 @@ namespace AstraTTS.Tests
         [InlineData("妈妈", "n", "ma1 ma1", "ma1 ma5")]
         [InlineData("什么", "r", "shen2 me5", "shen2 me5")]
         [InlineData("孩子", "n", "hai2 zi3", "hai2 zi5")]
+        // Multi-character words ending in particle characters must preserve lexical tones
+        [InlineData("土地", "n", "tu3 di4", "tu3 di4")]
+        [InlineData("获得", "v", "huo4 de2", "huo4 de2")]
+        [InlineData("金额", "n", "jin1 e2", "jin1 e2")]
+        [InlineData("网吧", "n", "wang3 ba1", "wang3 ba1")]
+        // MustNotNeuralToneWords exclusions
+        [InlineData("哈哈", "o", "ha1 ha1", "ha1 ha1")]
+        [InlineData("哈哈", "n", "ha1 ha1", "ha1 ha1")]
+        [InlineData("落地", "v", "luo4 di4", "luo4 di4")]
+        [InlineData("留得", "v", "liu2 de2", "liu2 de2")]
+        [InlineData("以下", "f", "yi3 xia4", "yi3 xia4")]
+        // Single-character particles neutralize only with particle POS
+        [InlineData("吧", "y", "ba1", "ba5")]
+        [InlineData("呢", "y", "ne2", "ne5")]
+        [InlineData("的", "uj", "de2", "de5")]
+        [InlineData("地", "uv", "di4", "di5")]
+        [InlineData("得", "ud", "de2", "de5")]
+        [InlineData("地", "n", "di4", "di4")]
+        [InlineData("得", "v", "de2", "de2")]
+        [InlineData("额", "n", "e2", "e2")]
+        // Chinese numeral + 个 neutralization
+        [InlineData("三个", "m", "san1 ge4", "san1 ge5")]
+        [InlineData("十个", "m", "shi2 ge4", "shi2 ge5")]
+        [InlineData("一个", "m", "yi1 ge4", "yi2 ge5")]
+        [InlineData("个人", "n", "ge4 ren2", "ge4 ren2")]
+        // Serial digit sequences keep yi1, while place-value multipliers still undergo YiSandhi
+        [InlineData("一三八", "m", "yi1 san1 ba1", "yi1 san1 ba1")]
+        [InlineData("一二三", "m", "yi1 er4 san1", "yi1 er4 san1")]
+        [InlineData("一百", "m", "yi1 bai3", "yi4 bai3")]
+        [InlineData("一千", "m", "yi1 qian1", "yi4 qian1")]
+        [InlineData("一万", "m", "yi1 wan4", "yi2 wan4")]
+        [InlineData("一亿", "m", "yi1 yi4", "yi2 yi4")]
         public void TestModifyTones(string word, string pos, string inputFinals, string expectedFinals)
         {
             var inputList = new List<string>(inputFinals.Split(' '));
@@ -63,6 +95,93 @@ namespace AstraTTS.Tests
             Assert.Contains(merged, s => s.word == "看一看");
             Assert.Contains(merged, s => s.word == "好好");
             Assert.Contains(merged, s => s.word == "院儿");
+        }
+
+        [Fact]
+        public void TestPreMerge_RespectsPunctuationBoundaries()
+        {
+            var segments = new List<(string word, string pos)>
+            {
+                ("不", "d"), (",", "x"), ("去", "v"),
+                ("一", "m"), (",", "x"), ("个", "q"),
+                (",", "x"), (",", "x"),
+                ("儿", "n")
+            };
+
+            var merged = _sandhi.PreMergeForModify(segments);
+
+            Assert.DoesNotContain(merged, s => s.word.Contains("不,"));
+            Assert.DoesNotContain(merged, s => s.word.Contains("一,"));
+            Assert.DoesNotContain(merged, s => s.word == ",,");
+            Assert.DoesNotContain(merged, s => s.word == ",儿");
+            Assert.Equal(9, merged.Count);
+        }
+
+        [Fact]
+        public void TestPreMerge_MergesContinuousThreeTones_AndRespectsBoundaries()
+        {
+            var segments = new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("我", "r", new List<string> { "wo3" }),
+                new ToneSandhiSegment("很", "d", new List<string> { "hen3" }),
+                new ToneSandhiSegment("好", "a", new List<string> { "hao3" }),
+                new ToneSandhiSegment(",", "x", new List<string>(), isPunctuation: true),
+                new ToneSandhiSegment("你", "r", new List<string> { "ni3" }),
+                new ToneSandhiSegment("好", "a", new List<string> { "hao3" }),
+            };
+
+            var merged = _sandhi.PreMergeForModify(segments);
+
+            Assert.Equal(3, merged.Count);
+            Assert.Equal("我很好", merged[0].Word);
+            Assert.Equal(new[] { "wo2", "hen2", "hao3" }, _sandhi.ModifyTones(merged[0].Word, merged[0].Pos, merged[0].Pinyins));
+            Assert.Equal(",", merged[1].Word);
+            Assert.Equal("你好", merged[2].Word);
+            Assert.Equal(new[] { "ni2", "hao3" }, _sandhi.ModifyTones(merged[2].Word, merged[2].Pos, merged[2].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_SplitsLongThreeToneChain_ForThreeSandhi()
+        {
+            // 5 consecutive single-char third tones -> split into 3 + 2 (both supported by ThreeSandhi)
+            var segments = new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("我", "r", new List<string> { "wo3" }),
+                new ToneSandhiSegment("也", "d", new List<string> { "ye3" }),
+                new ToneSandhiSegment("很", "d", new List<string> { "hen3" }),
+                new ToneSandhiSegment("想", "v", new List<string> { "xiang3" }),
+                new ToneSandhiSegment("买", "v", new List<string> { "mai3" }),
+            };
+
+            var merged = _sandhi.PreMergeForModify(segments);
+
+            Assert.Equal(2, merged.Count);
+            Assert.Equal("我也很", merged[0].Word);
+            Assert.Equal("想买", merged[1].Word);
+            Assert.Equal(new[] { "wo2", "ye2", "hen3" }, _sandhi.ModifyTones(merged[0].Word, merged[0].Pos, merged[0].Pinyins));
+            Assert.Equal(new[] { "xiang2", "mai3" }, _sandhi.ModifyTones(merged[1].Word, merged[1].Pos, merged[1].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_SkipsCustomDictionarySegments()
+        {
+            var segments = new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("怕", "v", new List<string> { "pa4" }, isCustom: true),
+                new ToneSandhiSegment("我", "r", new List<string> { "wo3" }, isCustom: true),
+                new ToneSandhiSegment("想", "v", new List<string> { "xiang3" }),
+            };
+
+            var merged = _sandhi.PreMergeForModify(segments);
+
+            Assert.Equal(4, merged.Count);
+            Assert.Equal("不", merged[0].Word);
+            Assert.Equal("怕", merged[1].Word);
+            Assert.True(merged[1].IsCustom);
+            Assert.Equal("我", merged[2].Word);
+            Assert.True(merged[2].IsCustom);
+            Assert.Equal("想", merged[3].Word);
         }
     }
 }
