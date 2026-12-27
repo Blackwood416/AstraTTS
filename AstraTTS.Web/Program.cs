@@ -1,10 +1,15 @@
+using System.Net;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Web;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Services;
-using Scalar.AspNetCore;
+using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// 限制请求体大小（默认 1 MiB，可通过 Kestrel:Limits:MaxRequestBodySize 覆盖）
+builder.WebHost.ConfigureAstraKestrelLimits(builder.Configuration);
 
 // Parse config path from args
 string? configPath = null;
@@ -77,8 +82,37 @@ builder.Services.AddSingleton<AstraTtsSdk>(sp =>
 builder.Services.AddHostedService<TtsWarmupService>();
 builder.Services.AddHostedService<StreamBackgroundService>();
 
+// 合成端点按客户端 IP 限流（/healthz 与 /readyz 豁免）
+builder.Services.AddAstraRateLimiting(builder.Configuration);
+
+// 反向代理后部署时可选启用 X-Forwarded-For 解析，避免所有客户端共用代理 IP 限流桶。
+if (builder.Configuration.GetValue<bool>("RateLimiting:TrustForwardedHeaders"))
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        var knownProxies = builder.Configuration.GetSection("RateLimiting:KnownProxies").Get<string[]>() ?? Array.Empty<string>();
+        if (knownProxies.Length > 0)
+        {
+            options.KnownProxies.Clear();
+            options.KnownIPNetworks.Clear();
+            foreach (var proxy in knownProxies)
+            {
+                if (IPAddress.TryParse(proxy, out var address)) options.KnownProxies.Add(address);
+            }
+        }
+        else
+        {
+            // Explicit opt-in with no proxy list: trust all forwarding peers. Only use when the
+            // service is not directly reachable from untrusted networks.
+            options.KnownProxies.Clear();
+            options.KnownIPNetworks.Clear();
+        }
+    });
+}
+
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
-builder.Services.AddOpenApi();
+builder.Services.AddAstraApiDocs(builder.Environment, builder.Configuration);
 
 var app = builder.Build();
 
@@ -87,9 +121,15 @@ app.UseMiddleware<AstraTTS.Web.Middleware.TtsExceptionMiddleware>();
 app.UseMiddleware<AstraTTS.Web.Middleware.WebUiCspMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
+if (builder.Configuration.GetValue<bool>("RateLimiting:TrustForwardedHeaders"))
+{
+    app.UseForwardedHeaders();
+}
+app.UseRateLimiter();
 
-app.MapOpenApi();
-app.MapScalarApiReference(); // Mapping Scalar at /scalar
+app.MapAstraApiDocs();
 app.MapControllers();
 
 app.Run();
+
+public partial class Program { }

@@ -8,6 +8,12 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [CollectionDefinition("Symbols", DisableParallelization = true)]
+    public class SymbolsCollectionDefinition
+    {
+    }
+
+    [Collection("Symbols")]
     public class V2EngineTests
     {
         private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -71,27 +77,124 @@ namespace AstraTTS.Tests
         [Fact]
         public void TestSymbols_DynamicSymbolTable()
         {
-            var dynamicDict = new Dictionary<string, int>
+            var previous = Symbols.SnapshotDynamicSymbols();
+            try
             {
-                { "CUSTOM_PHONEME_X", 9999 },
-                { "CUSTOM_PHONEME_Y", 10000 }
-            };
+                var dynamicDict = new Dictionary<string, int>
+                {
+                    { "CUSTOM_PHONEME_X", 9999 },
+                    { "CUSTOM_PHONEME_Y", 10000 }
+                };
 
-            Symbols.LoadDynamicSymbols(dynamicDict);
+                Symbols.LoadDynamicSymbols(dynamicDict);
 
-            Assert.True(Symbols.HasDynamicSymbols);
-            Assert.Equal(9999, Symbols.GetIdV2("CUSTOM_PHONEME_X"));
-            Assert.Equal(10000, Symbols.GetIdV2("CUSTOM_PHONEME_Y"));
+                Assert.True(Symbols.HasDynamicSymbols);
+                Assert.Equal(9999, Symbols.GetIdV2("CUSTOM_PHONEME_X"));
+                Assert.Equal(10000, Symbols.GetIdV2("CUSTOM_PHONEME_Y"));
 
-            long[] ids = Symbols.GetIdsV2(new[] { "CUSTOM_PHONEME_X", "CUSTOM_PHONEME_Y" });
-            Assert.Equal(new long[] { 9999, 10000 }, ids);
+                long[] ids = Symbols.GetIdsV2(new[] { "CUSTOM_PHONEME_X", "CUSTOM_PHONEME_Y" });
+                Assert.Equal(new long[] { 9999, 10000 }, ids);
+
+                Symbols.ResetDynamicSymbols();
+                Assert.False(Symbols.HasDynamicSymbols);
+            }
+            finally
+            {
+                Symbols.RestoreDynamicSymbols(previous);
+            }
         }
 
         [Fact]
+        public void TestSymbols_PerMapOverload_UsesProvidedMap_AndFallsBackToStaticTable()
+        {
+            var customMap = new Dictionary<string, int>
+            {
+                { "CUSTOM_LOCAL_A", 7001 },
+                { "CUSTOM_LOCAL_B", 7002 }
+            };
+
+            Assert.Equal(7001, Symbols.GetIdV2("CUSTOM_LOCAL_A", customMap));
+            Assert.Equal(Symbols.GetId("SP"), Symbols.GetIdV2("SP", customMap));
+            Assert.Equal(
+                new long[] { 7001, 7002, Symbols.GetId("SP") },
+                Symbols.GetIdsV2(new[] { "CUSTOM_LOCAL_A", "CUSTOM_LOCAL_B", "SP" }, customMap));
+
+            // Null map falls back directly to static master table.
+            Assert.Equal(Symbols.GetIds(new[] { "SP", "UNK" }), Symbols.GetIdsV2(new[] { "SP", "UNK" }, null));
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task TestTtsEngineV2_ConcurrentDistinctSymbolMaps_IsolatePhonemeIds()
+        {
+            string configA = Path.GetTempFileName();
+            string configB = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(configA, @"
+                {
+                    ""symbol_to_id"": {
+                        ""a"": 101,
+                        ""b"": 102,
+                        ""SP"": 103,
+                        ""CUSTOM_SHARED"": 104
+                    }
+                }");
+                File.WriteAllText(configB, @"
+                {
+                    ""symbol_to_id"": {
+                        ""a"": 201,
+                        ""b"": 202,
+                        ""SP"": 203,
+                        ""CUSTOM_SHARED"": 204
+                    }
+                }");
+
+                using var engineA = new AstraTTS.Core.Core.TtsEngineV2();
+                using var engineAClone = new AstraTTS.Core.Core.TtsEngineV2();
+                using var engineB = new AstraTTS.Core.Core.TtsEngineV2();
+
+                engineA.LoadModelConfig(configA);
+                engineAClone.ShareResourcesFrom(engineA);
+                engineB.LoadModelConfig(configB);
+
+                string[] phones = { "a", "b", "SP", "CUSTOM_SHARED" };
+                long[] expectedA = { 101, 102, 103, 104 };
+                long[] expectedB = { 201, 202, 203, 204 };
+
+                var tasks = new List<System.Threading.Tasks.Task>();
+                for (int worker = 0; worker < 4; worker++)
+                {
+                    tasks.Add(System.Threading.Tasks.Task.Run(() =>
+                    {
+                        for (int i = 0; i < 500; i++)
+                        {
+                            Assert.Equal(expectedA, engineA.ResolvePhoneIds(phones));
+                            Assert.Equal(expectedA, engineAClone.ResolvePhoneIds(phones));
+                        }
+                    }));
+                    tasks.Add(System.Threading.Tasks.Task.Run(() =>
+                    {
+                        for (int i = 0; i < 500; i++)
+                        {
+                            Assert.Equal(expectedB, engineB.ResolvePhoneIds(phones));
+                        }
+                    }));
+                }
+
+                await System.Threading.Tasks.Task.WhenAll(tasks);
+            }
+            finally
+            {
+                if (File.Exists(configA)) File.Delete(configA);
+                if (File.Exists(configB)) File.Delete(configB);
+            }
+        }
+
+        [SkippableFact]
         public void TestV2ModelConfig_LoadsFromDefaultResources()
         {
             string configPath = Path.Combine(ProjectDir, "resources", "models_v2", "default", "config.json");
-            if (!File.Exists(configPath)) return; // Skip if resources are not present
+            Skip.If(!File.Exists(configPath), $"Default V2 model config not found: {configPath}");
 
             var config = V2ModelConfig.Load(configPath);
             Assert.NotNull(config.Model);
