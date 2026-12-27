@@ -15,6 +15,7 @@ namespace AstraTTS.Core.Core
     {
         private TtsModelPoolRouter? _router;
         private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
+        private readonly Func<DateTime>? _utcNow;
         private TTSConfig _config;
         private readonly object _lock = new();
         private bool _disposed;
@@ -167,13 +168,14 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
-        /// 可注入引擎工厂（供单元测试使用）。
+        /// 可注入引擎工厂与时钟（供单元测试使用）。
         /// </summary>
-        internal AstraTtsSdk(TTSConfig? config, Func<TTSConfig, ITtsEngine>? engineFactory)
+        internal AstraTtsSdk(TTSConfig? config, Func<TTSConfig, ITtsEngine>? engineFactory, Func<DateTime>? utcNow = null)
         {
             _config = config ?? TTSConfig.Load();
             _engineFactory = engineFactory;
-            _router = new TtsModelPoolRouter(_config, _engineFactory);
+            _utcNow = utcNow;
+            _router = new TtsModelPoolRouter(_config, _engineFactory, _utcNow);
         }
 
         /// <summary>
@@ -214,7 +216,7 @@ namespace AstraTTS.Core.Core
                 targetConfig = config ?? _config;
             }
 
-            var newRouter = new TtsModelPoolRouter(targetConfig, _engineFactory);
+            var newRouter = new TtsModelPoolRouter(targetConfig, _engineFactory, _utcNow);
             try
             {
                 await newRouter.InitializeAsync().ConfigureAwait(false);

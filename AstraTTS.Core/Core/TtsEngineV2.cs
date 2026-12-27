@@ -82,16 +82,9 @@ namespace AstraTTS.Core.Core
             {
                 await Task.Run(() =>
                 {
-                    // 加载动态符号
+                    // 加载模型配置与每实例符号表（不写入全局静态 Symbols._dynamicSymbolToId，避免多模型并发互相覆盖）
                     var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
-                    if (File.Exists(modelConfigPath))
-                    {
-                        _modelConfig = V2ModelConfig.Load(modelConfigPath);
-                        if (_modelConfig.SymbolToId != null)
-                        {
-                            Symbols.LoadDynamicSymbols(_modelConfig.SymbolToId);
-                        }
-                    }
+                    LoadModelConfig(modelConfigPath);
 
                     // 并行加载资源
                     // V2 引擎已移除 ONNX Runtime 路径：BERT 始终使用 native safetensors。
@@ -164,6 +157,26 @@ namespace AstraTTS.Core.Core
                 DisposeFailedLoad(nativeBert, engineOwnsBert);
                 throw;
             }
+        }
+
+        internal void LoadModelConfig(string modelConfigPath)
+        {
+            if (File.Exists(modelConfigPath))
+            {
+                _modelConfig = V2ModelConfig.Load(modelConfigPath);
+                if (_modelConfig.SymbolToId != null)
+                {
+                    Console.WriteLine($"[TtsEngineV2] 加载模型符号表: {_modelConfig.SymbolToId.Count} 个符号");
+                }
+            }
+        }
+
+        internal long[] ResolvePhoneIds(IEnumerable<string> phones)
+        {
+            var symbolToId = _modelConfig?.SymbolToId;
+            return symbolToId != null
+                ? Symbols.GetIdsV2(phones, symbolToId)
+                : Symbols.GetIds(phones);
         }
 
         private void DisposeFailedLoad(IBertEncoder? nativeBert, bool engineOwnsBert)
@@ -432,7 +445,7 @@ namespace AstraTTS.Core.Core
             lock (_frontendProcessLock)
             {
                 res = refG2p.Process(refText, refLanguage);
-                refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                refPhoneIds = ResolvePhoneIds(res.Phones);
                 refBert = ExtractMixedBertFeature(_bert, res);
             }
 
@@ -567,7 +580,7 @@ namespace AstraTTS.Core.Core
                     }
                 }
 
-                phoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                phoneIds = ResolvePhoneIds(res.Phones);
             }
             long t1 = timing ? Stopwatch.GetTimestamp() : 0;
 
