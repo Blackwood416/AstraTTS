@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Utils;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
@@ -33,6 +35,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("predict")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Predict([FromBody] TtsRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Text))
@@ -87,6 +90,7 @@ namespace AstraTTS.Web.Controllers
         /// 单项校验/推理失败不影响其他项，返回 JSON 含每项 WAV base64。
         /// </summary>
         [HttpPost("batch")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
         {
             if (ControllerContext.HttpContext?.Request != null && IsBatchStreamRequested())
@@ -223,6 +227,7 @@ namespace AstraTTS.Web.Controllers
         /// 最后写出 type=done 汇总。事件顺序为完成顺序，index 保留输入下标。
         /// </summary>
         [HttpPost("batch/stream")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatchStream([FromBody] TtsBatchRequest? request)
         {
             if (ValidateBatchEnvelope(request) is { } envelopeError)
@@ -425,6 +430,7 @@ namespace AstraTTS.Web.Controllers
         /// <param name="sampleSteps">V5 Euler 步数 4/8/16/32（可选）</param>
         /// <param name="cfgRate">V5 CFG 系数 0-2（可选）</param>
         [HttpGet("predict-stream")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task PredictStream(
             [FromQuery] string text,
             [FromQuery] string? avatarId = null,
@@ -510,6 +516,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Text))
@@ -564,6 +571,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpGet("stream/{sessionId}")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task GetStream(string sessionId)
         {
             var session = _sessionManager.TryStartSession(sessionId);

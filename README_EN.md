@@ -365,6 +365,13 @@ OpenAIApiKey: ""              # when set, /v1/* requires Authorization: Bearer <
 # ConverterPython: ""         # custom converter Python path (must be whitelisted)
 # The WebUI top-bar API Key button stores AdminApiKey in localStorage and sends X-Admin-Key.
 
+# Production HTTP hardening (override via AstraTTS.Web/appsettings.Production.json or env vars):
+# - AllowedHosts: restrict to your production domain(s) (e.g. AllowedHosts="tts.example.com"); default "*"
+# - Security__EnableApiDocs: false by default in Production (/openapi & /scalar return 404); enabled in Development
+# - Kestrel__Limits__MaxRequestBodySize: max request body bytes (default 1048576 = 1 MiB; returns HTTP 413)
+# - RateLimiting__Enabled / PermitLimit / WindowSeconds / QueueLimit: per-IP synthesis throttling (default 60/60s -> HTTP 429; /healthz & /readyz exempt)
+# - Unhandled HTTP 500 responses are redacted outside Development while full traces remain in server logs
+
 # Voice Definitions
 Avatars:
 - Id: default

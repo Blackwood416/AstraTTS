@@ -360,6 +360,13 @@ OpenAIApiKey: ""              # 非空时 /v1/* 需 Authorization: Bearer <key> 
 # ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）
 # WebUI 顶栏「API Key」可保存 AdminApiKey（localStorage）并自动附加 X-Admin-Key。
 
+# 生产 HTTP 安全加固（通过 AstraTTS.Web/appsettings.Production.json 或环境变量覆盖）：
+# - AllowedHosts: 生产环境建议限制为实际域名（如 AllowedHosts="tts.example.com"），默认 "*"
+# - Security__EnableApiDocs: 生产默认 false（关闭 /openapi 与 /scalar）；Development 模式默认开启
+# - Kestrel__Limits__MaxRequestBodySize: 请求体上限字节数（默认 1048576 = 1 MiB，超限返回 413）
+# - RateLimiting__Enabled / PermitLimit / WindowSeconds / QueueLimit: 合成端点按 IP 限流（默认 60 次/60 秒，超限返回 429；/healthz 与 /readyz 豁免）
+# - 生产环境下未处理 HTTP 500 自动脱敏，仅在服务端日志保留完整堆栈
+
 # 音色定义
 Avatars:
 - Id: default

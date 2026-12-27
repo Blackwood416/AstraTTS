@@ -1,10 +1,13 @@
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Web;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Services;
-using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// 限制请求体大小（默认 1 MiB，可通过 Kestrel:Limits:MaxRequestBodySize 覆盖）
+builder.WebHost.ConfigureAstraKestrelLimits(builder.Configuration);
 
 // Parse config path from args
 string? configPath = null;
@@ -77,8 +80,11 @@ builder.Services.AddSingleton<AstraTtsSdk>(sp =>
 builder.Services.AddHostedService<TtsWarmupService>();
 builder.Services.AddHostedService<StreamBackgroundService>();
 
+// 合成端点按客户端 IP 限流（/healthz 与 /readyz 豁免）
+builder.Services.AddAstraRateLimiting(builder.Configuration);
+
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
-builder.Services.AddOpenApi();
+builder.Services.AddAstraApiDocs(builder.Environment, builder.Configuration);
 
 var app = builder.Build();
 
@@ -86,9 +92,11 @@ var app = builder.Build();
 app.UseMiddleware<AstraTTS.Web.Middleware.TtsExceptionMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.UseRateLimiter();
 
-app.MapOpenApi();
-app.MapScalarApiReference(); // Mapping Scalar at /scalar
+app.MapAstraApiDocs();
 app.MapControllers();
 
 app.Run();
+
+public partial class Program { }
