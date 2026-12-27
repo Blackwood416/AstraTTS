@@ -47,13 +47,26 @@ namespace AstraTTS.Tests
             if (Directory.Exists(realJiebaDir) && File.Exists(Path.Combine(realJiebaDir, "pos_prob_start.json")))
                 return realJiebaDir;
 
-            string dir = Path.Combine(Path.GetTempPath(), $"astratts_test_jieba_{Environment.ProcessId}");
+            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            string jiebaPkgRoot = Path.Combine(nugetRoot, "jieba.net");
+            if (Directory.Exists(jiebaPkgRoot))
+            {
+                foreach (var verDir in Directory.GetDirectories(jiebaPkgRoot).OrderByDescending(d => d))
+                {
+                    string resDir = Path.Combine(verDir, "Resources");
+                    if (File.Exists(Path.Combine(resDir, "pos_prob_start.json")))
+                        return resDir;
+                }
+            }
+
+            string dir = Path.Combine(Path.GetTempPath(), $"astratts_v2_chunk_jieba_{Environment.ProcessId}");
             Directory.CreateDirectory(dir);
             File.WriteAllText(Path.Combine(dir, "dict.txt"),
                 "你好 100 n\n世界 100 n\n测试 100 n\n中文 100 n\n他说 100 v\n一 100 m\n二 100 m\n三 100 m\n");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"n\": -0.5, \"v\": -1.0, \"x\": -2.0}");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_trans.json"), "{\"n\": {\"n\": -0.5, \"v\": -1.0}, \"v\": {\"n\": -0.5}}");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_emit.json"), "{\"n\": {}, \"v\": {}, \"x\": {}}");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_emit.json"), "{\"S-n\": {}}");
             File.WriteAllText(Path.Combine(dir, "char_state_tab.json"), "{}");
             File.WriteAllText(Path.Combine(dir, "prob_trans.json"), "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
             File.WriteAllText(Path.Combine(dir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
@@ -650,7 +663,7 @@ namespace AstraTTS.Tests
 
                 // 与直接对归一化文本调用中文 G2P（禁用 SP 填充）生成的音素 ID 完全一致
                 var expectedG2p = mixed.Process(LanguageDetector.NormalizePunctuation("他说：「你好，世界！」"), null, null, padShortInput: false);
-                var expectedIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(expectedG2p.Phones) : Symbols.GetIds(expectedG2p.Phones);
+                var expectedIds = tts.ResolvePhoneIds(expectedG2p.Phones);
                 Assert.Equal(expectedIds, state.RefPhoneIds);
                 Assert.DoesNotContain("SP", expectedG2p.Phones);
             }

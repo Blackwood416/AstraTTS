@@ -82,16 +82,9 @@ namespace AstraTTS.Core.Core
             {
                 await Task.Run(() =>
                 {
-                    // 加载动态符号
+                    // 加载模型配置与每实例符号表（不写入全局静态 Symbols._dynamicSymbolToId，避免多模型并发互相覆盖）
                     var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
-                    if (File.Exists(modelConfigPath))
-                    {
-                        _modelConfig = V2ModelConfig.Load(modelConfigPath);
-                        if (_modelConfig.SymbolToId != null)
-                        {
-                            Symbols.LoadDynamicSymbols(_modelConfig.SymbolToId);
-                        }
-                    }
+                    LoadModelConfig(modelConfigPath);
 
                     // 并行加载资源
                     // V2 引擎已移除 ONNX Runtime 路径：BERT 始终使用 native safetensors。
@@ -164,6 +157,26 @@ namespace AstraTTS.Core.Core
                 DisposeFailedLoad(nativeBert, engineOwnsBert);
                 throw;
             }
+        }
+
+        internal void LoadModelConfig(string modelConfigPath)
+        {
+            if (File.Exists(modelConfigPath))
+            {
+                _modelConfig = V2ModelConfig.Load(modelConfigPath);
+                if (_modelConfig.SymbolToId != null)
+                {
+                    Console.WriteLine($"[TtsEngineV2] 加载模型符号表: {_modelConfig.SymbolToId.Count} 个符号");
+                }
+            }
+        }
+
+        internal long[] ResolvePhoneIds(IEnumerable<string> phones)
+        {
+            var symbolToId = _modelConfig?.SymbolToId;
+            return symbolToId != null
+                ? Symbols.GetIdsV2(phones, symbolToId)
+                : Symbols.GetIds(phones);
         }
 
         private void DisposeFailedLoad(IBertEncoder? nativeBert, bool engineOwnsBert)
@@ -616,7 +629,7 @@ namespace AstraTTS.Core.Core
                     throw new TtsValidationException(
                         $"参考文本未能生成有效语音音素（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。请检查参考文本配置。");
                 }
-                refPhoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                refPhoneIds = ResolvePhoneIds(res.Phones);
                 refBert = ExtractMixedBertFeature(_bert, res);
             }
 
@@ -636,10 +649,8 @@ namespace AstraTTS.Core.Core
         {
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
-            // 1. 标点归一化、识别全文语言倾向、切分句子（与 V1 保持一致）
+            // 1. 标点归一化并切分句子（与 V1 保持一致，语言路由交由分段 G2P 处理）
             string normalized = LanguageDetector.NormalizePunctuation(text);
-            var overallMode = LanguageDetector.DetectMode(normalized);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
             var sentences = LanguageDetector.SplitSentences(normalized);
 
             return await Task.Run(() =>
@@ -671,7 +682,7 @@ namespace AstraTTS.Core.Core
                 foreach (var sentence in sentences)
                 {
                     long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    var preparedChunks = PrepareBudgetedChunks(sentence, options, globalLangHint, maxTargetPhones);
+                    var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones);
                     _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
 
                     foreach (var (res, phoneIds, bertFeat) in preparedChunks)
@@ -747,10 +758,8 @@ namespace AstraTTS.Core.Core
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
             _engine.Stats.Reset();
-            // 1. 标点归一化、识别全文语言倾向、切分句子（与 V1 保持一致）
+            // 1. 标点归一化并切分句子（与 V1 保持一致，语言路由交由分段 G2P 处理）
             string normalized = LanguageDetector.NormalizePunctuation(text);
-            var overallMode = LanguageDetector.DetectMode(normalized);
-            string? globalLangHint = (overallMode == LanguageDetector.LanguageMode.Japanese) ? "ja" : null;
             var sentences = LanguageDetector.SplitSentences(normalized);
             if (sentences.Count == 0)
                 yield break;
@@ -764,7 +773,7 @@ namespace AstraTTS.Core.Core
                 cancellationToken.ThrowIfCancellationRequested();
 
                 long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var preparedChunks = PrepareBudgetedChunks(sentence, options, globalLangHint, maxTargetPhones);
+                var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones);
                 _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
 
                 foreach (var (res, phoneIds, bertFeat) in preparedChunks)
@@ -795,7 +804,17 @@ namespace AstraTTS.Core.Core
             }
         }
 
-        private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, RobertaFeatureExtractor.BertInput Input);
+        internal static Action<string>? BertWarningSink { get; set; }
+
+        private static void LogBertWarning(string stage, int textLength, int phoneCount, Exception ex, int? tokenLength = null)
+        {
+            string tokenPart = tokenLength.HasValue ? $" tokens={tokenLength.Value}" : "";
+            string message = $"[TtsEngineV2] Warning: BERT failed stage={stage} textLen={textLength} phoneCount={phoneCount}{tokenPart} reason={ex.GetType().Name}: {ex.Message}";
+            Console.Error.WriteLine(message);
+            BertWarningSink?.Invoke(message);
+        }
+
+        private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
 
         private List<(G2PResult res, long[] phoneIds, float[,] bert)> PrepareBudgetedChunks(
             string sentence, TtsOptions options, string? explicitLanguage, int maxTargetPhones)
@@ -853,9 +872,7 @@ namespace AstraTTS.Core.Core
             {
                 res = g2p.Process(normalized, explicitLanguage, options.G2PPriorityMode);
 
-                var mode = LanguageDetector.DetectMode(res.NormalizedText);
-                if ((mode == LanguageDetector.LanguageMode.Chinese || mode == LanguageDetector.LanguageMode.Mixed)
-                    && _bert != null && res.Segments != null)
+                if (_bert != null && res.Segments != null)
                 {
                     foreach (var seg in res.Segments)
                     {
@@ -863,14 +880,17 @@ namespace AstraTTS.Core.Core
                         {
                             try
                             {
-                                prepared.Add(new PreparedBertSegment(seg.StartPhoneIndex, seg.PhoneCount, _bert.Prepare(seg.Text, seg.Word2Ph)));
+                                prepared.Add(new PreparedBertSegment(seg.StartPhoneIndex, seg.PhoneCount, seg.Text.Length, _bert.Prepare(seg.Text, seg.Word2Ph, seg.PhoneSpans)));
                             }
-                            catch { }
+                            catch (Exception ex)
+                            {
+                                LogBertWarning("ProcessFrontend", seg.Text.Length, seg.PhoneCount, ex);
+                            }
                         }
                     }
                 }
 
-                phoneIds = Symbols.HasDynamicSymbols ? Symbols.GetIdsV2(res.Phones) : Symbols.GetIds(res.Phones);
+                phoneIds = ResolvePhoneIds(res.Phones);
             }
             double lockElapsedMs = timing ? Stopwatch.GetElapsedTime(t0).TotalMilliseconds : 0;
             return (res, phoneIds, prepared, lockElapsedMs, timing);
@@ -907,7 +927,10 @@ namespace AstraTTS.Core.Core
                         if (rows > 0)
                             Buffer.BlockCopy(feat, 0, final, item.StartPhoneIndex * 1024 * sizeof(float), rows * 1024 * sizeof(float));
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogBertWarning("EncodePreparedBertFeatures", item.TextLength, item.PhoneCount, ex, item.Input.Ids.Length);
+                    }
                 }
             }
             finally
@@ -972,12 +995,15 @@ namespace AstraTTS.Core.Core
                 {
                     try
                     {
-                        var feat = bert.Extract(seg.Text, seg.Word2Ph);
+                        var feat = bert.Extract(seg.Text, seg.Word2Ph, seg.PhoneSpans);
                         int rows = Math.Min(feat.GetLength(0), seg.PhoneCount);
                         rows = Math.Min(rows, res.PhoneIds.Length - seg.StartPhoneIndex);
                         if (rows > 0) Buffer.BlockCopy(feat, 0, final, seg.StartPhoneIndex * 1024 * sizeof(float), rows * 1024 * sizeof(float));
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogBertWarning("ExtractMixedBertFeature", seg.Text.Length, seg.PhoneCount, ex);
+                    }
                 }
             }
             return final;

@@ -1,0 +1,381 @@
+using System.Diagnostics;
+using System.IO.Pipelines;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Web.Controllers;
+using AstraTTS.Web.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
+
+namespace AstraTTS.Web.Tests
+{
+    public class ConverterRunLifecycleTests
+    {
+        private sealed class FakeResponseBodyFeature : IHttpResponseBodyFeature
+        {
+            private readonly StreamResponseBodyFeature _inner;
+
+            public FakeResponseBodyFeature(Stream stream)
+            {
+                _inner = new StreamResponseBodyFeature(stream);
+            }
+
+            public Stream Stream => _inner.Stream;
+            public PipeWriter Writer => _inner.Writer;
+            public bool DisableBufferingCalled { get; private set; }
+
+            public void DisableBuffering()
+            {
+                DisableBufferingCalled = true;
+                _inner.DisableBuffering();
+            }
+
+            public Task StartAsync(CancellationToken cancellationToken = default) => _inner.StartAsync(cancellationToken);
+            public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) => _inner.SendFileAsync(path, offset, count, cancellationToken);
+            public Task CompleteAsync() => _inner.CompleteAsync();
+        }
+
+        private sealed class ConcurrentWriteDetectingStream : Stream
+        {
+            private readonly MemoryStream _inner = new();
+            private int _activeWriters;
+            private int _overlapDetected;
+
+            public bool OverlapDetected => Volatile.Read(ref _overlapDetected) > 0;
+
+            public string GetWrittenText() => Encoding.UTF8.GetString(_inner.ToArray());
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _inner.Length;
+            public override long Position
+            {
+                get => _inner.Position;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => _inner.Flush();
+
+            public override async Task FlushAsync(CancellationToken cancellationToken)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                    Interlocked.Increment(ref _overlapDetected);
+                try
+                {
+                    await Task.Yield();
+                    await _inner.FlushAsync(cancellationToken);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                    Interlocked.Increment(ref _overlapDetected);
+                try
+                {
+                    _inner.Write(buffer, offset, count);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+
+            public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (Interlocked.Increment(ref _activeWriters) > 1)
+                    Interlocked.Increment(ref _overlapDetected);
+                try
+                {
+                    await Task.Yield();
+                    await _inner.WriteAsync(buffer, cancellationToken);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeWriters);
+                }
+            }
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        private sealed class ConverterTestEnv : IDisposable
+        {
+            public string Root { get; }
+            public string ResourcesDir { get; }
+            public string ConverterDir { get; }
+            public string CkptFile { get; }
+            public string PthFile { get; }
+            public string FakePython { get; }
+            public string PidFile { get; }
+
+            public ConverterTestEnv(string scriptBodyUnix, string scriptBodyWindows)
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-conv-test-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                ConverterDir = Path.Combine(Root, "tools", "converter");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v1"));
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "avatars"));
+                Directory.CreateDirectory(ConverterDir);
+
+                File.WriteAllText(Path.Combine(ConverterDir, "v1_converter.py"), "# stub\n");
+                CkptFile = Path.Combine(Root, "model.ckpt");
+                PthFile = Path.Combine(Root, "model.pth");
+                File.WriteAllText(CkptFile, "ckpt");
+                File.WriteAllText(PthFile, "pth");
+                PidFile = Path.Combine(Root, "child.pid");
+
+                if (OperatingSystem.IsWindows())
+                {
+                    FakePython = Path.Combine(ConverterDir, "fake_python.cmd");
+                    File.WriteAllText(FakePython, scriptBodyWindows.Replace("{PID_FILE}", PidFile));
+                }
+                else
+                {
+                    FakePython = Path.Combine(ConverterDir, "fake_python.sh");
+                    File.WriteAllText(FakePython, scriptBodyUnix.Replace("{PID_FILE}", PidFile));
+                    File.SetUnixFileMode(
+                        FakePython,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+            }
+
+            public (TtsController Controller, AstraTtsSdk Sdk, DefaultHttpContext Http, Stream Body, FakeResponseBodyFeature BodyFeature)
+                CreateController(Stream? customBody = null, CancellationToken requestAborted = default)
+            {
+                var config = new TTSConfig
+                {
+                    ResourcesDir = ResourcesDir,
+                    ConverterPython = FakePython
+                };
+                var sdk = new AstraTtsSdk(config);
+                var http = new DefaultHttpContext
+                {
+                    RequestAborted = requestAborted
+                };
+                var body = customBody ?? new MemoryStream();
+                http.Response.Body = body;
+                var bodyFeature = new FakeResponseBodyFeature(body);
+                http.Features.Set<IHttpResponseBodyFeature>(bodyFeature);
+
+                var controller = new TtsController(sdk, new StreamSessionManager())
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http }
+                };
+                return (controller, sdk, http, body, bodyFeature);
+            }
+
+            public void Dispose()
+            {
+                try
+                {
+                    if (Directory.Exists(Root))
+                        Directory.Delete(Root, recursive: true);
+                }
+                catch
+                {
+                    // best effort
+                }
+            }
+        }
+
+        private static async Task<int> WaitForPidFileAsync(string pidFile, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (File.Exists(pidFile))
+                {
+                    var text = (await File.ReadAllTextAsync(pidFile)).Trim();
+                    if (int.TryParse(text, out int pid) && pid > 0)
+                        return pid;
+                }
+                await Task.Delay(25);
+            }
+            throw new TimeoutException($"Timed out waiting for PID file: {pidFile}");
+        }
+
+        private static async Task<bool> WaitForProcessExitAsync(int pid, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    if (p.HasExited) return true;
+                }
+                catch (ArgumentException)
+                {
+                    return true;
+                }
+                await Task.Delay(25);
+            }
+            return false;
+        }
+
+        [Fact]
+        public void ConverterRun_RequiresHttpPost_AndNotHttpGet()
+        {
+            var method = typeof(TtsController).GetMethod(nameof(TtsController.ConverterRun));
+            Assert.NotNull(method);
+
+            var postAttr = method!.GetCustomAttribute<HttpPostAttribute>();
+            var getAttr = method.GetCustomAttribute<HttpGetAttribute>();
+
+            Assert.NotNull(postAttr);
+            Assert.Equal("converter/run", postAttr!.Template);
+            Assert.Null(getAttr);
+        }
+
+        [Fact]
+        public async Task ConverterRun_SetsSseHeaders_AndDisablesBuffering()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho ok\n",
+                "@echo off\r\necho ok\r\n");
+
+            var (controller, sdk, http, _, bodyFeature) = env.CreateController();
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+
+            Assert.Equal("text/event-stream", http.Response.ContentType);
+            Assert.Equal("no-cache, no-transform", http.Response.Headers["Cache-Control"].ToString());
+            Assert.Equal("no", http.Response.Headers["X-Accel-Buffering"].ToString());
+            Assert.True(bodyFeature.DisableBufferingCalled);
+        }
+
+        [Fact]
+        public async Task ConverterRun_WhenAlreadyRunning_Returns409Conflict()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+
+            using var firstCts = new CancellationTokenSource();
+            var (firstController, firstSdk, _, _, _) = env.CreateController(requestAborted: firstCts.Token);
+            var (secondController, secondSdk, secondHttp, secondBody, _) = env.CreateController();
+            using var _1 = firstSdk;
+            using var _2 = secondSdk;
+
+            var firstTask = firstController.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
+
+            await secondController.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+
+            Assert.Equal(StatusCodes.Status409Conflict, secondHttp.Response.StatusCode);
+            secondBody.Position = 0;
+            var conflictPayload = Encoding.UTF8.GetString(((MemoryStream)secondBody).ToArray());
+            Assert.Contains("already in progress", conflictPayload, StringComparison.OrdinalIgnoreCase);
+
+            firstCts.Cancel();
+            await firstTask;
+            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+            // Verify lock was released so a subsequent conversion can run.
+            using var thirdEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho done\n",
+                "@echo off\r\necho done\r\n");
+            var (thirdController, thirdSdk, thirdHttp, _, _) = thirdEnv.CreateController();
+            using var _3 = thirdSdk;
+            await thirdController.ConverterRun(thirdEnv.CkptFile, thirdEnv.PthFile, "test_avatar", format: "v1");
+            Assert.Equal("text/event-stream", thirdHttp.Response.ContentType);
+        }
+
+        [Fact]
+        public async Task ConverterRun_ConcurrentStdoutAndStderr_SerializesSseWrites()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "(i=0; while [ $i -lt 40 ]; do echo \"stdout-$i\"; i=$((i+1)); done) &\n" +
+                "(i=0; while [ $i -lt 40 ]; do echo \"stderr-$i\" >&2; i=$((i+1)); done) &\n" +
+                "wait\n",
+                "@echo off\r\n" +
+                "for /L %%i in (0,1,39) do (echo stdout-%%i & echo stderr-%%i 1>&2)\r\n");
+
+            var detectingStream = new ConcurrentWriteDetectingStream();
+            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream);
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+
+            Assert.False(detectingStream.OverlapDetected);
+
+            var raw = detectingStream.GetWrittenText();
+            var frames = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+            int logCount = 0;
+            int warnCount = 0;
+            foreach (var frame in frames)
+            {
+                Assert.StartsWith("data: ", frame, StringComparison.Ordinal);
+                using var doc = JsonDocument.Parse(frame["data: ".Length..]);
+                var type = doc.RootElement.GetProperty("type").GetString();
+                if (type == "log") logCount++;
+                else if (type == "warn") warnCount++;
+            }
+
+            Assert.Equal(40, logCount);
+            Assert.Equal(40, warnCount);
+        }
+
+        [Fact]
+        public async Task ConverterRun_WhenRequestAborted_KillsSubprocessAndStopsWritingSse()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+
+            using var cts = new CancellationTokenSource();
+            var (controller, sdk, _, _, _) = env.CreateController(requestAborted: cts.Token);
+            using var _ = sdk;
+
+            var runTask = controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
+
+            cts.Cancel();
+            await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+        }
+
+        [Fact]
+        public async Task ConverterRun_WhenTimedOut_KillsSubprocessAndEmitsErrorAndDone()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+
+            var (controller, sdk, _, body, _) = env.CreateController();
+            controller.ConverterTimeout = TimeSpan.FromMilliseconds(300);
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1")
+                .WaitAsync(TimeSpan.FromSeconds(5));
+
+            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            {
+                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+
+            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("timed out", sseText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+        }
+    }
+}
