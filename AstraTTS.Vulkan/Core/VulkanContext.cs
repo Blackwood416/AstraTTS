@@ -35,6 +35,14 @@ public sealed unsafe class VulkanContext : IDisposable
 
     private bool _disposed;
 
+    internal static VulkanContext CreateForTest(VulkanDeviceInfo deviceInfo)
+    {
+        return new VulkanContext
+        {
+            DeviceInfo = deviceInfo ?? throw new ArgumentNullException(nameof(deviceInfo)),
+        };
+    }
+
     public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false)
     {
         var ctx = new VulkanContext();

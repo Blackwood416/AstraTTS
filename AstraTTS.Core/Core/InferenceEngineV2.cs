@@ -76,6 +76,38 @@ namespace AstraTTS.Core.Core
         private VulkanRuntime? _vulkanRuntime;       // shared Vulkan runtime (M2+ accelerator)
         private IV5Encp? _v5EncpBackend;             // V5 decode_encp
 
+        internal sealed class ModelLoaderSeams
+        {
+            public Func<int, bool, VulkanRuntime>? CreateVulkanRuntime { get; init; }
+            public Func<string, int?, IGptStep>? LoadGptStep { get; init; }
+            public Func<string, VulkanRuntime, IGptEncoder>? LoadVulkanGptEncoder { get; init; }
+            public Func<string, IGptEncoder>? LoadCpuGptEncoder { get; init; }
+            public Func<string, IBertEncoder>? LoadCpuBert { get; init; }
+            public Func<string, ISslEncoder>? LoadCpuSsl { get; init; }
+            public Func<string, IVqEncoder>? LoadCpuVqEncoder { get; init; }
+            public Func<string, VulkanRuntime, ISovits>? LoadVulkanSovits { get; init; }
+            public Func<string, int, ISovits>? LoadCpuSovits { get; init; }
+            public Func<string, VulkanRuntime, string, int?, IV5CfmStep>? LoadVulkanV5CfmStep { get; init; }
+            public Func<string, IV5CfmStep>? LoadCpuV5CfmStep { get; init; }
+            public Func<string, VulkanRuntime, IV5Vocoder>? LoadVulkanV5Vocoder { get; init; }
+            public Func<string, int, IV5Vocoder>? LoadCpuV5Vocoder { get; init; }
+            public Func<string, IV5Frontend>? LoadCpuV5Frontend { get; init; }
+            public Func<string, VulkanRuntime, IV5Encp>? LoadVulkanV5Encp { get; init; }
+            public Func<string, IV5Encp>? LoadCpuV5Encp { get; init; }
+            public Func<string, VulkanRuntime, IV5CfmCondition>? LoadVulkanV5CfmCondition { get; init; }
+            public Func<string, IV5CfmCondition>? LoadCpuV5CfmCondition { get; init; }
+            public bool SkipWarmup { get; init; }
+        }
+
+        internal ModelLoaderSeams? TestSeams { get; set; }
+        internal IGptEncoder? GptEncoderBackend => _gptEncoderBackend;
+        internal ISovits? SovitsBackend => _sovitsBackend;
+        internal IV5CfmStep? V5CfmStepBackend => _v5CfmStepBackend;
+        internal IV5Vocoder? V5VocoderBackend => _v5VocoderBackend;
+        internal IV5Encp? V5EncpBackend => _v5EncpBackend;
+        internal IV5CfmCondition? CfmCondBackend => _cfmCondBackend;
+        internal VulkanRuntime? VulkanRuntimeInstance => _vulkanRuntime;
+
         // ============================================================
         // 模型配置
         // ============================================================
@@ -205,12 +237,15 @@ namespace AstraTTS.Core.Core
                     Console.WriteLine($"[V2] VulkanPrecision='{config.VulkanPrecision}'：仅 V5 cfm_step 使用 FP16 混合精度（fp16_io_f32），其余 Vulkan 模块保持 F32");
                 }
             }
+            var seams = TestSeams;
             if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder || vkSovits)
             {
                 try
                 {
                     bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-                    _vulkanRuntime = VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
+                    _vulkanRuntime = seams?.CreateVulkanRuntime != null
+                        ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
+                        : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
                     Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
                 }
                 catch (Exception ex) when (config.VulkanFallbackToCpu)
@@ -238,7 +273,9 @@ namespace AstraTTS.Core.Core
             string gptStepPath = RequireFile(Path.Combine(modelDir, "gpt_step.safetensors"), "GPT Step");
             tasks.Add(() =>
             {
-                _gptStepBackend = SafetensorsGptStepLoader.LoadAny(gptStepPath, config.GptStepBatchSize);
+                _gptStepBackend = seams?.LoadGptStep != null
+                    ? seams.LoadGptStep(gptStepPath, config.GptStepBatchSize)
+                    : SafetensorsGptStepLoader.LoadAny(gptStepPath, config.GptStepBatchSize);
                 Console.WriteLine($"[V2] safetensors GPT Step 已加载（{_gptStepBackend.ComputeBackend}）");
             });
 
@@ -249,19 +286,25 @@ namespace AstraTTS.Core.Core
                 {
                     try
                     {
-                        _gptEncoderBackend = VulkanGptEncoder.Load(gptEncoderPath, _vulkanRuntime);
+                        _gptEncoderBackend = seams?.LoadVulkanGptEncoder != null
+                            ? seams.LoadVulkanGptEncoder(gptEncoderPath, _vulkanRuntime)
+                            : VulkanGptEncoder.Load(gptEncoderPath, _vulkanRuntime);
                         Console.WriteLine($"[V2] Vulkan GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
                     }
                     catch (Exception ex) when (config.VulkanFallbackToCpu)
                     {
                         Console.WriteLine($"[V2] ⚠️ Vulkan GPT Encoder 加载失败，回退 CPU：{ex.Message}");
-                        _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderPath);
+                        _gptEncoderBackend = seams?.LoadCpuGptEncoder != null
+                            ? seams.LoadCpuGptEncoder(gptEncoderPath)
+                            : SafetensorsGptEncoder.Load(gptEncoderPath);
                         Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
                     }
                 }
                 else
                 {
-                    _gptEncoderBackend = SafetensorsGptEncoder.Load(gptEncoderPath);
+                    _gptEncoderBackend = seams?.LoadCpuGptEncoder != null
+                        ? seams.LoadCpuGptEncoder(gptEncoderPath)
+                        : SafetensorsGptEncoder.Load(gptEncoderPath);
                     Console.WriteLine($"[V2] safetensors GPT Encoder 已加载（{_gptEncoderBackend.ComputeBackend}）");
                 }
             });
@@ -275,7 +318,9 @@ namespace AstraTTS.Core.Core
                 string bertPath = RequireFile(Path.Combine(modelDir, "bert.safetensors"), "BERT");
                 tasks.Add(() =>
                 {
-                    _bertBackend = SafetensorsBertEncoder.Load(bertPath);
+                    _bertBackend = seams?.LoadCpuBert != null
+                        ? seams.LoadCpuBert(bertPath)
+                        : SafetensorsBertEncoder.Load(bertPath);
                     Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{_bertBackend.ComputeBackend}）");
                 });
             }
@@ -283,14 +328,18 @@ namespace AstraTTS.Core.Core
             string sslPath = RequireFile(Path.Combine(modelDir, "ssl.safetensors"), "SSL");
             tasks.Add(() =>
             {
-                _sslBackend = SafetensorsSslEncoder.Load(sslPath);
+                _sslBackend = seams?.LoadCpuSsl != null
+                    ? seams.LoadCpuSsl(sslPath)
+                    : SafetensorsSslEncoder.Load(sslPath);
                 Console.WriteLine($"[V2] safetensors SSL (HuBERT) 已加载（{_sslBackend.ComputeBackend}）");
             });
 
             string vqPath = RequireFile(Path.Combine(modelDir, "vq_encoder.safetensors"), "VQ Encoder");
             tasks.Add(() =>
             {
-                _vqEncoderBackend = SafetensorsVqEncoder.Load(vqPath);
+                _vqEncoderBackend = seams?.LoadCpuVqEncoder != null
+                    ? seams.LoadCpuVqEncoder(vqPath)
+                    : SafetensorsVqEncoder.Load(vqPath);
                 Console.WriteLine($"[V2] safetensors VQ 编码器已加载（{_vqEncoderBackend.ComputeBackend}）");
             });
 
@@ -304,19 +353,25 @@ namespace AstraTTS.Core.Core
                     {
                         try
                         {
-                            _sovitsBackend = VulkanSovits.Load(sovitsPath, _vulkanRuntime);
+                            _sovitsBackend = seams?.LoadVulkanSovits != null
+                                ? seams.LoadVulkanSovits(sovitsPath, _vulkanRuntime)
+                                : VulkanSovits.Load(sovitsPath, _vulkanRuntime);
                             Console.WriteLine($"[V2] Vulkan SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
                         {
                             Console.WriteLine($"[V2] ⚠️ Vulkan SoVITS 加载失败，回退 CPU：{ex.Message}");
-                            _sovitsBackend = SafetensorsSovits.Load(sovitsPath, sovitsThreads);
+                            _sovitsBackend = seams?.LoadCpuSovits != null
+                                ? seams.LoadCpuSovits(sovitsPath, sovitsThreads)
+                                : SafetensorsSovits.Load(sovitsPath, sovitsThreads);
                             Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
                         }
                     }
                     else
                     {
-                        _sovitsBackend = SafetensorsSovits.Load(sovitsPath, sovitsThreads);
+                        _sovitsBackend = seams?.LoadCpuSovits != null
+                            ? seams.LoadCpuSovits(sovitsPath, sovitsThreads)
+                            : SafetensorsSovits.Load(sovitsPath, sovitsThreads);
                         Console.WriteLine($"[V2] safetensors SoVITS 已加载（{_sovitsBackend.ComputeBackend}，32 kHz）");
                     }
                 });
@@ -333,7 +388,9 @@ namespace AstraTTS.Core.Core
                             : vkPrecision;
                         try
                         {
-                            _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, requested, config.CfmStepBatchSize);
+                            _v5CfmStepBackend = seams?.LoadVulkanV5CfmStep != null
+                                ? seams.LoadVulkanV5CfmStep(cfmStepPath, _vulkanRuntime, requested, config.CfmStepBatchSize)
+                                : VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, requested, config.CfmStepBatchSize);
                             Console.WriteLine($"[V5] Vulkan CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
@@ -343,26 +400,34 @@ namespace AstraTTS.Core.Core
                             {
                                 try
                                 {
-                                    _v5CfmStepBackend = VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, "f32", config.CfmStepBatchSize);
+                                    _v5CfmStepBackend = seams?.LoadVulkanV5CfmStep != null
+                                        ? seams.LoadVulkanV5CfmStep(cfmStepPath, _vulkanRuntime, "f32", config.CfmStepBatchSize)
+                                        : VulkanV5CfmStep.Load(cfmStepPath, _vulkanRuntime, "f32", config.CfmStepBatchSize);
                                     Console.WriteLine($"[V5] Vulkan CFM DiT 回退 F32 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                                 }
                                 catch (Exception ex2)
                                 {
                                     Console.WriteLine($"[V5] ⚠️ Vulkan CFM DiT F32 加载失败，回退 CPU：{ex2.Message}");
-                                    _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                                    _v5CfmStepBackend = seams?.LoadCpuV5CfmStep != null
+                                        ? seams.LoadCpuV5CfmStep(cfmStepPath)
+                                        : SafetensorsV5CfmStep.Load(cfmStepPath);
                                     Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                                 }
                             }
                             else
                             {
-                                _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                                _v5CfmStepBackend = seams?.LoadCpuV5CfmStep != null
+                                    ? seams.LoadCpuV5CfmStep(cfmStepPath)
+                                    : SafetensorsV5CfmStep.Load(cfmStepPath);
                                 Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                             }
                         }
                     }
                     else
                     {
-                        _v5CfmStepBackend = SafetensorsV5CfmStep.Load(cfmStepPath);
+                        _v5CfmStepBackend = seams?.LoadCpuV5CfmStep != null
+                            ? seams.LoadCpuV5CfmStep(cfmStepPath)
+                            : SafetensorsV5CfmStep.Load(cfmStepPath);
                         Console.WriteLine($"[V5] safetensors CFM DiT 已加载（{_v5CfmStepBackend.ComputeBackend}）");
                     }
                 });
@@ -375,19 +440,25 @@ namespace AstraTTS.Core.Core
                     {
                         try
                         {
-                            _v5VocoderBackend = VulkanV5Vocoder.Load(vocoderPath, _vulkanRuntime);
+                            _v5VocoderBackend = seams?.LoadVulkanV5Vocoder != null
+                                ? seams.LoadVulkanV5Vocoder(vocoderPath, _vulkanRuntime)
+                                : VulkanV5Vocoder.Load(vocoderPath, _vulkanRuntime);
                             Console.WriteLine($"[V5] Vulkan 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
                         {
                             Console.WriteLine($"[V5] ⚠️ Vulkan 声码器加载失败，回退 CPU：{ex.Message}");
-                            _v5VocoderBackend = SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
+                            _v5VocoderBackend = seams?.LoadCpuV5Vocoder != null
+                                ? seams.LoadCpuV5Vocoder(vocoderPath, blasThreads)
+                                : SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
                             Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
                         }
                     }
                     else
                     {
-                        _v5VocoderBackend = SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
+                        _v5VocoderBackend = seams?.LoadCpuV5Vocoder != null
+                            ? seams.LoadCpuV5Vocoder(vocoderPath, blasThreads)
+                            : SafetensorsV5Vocoder.Load(vocoderPath, blasThreads);
                         Console.WriteLine($"[V5] safetensors 声码器已加载（{_v5VocoderBackend.ComputeBackend}，48 kHz）");
                     }
                 });
@@ -395,7 +466,9 @@ namespace AstraTTS.Core.Core
                 string frontendPath = RequireFile(Path.Combine(modelDir, "v5_frontend.safetensors"), "V5 Frontend");
                 tasks.Add(() =>
                 {
-                    _v5FrontendBackend = SafetensorsV5Frontend.Load(frontendPath);
+                    _v5FrontendBackend = seams?.LoadCpuV5Frontend != null
+                        ? seams.LoadCpuV5Frontend(frontendPath)
+                        : SafetensorsV5Frontend.Load(frontendPath);
                     Console.WriteLine($"[V5] safetensors 参考音频前端已加载（{_v5FrontendBackend.ComputeBackend}）");
                 });
 
@@ -406,19 +479,25 @@ namespace AstraTTS.Core.Core
                     {
                         try
                         {
-                            _v5EncpBackend = VulkanV5Encp.Load(encpPath, _vulkanRuntime);
+                            _v5EncpBackend = seams?.LoadVulkanV5Encp != null
+                                ? seams.LoadVulkanV5Encp(encpPath, _vulkanRuntime)
+                                : VulkanV5Encp.Load(encpPath, _vulkanRuntime);
                             Console.WriteLine($"[V5] Vulkan 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
                         {
                             Console.WriteLine($"[V5] ⚠️ Vulkan 条件编码器加载失败，回退 CPU：{ex.Message}");
-                            _v5EncpBackend = SafetensorsV5Encp.Load(encpPath);
+                            _v5EncpBackend = seams?.LoadCpuV5Encp != null
+                                ? seams.LoadCpuV5Encp(encpPath)
+                                : SafetensorsV5Encp.Load(encpPath);
                             Console.WriteLine($"[V5] safetensors 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
                         }
                     }
                     else
                     {
-                        _v5EncpBackend = SafetensorsV5Encp.Load(encpPath);
+                        _v5EncpBackend = seams?.LoadCpuV5Encp != null
+                            ? seams.LoadCpuV5Encp(encpPath)
+                            : SafetensorsV5Encp.Load(encpPath);
                         Console.WriteLine($"[V5] safetensors 条件编码器已加载（{_v5EncpBackend.ComputeBackend}）");
                     }
                 });
@@ -430,19 +509,25 @@ namespace AstraTTS.Core.Core
                     {
                         try
                         {
-                            _cfmCondBackend = VulkanV5CfmCondition.Load(condPath, _vulkanRuntime);
+                            _cfmCondBackend = seams?.LoadVulkanV5CfmCondition != null
+                                ? seams.LoadVulkanV5CfmCondition(condPath, _vulkanRuntime)
+                                : VulkanV5CfmCondition.Load(condPath, _vulkanRuntime);
                             Console.WriteLine($"[V5] Vulkan cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
                         }
                         catch (Exception ex) when (config.VulkanFallbackToCpu)
                         {
                             Console.WriteLine($"[V5] ⚠️ Vulkan cfm_cond 加载失败，回退 CPU：{ex.Message}");
-                            _cfmCondBackend = SafetensorsV5CfmCondition.Load(condPath);
+                            _cfmCondBackend = seams?.LoadCpuV5CfmCondition != null
+                                ? seams.LoadCpuV5CfmCondition(condPath)
+                                : SafetensorsV5CfmCondition.Load(condPath);
                             Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
                         }
                     }
                     else
                     {
-                        _cfmCondBackend = SafetensorsV5CfmCondition.Load(condPath);
+                        _cfmCondBackend = seams?.LoadCpuV5CfmCondition != null
+                            ? seams.LoadCpuV5CfmCondition(condPath)
+                            : SafetensorsV5CfmCondition.Load(condPath);
                         Console.WriteLine($"[V5] safetensors cfm_cond 已加载（{_cfmCondBackend.ComputeBackend}）");
                     }
                 });
@@ -462,7 +547,8 @@ namespace AstraTTS.Core.Core
                         Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
                 }
 
-                bool nativeWarmup = !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase);
+                bool nativeWarmup = !(seams?.SkipWarmup ?? false) &&
+                    !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase);
                 if (nativeWarmup)
                 {
                     if (_isV5)
@@ -919,7 +1005,7 @@ namespace AstraTTS.Core.Core
             // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
             // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
             Task<IReadOnlyList<float[]>>? pendingBlocks = null;
-            bool streamPipeline = _config.StreamPipeline ?? true;
+            bool streamPipeline = _config?.StreamPipeline ?? true;
             if (_isV5)
             {
                 v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
