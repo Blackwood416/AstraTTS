@@ -67,6 +67,23 @@ jobs:
       - name: Test web
         run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
+      - name: Test CLI
+        run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=cli.trx" --results-directory TestResults
+
+      - name: Smoke-test CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="AstraTTS.CLI/bin/Release/net10.0/astra-cli"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            cli="${cli}.exe"
+          fi
+          "$cli" --help
+          if "$cli" --unknown-smoke-flag >/dev/null 2>&1; then
+            echo "expected non-zero exit code for invalid CLI flag"
+            exit 1
+          fi
+
       # Simulate ARM64/non-AVX2 CPU fallback on x64 runners by disabling hardware intrinsics.
       # macOS ARM64 runners already exercise the portable Vector<float> / NEON path natively.
       - name: Portable CPU fallback (no AVX2/FMA)
