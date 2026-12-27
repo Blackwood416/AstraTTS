@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,62 @@ PREDICT_VOCAB = 1025
 MAX_POS = 4000
 
 
+def get_linear_mappings(quantized: bool) -> list[tuple[str, str, str, int, int]]:
+    """Return the 97 linear projection mappings for gpt_step.onnx.
+
+    Each tuple is ``(node_name, canonical_out_prefix, pt_state_dict_key, expected_in, expected_out)``.
+    """
+    mappings: list[tuple[str, str, str, int, int]] = []
+    suffix = "_quant" if quantized else ""
+    for n in range(LAYERS):
+        out = f"layers.{n}"
+        mm_base = 6 * n
+        in_proj_node = f"/MatMul{suffix}" if n == 0 else f"/MatMul_{mm_base}{suffix}"
+        mappings.extend([
+            (in_proj_node, f"{out}.in_proj", f"h.layers.{n}.self_attn.in_proj_weight", HIDDEN, 3 * HIDDEN),
+            (f"/MatMul_{mm_base + 3}{suffix}", f"{out}.out_proj", f"h.layers.{n}.self_attn.out_proj.weight", HIDDEN, HIDDEN),
+            (f"/MatMul_{mm_base + 4}{suffix}", f"{out}.linear1", f"h.layers.{n}.linear1.weight", HIDDEN, FFN),
+            (f"/MatMul_{mm_base + 5}{suffix}", f"{out}.linear2", f"h.layers.{n}.linear2.weight", FFN, HIDDEN),
+        ])
+    mappings.append((
+        f"/ar_predict_layer/MatMul{suffix}",
+        "predict",
+        "ar_predict_layer.weight",
+        HIDDEN,
+        PREDICT_VOCAB,
+    ))
+    return mappings
+
+
+def _load_provenance_metadata(provenance_json: Path | None, component: str, ckpt_kind: str) -> dict[str, str]:
+    if provenance_json is None or not provenance_json.is_file():
+        return {}
+    try:
+        data = json.loads(provenance_json.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    prov = data.get("provenance") if isinstance(data, dict) else None
+    if not isinstance(prov, dict):
+        return {}
+    extra: dict[str, str] = {}
+    ckpt = (prov.get("checkpoints") or {}).get(ckpt_kind)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("sha256"), str):
+        extra["checkpoint_sha256"] = ckpt["sha256"]
+    injected = (prov.get("injected_tensors") or {}).get(component)
+    if isinstance(injected, dict):
+        if "matched" in injected:
+            extra["injected_tensors"] = str(injected["matched"])
+        if "anonymous_matched" in injected:
+            extra["anonymous_injected_tensors"] = str(injected["anonymous_matched"])
+    sv = prov.get("sv_emb")
+    if isinstance(sv, dict):
+        if isinstance(sv.get("source"), str):
+            extra["sv_emb_source"] = sv["source"]
+        if isinstance(sv.get("sha256"), str):
+            extra["sv_emb_sha256"] = sv["sha256"]
+    return extra
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -43,6 +100,7 @@ def main() -> int:
     parser.add_argument("--source", required=True, type=Path, help="trusted gpt_step.onnx graph")
     parser.add_argument("--output", required=True, type=Path, help="destination gpt_step.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    parser.add_argument("--provenance-json", type=Path, default=None, help="optional config.json with V2 provenance")
     args = parser.parse_args()
 
     source = args.source.resolve()
@@ -137,15 +195,12 @@ def main() -> int:
     take_f32("t2s_model.model.ar_audio_embedding.word_embeddings.weight",
              "audio_embedding", (AUDIO_VOCAB, HIDDEN))
 
+    for node_name, out_prefix, _pt_key, expected_in, expected_out in get_linear_mappings(quantized_graph):
+        take_weight(node_name, out_prefix, expected_in, expected_out)
+
     for n in range(LAYERS):
         base = f"t2s_model.model.h.layers.{n}"
         out = f"layers.{n}"
-        mm_base = 6 * n
-        in_proj_node = "/MatMul_quant" if (quantized_graph and n == 0) else ("/MatMul" if n == 0 else f"/MatMul_{mm_base}_quant" if quantized_graph else f"/MatMul_{mm_base}")
-        take_weight(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN)
-        take_weight(f"/MatMul_{mm_base + 3}_quant" if quantized_graph else f"/MatMul_{mm_base + 3}", f"{out}.out_proj", HIDDEN, HIDDEN)
-        take_weight(f"/MatMul_{mm_base + 4}_quant" if quantized_graph else f"/MatMul_{mm_base + 4}", f"{out}.linear1", HIDDEN, FFN)
-        take_weight(f"/MatMul_{mm_base + 5}_quant" if quantized_graph else f"/MatMul_{mm_base + 5}", f"{out}.linear2", FFN, HIDDEN)
         take_f32(f"{base}.self_attn.in_proj_bias", f"{out}.in_proj.bias", (3 * HIDDEN,))
         take_f32(f"{base}.self_attn.out_proj.bias", f"{out}.out_proj.bias", (HIDDEN,))
         take_f32(f"{base}.linear1.bias", f"{out}.linear1.bias", (FFN,))
@@ -155,8 +210,6 @@ def main() -> int:
         take_f32(f"{base}.norm2.weight", f"{out}.norm2.weight", (HIDDEN,))
         take_f32(f"{base}.norm2.bias", f"{out}.norm2.bias", (HIDDEN,))
 
-    take_weight("/ar_predict_layer/MatMul_quant" if quantized_graph else "/ar_predict_layer/MatMul", "predict", HIDDEN, PREDICT_VOCAB)
-
     expected_count = 3 + LAYERS * (16 if quantized_graph else 12) + (2 if quantized_graph else 1)
     if len(tensors) != expected_count:
         raise ValueError(f"expected {expected_count} canonical tensors, got {len(tensors)}")
@@ -165,13 +218,15 @@ def main() -> int:
         raise ValueError(f"unused initializers in gpt_step.onnx: {unused[:8]}")
 
     schema = "astratts-gpt-step-inference-v1" if quantized_graph else "astratts-gpt-step-f32-inference-v1"
-    save_file(tensors, str(output), metadata={
+    metadata = {
         "schema": schema,
         "component": "gpt_step",
         "architecture": "GPT-SoVITS-V2/V5-AR-Step",
         "format": "onnx-extracted",
         "source_sha256": sha256_file(source),
-    })
+    }
+    metadata.update(_load_provenance_metadata(args.provenance_json, "gpt_step", "gpt"))
+    save_file(tensors, str(output), metadata=metadata)
     print(f"saved {output}: {len(tensors)} tensors ({'I8/F32' if quantized_graph else 'F32'}), {output.stat().st_size:,} bytes")
     print(f"source_sha256={sha256_file(source)}")
     return 0

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,7 @@ EXPECTED = {
     "ssl_proj.bias": (768,),
     "codebook": (768, 1024),
 }
+CODEBOOK_PT_KEY = "quantizer.vq.layers.0._codebook.embed"
 
 
 def _resolve(initializers, names):
@@ -42,6 +44,57 @@ def _find_by_shape(initializers, used, shape):
     raise ValueError(f"no initializer with shape {shape}")
 
 
+def resolve_vq_encoder_initializers(initializers: dict[str, onnx.TensorProto]) -> list[tuple[str, str, str, tuple[int, ...], bool]]:
+    """Resolve the 3 initializers in vq_encoder.onnx (shared with v2_converter.py).
+
+    Returns a list of ``(init_name, canonical_out_name, pt_state_dict_key, onnx_shape, transpose)``.
+    """
+    if len(initializers) != 3:
+        raise ValueError(f"vq_encoder expected 3 initializers, got {len(initializers)}")
+    # V5 stores FP16 weights with a __fp16 suffix; v2ProPlus stores F32 weights
+    # with the original PyTorch names and an anonymous MatMul codebook weight.
+    weight_names = [n for n in initializers if n.endswith("ssl_proj.weight") or n.endswith("ssl_proj.weight__fp16")]
+    bias_names = [n for n in initializers if n.endswith("ssl_proj.bias") or n.endswith("ssl_proj.bias__fp16")]
+    if len(weight_names) != 1 or len(bias_names) != 1:
+        raise ValueError(f"unexpected vq_encoder initializers: {sorted(initializers)}")
+    used = {weight_names[0], bias_names[0]}
+    codebook_name = _find_by_shape(initializers, used, (768, 1024))
+    return [
+        (weight_names[0], "ssl_proj.weight", "ssl_proj.weight", (768, 768, 2), False),
+        (bias_names[0], "ssl_proj.bias", "ssl_proj.bias", (768,), False),
+        (codebook_name, "quantizer.codebook", CODEBOOK_PT_KEY, (768, 1024), True),
+    ]
+
+
+def _load_provenance_metadata(provenance_json: Path | None, component: str, ckpt_kind: str) -> dict[str, str]:
+    if provenance_json is None or not provenance_json.is_file():
+        return {}
+    try:
+        data = json.loads(provenance_json.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    prov = data.get("provenance") if isinstance(data, dict) else None
+    if not isinstance(prov, dict):
+        return {}
+    extra: dict[str, str] = {}
+    ckpt = (prov.get("checkpoints") or {}).get(ckpt_kind)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("sha256"), str):
+        extra["checkpoint_sha256"] = ckpt["sha256"]
+    injected = (prov.get("injected_tensors") or {}).get(component)
+    if isinstance(injected, dict):
+        if "matched" in injected:
+            extra["injected_tensors"] = str(injected["matched"])
+        if "anonymous_matched" in injected:
+            extra["anonymous_injected_tensors"] = str(injected["anonymous_matched"])
+    sv = prov.get("sv_emb")
+    if isinstance(sv, dict):
+        if isinstance(sv.get("source"), str):
+            extra["sv_emb_source"] = sv["source"]
+        if isinstance(sv.get("sha256"), str):
+            extra["sv_emb_sha256"] = sv["sha256"]
+    return extra
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -55,6 +108,7 @@ def main() -> int:
     parser.add_argument("--source", required=True, type=Path, help="trusted vq_encoder.onnx graph")
     parser.add_argument("--output", required=True, type=Path, help="destination vq_encoder.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    parser.add_argument("--provenance-json", type=Path, default=None, help="optional config.json with V2 provenance")
     args = parser.parse_args()
 
     source = args.source.resolve()
@@ -67,30 +121,10 @@ def main() -> int:
 
     model = onnx.load(str(source))
     initializers = {tensor.name: tensor for tensor in model.graph.initializer}
-    if len(initializers) != 3:
-        raise ValueError(f"vq_encoder expected 3 initializers, got {len(initializers)}")
-
-    # V5 stores FP16 weights with a __fp16 suffix; v2ProPlus stores F32 weights
-    # with the original PyTorch names and an anonymous MatMul codebook weight.
-    weight_names = [n for n in initializers if n.endswith("ssl_proj.weight") or n.endswith("ssl_proj.weight__fp16")]
-    bias_names = [n for n in initializers if n.endswith("ssl_proj.bias") or n.endswith("ssl_proj.bias__fp16")]
-    if len(weight_names) != 1 or len(bias_names) != 1:
-        raise ValueError(f"unexpected vq_encoder initializers: {sorted(initializers)}")
-    used = {weight_names[0], bias_names[0]}
-    codebook_name = _find_by_shape(initializers, used, (768, 1024))
-    mapping = {
-        weight_names[0]: "ssl_proj.weight",
-        bias_names[0]: "ssl_proj.bias",
-        codebook_name: "quantizer.codebook",
-    }
-    shapes = {
-        weight_names[0]: (768, 768, 2),
-        bias_names[0]: (768,),
-        codebook_name: (768, 1024),
-    }
+    resolved = resolve_vq_encoder_initializers(initializers)
 
     tensors: dict[str, np.ndarray] = {}
-    for source_name, shape in shapes.items():
+    for source_name, out_name, _pt_key, shape, _transpose in resolved:
         tensor = initializers[source_name]
         if tuple(tensor.dims) != shape:
             raise ValueError(f"{source_name}: expected shape {shape}, got {tuple(tensor.dims)}")
@@ -100,15 +134,17 @@ def main() -> int:
         converted = np.ascontiguousarray(array.astype(np.float32))
         if not np.isfinite(converted).all():
             raise ValueError(f"{source_name}: non-finite values")
-        tensors[mapping[source_name]] = converted
+        tensors[out_name] = converted
 
-    save_file(tensors, str(output), metadata={
+    metadata = {
         "schema": "astratts-vq-encoder-inference-v1",
         "component": "vq_encoder",
         "architecture": "GPT-SoVITS-VQEncoder",
         "format": "onnx-extracted",
         "source_sha256": sha256_file(source),
-    })
+    }
+    metadata.update(_load_provenance_metadata(args.provenance_json, "vq_encoder", "sovits"))
+    save_file(tensors, str(output), metadata=metadata)
     print(f"saved {output}: {len(tensors)} F32 tensors, {output.stat().st_size:,} bytes")
     print(f"source_sha256={sha256_file(source)}")
     return 0

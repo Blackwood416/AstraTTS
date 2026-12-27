@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -69,7 +70,12 @@ def build_quantized_gpt_step_tensors(schema_spec: dict) -> list[tuple[str, str, 
     return tensors
 
 
-def build_component(path: Path, component: str, quantized_gpt_step: bool = False) -> None:
+def build_component(
+    path: Path,
+    component: str,
+    quantized_gpt_step: bool = False,
+    extra_metadata: dict[str, str] | None = None,
+) -> None:
     spec = verifier.COMPONENT_SPECS[component]
     if component == "gpt_step" and quantized_gpt_step:
         schema = "astratts-gpt-step-inference-v1"
@@ -92,6 +98,8 @@ def build_component(path: Path, component: str, quantized_gpt_step: bool = False
         "format": "test",
         "source_sha256": "0" * 64,
     }
+    if extra_metadata:
+        metadata.update(extra_metadata)
     write_safetensors(path, metadata, tensors)
 
 
@@ -139,11 +147,38 @@ def make_v5_config() -> dict:
     }
 
 
-def make_v2_config() -> dict:
-    return {
+TEST_GPT_SHA = "a" * 64
+TEST_SOVITS_SHA = "b" * 64
+
+
+def make_v2_config(sv_emb_sha256: str | None = None, *, include_provenance: bool = True) -> dict:
+    cfg: dict = {
         "data": {"sampling_rate": 32000},
         "model": {"version": "v2ProPlus"},
     }
+    if include_provenance:
+        cfg["provenance"] = {
+            "schema": "astratts-v2-provenance-v1",
+            "converter": "v2_converter.py",
+            "model_version": "v2ProPlus",
+            "checkpoints": {
+                "gpt": {"filename": "test_gpt.ckpt", "sha256": TEST_GPT_SHA},
+                "sovits": {"filename": "test_sovits.pth", "sha256": TEST_SOVITS_SHA},
+            },
+            "injected_tensors": {
+                "gpt_encoder": {"matched": 295, "anonymous_matched": 98, "quantized_matched": 0, "total": 295},
+                "gpt_step": {"matched": 291, "anonymous_matched": 97, "quantized_matched": 0, "total": 291},
+                "sovits": {"matched": 542, "anonymous_matched": 9, "quantized_matched": 0, "total": 542},
+                "vq_encoder": {"matched": 3, "anonymous_matched": 1, "quantized_matched": 0, "total": 3},
+            },
+            "sv_emb": {
+                "source": "ref_audio",
+                "sha256": sv_emb_sha256 or ("c" * 64),
+                "elements": 20480,
+                "dtype": "float32",
+            },
+        }
+    return cfg
 
 
 def make_model_dir(
@@ -154,17 +189,45 @@ def make_model_dir(
     include_sv_emb: bool = True,
     quantized_gpt_step: bool = False,
     config: dict | None = None,
+    include_v2_provenance: bool = True,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    config = config if config is not None else (make_v5_config() if fmt == "v5" else make_v2_config())
+    sv_emb_sha = None
+    if include_sv_emb:
+        sv_path = root / "sv_emb.npy"
+        write_sv_emb(sv_path)
+        sv_emb_sha = hashlib.sha256(sv_path.read_bytes()).hexdigest()
+    config = (
+        config
+        if config is not None
+        else (make_v5_config() if fmt == "v5" else make_v2_config(sv_emb_sha, include_provenance=include_v2_provenance))
+    )
     (root / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     components = verifier.V5_COMPONENTS if fmt == "v5" else verifier.V2_COMPONENTS
+    prov = config.get("provenance") if isinstance(config, dict) else None
     for component in components:
         if component == "bert" and not include_bert:
             continue
-        build_component(root / f"{component}.safetensors", component, quantized_gpt_step=quantized_gpt_step)
-    if include_sv_emb:
-        write_sv_emb(root / "sv_emb.npy")
+        extra_meta: dict[str, str] | None = None
+        if fmt == "v2" and include_v2_provenance and isinstance(prov, dict) and component in verifier.V2_PROVENANCE_COMPONENTS:
+            ckpt_kind = verifier.V2_PROVENANCE_COMPONENTS[component]["checkpoint"]
+            ckpt_sha = ((prov.get("checkpoints") or {}).get(ckpt_kind) or {}).get("sha256")
+            inj = (prov.get("injected_tensors") or {}).get(component) or {}
+            extra_meta = {}
+            if ckpt_sha:
+                extra_meta["checkpoint_sha256"] = str(ckpt_sha)
+            if "matched" in inj:
+                extra_meta["injected_tensors"] = str(inj["matched"])
+            if "anonymous_matched" in inj:
+                extra_meta["anonymous_injected_tensors"] = str(inj["anonymous_matched"])
+            if sv_emb_sha:
+                extra_meta["sv_emb_sha256"] = sv_emb_sha
+        build_component(
+            root / f"{component}.safetensors",
+            component,
+            quantized_gpt_step=quantized_gpt_step,
+            extra_metadata=extra_meta,
+        )
     return root
 
 
@@ -343,6 +406,56 @@ class VerifyModelDirTests(unittest.TestCase):
         ), contextlib.redirect_stdout(io.StringIO()):
             outputs = native_safetensors.convert_model(only_dir, fmt="v5", only=["v5_frontend"], verify=True)
         self.assertEqual([path.name for path in outputs], ["v5_frontend.safetensors"])
+
+    def test_v2_missing_provenance_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_no_prov", "v2", include_v2_provenance=False)
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+    def test_v2_mismatched_sv_emb_sha256_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_bad_sv_sha", "v2")
+        # Tamper with sv_emb.npy after provenance was recorded
+        sv_path = model_dir / "sv_emb.npy"
+        data = bytearray(sv_path.read_bytes())
+        data[-1] ^= 0xFF
+        sv_path.write_bytes(bytes(data))
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
+
+    def test_v2_mismatched_checkpoint_metadata_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_bad_ckpt_meta", "v2")
+        # Overwrite sovits.safetensors with wrong checkpoint_sha256
+        build_component(
+            model_dir / "sovits.safetensors",
+            "sovits",
+            extra_metadata={"checkpoint_sha256": "f" * 64, "injected_tensors": "542"},
+        )
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(
+            any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
+            report["errors"],
+        )
+
+    def test_native_ensure_sv_emb_blocks_silent_template_fallback(self) -> None:
+        import native_safetensors
+
+        tmpl = self.root / "sv_tmpl"
+        tmpl.mkdir(parents=True, exist_ok=True)
+        write_sv_emb(tmpl / "sv_emb.npy")
+
+        model_dir = self.root / "sv_no_fallback"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(FileNotFoundError):
+            native_safetensors.ensure_sv_emb(model_dir, tmpl, allow_template_fallback=False, fmt="v2")
+        self.assertFalse((model_dir / "sv_emb.npy").exists())
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            copied = native_safetensors.ensure_sv_emb(model_dir, tmpl, allow_template_fallback=True, fmt="v2")
+        self.assertEqual(copied, model_dir / "sv_emb.npy")
+        self.assertTrue((model_dir / "sv_emb.npy").is_file())
 
 
 if __name__ == "__main__":

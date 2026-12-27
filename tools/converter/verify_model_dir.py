@@ -267,6 +267,24 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
 
 SV_EMB_ELEMENTS = 20480
 
+V2_PROVENANCE_COMPONENTS: dict[str, dict[str, Any]] = {
+    "gpt_encoder": {"checkpoint": "gpt", "min_anonymous": 98},
+    "gpt_step": {"checkpoint": "gpt", "min_anonymous": 97},
+    "sovits": {"checkpoint": "sovits", "min_anonymous": 9},
+    "vq_encoder": {"checkpoint": "sovits", "min_anonymous": 1},
+}
+VALID_SV_EMB_SOURCES = {"ref_audio", "explicit_sv_emb", "template_fallback"}
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    try:
+        int(value, 16)
+        return True
+    except ValueError:
+        return False
+
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
@@ -795,6 +813,149 @@ def validate_sv_emb(path: Path, report: dict[str, Any], entry: dict[str, Any]) -
         _err(report, "sv_emb.npy", f"file size {size} does not match expected {expected_size} bytes")
 
 
+def _validate_v2_provenance(
+    config: Any,
+    model_dir: Path,
+    report: dict[str, Any],
+) -> None:
+    """Validate V2ProPlus checkpoint, injected tensor, and sv_emb.npy provenance."""
+    if not isinstance(config, dict):
+        return
+    prov = config.get("provenance")
+    if not isinstance(prov, dict):
+        _err(
+            report,
+            "config.json",
+            "missing required V2ProPlus 'provenance' block (verified checkpoint hashes, injected tensor counts, and sv_emb provenance)",
+        )
+        return
+
+    report["provenance"] = {"verified": False}
+
+    # 1. Checkpoint SHA-256 hashes
+    checkpoints = prov.get("checkpoints")
+    ckpt_hashes: dict[str, str] = {}
+    if not isinstance(checkpoints, dict):
+        _err(report, "config.json", "provenance.checkpoints must be an object containing 'gpt' and 'sovits'")
+    else:
+        for ckpt_kind in ("gpt", "sovits"):
+            info = checkpoints.get(ckpt_kind)
+            sha = info.get("sha256") if isinstance(info, dict) else None
+            if not _is_sha256_hex(sha):
+                _err(
+                    report,
+                    "config.json",
+                    f"provenance.checkpoints.{ckpt_kind}.sha256 must be a 64-char hex SHA-256 digest, got {sha!r}",
+                )
+            else:
+                ckpt_hashes[ckpt_kind] = sha.lower()
+
+    # 2. Injected tensor counts
+    injected = prov.get("injected_tensors")
+    expected_matched: dict[str, int] = {}
+    if not isinstance(injected, dict):
+        _err(report, "config.json", "provenance.injected_tensors must be an object")
+    else:
+        for comp, spec in V2_PROVENANCE_COMPONENTS.items():
+            stats = injected.get(comp)
+            if not isinstance(stats, dict):
+                _err(report, "config.json", f"provenance.injected_tensors.{comp} is missing")
+                continue
+            matched = stats.get("matched")
+            total = stats.get("total")
+            anon = stats.get("anonymous_matched")
+            if not _is_int(matched) or not _is_int(total) or total <= 0 or matched != total:
+                _err(
+                    report,
+                    "config.json",
+                    f"provenance.injected_tensors.{comp}: expected matched == total > 0, got matched={matched!r}, total={total!r}",
+                )
+            else:
+                expected_matched[comp] = matched
+            min_anon = spec["min_anonymous"]
+            if not _is_int(anon) or anon < min_anon:
+                _err(
+                    report,
+                    "config.json",
+                    f"provenance.injected_tensors.{comp}.anonymous_matched must be >= {min_anon}, got {anon!r}",
+                )
+
+    # 3. sv_emb.npy provenance
+    sv_prov = prov.get("sv_emb")
+    sv_sha_expected: str | None = None
+    if not isinstance(sv_prov, dict):
+        _err(report, "config.json", "provenance.sv_emb is missing")
+    else:
+        sv_source = sv_prov.get("source")
+        if sv_source not in VALID_SV_EMB_SOURCES:
+            _err(
+                report,
+                "config.json",
+                f"provenance.sv_emb.source must be one of {sorted(VALID_SV_EMB_SOURCES)}, got {sv_source!r}",
+            )
+        elif sv_source == "template_fallback":
+            _warn(report, "sv_emb.npy", "provenance indicates explicit template_fallback speaker embedding")
+        sv_sha = sv_prov.get("sha256")
+        if not _is_sha256_hex(sv_sha):
+            _err(
+                report,
+                "config.json",
+                f"provenance.sv_emb.sha256 must be a 64-char hex SHA-256 digest, got {sv_sha!r}",
+            )
+        else:
+            sv_sha_expected = sv_sha.lower()
+            sv_path = model_dir / "sv_emb.npy"
+            if sv_path.is_file():
+                actual_sv_sha = _sha256_file(sv_path).lower()
+                if actual_sv_sha != sv_sha_expected:
+                    _err(
+                        report,
+                        "sv_emb.npy",
+                        f"SHA-256 mismatch vs config.json provenance: expected {sv_sha_expected[:12]}..., got {actual_sv_sha[:12]}...",
+                    )
+
+    # 4. Cross-check safetensors __metadata__ provenance
+    for comp, spec in V2_PROVENANCE_COMPONENTS.items():
+        filename = f"{comp}.safetensors"
+        entry = report["files"].get(filename)
+        if not entry or not entry.get("exists"):
+            continue
+        metadata = entry.get("metadata") or {}
+        ckpt_kind = spec["checkpoint"]
+        meta_ckpt_sha = metadata.get("checkpoint_sha256")
+        if not _is_sha256_hex(meta_ckpt_sha):
+            _err(report, filename, "missing or invalid __metadata__.checkpoint_sha256 provenance")
+        elif ckpt_kind in ckpt_hashes and meta_ckpt_sha.lower() != ckpt_hashes[ckpt_kind]:
+            _err(
+                report,
+                filename,
+                f"__metadata__.checkpoint_sha256 ({meta_ckpt_sha[:12]}...) does not match config.json provenance ({ckpt_hashes[ckpt_kind][:12]}...)",
+            )
+
+        meta_injected = metadata.get("injected_tensors")
+        if not isinstance(meta_injected, str) or not meta_injected.isdigit() or int(meta_injected) <= 0:
+            _err(report, filename, "missing or invalid __metadata__.injected_tensors provenance")
+        elif comp in expected_matched and int(meta_injected) != expected_matched[comp]:
+            _err(
+                report,
+                filename,
+                f"__metadata__.injected_tensors ({meta_injected}) does not match config.json provenance ({expected_matched[comp]})",
+            )
+
+        meta_sv_sha = metadata.get("sv_emb_sha256")
+        if meta_sv_sha is not None:
+            if not _is_sha256_hex(meta_sv_sha):
+                _err(report, filename, f"invalid __metadata__.sv_emb_sha256: {meta_sv_sha!r}")
+            elif sv_sha_expected and meta_sv_sha.lower() != sv_sha_expected:
+                _err(
+                    report,
+                    filename,
+                    f"__metadata__.sv_emb_sha256 ({meta_sv_sha[:12]}...) does not match config.json provenance ({sv_sha_expected[:12]}...)",
+                )
+
+    report["provenance"]["verified"] = len(report["errors"]) == 0
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -974,6 +1135,9 @@ def verify_model_dir(
             _warn(report, "sv_emb.npy", "not present (optional for V5)")
     else:
         validate_sv_emb(sv_path, report, sv_entry)
+
+    if resolved_format == "v2":
+        _validate_v2_provenance(config_data, model_path, report)
 
     if check_sources:
         _check_sources_impl(report, model_path, shared_bert_path)
