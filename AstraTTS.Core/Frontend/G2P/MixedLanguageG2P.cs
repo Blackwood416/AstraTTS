@@ -241,7 +241,8 @@ namespace AstraTTS.Core.Frontend.G2P
                         Language = phoneLang,
                         StartPhoneIndex = startIdx,
                         PhoneCount = result.Phones.Count,
-                        Word2Ph = result.Word2Ph
+                        Word2Ph = result.Word2Ph,
+                        PhoneSpans = result.PhoneSpans
                     });
                 }
             }

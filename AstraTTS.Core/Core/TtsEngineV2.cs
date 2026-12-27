@@ -539,7 +539,17 @@ namespace AstraTTS.Core.Core
             }
         }
 
-        private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, RobertaFeatureExtractor.BertInput Input);
+        internal static Action<string>? BertWarningSink { get; set; }
+
+        private static void LogBertWarning(string stage, int textLength, int phoneCount, Exception ex, int? tokenLength = null)
+        {
+            string tokenPart = tokenLength.HasValue ? $" tokens={tokenLength.Value}" : "";
+            string message = $"[TtsEngineV2] Warning: BERT failed stage={stage} textLen={textLength} phoneCount={phoneCount}{tokenPart} reason={ex.GetType().Name}: {ex.Message}";
+            Console.Error.WriteLine(message);
+            BertWarningSink?.Invoke(message);
+        }
+
+        private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
 
         private (G2PResult res, long[] phoneIds, float[,] bert) ProcessFrontend(string text, TtsOptions options, string? explicitLanguage = null)
         {
@@ -573,9 +583,12 @@ namespace AstraTTS.Core.Core
                         {
                             try
                             {
-                                prepared.Add(new PreparedBertSegment(seg.StartPhoneIndex, seg.PhoneCount, _bert.Prepare(seg.Text, seg.Word2Ph)));
+                                prepared.Add(new PreparedBertSegment(seg.StartPhoneIndex, seg.PhoneCount, seg.Text.Length, _bert.Prepare(seg.Text, seg.Word2Ph, seg.PhoneSpans)));
                             }
-                            catch { }
+                            catch (Exception ex)
+                            {
+                                LogBertWarning("ProcessFrontend", seg.Text.Length, seg.PhoneCount, ex);
+                            }
                         }
                     }
                 }
@@ -612,7 +625,10 @@ namespace AstraTTS.Core.Core
                         if (rows > 0)
                             Buffer.BlockCopy(feat, 0, final, item.StartPhoneIndex * 1024 * sizeof(float), rows * 1024 * sizeof(float));
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogBertWarning("EncodePreparedBertFeatures", item.TextLength, item.PhoneCount, ex, item.Input.Ids.Length);
+                    }
                 }
             }
             finally
@@ -677,12 +693,15 @@ namespace AstraTTS.Core.Core
                 {
                     try
                     {
-                        var feat = bert.Extract(seg.Text, seg.Word2Ph);
+                        var feat = bert.Extract(seg.Text, seg.Word2Ph, seg.PhoneSpans);
                         int rows = Math.Min(feat.GetLength(0), seg.PhoneCount);
                         rows = Math.Min(rows, res.PhoneIds.Length - seg.StartPhoneIndex);
                         if (rows > 0) Buffer.BlockCopy(feat, 0, final, seg.StartPhoneIndex * 1024 * sizeof(float), rows * 1024 * sizeof(float));
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogBertWarning("ExtractMixedBertFeature", seg.Text.Length, seg.PhoneCount, ex);
+                    }
                 }
             }
             return final;

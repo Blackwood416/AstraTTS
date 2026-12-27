@@ -133,17 +133,26 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             List<string> finalPhones = new List<string>();
             List<int> word2phList = new List<int>();
+            List<PhoneSpan> phoneSpans = new List<PhoneSpan>();
+            int charCursor = 0;
 
             foreach (var seg in segments)
             {
                 string word = seg.Word;
                 string pos = seg.Pos;
+                int wordStart = normalized.IndexOf(word, charCursor, StringComparison.Ordinal);
+                if (wordStart < 0) wordStart = Math.Min(charCursor, normalized.Length);
+                int wordEnd = Math.Min(wordStart + word.Length, normalized.Length);
+                charCursor = wordEnd;
 
                 // Punctuation / whitespace handling
                 if (seg.IsPunctuation || ToneSandhi.IsPunctuationOrSeparator(word))
                 {
-                    finalPhones.Add(MapPunctuation(word));
+                    string mapped = MapPunctuation(word);
+                    int phoneStart = finalPhones.Count;
+                    finalPhones.Add(mapped);
                     word2phList.Add(1);
+                    phoneSpans.Add(new PhoneSpan(wordStart, wordEnd, phoneStart, 1, ZeroBert: mapped == "SP"));
                     continue;
                 }
 
@@ -157,10 +166,14 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
                 if (pinyins.Count == 0 || pinyins[0] == "SP")
                 {
-                    foreach (var c in word)
+                    for (int ci = 0; ci < word.Length; ci++)
                     {
+                        int phoneStart = finalPhones.Count;
                         finalPhones.Add("SP");
                         word2phList.Add(1);
+                        int cs = Math.Min(wordStart + ci, normalized.Length);
+                        int ce = Math.Min(cs + 1, normalized.Length);
+                        phoneSpans.Add(new PhoneSpan(cs, ce, phoneStart, 1, ZeroBert: true));
                     }
                     continue;
                 }
@@ -187,6 +200,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 {
                     string ini = initials[i];
                     string fin = finals[i];
+                    int phoneStart = finalPhones.Count;
 
                     int phoneCount = 0;
                     if (!string.IsNullOrEmpty(ini))
@@ -200,6 +214,25 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                         phoneCount++;
                     }
                     word2phList.Add(phoneCount);
+
+                    bool zeroBert = string.IsNullOrEmpty(ini) && fin == "SP";
+                    int cs, ce;
+                    if (finals.Count == word.Length)
+                    {
+                        cs = Math.Min(wordStart + i, normalized.Length);
+                        ce = Math.Min(cs + 1, normalized.Length);
+                    }
+                    else if (finals.Count == 1)
+                    {
+                        cs = wordStart;
+                        ce = wordEnd;
+                    }
+                    else
+                    {
+                        cs = Math.Min(wordStart + Math.Min(i, Math.Max(0, word.Length - 1)), normalized.Length);
+                        ce = Math.Min(cs + 1, normalized.Length);
+                    }
+                    phoneSpans.Add(new PhoneSpan(cs, ce, phoneStart, phoneCount, ZeroBert: zeroBert));
                 }
             }
 
@@ -208,7 +241,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 NormalizedText = normalized,
                 Phones = finalPhones,
                 PhoneIds = Symbols.GetIds(finalPhones),
-                Word2Ph = word2phList.ToArray()
+                Word2Ph = word2phList.ToArray(),
+                PhoneSpans = phoneSpans.ToArray()
             };
         }
 
@@ -270,9 +304,20 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             List<string> phones = new List<string>();
             List<int> w2p = new List<int>();
+            List<PhoneSpan> spans = new List<PhoneSpan>();
+            int searchPos = 0;
 
             foreach (var unit in units)
             {
+                int phoneStart = phones.Count;
+                int unitIdx = text.IndexOf(unit, searchPos, StringComparison.Ordinal);
+                int charStart = unitIdx >= 0 ? unitIdx : Math.Min(searchPos, text.Length);
+                int charEnd = Math.Min(charStart + unit.Length, text.Length);
+                if (charStart > 0 && text[charStart - 1] == '{') charStart--;
+                if (charEnd < text.Length && text[charEnd] == '}') charEnd++;
+                searchPos = charEnd;
+
+                int count;
                 // If it's a pinyin like "ni3"
                 if (char.IsDigit(unit[^1]) || _pinyinToPhonemes.ContainsKey(unit))
                 {
@@ -284,19 +329,21 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     {
                         phones.Add(ps[0]); // initial
                         phones.Add(ps[1] + tone); // final+tone
-                        w2p.Add(2);
+                        count = 2;
                     }
                     else
                     {
                         phones.Add(unit);
-                        w2p.Add(1);
+                        count = 1;
                     }
                 }
                 else
                 {
                     phones.Add(unit);
-                    w2p.Add(1);
+                    count = 1;
                 }
+                w2p.Add(count);
+                spans.Add(new PhoneSpan(charStart, charEnd, phoneStart, count, ZeroBert: true));
             }
 
             return new G2PResult
@@ -304,7 +351,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 NormalizedText = text,
                 Phones = phones,
                 PhoneIds = Symbols.GetIds(phones),
-                Word2Ph = w2p.ToArray()
+                Word2Ph = w2p.ToArray(),
+                PhoneSpans = spans.ToArray()
             };
         }
 
