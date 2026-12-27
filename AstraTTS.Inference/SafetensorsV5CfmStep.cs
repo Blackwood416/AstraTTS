@@ -22,6 +22,13 @@ public interface IV5CfmStep
     /// <param name="staticCond">Static conditioning [frames, 1024] row-major (from cfm_cond).</param>
     /// <returns>Channel-major velocity [100, frames].</returns>
     float[] Step(float[] x, int frames, float t, float[] staticCond);
+
+    /// <summary>
+    /// Runs a CFG positive/negative DiT step pair sharing the same (x, frames, t).
+    /// Defaults to two sequential <see cref="Step"/> calls for backends without native batching.
+    /// </summary>
+    (float[] Positive, float[] Negative) StepPair(float[] x, int frames, float t, float[] positiveCond, float[] negativeCond)
+        => (Step(x, frames, t, positiveCond), Step(x, frames, t, negativeCond));
 }
 
 /// <summary>

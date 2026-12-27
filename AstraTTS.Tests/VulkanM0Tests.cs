@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using AstraTTS.Vulkan;
 using Vortice.Vulkan;
@@ -8,12 +9,96 @@ using Xunit;
 namespace AstraTTS.Tests
 {
     /// <summary>
-    /// M0 Vulkan smoke tests. Every test is skippable: machines without a usable Vulkan
+    /// M0 Vulkan smoke tests. Every GPU test is skippable: machines without a usable Vulkan
     /// compute device (CI, containers) skip instead of failing.
     /// </summary>
     [Collection("Vulkan")]
     public class VulkanM0Tests
     {
+        [Theory]
+        [InlineData(1u, 0u, 0u, 1u, 0u, 0u, 1u, 0u, 0u)]
+        [InlineData(1u, 0u, 0u, 1u, 1u, 0u, 1u, 0u, 0u)]
+        [InlineData(1u, 1u, 0u, 1u, 0u, 0u, 1u, 0u, 0u)]
+        [InlineData(1u, 0u, 0u, 1u, 3u, 0u, 1u, 0u, 0u)]
+        [InlineData(1u, 3u, 0u, 1u, 0u, 0u, 1u, 0u, 0u)]
+        [InlineData(1u, 1u, 0u, 1u, 2u, 0u, 1u, 1u, 0u)]
+        [InlineData(1u, 2u, 0u, 1u, 1u, 0u, 1u, 1u, 0u)]
+        [InlineData(1u, 1u, 0u, 1u, 3u, 0u, 1u, 1u, 0u)]
+        [InlineData(1u, 3u, 0u, 1u, 1u, 0u, 1u, 1u, 0u)]
+        [InlineData(1u, 2u, 0u, 1u, 3u, 0u, 1u, 2u, 0u)]
+        [InlineData(1u, 3u, 0u, 1u, 2u, 0u, 1u, 2u, 0u)]
+        [InlineData(1u, 3u, 0u, 1u, 3u, 0u, 1u, 3u, 0u)]
+        [InlineData(1u, 2u, 150u, 1u, 2u, 100u, 1u, 2u, 100u)]
+        [InlineData(1u, 2u, 100u, 1u, 2u, 150u, 1u, 2u, 100u)]
+        public void VulkanLoader_MinVersion_ClampsAcrossApiVersionCombinations(
+            uint aMaj, uint aMin, uint aPatch,
+            uint bMaj, uint bMin, uint bPatch,
+            uint expMaj, uint expMin, uint expPatch)
+        {
+            var a = new VkVersion(aMaj, aMin, aPatch);
+            var b = new VkVersion(bMaj, bMin, bPatch);
+            var expected = new VkVersion(expMaj, expMin, expPatch);
+
+            Assert.Equal(expected, VulkanLoader.MinVersion(a, b));
+        }
+
+        [Fact]
+        public void VulkanLoader_EffectiveVersion_ClampsLoaderAndDeviceVersions()
+        {
+            // 1.0 loader with 1.3 device must stay at 1.0 so 1.1+ entry points are skipped.
+            var app10 = VulkanLoader.ClampApplicationApiVersion(new VkVersion(1, 0, 0));
+            Assert.Equal(new VkVersion(1, 0, 0), VulkanLoader.MinVersion(new VkVersion(1, 3, 0), app10));
+
+            // 1.4 loader clamps appApiVersion to 1.3; 1.2 device clamps effective version to 1.2.
+            var app14 = VulkanLoader.ClampApplicationApiVersion(new VkVersion(1, 4, 0));
+            Assert.Equal(new VkVersion(1, 3, 0), app14);
+            Assert.Equal(new VkVersion(1, 2, 0), VulkanLoader.MinVersion(new VkVersion(1, 2, 0), app14));
+            Assert.Equal(new VkVersion(1, 3, 0), VulkanLoader.MinVersion(new VkVersion(1, 4, 0), app14));
+        }
+
+        [Fact]
+        public void VulkanContext_HasNoPublicConstructors()
+        {
+            var ctors = typeof(VulkanContext).GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            Assert.Empty(ctors);
+        }
+
+        [SkippableFact]
+        public void VulkanBuffer_Download_RoundTripsData()
+        {
+            using var ctx = TryCreateContext();
+            if (ctx == null) return;
+
+            var input = new byte[256];
+            for (int i = 0; i < input.Length; i++)
+                input[i] = (byte)((i * 37 + 13) & 0xFF);
+
+            using var buf = ctx.CreateBuffer((ulong)input.Length, VkBufferUsageFlags.StorageBuffer, VkMemoryPropertyFlags.DeviceLocal);
+            buf.Upload(input);
+
+            var fullOut = new byte[input.Length];
+            buf.Download(fullOut);
+            Assert.Equal(input, fullOut);
+
+            var sliceOut = new byte[64];
+            buf.Download(sliceOut, srcOffset: 64);
+            Assert.Equal(input.AsSpan(64, 64).ToArray(), sliceOut);
+        }
+
+        [SkippableFact]
+        public void VulkanComputePipeline_FailedCreation_CleansUpPartialHandles()
+        {
+            using var ctx = TryCreateContext();
+            if (ctx == null) return;
+
+            // bindingCount = -1 throws after vkCreateShaderModule succeeds, exercising catch -> Dispose().
+            Assert.Throws<OverflowException>(() => new VulkanComputePipeline(ctx, "vec_add", 4, bindingCount: -1));
+
+            // Context must remain healthy and able to create/dispose a valid pipeline afterward.
+            using var validPipe = new VulkanComputePipeline(ctx, "vec_add", 4, bindingCount: 3);
+            Assert.True(validPipe.Pipeline.IsNotNull);
+        }
+
         [SkippableFact]
         public void VulkanProbe_ReportsDevicesOrSkips()
         {
