@@ -202,5 +202,34 @@ namespace AstraTTS.Web.Services
             }
             return result;
         }
+
+        /// <summary>
+        /// 校验绝对路径是否满足 AllowedBrowseRoots 白名单（含符号链接解析）。
+        /// 当未配置白名单时放行；当配置了非空白项但无有效路径，或目标路径位于白名单之外时返回 false。
+        /// </summary>
+        public static bool TryValidateBrowseRoot(
+            string fullPath,
+            IEnumerable<string>? configuredRoots,
+            out string? error)
+        {
+            error = null;
+            var hasAllowListConfig = configuredRoots != null && configuredRoots.Any(r => !string.IsNullOrWhiteSpace(r));
+            var allowedRoots = NormalizeBrowseRoots(configuredRoots);
+
+            if (hasAllowListConfig && allowedRoots.Count == 0)
+            {
+                error = "No valid allowed browse roots are configured.";
+                return false;
+            }
+
+            if (allowedRoots.Count > 0
+                && !allowedRoots.Any(root => IsPathWithinRoot(fullPath, root)))
+            {
+                error = "Path is outside allowed browse roots.";
+                return false;
+            }
+
+            return true;
+        }
     }
 }

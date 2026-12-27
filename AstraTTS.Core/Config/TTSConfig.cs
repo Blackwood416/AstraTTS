@@ -621,6 +621,65 @@ namespace AstraTTS.Core.Config
         public string? ConverterPython { get; set; }
 
         // ============================================================
+        // 环境变量密钥覆盖（不持久化回磁盘）
+        // ============================================================
+
+        public const string AdminApiKeyEnvVar = "ASTRATTS_ADMIN_API_KEY";
+        public const string OpenAIApiKeyEnvVar = "ASTRATTS_OPENAI_API_KEY";
+
+        private bool _adminApiKeyFromEnv;
+        private string? _persistedAdminApiKey;
+        private bool _openAIApiKeyFromEnv;
+        private string? _persistedOpenAIApiKey;
+
+        [JsonIgnore]
+        [YamlIgnore]
+        public bool IsAdminApiKeyFromEnvironment => _adminApiKeyFromEnv;
+
+        [JsonIgnore]
+        [YamlIgnore]
+        public bool IsOpenAIApiKeyFromEnvironment => _openAIApiKeyFromEnv;
+
+        [JsonIgnore]
+        [YamlIgnore]
+        public string? PersistedAdminApiKey => _adminApiKeyFromEnv ? _persistedAdminApiKey : AdminApiKey;
+
+        [JsonIgnore]
+        [YamlIgnore]
+        public string? PersistedOpenAIApiKey => _openAIApiKeyFromEnv ? _persistedOpenAIApiKey : OpenAIApiKey;
+
+        /// <summary>
+        /// 应用环境变量密钥覆盖（ASTRATTS_ADMIN_API_KEY / ASTRATTS_OPENAI_API_KEY）。
+        /// 环境变量非空时优先于配置文件，同时保留原始磁盘值以便保存时不将环境变量密钥写回磁盘。
+        /// </summary>
+        public void ApplyEnvironmentOverrides(Func<string, string?>? getEnvironmentVariable = null)
+        {
+            var getter = getEnvironmentVariable ?? Environment.GetEnvironmentVariable;
+
+            var envAdminKey = getter(AdminApiKeyEnvVar)?.Trim();
+            if (!string.IsNullOrEmpty(envAdminKey))
+            {
+                if (!_adminApiKeyFromEnv)
+                {
+                    _persistedAdminApiKey = AdminApiKey;
+                    _adminApiKeyFromEnv = true;
+                }
+                AdminApiKey = envAdminKey;
+            }
+
+            var envOpenAIKey = getter(OpenAIApiKeyEnvVar)?.Trim();
+            if (!string.IsNullOrEmpty(envOpenAIKey))
+            {
+                if (!_openAIApiKeyFromEnv)
+                {
+                    _persistedOpenAIApiKey = OpenAIApiKey;
+                    _openAIApiKeyFromEnv = true;
+                }
+                OpenAIApiKey = envOpenAIKey;
+            }
+        }
+
+        // ============================================================
         // 配置加载与保存
         // ============================================================
 
@@ -657,53 +716,73 @@ namespace AstraTTS.Core.Config
             return LoadOrCreate(appDirDefault);
         }
 
+        /// <summary>
+        /// 仅反序列化指定配置文件，不修改 LoadedPath 也不应用环境变量覆盖。
+        /// </summary>
+        public static TTSConfig DeserializeFile(string path)
+        {
+            var fullPath = Path.GetFullPath(path);
+            var content = File.ReadAllText(fullPath);
+            var extension = Path.GetExtension(fullPath).ToLower();
+
+            if (extension == ".yaml" || extension == ".yml")
+            {
+                var deserializer = new DeserializerBuilder()
+                    .WithNamingConvention(PascalCaseNamingConvention.Instance)
+                    .IgnoreUnmatchedProperties()
+                    .Build();
+                return deserializer.Deserialize<TTSConfig>(content) ?? new TTSConfig();
+            }
+            else
+            {
+                // Fallback to JSON
+                var options = new System.Text.Json.JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip
+                };
+                return System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options) ?? new TTSConfig();
+            }
+        }
+
         public static TTSConfig Load(string path)
         {
             _loadedPath = Path.GetFullPath(path);
-            if (!File.Exists(_loadedPath)) return new TTSConfig();
-            try
+            TTSConfig config;
+            if (!File.Exists(_loadedPath))
             {
-                var content = File.ReadAllText(_loadedPath);
-                var extension = Path.GetExtension(_loadedPath).ToLower();
+                config = new TTSConfig();
+            }
+            else
+            {
+                try
+                {
+                    config = DeserializeFile(_loadedPath);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Error loading config from {path}: {ex.Message}, using defaults.");
+                    config = new TTSConfig();
+                }
+            }
 
-                if (extension == ".yaml" || extension == ".yml")
-                {
-                    var deserializer = new DeserializerBuilder()
-                        .WithNamingConvention(PascalCaseNamingConvention.Instance)
-                        .IgnoreUnmatchedProperties()
-                        .Build();
-                    return deserializer.Deserialize<TTSConfig>(content) ?? new TTSConfig();
-                }
-                else
-                {
-                    // Fallback to JSON
-                    var options = new System.Text.Json.JsonSerializerOptions
-                    {
-                        PropertyNameCaseInsensitive = true,
-                        ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip
-                    };
-                    return System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options) ?? new TTSConfig();
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error loading config from {path}: {ex.Message}, using defaults.");
-                return new TTSConfig();
-            }
+            config.ApplyEnvironmentOverrides();
+            return config;
         }
 
         public static TTSConfig LoadOrCreate(string path)
         {
-            _loadedPath = path;
-            if (!File.Exists(path))
+            _loadedPath = Path.GetFullPath(path);
+            if (!File.Exists(_loadedPath))
             {
                 Console.WriteLine($"Config file not found at '{path}'. Creating default config...");
                 var defaultConfig = new TTSConfig();
-                defaultConfig.Save(path);
+                defaultConfig.Save(_loadedPath);
                 Console.WriteLine($"Default config created at '{path}'.");
+                defaultConfig.ApplyEnvironmentOverrides();
                 return defaultConfig;
             }
-            return Load(path);
+            return Load(_loadedPath);
         }
 
         public static TTSConfig Reload()
@@ -715,19 +794,27 @@ namespace AstraTTS.Core.Config
 
         public void Save(string path)
         {
+            var toSerialize = this;
+            if (_adminApiKeyFromEnv || _openAIApiKeyFromEnv)
+            {
+                toSerialize = (TTSConfig)MemberwiseClone();
+                if (_adminApiKeyFromEnv) toSerialize.AdminApiKey = _persistedAdminApiKey;
+                if (_openAIApiKeyFromEnv) toSerialize.OpenAIApiKey = _persistedOpenAIApiKey;
+            }
+
             var extension = Path.GetExtension(path).ToLower();
             if (extension == ".yaml" || extension == ".yml")
             {
                 var serializer = new SerializerBuilder()
                     .WithNamingConvention(PascalCaseNamingConvention.Instance)
                     .Build();
-                var yaml = serializer.Serialize(this);
+                var yaml = serializer.Serialize(toSerialize);
                 File.WriteAllText(path, yaml);
             }
             else
             {
                 var options = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
-                var json = System.Text.Json.JsonSerializer.Serialize(this, options);
+                var json = System.Text.Json.JsonSerializer.Serialize(toSerialize, options);
                 File.WriteAllText(path, json);
             }
         }

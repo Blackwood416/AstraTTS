@@ -108,7 +108,7 @@ const Config = {
             obj[key] = value;
         };
 
-        setProp(cfg, 'ResourcesDir', form.ResourcesDir.value);
+        // ResourcesDir 等安全敏感字段由服务端冻结，保存时保留 GET /api/tts/config 返回的原值。
         setProp(cfg, 'DefaultAvatarId', form.DefaultAvatarId.value);
         setProp(cfg, 'UseEngineV2', form.UseEngineV2.checked);
         setProp(cfg, 'GraphOptimizationLevel', parseInt(form.GraphOptimizationLevel.value));

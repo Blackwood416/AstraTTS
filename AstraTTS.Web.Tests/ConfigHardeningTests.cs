@@ -1,0 +1,511 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Web.Controllers;
+using AstraTTS.Web.Middleware;
+using AstraTTS.Web.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AstraTTS.Web.Tests
+{
+    [CollectionDefinition(nameof(ConfigHardeningCollection), DisableParallelization = true)]
+    public class ConfigHardeningCollection { }
+
+    [Collection(nameof(ConfigHardeningCollection))]
+    public class ConfigHardeningTests
+    {
+        private static readonly JsonSerializerOptions CamelCaseOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
+
+        private sealed class EnvScope : IDisposable
+        {
+            private readonly string? _prevAdmin;
+            private readonly string? _prevOpenAi;
+
+            public EnvScope(string? adminKey, string? openAiKey)
+            {
+                _prevAdmin = Environment.GetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar);
+                _prevOpenAi = Environment.GetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar);
+                Environment.SetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar, adminKey);
+                Environment.SetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar, openAiKey);
+            }
+
+            public void Dispose()
+            {
+                Environment.SetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar, _prevAdmin);
+                Environment.SetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar, _prevOpenAi);
+            }
+        }
+
+        private sealed class FakeEngine : ITtsEngine
+        {
+            public int SamplingRate => 32000;
+            public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
+            public Task<TtsResult> PredictAsync(string text, TtsOptions options) =>
+                Task.FromResult(new TtsResult { Audio = Array.Empty<float>(), TokenCount = 0, SampleRate = SamplingRate });
+            public async IAsyncEnumerable<float[]> PredictStreamAsync(
+                string text,
+                TtsOptions options,
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                yield break;
+            }
+            public void Dispose() { }
+        }
+
+        private sealed class TempWorkspace : IDisposable
+        {
+            public string Root { get; }
+            public string ConfigPath { get; }
+            public string TemplatePath { get; }
+            public string ResourcesDir { get; }
+
+            public TempWorkspace()
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-hardening-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v2", "default"));
+                ConfigPath = Path.Combine(Root, "config.yaml");
+                TemplatePath = Path.Combine(Root, "config.template.yaml");
+            }
+
+            public void Dispose()
+            {
+                try
+                {
+                    if (Directory.Exists(Root))
+                        Directory.Delete(Root, recursive: true);
+                }
+                catch
+                {
+                    // best effort cleanup
+                }
+            }
+        }
+
+        private static JsonElement ToJsonElement(object value)
+        {
+            var json = JsonSerializer.Serialize(value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.Clone();
+        }
+
+        [Fact]
+        public void EnvOverrides_ApplyOnLoadAndReload_AndAreNotPersistedToDisk()
+        {
+            using var ws = new TempWorkspace();
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                AdminApiKey = null,
+                OpenAIApiKey = null
+            };
+            initial.Save(ws.ConfigPath);
+
+            using var env = new EnvScope("env-admin-secret", "env-openai-secret");
+
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            Assert.Equal("env-admin-secret", loaded.AdminApiKey);
+            Assert.Equal("env-openai-secret", loaded.OpenAIApiKey);
+            Assert.True(loaded.IsAdminApiKeyFromEnvironment);
+            Assert.True(loaded.IsOpenAIApiKeyFromEnvironment);
+            Assert.Null(loaded.PersistedAdminApiKey);
+            Assert.Null(loaded.PersistedOpenAIApiKey);
+
+            // Saving must NOT write env-injected secrets back to disk
+            loaded.Speed = 1.4f;
+            loaded.Save(ws.ConfigPath);
+
+            var diskContent = File.ReadAllText(ws.ConfigPath);
+            Assert.DoesNotContain("env-admin-secret", diskContent);
+            Assert.DoesNotContain("env-openai-secret", diskContent);
+
+            var reloaded = TTSConfig.Reload();
+            Assert.Equal(1.4f, reloaded.Speed);
+            Assert.Equal("env-admin-secret", reloaded.AdminApiKey);
+            Assert.Equal("env-openai-secret", reloaded.OpenAIApiKey);
+        }
+
+        [Fact]
+        public void EnvOverrides_TakePrecedenceOverDiskKeys_AndPreserveDiskKeysOnSave()
+        {
+            using var ws = new TempWorkspace();
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                AdminApiKey = "disk-admin-key",
+                OpenAIApiKey = "disk-openai-key"
+            };
+            initial.Save(ws.ConfigPath);
+
+            using var env = new EnvScope("env-admin-key", "env-openai-key");
+
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            Assert.Equal("env-admin-key", loaded.AdminApiKey);
+            Assert.Equal("env-openai-key", loaded.OpenAIApiKey);
+            Assert.Equal("disk-admin-key", loaded.PersistedAdminApiKey);
+            Assert.Equal("disk-openai-key", loaded.PersistedOpenAIApiKey);
+
+            loaded.Save(ws.ConfigPath);
+            var diskConfig = TTSConfig.DeserializeFile(ws.ConfigPath);
+            Assert.Equal("disk-admin-key", diskConfig.AdminApiKey);
+            Assert.Equal("disk-openai-key", diskConfig.OpenAIApiKey);
+        }
+
+        [Fact]
+        public void EnvOverrides_ApplyOnLoadOrCreate_WithoutWritingEnvSecretsToNewFile()
+        {
+            using var ws = new TempWorkspace();
+            using var env = new EnvScope("env-admin-new", "env-openai-new");
+
+            var created = TTSConfig.LoadOrCreate(ws.ConfigPath);
+
+            Assert.Equal("env-admin-new", created.AdminApiKey);
+            Assert.Equal("env-openai-new", created.OpenAIApiKey);
+
+            var diskContent = File.ReadAllText(ws.ConfigPath);
+            Assert.DoesNotContain("env-admin-new", diskContent);
+            Assert.DoesNotContain("env-openai-new", diskContent);
+        }
+
+        [Fact]
+        public void OpenAIApiKeyGuard_EnforcesEnvOverriddenKey()
+        {
+            using var ws = new TempWorkspace();
+            new TTSConfig { ResourcesDir = ws.ResourcesDir, OpenAIApiKey = null }.Save(ws.ConfigPath);
+            using var env = new EnvScope(null, "env-openai-guard-key");
+
+            var config = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(config);
+            var guard = new OpenAIApiKeyGuard(sdk, NullLogger<OpenAIApiKeyGuard>.Instance);
+
+            var missingCtx = new DefaultHttpContext();
+            var missingFailure = guard.Authorize(missingCtx);
+            Assert.NotNull(missingFailure);
+            Assert.Equal(StatusCodes.Status401Unauthorized, missingFailure!.Value.StatusCode);
+
+            var validCtx = new DefaultHttpContext();
+            validCtx.Request.Headers.Authorization = "Bearer env-openai-guard-key";
+            Assert.Null(guard.Authorize(validCtx));
+        }
+
+        [Fact]
+        public void GetConfig_OmitsPlaintextKeys_AndExposesConfiguredFlags()
+        {
+            var configWithKeys = new TTSConfig
+            {
+                AdminApiKey = "super-secret-admin",
+                OpenAIApiKey = "super-secret-openai"
+            };
+            using var sdk1 = new AstraTtsSdk(configWithKeys);
+            var controller1 = new TtsController(sdk1, new StreamSessionManager());
+
+            var ok1 = Assert.IsType<OkObjectResult>(controller1.GetConfig());
+            var json1 = JsonSerializer.Serialize(ok1.Value, CamelCaseOptions);
+            Assert.DoesNotContain("super-secret-admin", json1);
+            Assert.DoesNotContain("super-secret-openai", json1);
+
+            using var doc1 = JsonDocument.Parse(json1);
+            Assert.False(doc1.RootElement.TryGetProperty("adminApiKey", out _));
+            Assert.False(doc1.RootElement.TryGetProperty("openAIApiKey", out _));
+            Assert.True(doc1.RootElement.GetProperty("adminApiKeyConfigured").GetBoolean());
+            Assert.True(doc1.RootElement.GetProperty("openAIApiKeyConfigured").GetBoolean());
+
+            var configWithoutKeys = new TTSConfig
+            {
+                AdminApiKey = null,
+                OpenAIApiKey = null
+            };
+            using var sdk2 = new AstraTtsSdk(configWithoutKeys);
+            var controller2 = new TtsController(sdk2, new StreamSessionManager());
+
+            var ok2 = Assert.IsType<OkObjectResult>(controller2.GetConfig());
+            var json2 = JsonSerializer.Serialize(ok2.Value, CamelCaseOptions);
+            using var doc2 = JsonDocument.Parse(json2);
+            Assert.False(doc2.RootElement.TryGetProperty("adminApiKey", out _));
+            Assert.False(doc2.RootElement.TryGetProperty("openAIApiKey", out _));
+            Assert.False(doc2.RootElement.GetProperty("adminApiKeyConfigured").GetBoolean());
+            Assert.False(doc2.RootElement.GetProperty("openAIApiKeyConfigured").GetBoolean());
+        }
+
+        [Fact]
+        public async Task UpdateConfig_AllowsUnchangedRoundTripAndTuningUpdates_WithoutPersistingEnvSecrets()
+        {
+            using var ws = new TempWorkspace();
+            var allowedRoot = Path.Combine(ws.Root, "allowed");
+            Directory.CreateDirectory(allowedRoot);
+
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                ConverterPython = "/opt/venv/bin/python3",
+                AllowedBrowseRoots = new List<string> { allowedRoot },
+                EnableAdminEndpoints = true,
+                AdminApiKey = null,
+                OpenAIApiKey = null,
+                Speed = 1.0f,
+                TopK = 15
+            };
+            initial.Save(ws.ConfigPath);
+
+            using var env = new EnvScope("env-admin-roundtrip", "env-openai-roundtrip");
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(loaded, _ => new FakeEngine());
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            // Simulate WebUI round-trip: GET /api/tts/config -> modify tuning & G2P -> POST /api/tts/config
+            var getOk = Assert.IsType<OkObjectResult>(controller.GetConfig());
+            var redactedNode = Assert.IsType<JsonObject>(getOk.Value);
+            redactedNode["speed"] = 1.35f;
+            redactedNode["topK"] = 25;
+            redactedNode["g2P"]!["priorityMode"] = 2;
+
+            var payload = ToJsonElement(redactedNode);
+            var result = await controller.UpdateConfig(payload);
+            var ok = Assert.IsType<OkObjectResult>(result);
+            Assert.NotNull(ok.Value);
+
+            // Verify tuning updated and frozen fields + env overrides preserved
+            Assert.Equal(1.35f, sdk.Config.Speed);
+            Assert.Equal(25, sdk.Config.TopK);
+            Assert.Equal(2, sdk.Config.G2P.PriorityMode);
+            Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
+            Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
+            Assert.Equal("env-admin-roundtrip", sdk.Config.AdminApiKey);
+            Assert.Equal("env-openai-roundtrip", sdk.Config.OpenAIApiKey);
+
+            // Verify env secrets were never written to disk
+            var diskContent = File.ReadAllText(ws.ConfigPath);
+            Assert.DoesNotContain("env-admin-roundtrip", diskContent);
+            Assert.DoesNotContain("env-openai-roundtrip", diskContent);
+        }
+
+        [Theory]
+        [InlineData("converterPython", "/bin/sh")]
+        [InlineData("resourcesDir", "/etc")]
+        [InlineData("adminApiKey", "attacker-key")]
+        [InlineData("openAIApiKey", "attacker-openai-key")]
+        public async Task UpdateConfig_RejectsModifyingFrozenStringField_With403(string fieldName, string newValue)
+        {
+            using var ws = new TempWorkspace();
+            new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                ConverterPython = "/opt/venv/bin/python3",
+                AdminApiKey = "real-admin-key",
+                OpenAIApiKey = "real-openai-key"
+            }.Save(ws.ConfigPath);
+
+            using var env = new EnvScope(null, null);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(loaded);
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            var getOk = Assert.IsType<OkObjectResult>(controller.GetConfig());
+            var node = Assert.IsType<JsonObject>(getOk.Value);
+            node[fieldName] = newValue;
+
+            var result = await controller.UpdateConfig(ToJsonElement(node));
+            var objResult = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(StatusCodes.Status403Forbidden, objResult.StatusCode);
+        }
+
+        [Fact]
+        public async Task UpdateConfig_RejectsClearingConfiguredSecrets_With403()
+        {
+            using var ws = new TempWorkspace();
+            new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                AdminApiKey = "real-admin-key",
+                OpenAIApiKey = "real-openai-key"
+            }.Save(ws.ConfigPath);
+
+            using var env = new EnvScope(null, null);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(loaded);
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            var node1 = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(controller.GetConfig()).Value);
+            node1["adminApiKey"] = null;
+            var res1 = Assert.IsType<ObjectResult>(await controller.UpdateConfig(ToJsonElement(node1)));
+            Assert.Equal(StatusCodes.Status403Forbidden, res1.StatusCode);
+
+            var node2 = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(controller.GetConfig()).Value);
+            node2["openAIApiKey"] = "";
+            var res2 = Assert.IsType<ObjectResult>(await controller.UpdateConfig(ToJsonElement(node2)));
+            Assert.Equal(StatusCodes.Status403Forbidden, res2.StatusCode);
+        }
+
+        [Fact]
+        public async Task UpdateConfig_RejectsModifyingEnableAdminEndpointsAndAllowedBrowseRoots_With403()
+        {
+            using var ws = new TempWorkspace();
+            new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                EnableAdminEndpoints = true,
+                AllowedBrowseRoots = new List<string> { ws.ResourcesDir }
+            }.Save(ws.ConfigPath);
+
+            using var env = new EnvScope(null, null);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(loaded);
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            var node1 = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(controller.GetConfig()).Value);
+            node1["enableAdminEndpoints"] = false;
+            var res1 = Assert.IsType<ObjectResult>(await controller.UpdateConfig(ToJsonElement(node1)));
+            Assert.Equal(StatusCodes.Status403Forbidden, res1.StatusCode);
+
+            var node2 = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(controller.GetConfig()).Value);
+            node2["allowedBrowseRoots"] = new JsonArray("/");
+            var res2 = Assert.IsType<ObjectResult>(await controller.UpdateConfig(ToJsonElement(node2)));
+            Assert.Equal(StatusCodes.Status403Forbidden, res2.StatusCode);
+
+            var node3 = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(controller.GetConfig()).Value);
+            node3["allowedBrowseRoots"] = null;
+            var res3 = Assert.IsType<ObjectResult>(await controller.UpdateConfig(ToJsonElement(node3)));
+            Assert.Equal(StatusCodes.Status403Forbidden, res3.StatusCode);
+        }
+
+        [Fact]
+        public async Task ResetConfig_RestoresTemplateDefaults_WhilePreservingSecurityFieldsAndEnvOverrides()
+        {
+            using var ws = new TempWorkspace();
+            var allowedRoot = Path.Combine(ws.Root, "allowed");
+            Directory.CreateDirectory(allowedRoot);
+
+            // Write template with default tuning values and empty security fields
+            var template = new TTSConfig
+            {
+                ResourcesDir = "./resources",
+                Speed = 1.0f,
+                TopK = 15,
+                ConverterPython = null,
+                AllowedBrowseRoots = null,
+                EnableAdminEndpoints = true,
+                AdminApiKey = null,
+                OpenAIApiKey = null
+            };
+            template.Save(ws.TemplatePath);
+
+            // Write active config with customized tuning AND security fields
+            var active = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                Speed = 1.8f,
+                TopK = 42,
+                ConverterPython = "/opt/venv/bin/python3",
+                AllowedBrowseRoots = new List<string> { allowedRoot },
+                EnableAdminEndpoints = true,
+                AdminApiKey = null,
+                OpenAIApiKey = "disk-openai-key"
+            };
+            active.Save(ws.ConfigPath);
+
+            using var env = new EnvScope("env-admin-reset", null);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+            using var sdk = new AstraTtsSdk(loaded, _ => new FakeEngine());
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            var result = await controller.ResetConfig();
+            Assert.IsType<OkObjectResult>(result);
+
+            // Tuning fields restored from template
+            Assert.Equal(1.0f, sdk.Config.Speed);
+            Assert.Equal(15, sdk.Config.TopK);
+
+            // Security-critical fields and env overrides preserved
+            Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
+            Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
+            Assert.True(sdk.Config.EnableAdminEndpoints);
+            Assert.Equal("env-admin-reset", sdk.Config.AdminApiKey);
+            Assert.Equal("disk-openai-key", sdk.Config.OpenAIApiKey);
+
+            // Env secret must NOT be persisted to disk
+            var diskContent = File.ReadAllText(ws.ConfigPath);
+            Assert.DoesNotContain("env-admin-reset", diskContent);
+            Assert.Contains("disk-openai-key", diskContent);
+        }
+
+        [Fact]
+        public void CopyFile_EnforcesAllowedBrowseRoots_IncludingSymlinks()
+        {
+            using var ws = new TempWorkspace();
+            var allowedDir = Path.Combine(ws.Root, "allowed");
+            var outsideDir = Path.Combine(ws.Root, "outside");
+            var targetDir = Path.Combine(ws.ResourcesDir, "avatars", "demo", "references");
+            Directory.CreateDirectory(allowedDir);
+            Directory.CreateDirectory(outsideDir);
+            Directory.CreateDirectory(targetDir);
+
+            var allowedFile = Path.Combine(allowedDir, "ok.wav");
+            var outsideFile = Path.Combine(outsideDir, "secret.wav");
+            File.WriteAllText(allowedFile, "allowed-audio");
+            File.WriteAllText(outsideFile, "outside-secret");
+
+            var config = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                AllowedBrowseRoots = new List<string> { allowedDir }
+            };
+            using var sdk = new AstraTtsSdk(config);
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            // 1. Inside AllowedBrowseRoots -> succeeds
+            var okResult = controller.CopyFile(allowedFile, targetDir);
+            Assert.IsType<OkObjectResult>(okResult);
+            Assert.True(File.Exists(Path.Combine(targetDir, "ok.wav")));
+
+            // 2. Outside AllowedBrowseRoots -> 403
+            var outsideResult = Assert.IsType<ObjectResult>(controller.CopyFile(outsideFile, targetDir));
+            Assert.Equal(StatusCodes.Status403Forbidden, outsideResult.StatusCode);
+            Assert.False(File.Exists(Path.Combine(targetDir, "secret.wav")));
+
+            // 3. Symlink inside AllowedBrowseRoots pointing outside -> 403
+            var escapeLink = Path.Combine(allowedDir, "escape.wav");
+            try
+            {
+                File.CreateSymbolicLink(escapeLink, outsideFile);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                return;
+            }
+
+            var symlinkResult = Assert.IsType<ObjectResult>(controller.CopyFile(escapeLink, targetDir));
+            Assert.Equal(StatusCodes.Status403Forbidden, symlinkResult.StatusCode);
+            Assert.False(File.Exists(Path.Combine(targetDir, "escape.wav")));
+        }
+
+        [Fact]
+        public void CopyFile_RejectsWhenAllowedBrowseRootsContainsOnlyInvalidEntries()
+        {
+            using var ws = new TempWorkspace();
+            var sourceFile = Path.Combine(ws.Root, "sample.wav");
+            var targetDir = Path.Combine(ws.ResourcesDir, "avatars", "demo");
+            File.WriteAllText(sourceFile, "audio");
+            Directory.CreateDirectory(targetDir);
+
+            var config = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                AllowedBrowseRoots = new List<string> { "bad\0root" }
+            };
+            using var sdk = new AstraTtsSdk(config);
+            var controller = new TtsController(sdk, new StreamSessionManager());
+
+            var result = Assert.IsType<ObjectResult>(controller.CopyFile(sourceFile, targetDir));
+            Assert.Equal(StatusCodes.Status403Forbidden, result.StatusCode);
+        }
+    }
+}
