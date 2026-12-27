@@ -103,6 +103,58 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public void Readyz_WhenNotInitializedWithStartupError_Returns503WithStartupError()
+        {
+            var result = Assert.IsType<ObjectResult>(
+                HealthController.EvaluateReadiness(
+                    initialized: false,
+                    availableEngines: 0,
+                    activeLeases: 0,
+                    startupError: "model weights missing"));
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+            var root = SerializeResult(result);
+            Assert.Equal("not_ready", root.GetProperty("status").GetString());
+            Assert.False(root.GetProperty("initialized").GetBoolean());
+            Assert.Equal("model weights missing", root.GetProperty("startupError").GetString());
+            Assert.Contains("model weights missing", root.GetProperty("reason").GetString());
+        }
+
+        [Fact]
+        public void Readyz_WhenInitializedWithStaleStartupError_IgnoresErrorAndReturns200()
+        {
+            var result = Assert.IsType<OkObjectResult>(
+                HealthController.EvaluateReadiness(
+                    initialized: true,
+                    availableEngines: 1,
+                    activeLeases: 0,
+                    startupError: "stale warmup error"));
+
+            Assert.Equal(StatusCodes.Status200OK, result.StatusCode);
+            var root = SerializeResult(result);
+            Assert.Equal("ready", root.GetProperty("status").GetString());
+            Assert.True(root.GetProperty("initialized").GetBoolean());
+            Assert.False(root.TryGetProperty("startupError", out _));
+        }
+
+        [Fact]
+        public void Readyz_WhenInitializedWithoutEnginesAndStaleStartupError_IgnoresStaleError()
+        {
+            var result = Assert.IsType<ObjectResult>(
+                HealthController.EvaluateReadiness(
+                    initialized: true,
+                    availableEngines: 0,
+                    activeLeases: 0,
+                    startupError: "stale warmup error"));
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+            var root = SerializeResult(result);
+            Assert.Equal("not_ready", root.GetProperty("status").GetString());
+            Assert.True(root.GetProperty("initialized").GetBoolean());
+            Assert.False(root.TryGetProperty("startupError", out _));
+        }
+
+        [Fact]
         public void HealthEndpoints_AreNotProtectedByAuthAttributes()
         {
             var controllerType = typeof(HealthController);

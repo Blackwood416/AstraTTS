@@ -11,10 +11,12 @@ namespace AstraTTS.Web.Controllers
     public class HealthController : ControllerBase
     {
         private readonly AstraTtsSdk _sdk;
+        private readonly TtsWarmupService? _warmupService;
 
-        public HealthController(AstraTtsSdk sdk)
+        public HealthController(AstraTtsSdk sdk, TtsWarmupService? warmupService = null)
         {
             _sdk = sdk;
+            _warmupService = warmupService;
         }
 
         /// <summary>存活探针：进程可响应即返回 200，SDK 未初始化时也正常工作。</summary>
@@ -33,10 +35,18 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("/readyz")]
         public IActionResult GetReady()
         {
-            return EvaluateReadiness(_sdk.IsInitialized, _sdk.AvailableEngines, _sdk.ActiveLeases);
+            return EvaluateReadiness(
+                _sdk.IsInitialized,
+                _sdk.AvailableEngines,
+                _sdk.ActiveLeases,
+                _warmupService?.StartupError);
         }
 
-        public static IActionResult EvaluateReadiness(bool initialized, int availableEngines, int activeLeases)
+        public static IActionResult EvaluateReadiness(
+            bool initialized,
+            int availableEngines,
+            int activeLeases,
+            string? startupError = null)
         {
             if (initialized && availableEngines + activeLeases > 0)
             {
@@ -49,9 +59,26 @@ namespace AstraTTS.Web.Controllers
                 });
             }
 
+            bool hasStartupError = !initialized && !string.IsNullOrWhiteSpace(startupError);
             string reason = !initialized
-                ? "engine pool is not initialized"
+                ? (hasStartupError ? $"engine pool warmup failed: {startupError}" : "engine pool is not initialized")
                 : "no available or active engines";
+
+            if (hasStartupError)
+            {
+                return new ObjectResult(new
+                {
+                    status = "not_ready",
+                    initialized,
+                    availableEngines,
+                    activeLeases,
+                    reason,
+                    startupError
+                })
+                {
+                    StatusCode = StatusCodes.Status503ServiceUnavailable
+                };
+            }
 
             return new ObjectResult(new
             {
