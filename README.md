@@ -144,33 +144,63 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 > 注意：macOS 版仅启用 **v1 推理引擎**，v2 / v2ProPlus 暂未在 macOS 上启用。
 
 ### 2. Docker 部署 (推荐服务器使用)
-项目内置了由多阶段构建优化的 Dockerfile。你可以通过下载模型独立包 (`resources-minimal`) 来部署：
+项目内置了多阶段构建的 `Dockerfile`，提供两个运行目标：
+- **`slim`（默认）**：基于 `.NET 10` 运行时，内置 `ffmpeg`（支持 OpenAI `/v1/audio/speech` 默认 MP3 输出）与 `curl`（内置 `/healthz` 健康检查），不含 Python/PyTorch，镜像体积更小，适合生产推理部署。
+- **`full`（可选，`--target full`）**：在 `slim` 基础上额外安装 `python3` 与 `/opt/venv` 转换依赖（含 CPU 版 `torch`），适合需要在容器内使用 WebUI 模型转换的场景。
 
-- **模型资源获取**: 由于核心模型体积较大，项目不再通过 Git LFS 托管。请前往 [GitHub Releases](https://github.com/Blackwood416/AstraTTS/releases) 下载 `resources-minimal.zip` ，并将其解压到源码根目录下的 `resources-minimal` 文件夹中。
+容器默认以**非 root 用户 `app`（UID `1654`）**运行，且镜像不再内置模型文件，需在运行时通过 `-v` 挂载宿主机资源目录：
+
+- **模型资源获取**: 由于核心模型体积较大，项目不再通过 Git LFS 托管。请前往 [GitHub Releases](https://github.com/Blackwood416/AstraTTS/releases) 下载 `resources-minimal.zip`，解压后通过 `-v` 挂载到容器的 `/app/resources`。
 
 ```bash
 # 1. 克隆代码仓库
 git clone https://github.com/Blackwood416/AstraTTS.git
 cd AstraTTS
 
-# 2. 准备模型资源
-# 从 GitHub Releases 快速下载并解压核心资源
+# 2. 准备模型资源（从 GitHub Releases 下载并解压至 ./resources-minimal）
 wget https://github.com/Blackwood416/AstraTTS/releases/latest/download/resources-minimal.zip
 unzip resources-minimal.zip
 rm resources-minimal.zip
 
-# 3. 极速构建 Docker 镜像 (已针对国内网络加速，依赖的 apt 与 pip 已默认使用清华源，docker 镜像文件使用渡渡鸟镜像同步站 https://docker.aityp.com/ 提供的加速节点，如果发现节点无法访问可以自行修改 Dockerfile 中的镜像源)
+# 3. 构建 Docker 镜像（默认构建 slim 推理镜像；无需提前下载 resources-minimal 即可构建）
 docker build -t astratts-server:latest .
 
-# 4. 运行容器
-# 建议通过 -v 参数将本地的 resources 目录挂载进容器内部，以便于你随时在宿主机管理和更新模型文件。
+# 如需在容器内使用 WebUI 模型转换（含 Python 与 /opt/venv 依赖），请构建 full 目标：
+# docker build --target full -t astratts-server:full .
+
+# 4. 配置宿主机目录权限并运行容器
+# 容器以 UID 1654（app 用户）运行：
+# - 若需通过 WebUI 上传参考音频、修改音色或转换模型，请赋予 UID 1654 写权限：
+sudo chown -R 1654:1654 ./resources-minimal
 docker run -d --name astratts \
   -p 5000:5000 \
-  -v ./resources:/app/resources \
+  -v ./resources-minimal:/app/resources \
   astratts-server:latest
+
+# 若仅做只读推理（无需 WebUI 写入资源目录），可使用 :ro 只读挂载而无需修改宿主机属主：
+# docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
+# 如使用完整的 V2/V5 资源目录，将上述 ./resources-minimal 替换为 ./resources，并挂载自定义 config.yaml 即可。
 ```
 
-容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。配置热重载、音色库管理以及 V1/V2/V5 模型转换脚本均已随镜像提供（V5 上游依赖见下文）。
+#### 国内网络加速构建（可选）
+`Dockerfile` 默认使用官方上游源（`mcr.microsoft.com`、Ubuntu 官方源、PyPI、PyTorch CPU 源）。中国大陆环境可通过 `--build-arg` 按需传入镜像源，无需修改 `Dockerfile`：
+
+```bash
+docker build \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  -t astratts-server:latest .
+
+# 构建 full 目标时可同时指定 PyPI 与 PyTorch CPU 镜像源：
+docker build --target full \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
+  -t astratts-server:full .
+```
+
+容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板，Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
 
 ### 3. 局域网访问 (跨设备使用)
 

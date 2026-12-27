@@ -1,68 +1,117 @@
 # ==========================================
-# 阶段 1: 编译构建 C# 项目
+# Global Build Arguments
 # ==========================================
-ARG REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com
+ARG REGISTRY=mcr.microsoft.com
+
+# ==========================================
+# Stage 1: Build .NET Web Project
+# ==========================================
 FROM ${REGISTRY}/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-# 拷贝依赖文件并还原
+# Copy all referenced .csproj files first for layer-cached restore
 COPY ["AstraTTS.Web/AstraTTS.Web.csproj", "AstraTTS.Web/"]
 COPY ["AstraTTS.Core/AstraTTS.Core.csproj", "AstraTTS.Core/"]
-COPY ["AstraTTS.CLI/AstraTTS.CLI.csproj", "AstraTTS.CLI/"]
+COPY ["AstraTTS.Inference/AstraTTS.Inference.csproj", "AstraTTS.Inference/"]
+COPY ["AstraTTS.Vulkan/AstraTTS.Vulkan.csproj", "AstraTTS.Vulkan/"]
 RUN dotnet restore "AstraTTS.Web/AstraTTS.Web.csproj"
 
-# 拷贝全部源码
+# Copy remaining source code and publish Web project
 COPY . .
-
-# 编译并发布 Web 项目
 WORKDIR "/src/AstraTTS.Web"
 RUN dotnet publish "AstraTTS.Web.csproj" -c Release -o /app/publish /p:UseAppHost=false
 
-# 准备配置文件和跨平台工具脚本
+# Prepare default config templates and cross-platform converter scripts
 WORKDIR "/src"
 RUN cp config.template.yaml /app/publish/config.template.yaml && \
     cp config.template.v1.yaml /app/publish/config.template.v1.yaml && \
     cp config.template.v1.yaml /app/publish/config.yaml && \
-    # 拷贝 tools/converter 目录（v1 + v2ProPlus/v5 ONNX + native safetensors；移除 Windows runtime）
     mkdir -p /app/publish/tools/converter && \
     find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} /app/publish/tools/converter/ \; && \
     cp -r tools/converter/templates /app/publish/tools/converter/
 
 # ==========================================
-# 阶段 2: 最终运行环境 (包含 .NET 10, Python 3.12, 和 模型资源)
+# Stage 2: Hardened Runtime Base (.NET 10 + ffmpeg + curl)
 # ==========================================
-ARG REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com
-FROM ${REGISTRY}/dotnet/aspnet:10.0 AS final
+FROM ${REGISTRY}/dotnet/aspnet:10.0 AS runtime-base
 WORKDIR /app
 
-# 安装依赖 (针对 Ubuntu Noble)
-# 1. 系统依赖
-RUN sed -i 's/archive.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources && \
-    sed -i 's/security.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources || true && \
+# Optional apt mirror override (e.g. mirrors.tuna.tsinghua.edu.cn); untouched by default
+ARG APT_MIRROR=""
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        MIRROR_HOST="$(echo "${APT_MIRROR}" | sed -E 's|^https?://||; s|/$||')"; \
+        for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+            [ -f "$f" ] && sed -i "s|archive.ubuntu.com|${MIRROR_HOST}|g; s|security.ubuntu.com|${MIRROR_HOST}|g; s|ports.ubuntu.com|${MIRROR_HOST}|g" "$f"; \
+        done; \
+    fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-    python3 \
-    python3-pip \
-    python3-venv \
+        ffmpeg \
+        curl \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# 2. Python 环境与依赖 (强制安装 CPU 版 torch 以缩减数 GB 的体积)
-ENV VIRTUAL_ENV=/opt/venv
-RUN python3 -m venv $VIRTUAL_ENV
-ENV PATH="$VIRTUAL_ENV/bin:$PATH"
-RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    onnx onnxruntime onnxsim numpy safetensors transformers librosa soundfile && \
-    pip install --no-cache-dir torch -f https://mirrors.aliyun.com/pytorch-wheels/cpu
-
-# 从构建阶段拷贝编译好的程序
+# Copy published application artifacts
 COPY --from=build /app/publish .
 
-# 拷贝核心资源文件夹 (避免在 build 阶段带入导致双重冗余)
-COPY resources-minimal /app/resources
+# Create empty mount point for model resources and grant non-root app user (UID 1654) write access
+RUN mkdir -p /app/resources && \
+    chown -R app:app /app/resources /app/config.yaml
 
-# 暴露端口
+# Expose HTTP port and configure ASP.NET Core listener
 EXPOSE 5000
 ENV ASPNETCORE_URLS=http://+:5000
 
-# 运行 Web 服务
+# Run as built-in non-root user (app, UID 1654)
+USER app
+
+# Liveness probe against /healthz (returns 200 even before models are mounted/warmed up)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://localhost:5000/healthz || exit 1
+
 ENTRYPOINT ["dotnet", "astra-server.dll"]
+
+# ==========================================
+# Stage 3: Full Runtime (adds Python + /opt/venv model converter deps)
+# Build with: docker build --target full -t astratts-server:full .
+# ==========================================
+FROM runtime-base AS full
+USER root
+
+ARG PIP_INDEX_URL=""
+ARG PYTORCH_WHEEL_INDEX=""
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-venv \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ENV VIRTUAL_ENV=/opt/venv
+RUN python3 -m venv "$VIRTUAL_ENV"
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+
+RUN PIP_ARGS="--no-cache-dir"; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+        PIP_ARGS="${PIP_ARGS} -i ${PIP_INDEX_URL}"; \
+    fi; \
+    pip install ${PIP_ARGS} \
+        onnx onnxruntime onnxsim numpy safetensors transformers librosa soundfile && \
+    if [ -n "${PYTORCH_WHEEL_INDEX}" ]; then \
+        case "${PYTORCH_WHEEL_INDEX}" in \
+            */simple|*/simple/|*/whl/*) \
+                pip install --no-cache-dir torch --index-url "${PYTORCH_WHEEL_INDEX}" ;; \
+            *) \
+                pip install ${PIP_ARGS} torch -f "${PYTORCH_WHEEL_INDEX}" ;; \
+        esac; \
+    else \
+        pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
+    fi
+
+USER app
+
+# ==========================================
+# Stage 4: Default Slim Runtime (no Python/PyTorch)
+# Build with: docker build -t astratts-server:slim .
+# ==========================================
+FROM runtime-base AS slim
