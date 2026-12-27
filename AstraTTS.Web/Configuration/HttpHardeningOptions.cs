@@ -38,5 +38,14 @@ namespace AstraTTS.Web.Configuration
 
         /// <summary>超出配额时允许排队等待的请求数（0 表示立即返回 429）。</summary>
         public int QueueLimit { get; set; } = 0;
+
+        /// <summary>
+        /// 是否信任反向代理的 X-Forwarded-For / X-Forwarded-Proto 头（默认关闭）。
+        /// 在 Docker/Nginx 等反代后部署时开启，并建议配置 KnownProxies 限制可信代理。
+        /// </summary>
+        public bool TrustForwardedHeaders { get; set; } = false;
+
+        /// <summary>可信代理 IP 列表；开启 TrustForwardedHeaders 且留空时信任所有代理（需确保服务不直接暴露公网）。</summary>
+        public string[] KnownProxies { get; set; } = Array.Empty<string>();
     }
 }
