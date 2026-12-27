@@ -110,12 +110,42 @@ def extract_state_dict(ckpt: dict, prefix: str = "") -> dict:
     return cleaned
 
 
-def inject_weights_to_onnx(template_onnx_path: str, state_dict: dict, output_onnx_path: str, key_prefixes: list = None) -> tuple[int, int]:
+_NON_WEIGHT_ONNX_DTYPES = frozenset({
+    onnx.TensorProto.INT8,
+    onnx.TensorProto.UINT8,
+    onnx.TensorProto.INT16,
+    onnx.TensorProto.UINT16,
+    onnx.TensorProto.INT32,
+    onnx.TensorProto.UINT32,
+    onnx.TensorProto.INT64,
+    onnx.TensorProto.UINT64,
+    onnx.TensorProto.BOOL,
+})
+
+
+def _is_allowed_unmatched_initializer(init, allowed_names: set[str]) -> bool:
+    name = init.name
+    if name in allowed_names:
+        return True
+    if name.endswith(("_quantized", "_zero_point")):
+        return False
+    return getattr(init, "data_type", None) in _NON_WEIGHT_ONNX_DTYPES
+
+
+def inject_weights_to_onnx(
+    template_onnx_path: str,
+    state_dict: dict,
+    output_onnx_path: str,
+    key_prefixes: list = None,
+    allowed_unmatched: list | set | tuple | None = None,
+) -> tuple[int, int]:
     logger.info(f"Injecting weights into {Path(template_onnx_path).name} -> {Path(output_onnx_path).name}...")
     model = onnx.load(template_onnx_path, load_external_data=False)
 
+    allowed_names = set(allowed_unmatched or ())
     matched = 0
-    missing = []
+    allowed_missing = []
+    unexpected_missing = []
 
     # Map candidate variations
     for init in model.graph.initializer:
@@ -145,30 +175,42 @@ def inject_weights_to_onnx(template_onnx_path: str, state_dict: dict, output_onn
             # Verify shape compatibility
             init_shape = list(init.dims)
             if init_shape and list(arr.shape) != init_shape:
-                # Shape mismatch warning
                 if arr.size == np.prod(init_shape):
                     arr = arr.reshape(init_shape)
                 else:
-                    logger.warning(f"Shape mismatch for {init_name}: ONNX {init_shape} vs StateDict {list(arr.shape)}")
-                    continue
+                    raise ValueError(
+                        f"Shape mismatch for {init_name}: ONNX {init_shape} vs StateDict {list(arr.shape)}"
+                    )
 
-            new_init = numpy_helper.from_array(arr.astype(np.float32), name=init_name)
+            arr_f32 = arr.astype(np.float32)
+            if not np.isfinite(arr_f32).all():
+                raise ValueError(f"Non-finite values in weight tensor {init_name}")
+
+            new_init = numpy_helper.from_array(arr_f32, name=init_name)
             init.CopyFrom(new_init)
             matched += 1
+        elif _is_allowed_unmatched_initializer(init, allowed_names):
+            allowed_missing.append(init_name)
         else:
-            missing.append(init_name)
+            unexpected_missing.append(init_name)
+
+    if unexpected_missing:
+        raise ValueError(
+            f"Unexpected unmatched initializers in {Path(template_onnx_path).name} "
+            f"({len(unexpected_missing)}): {unexpected_missing[:10]}"
+        )
 
     total_inits = len(model.graph.initializer)
     match_pct = (matched / total_inits) * 100 if total_inits > 0 else 0
     logger.info(f"  Matched {matched}/{total_inits} initializers ({match_pct:.1f}%).")
-    if missing and len(missing) < 10:
-        logger.info(f"  Unmatched: {missing}")
-    elif len(missing) >= 10:
-        logger.info(f"  Unmatched count: {len(missing)} (keeping template initial values)")
+    if allowed_missing:
+        logger.info(f"  Allowed non-weight constants kept from template ({len(allowed_missing)}): {allowed_missing[:10]}")
 
-    os.makedirs(os.path.dirname(output_onnx_path), exist_ok=True)
+    out_dir = os.path.dirname(output_onnx_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     onnx.save(model, output_onnx_path)
-    return matched, len(missing)
+    return matched, len(allowed_missing)
 
 
 def generate_config_json(sovits_ckpt: dict, gpt_ckpt: dict, template_config_path: str, output_path: str):

@@ -55,6 +55,10 @@ def validate_state(state: dict[str, torch.Tensor]) -> None:
         dtypes = sorted({str(t.dtype) for t in state.values()})
         raise ValueError(f"native V5 vocoder currently requires F32 weights, got {dtypes}")
 
+    for name, tensor in state.items():
+        if not torch.isfinite(tensor).all():
+            raise ValueError(f"{name}: non-finite values")
+
     shapes = {
         "conv_pre.weight": (512, 100, 7),
         "conv_post.weight": (1, 16, 7),

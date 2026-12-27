@@ -214,7 +214,12 @@ def convert_model(
     elif verify:
         from verify_model_dir import format_report, verify_model_dir as verify_directory
 
-        report = verify_directory(model_dir, fmt=resolved)
+        report = verify_directory(
+            model_dir,
+            fmt=resolved,
+            check_sources=True,
+            check_values=True,
+        )
         print(format_report(report), flush=True)
         if not report["valid"]:
             raise RuntimeError("model directory verification failed: " + "; ".join(report["errors"][:5]))

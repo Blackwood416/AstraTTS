@@ -30,6 +30,73 @@ PREDICT_VOCAB = 1025
 MAX_POS = 4000
 
 
+_PASSTHROUGH_OPS = frozenset({"Cast", "Mul", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "DequantizeLinear"})
+
+
+def _build_consumers(nodes) -> dict[str, list]:
+    consumers: dict[str, list] = {}
+    for node in nodes:
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(node)
+    return consumers
+
+
+def _validate_position_table(
+    pos: np.ndarray,
+    output_name: str,
+    consumers: dict[str, list],
+) -> None:
+    if not np.isfinite(pos).all():
+        raise ValueError("position_table: non-finite values")
+    max_abs = float(np.abs(pos).max())
+    if max_abs > 1.0 + 1e-5:
+        raise ValueError(f"position_table: sinusoidal values out of [-1, 1] range (max abs {max_abs:.6g})")
+    if max_abs < 0.99:
+        raise ValueError(f"position_table: unexpectedly small sinusoidal amplitude (max abs {max_abs:.6g})")
+    if pos.shape[0] > 1 and bool(np.allclose(pos[0], pos[1])):
+        raise ValueError("position_table: consecutive position rows are identical")
+    if not consumers.get(output_name):
+        raise ValueError(f"position_table: constant output {output_name!r} has no consuming nodes in graph")
+
+
+def _verify_linear_consumer(
+    node,
+    expected_bias: str | None,
+    consumers: dict[str, list],
+    graph_outputs: set[str],
+) -> None:
+    if not node.output:
+        raise ValueError(f"{node.name}: node has no output")
+    out_name = node.output[0]
+    direct = consumers.get(out_name, [])
+    if expected_bias is None:
+        if not direct and out_name not in graph_outputs:
+            raise ValueError(f"{node.name}: output {out_name!r} is neither consumed nor a graph output")
+        return
+
+    if not direct:
+        raise ValueError(f"{node.name}: output {out_name!r} has no consuming nodes")
+    frontier = list(direct)
+    visited: set[int] = set()
+    for _ in range(6):
+        next_frontier = []
+        for consumer in frontier:
+            cid = id(consumer)
+            if cid in visited:
+                continue
+            visited.add(cid)
+            if consumer.op_type == "Add" and expected_bias in consumer.input:
+                return
+            if consumer.op_type in _PASSTHROUGH_OPS:
+                for out in consumer.output:
+                    next_frontier.extend(consumers.get(out, []))
+        frontier = next_frontier
+    raise ValueError(
+        f"{node.name}: output {out_name!r} does not reach Add consumer with bias {expected_bias!r}"
+    )
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -57,6 +124,9 @@ def main() -> int:
     graph = model.graph
     initializers = {tensor.name: tensor for tensor in graph.initializer}
 
+    consumers = _build_consumers(graph.node)
+    graph_outputs = {out.name for out in graph.output}
+
     tensors: dict[str, np.ndarray] = {}
     used: set[str] = set()
 
@@ -78,10 +148,17 @@ def main() -> int:
     def take_f32(name: str, out_name: str, expected_shape: tuple[int, ...]) -> None:
         tensors[out_name] = to_f32(name, expected_shape)
 
-    def take_quant(node_name: str, out_name: str, expected_in: int, expected_out: int) -> None:
+    def take_quant(
+        node_name: str,
+        out_name: str,
+        expected_in: int,
+        expected_out: int,
+        expected_bias: str | None = None,
+    ) -> None:
         node = next((n for n in graph.node if n.op_type == "MatMulInteger" and n.name == node_name), None)
         if node is None:
             raise ValueError(f"MatMulInteger node not found: {node_name}")
+        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs)
         q_name = node.input[1]
         if not q_name.endswith("_quantized"):
             raise ValueError(f"{node_name}: unexpected quantized weight name {q_name}")
@@ -96,6 +173,8 @@ def main() -> int:
         scale = numpy_helper.to_array(initializers[scale_name])
         if scale.dtype != np.float32 or scale.shape != (expected_out,):
             raise ValueError(f"{scale_name}: unexpected shape/dtype {scale.shape} {scale.dtype}")
+        if not np.isfinite(scale).all():
+            raise ValueError(f"{scale_name}: non-finite values")
         zp = numpy_helper.to_array(initializers[zp_name])
         if zp.size != expected_out or np.any(zp != 0):
             raise ValueError(f"{zp_name}: only symmetric (zero) quantization is supported")
@@ -103,10 +182,17 @@ def main() -> int:
         tensors[out_name + ".weight"] = np.ascontiguousarray(q.T)  # [out, in] int8
         tensors[out_name + ".scale"] = np.ascontiguousarray(scale)
 
-    def take_dense(node_name: str, out_name: str, expected_in: int, expected_out: int) -> None:
+    def take_dense(
+        node_name: str,
+        out_name: str,
+        expected_in: int,
+        expected_out: int,
+        expected_bias: str | None = None,
+    ) -> None:
         node = next((n for n in graph.node if n.op_type == "MatMul" and n.name == node_name), None)
         if node is None:
             raise ValueError(f"MatMul node not found: {node_name}")
+        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs)
         w_name = node.input[1]
         if w_name not in initializers:
             raise ValueError(f"{node_name}: weight {w_name} is not an initializer")
@@ -123,15 +209,16 @@ def main() -> int:
     take_weight = take_quant if quantized_graph else take_dense
 
     pos_table = None
+    pos_output_name = None
     for node in graph.node:
         if node.op_type == "Constant" and node.output[0] == "/Constant_52_output_0":
             pos_table = numpy_helper.to_array(node.attribute[0].t).astype(np.float32, copy=False)
+            pos_output_name = node.output[0]
             break
     if pos_table is None or pos_table.shape != (1, MAX_POS, HIDDEN):
         raise ValueError(f"unexpected position table: {None if pos_table is None else pos_table.shape}")
     tensors["position_table"] = np.ascontiguousarray(pos_table.reshape(MAX_POS, HIDDEN))
-    if not np.isfinite(tensors["position_table"]).all():
-        raise ValueError("position_table: non-finite values")
+    _validate_position_table(tensors["position_table"], pos_output_name, consumers)
 
     take_f32("t2s_model.model.ar_audio_position.alpha", "audio_alpha", (1,))
     take_f32("t2s_model.model.ar_audio_embedding.word_embeddings.weight",
@@ -142,10 +229,10 @@ def main() -> int:
         out = f"layers.{n}"
         mm_base = 6 * n
         in_proj_node = "/MatMul_quant" if (quantized_graph and n == 0) else ("/MatMul" if n == 0 else f"/MatMul_{mm_base}_quant" if quantized_graph else f"/MatMul_{mm_base}")
-        take_weight(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN)
-        take_weight(f"/MatMul_{mm_base + 3}_quant" if quantized_graph else f"/MatMul_{mm_base + 3}", f"{out}.out_proj", HIDDEN, HIDDEN)
-        take_weight(f"/MatMul_{mm_base + 4}_quant" if quantized_graph else f"/MatMul_{mm_base + 4}", f"{out}.linear1", HIDDEN, FFN)
-        take_weight(f"/MatMul_{mm_base + 5}_quant" if quantized_graph else f"/MatMul_{mm_base + 5}", f"{out}.linear2", FFN, HIDDEN)
+        take_weight(in_proj_node, f"{out}.in_proj", HIDDEN, 3 * HIDDEN, expected_bias=f"{base}.self_attn.in_proj_bias")
+        take_weight(f"/MatMul_{mm_base + 3}_quant" if quantized_graph else f"/MatMul_{mm_base + 3}", f"{out}.out_proj", HIDDEN, HIDDEN, expected_bias=f"{base}.self_attn.out_proj.bias")
+        take_weight(f"/MatMul_{mm_base + 4}_quant" if quantized_graph else f"/MatMul_{mm_base + 4}", f"{out}.linear1", HIDDEN, FFN, expected_bias=f"{base}.linear1.bias")
+        take_weight(f"/MatMul_{mm_base + 5}_quant" if quantized_graph else f"/MatMul_{mm_base + 5}", f"{out}.linear2", FFN, HIDDEN, expected_bias=f"{base}.linear2.bias")
         take_f32(f"{base}.self_attn.in_proj_bias", f"{out}.in_proj.bias", (3 * HIDDEN,))
         take_f32(f"{base}.self_attn.out_proj.bias", f"{out}.out_proj.bias", (HIDDEN,))
         take_f32(f"{base}.linear1.bias", f"{out}.linear1.bias", (FFN,))

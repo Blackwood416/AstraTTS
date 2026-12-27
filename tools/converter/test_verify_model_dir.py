@@ -344,6 +344,484 @@ class VerifyModelDirTests(unittest.TestCase):
             outputs = native_safetensors.convert_model(only_dir, fmt="v5", only=["v5_frontend"], verify=True)
         self.assertEqual([path.name for path in outputs], ["v5_frontend.safetensors"])
 
+    def test_verify_model_dir_uses_stdlib_only(self) -> None:
+        import ast as ast_mod
+
+        source = (Path(_CONVERTER_DIR) / "verify_model_dir.py").read_text(encoding="utf-8")
+        tree = ast_mod.parse(source)
+        imported: set[str] = set()
+        for node in ast_mod.walk(tree):
+            if isinstance(node, ast_mod.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast_mod.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        non_stdlib = sorted(m for m in imported if m not in sys.stdlib_module_names)
+        self.assertEqual(non_stdlib, [], f"non-stdlib imports found: {non_stdlib}")
+
+    def test_check_values_valid_directories(self) -> None:
+        v5_dir = make_model_dir(self.root / "valid_v5_vals", "v5")
+        report = self._verify(v5_dir, check_values=True)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertTrue(report["files"]["cfm_step.safetensors"].get("values_checked"))
+        self.assertTrue(report["files"]["sv_emb.npy"].get("values_checked"))
+
+    def test_check_values_detects_nan_and_inf_in_safetensors(self) -> None:
+        for label, bad_val in (("NaN", float("nan")), ("Inf", float("inf")), ("NegInf", float("-inf"))):
+            model_dir = make_model_dir(self.root / f"bad_val_{label}", "v5")
+            st_path = model_dir / "v5_frontend.safetensors"
+            with st_path.open("r+b") as stream:
+                header_len = struct.unpack("<Q", stream.read(8))[0]
+                header = json.loads(stream.read(header_len).decode("utf-8"))
+                start, end = header["mel_filter"]["data_offsets"]
+                # Inject a single non-finite float near the end of mel_filter.
+                stream.seek(8 + header_len + end - 4)
+                stream.write(struct.pack("<f", bad_val))
+
+            # Default header-only mode remains fast and does not scan payloads.
+            fast_report = self._verify(model_dir, check_values=False)
+            self.assertTrue(fast_report["valid"], fast_report["errors"])
+
+            # --check-values must fail with exit code 1 and name the offending tensor.
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = verifier.main(
+                    [str(model_dir), "--shared-bert", str(self.shared_bert), "--check-values", "--json"]
+                )
+            self.assertEqual(code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertFalse(payload["valid"])
+            expected_kind = "NaN" if math.isnan(bad_val) else "Inf"
+            self.assertTrue(
+                any("mel_filter" in err and expected_kind in err for err in payload["errors"]),
+                payload["errors"],
+            )
+
+    def test_check_values_detects_f16_and_chunk_boundary(self) -> None:
+        st_path = self.root / "f16_bad.safetensors"
+        header = {
+            "__metadata__": {
+                "schema": "astratts-v5-frontend-inference-v1",
+                "component": "v5_frontend",
+            },
+            "spec_window": {"dtype": "F16", "shape": [2048], "data_offsets": [0, 4096]},
+            "mel_window": {"dtype": "F16", "shape": [1280], "data_offsets": [4096, 6656]},
+            "mel_filter": {"dtype": "F16", "shape": [100, 641], "data_offsets": [6656, 134856]},
+        }
+        raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        raw += b" " * ((-len(raw)) % 8)
+        with st_path.open("wb") as stream:
+            stream.write(struct.pack("<Q", len(raw)))
+            stream.write(raw)
+            stream.truncate(8 + len(raw) + 134856)
+            # Inject F16 NaN at the last element of mel_filter.
+            stream.seek(8 + len(raw) + 134856 - 2)
+            stream.write(struct.pack("<e", float("nan")))
+
+        report: dict = {"files": {}, "tensor_counts": {}, "errors": [], "warnings": [], "sources": {}}
+        entry = verifier._new_entry(report, "v5_frontend.safetensors", "safetensors")
+        verifier.validate_safetensors(st_path, "v5_frontend", report, entry, check_values=True)
+        self.assertTrue(
+            any("mel_filter" in err and "NaN" in err for err in report["errors"]),
+            report["errors"],
+        )
+
+        # Verify bounded chunking across chunk boundaries directly.
+        buf = io.BytesIO(struct.pack("<10f", 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, float("inf")))
+        bad = verifier._scan_float_payload(buf, 0, 40, "F32", chunk_bytes=12)
+        self.assertEqual(bad, (9, "Inf"))
+
+    def test_check_values_detects_non_finite_sv_emb(self) -> None:
+        for label, bad_val in (("nan", float("nan")), ("inf", float("inf"))):
+            model_dir = make_model_dir(self.root / f"bad_sv_{label}", "v2")
+            sv_path = model_dir / "sv_emb.npy"
+            raw = bytearray(sv_path.read_bytes())
+            raw[-4:] = struct.pack("<f", bad_val)
+            sv_path.write_bytes(bytes(raw))
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = verifier.main(
+                    [str(model_dir), "--shared-bert", str(self.shared_bert), "--check-values", "--json"]
+                )
+            self.assertEqual(code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertFalse(payload["valid"])
+            self.assertTrue(
+                any("sv_emb.npy" in err and "non-finite" in err for err in payload["errors"]),
+                payload["errors"],
+            )
+
+    def test_export_options_precision_and_numeric_check(self) -> None:
+        # Valid precision and numeric_check.
+        cfg_ok = make_v5_config()
+        cfg_ok["export_options"]["precision"] = "fp16-weights"
+        cfg_ok["export_options"]["numeric_check"] = {"cfm_step_80": 1.2e-5, "vocoder_60": 3.0e-3}
+        ok_dir = make_model_dir(self.root / "cfg_ok", "v5", config=cfg_ok)
+        report = self._verify(ok_dir, strict=True)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["files"]["config.json"].get("precision"), "fp16-weights")
+        self.assertEqual(report["files"]["config.json"].get("numeric_check_count"), 2)
+
+        # Invalid precision.
+        cfg_prec = make_v5_config()
+        cfg_prec["export_options"]["precision"] = "int4-unsupported"
+        prec_dir = make_model_dir(self.root / "cfg_bad_prec", "v5", config=cfg_prec)
+        report = self._verify(prec_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("export_options.precision" in err for err in report["errors"]))
+
+        # Empty numeric_check (e.g. --no_verify) must fail.
+        cfg_empty = make_v5_config()
+        cfg_empty["export_options"]["numeric_check"] = {}
+        empty_dir = make_model_dir(self.root / "cfg_empty_nc", "v5", config=cfg_empty)
+        report = self._verify(empty_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("numeric_check is empty" in err for err in report["errors"]))
+
+        # Missing numeric_check: warning in default mode, error in --strict mode.
+        cfg_missing = make_v5_config()
+        missing_dir = make_model_dir(self.root / "cfg_missing_nc", "v5", config=cfg_missing)
+        default_report = self._verify(missing_dir, strict=False)
+        self.assertTrue(default_report["valid"], default_report["errors"])
+        self.assertTrue(any("numeric_check is missing" in w for w in default_report["warnings"]))
+        strict_report = self._verify(missing_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(any("numeric_check is missing" in e for e in strict_report["errors"]))
+
+        # Out-of-tolerance, negative, and non-finite numeric_check values.
+        cfg_bad_nc = make_v5_config()
+        cfg_bad_nc["export_options"]["numeric_check"] = {
+            "cfm_step_80": 0.25,
+            "vocoder_60": -0.01,
+            "encp_ge": float("nan"),
+        }
+        bad_nc_dir = make_model_dir(self.root / "cfg_bad_nc", "v5", config=cfg_bad_nc)
+        report = self._verify(bad_nc_dir)
+        self.assertFalse(report["valid"])
+        joined = "\n".join(report["errors"])
+        self.assertIn("numeric_check.cfm_step_80", joined)
+        self.assertIn("numeric_check.vocoder_60", joined)
+        self.assertIn("numeric_check.encp_ge", joined)
+
+    def test_check_sources_and_native_converter_enables_provenance_and_values(self) -> None:
+        import hashlib
+        import native_safetensors
+
+        model_dir = make_model_dir(self.root / "src_hash_test", "v2", include_bert=True)
+        # Write a source file whose SHA-256 does NOT match the dummy "0"*64 metadata.
+        (model_dir / "vq_encoder.onnx").write_bytes(b"corrupted-source-onnx")
+        report = self._verify(model_dir, check_sources=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("source_sha256 mismatch" in err for err in report["errors"]))
+
+        # Fix the metadata hash to match the source file -> check_sources passes.
+        actual_sha = hashlib.sha256(b"corrupted-source-onnx").hexdigest()
+        spec = verifier.COMPONENT_SPECS["vq_encoder"]
+        schema = next(iter(spec["schemas"]))
+        schema_spec = spec["schemas"][schema]
+        tensors = [(name, dtype, list(shape)) for name, (shape, dtype) in schema_spec["key_tensors"].items()]
+        write_safetensors(
+            model_dir / "vq_encoder.safetensors",
+            {"schema": schema, "component": "vq_encoder", "format": "test", "source_sha256": actual_sha},
+            tensors,
+        )
+        ok_report = self._verify(model_dir, check_sources=True, check_values=True)
+        self.assertTrue(ok_report["valid"], ok_report["errors"])
+        self.assertEqual(ok_report["sources"]["vq_encoder.safetensors"]["status"], "verified")
+
+        # Verify native_safetensors.convert_model enables both check_sources=True and check_values=True.
+        captured_kwargs: dict = {}
+
+        def spy_verify(path, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"valid": True, "errors": [], "warnings": [], "files": {}, "sources": {}}
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(model_dir, fmt="v2", verify=True)
+        self.assertTrue(captured_kwargs.get("check_sources"))
+        self.assertTrue(captured_kwargs.get("check_values"))
+
+    def test_v2_converter_strict_shape_and_unmatched_handling(self) -> None:
+        import importlib
+        import types
+
+        # Build lightweight stdlib stubs when numpy/onnx/torch are not installed.
+        class _FakeArray:
+            def __init__(self, data, shape):
+                self._data = list(data)
+                self.shape = tuple(shape)
+                self.size = len(self._data)
+
+            def reshape(self, new_shape):
+                return _FakeArray(self._data, new_shape)
+
+            def astype(self, _dtype):
+                return self
+
+            def all(self):
+                return all(self._data)
+
+        class _FakeTensor:
+            def __init__(self, data, shape):
+                self._arr = _FakeArray(data, shape)
+
+            def numpy(self):
+                return self._arr
+
+        class _FakeInit:
+            def __init__(self, name, dims, data_type=1):
+                self.name = name
+                self.dims = list(dims)
+                self.data_type = data_type
+                self.copied_from = None
+
+            def CopyFrom(self, other):
+                self.copied_from = other
+
+        class _FakeModel:
+            def __init__(self, inits):
+                self.graph = types.SimpleNamespace(initializer=inits)
+
+        fake_np = types.ModuleType("numpy")
+        fake_np.float32 = float
+        fake_np.prod = lambda seq: math.prod(seq)
+        fake_np.isfinite = lambda arr: _FakeArray([math.isfinite(x) for x in arr._data], arr.shape)
+
+        fake_onnx = types.ModuleType("onnx")
+        fake_onnx.TensorProto = types.SimpleNamespace(
+            FLOAT=1,
+            UINT8=2,
+            INT8=3,
+            UINT16=4,
+            INT16=5,
+            INT32=6,
+            INT64=7,
+            BOOL=9,
+            UINT32=12,
+            UINT64=13,
+        )
+        fake_onnx.numpy_helper = types.SimpleNamespace(from_array=lambda arr, name=None: (name, arr))
+        saved_models: list[str] = []
+        fake_onnx.save = lambda model, path: saved_models.append(path)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.Tensor = _FakeTensor
+
+        injected_modules = {
+            "numpy": fake_np,
+            "onnx": fake_onnx,
+            "onnx.numpy_helper": fake_onnx.numpy_helper,
+            "torch": fake_torch,
+        }
+        with mock.patch.dict(sys.modules, injected_modules):
+            sys.modules.pop("v2_converter", None)
+            v2_conv = importlib.import_module("v2_converter")
+
+            # 1. Shape mismatch must raise ValueError and not save.
+            saved_models.clear()
+            fake_onnx.load = lambda path, load_external_data=False: _FakeModel([_FakeInit("enc.weight", [4, 4])])
+            with self.assertRaises(ValueError) as ctx:
+                v2_conv.inject_weights_to_onnx(
+                    "tmpl.onnx",
+                    {"enc.weight": _FakeTensor([1.0] * 6, (2, 3))},
+                    str(self.root / "out_mismatch.onnx"),
+                )
+            self.assertIn("Shape mismatch", str(ctx.exception))
+            self.assertIn("enc.weight", str(ctx.exception))
+            self.assertEqual(saved_models, [])
+
+            # 2. Non-finite weight must raise ValueError.
+            with self.assertRaises(ValueError) as ctx:
+                v2_conv.inject_weights_to_onnx(
+                    "tmpl.onnx",
+                    {"enc.weight": _FakeTensor([float("nan")] * 16, (4, 4))},
+                    str(self.root / "out_nan.onnx"),
+                )
+            self.assertIn("Non-finite", str(ctx.exception))
+
+            # 3. Unexpected unmatched float initializer must raise ValueError.
+            fake_onnx.load = lambda path, load_external_data=False: _FakeModel(
+                [_FakeInit("enc.weight", [2, 2]), _FakeInit("dec.weight", [2, 2])]
+            )
+            with self.assertRaises(ValueError) as ctx:
+                v2_conv.inject_weights_to_onnx(
+                    "tmpl.onnx",
+                    {"enc.weight": _FakeTensor([1.0] * 4, (2, 2))},
+                    str(self.root / "out_unmatched.onnx"),
+                )
+            self.assertIn("Unexpected unmatched initializers", str(ctx.exception))
+            self.assertIn("dec.weight", str(ctx.exception))
+            self.assertEqual(saved_models, [])
+
+            # 4. Allowlisted constant and INT64 non-weight constant are accepted.
+            fake_onnx.load = lambda path, load_external_data=False: _FakeModel(
+                [
+                    _FakeInit("enc.weight", [2, 2], data_type=fake_onnx.TensorProto.FLOAT),
+                    _FakeInit("shape_const", [2], data_type=fake_onnx.TensorProto.INT64),
+                    _FakeInit("explicit_const", [1], data_type=fake_onnx.TensorProto.FLOAT),
+                ]
+            )
+            matched, kept = v2_conv.inject_weights_to_onnx(
+                "tmpl.onnx",
+                {"enc.weight": _FakeTensor([1.0] * 4, (2, 2))},
+                str(self.root / "out_ok.onnx"),
+                allowed_unmatched={"explicit_const"},
+            )
+            self.assertEqual((matched, kept), (1, 2))
+            self.assertEqual(len(saved_models), 1)
+            sys.modules.pop("v2_converter", None)
+
+    def test_extractor_structural_and_finite_guards(self) -> None:
+        import importlib
+        import types
+
+        class _Arr:
+            def __init__(self, vals):
+                self._vals = list(vals)
+                self.shape = (len(self._vals),)
+                self.size = len(self._vals)
+
+            def all(self):
+                return all(self._vals)
+
+            def min(self):
+                return min(self._vals)
+
+            def max(self):
+                return max(self._vals)
+
+            def __getitem__(self, idx):
+                return self._vals[idx]
+
+            def __lt__(self, other):
+                return _Arr([v < other for v in self._vals])
+
+        fake_np = types.ModuleType("numpy")
+        fake_np.isfinite = lambda a: _Arr([math.isfinite(x) for x in (a._vals if isinstance(a, _Arr) else [v for row in a for v in row])])
+        fake_np.diff = lambda a: _Arr([a._vals[i + 1] - a._vals[i] for i in range(len(a._vals) - 1)])
+        fake_np.all = lambda seq: all(seq._vals if isinstance(seq, _Arr) else seq)
+        fake_np.abs = lambda a: _Arr([abs(v) for row in a for v in row])
+        fake_np.allclose = lambda r0, r1: all(abs(x - y) <= 1e-5 for x, y in zip(r0, r1))
+
+        fake_onnx = types.ModuleType("onnx")
+        fake_onnx.numpy_helper = types.SimpleNamespace()
+
+        with mock.patch.dict(sys.modules, {"numpy": fake_np, "onnx": fake_onnx, "onnx.numpy_helper": fake_onnx.numpy_helper}):
+            sys.modules.pop("cfm_step_safetensors", None)
+            sys.modules.pop("gpt_step_safetensors", None)
+            cfm_mod = importlib.import_module("cfm_step_safetensors")
+            gpt_mod = importlib.import_module("gpt_step_safetensors")
+
+            # cfm_step: valid decreasing frequencies consumed by Mul pass.
+            mul_node = types.SimpleNamespace(op_type="Mul", input=["t", "/freq_out"], output=["scaled"], name="/Mul")
+            consumers = cfm_mod._build_consumers([mul_node])
+            cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/freq_out", consumers)
+
+            # cfm_step: non-decreasing frequencies or unconsumed constant fail.
+            with self.assertRaises(ValueError):
+                cfm_mod._validate_frequency_constant("rope_freq", _Arr([0.25, 0.5, 1.0]), "/freq_out", consumers)
+            with self.assertRaises(ValueError):
+                cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/dangling", consumers)
+
+            # cfm_step: MatMul consumer chain must reach Add with matching bias.
+            mm_node = types.SimpleNamespace(op_type="MatMul", input=["x", "w"], output=["mm_out"], name="/to_q/MatMul")
+            add_node = types.SimpleNamespace(op_type="Add", input=["mm_out", "bias_cast"], output=["y"], name="/to_q/Add")
+            c_map = cfm_mod._build_consumers([mm_node, add_node])
+            cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+            with self.assertRaises(ValueError):
+                cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.wrong_bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+
+            # gpt_step: position table range and consumer checks.
+            class _Pos2D(list):
+                @property
+                def shape(self):
+                    return (len(self), len(self[0]))
+
+            gather = types.SimpleNamespace(op_type="Gather", input=["/Constant_52_output_0", "idx"], output=["p"], name="/Gather")
+            gpt_consumers = gpt_mod._build_consumers([gather])
+            valid_pos = _Pos2D([[0.0, 1.0], [0.84, 0.54]])
+            gpt_mod._validate_position_table(valid_pos, "/Constant_52_output_0", gpt_consumers)
+            with self.assertRaises(ValueError):
+                gpt_mod._validate_position_table(_Pos2D([[0.0, 2.5], [0.1, 0.2]]), "/Constant_52_output_0", gpt_consumers)
+            with self.assertRaises(ValueError):
+                gpt_mod._validate_position_table(valid_pos, "/dangling_pos", gpt_consumers)
+
+            # gpt_step: MatMulInteger -> Cast -> Mul -> Add(bias) consumer chain check.
+            mmi = types.SimpleNamespace(op_type="MatMulInteger", input=["x", "w_q"], output=["mmi_out"], name="/MatMul_quant")
+            cast = types.SimpleNamespace(op_type="Cast", input=["mmi_out"], output=["c_out"], name="/Cast")
+            mul = types.SimpleNamespace(op_type="Mul", input=["c_out", "scale"], output=["m_out"], name="/Mul")
+            add = types.SimpleNamespace(op_type="Add", input=["m_out", "layer.0.bias"], output=["y"], name="/Add")
+            g_cons = gpt_mod._build_consumers([mmi, cast, mul, add])
+            gpt_mod._verify_linear_consumer(mmi, "layer.0.bias", g_cons, set())
+            with self.assertRaises(ValueError):
+                gpt_mod._verify_linear_consumer(mmi, "layer.1.bias", g_cons, set())
+
+            sys.modules.pop("cfm_step_safetensors", None)
+            sys.modules.pop("gpt_step_safetensors", None)
+
+    def test_v5_vocoder_validate_state_rejects_non_finite(self) -> None:
+        import importlib
+        import types
+
+        class _FakeTorchTensor:
+            def __init__(self, shape, finite=True):
+                self.shape = tuple(shape)
+                self.dtype = "torch.float32"
+                self._finite = finite
+
+            def all(self):
+                return self._finite
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.float32 = "torch.float32"
+        fake_torch.Tensor = _FakeTorchTensor
+        fake_torch.isfinite = lambda t: t
+
+        fake_st = types.ModuleType("safetensors")
+        fake_st_torch = types.ModuleType("safetensors.torch")
+        fake_st_torch.save_file = lambda *args, **kwargs: None
+
+        with mock.patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "safetensors": fake_st, "safetensors.torch": fake_st_torch},
+        ):
+            sys.modules.pop("v5_vocoder_safetensors", None)
+            voc_mod = importlib.import_module("v5_vocoder_safetensors")
+
+            state: dict = {
+                "conv_pre.weight": _FakeTorchTensor((512, 100, 7)),
+                "conv_pre.bias": _FakeTorchTensor((512,)),
+                "conv_post.weight": _FakeTorchTensor((1, 16, 7)),
+                "conv_post.bias": _FakeTorchTensor((1,)),
+            }
+            for i, (_rate, kernel) in enumerate(zip(voc_mod.UPSAMPLE_RATES, voc_mod.UPSAMPLE_KERNELS)):
+                state[f"ups.{i}.weight"] = _FakeTorchTensor((512 >> i, 512 >> (i + 1), kernel))
+                state[f"ups.{i}.bias"] = _FakeTorchTensor((512 >> (i + 1),))
+            for block, kernel in enumerate(voc_mod.RESBLOCK_KERNELS * len(voc_mod.UPSAMPLE_RATES)):
+                channels = 512 >> ((block // len(voc_mod.RESBLOCK_KERNELS)) + 1)
+                for group in ("convs1", "convs2"):
+                    for layer in range(3):
+                        state[f"resblocks.{block}.{group}.{layer}.weight"] = _FakeTorchTensor(
+                            (channels, channels, kernel)
+                        )
+                        state[f"resblocks.{block}.{group}.{layer}.bias"] = _FakeTorchTensor((channels,))
+
+            # Valid finite state passes.
+            voc_mod.validate_state(state)
+
+            # Injecting a single non-finite tensor fails with ValueError naming the tensor.
+            state["conv_post.bias"] = _FakeTorchTensor((1,), finite=False)
+            with self.assertRaises(ValueError) as ctx:
+                voc_mod.validate_state(state)
+            self.assertIn("conv_post.bias", str(ctx.exception))
+            self.assertIn("non-finite", str(ctx.exception))
+            sys.modules.pop("v5_vocoder_safetensors", None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

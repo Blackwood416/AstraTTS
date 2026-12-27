@@ -31,6 +31,99 @@ FFN = 2048
 MEL = 100
 
 
+_PASSTHROUGH_OPS = frozenset({"Cast", "Reshape", "Transpose", "Unsqueeze", "Squeeze"})
+
+
+def _build_consumers(nodes) -> dict[str, list]:
+    consumers: dict[str, list] = {}
+    for node in nodes:
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(node)
+    return consumers
+
+
+def _validate_frequency_constant(
+    name: str,
+    arr: np.ndarray,
+    output_name: str,
+    consumers: dict[str, list],
+) -> None:
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name}: non-finite values")
+    if float(arr.min()) <= 0.0 or float(arr.max()) > 1.0 + 1e-5:
+        raise ValueError(
+            f"{name}: expected positive frequencies in (0, 1], got range [{float(arr.min()):.6g}, {float(arr.max()):.6g}]"
+        )
+    if arr.size > 1 and not bool(np.all(np.diff(arr) < 0)):
+        raise ValueError(f"{name}: expected strictly decreasing frequency schedule")
+
+    direct = consumers.get(output_name, [])
+    if not direct:
+        raise ValueError(f"{name}: constant output {output_name!r} has no consuming nodes in graph")
+
+    # Follow shape/cast passthroughs to confirm the frequency table feeds a multiplicative op.
+    frontier = list(direct)
+    visited: set[int] = set()
+    found_mul = False
+    for _ in range(6):
+        if not frontier:
+            break
+        next_frontier = []
+        for node in frontier:
+            node_id = id(node)
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            if node.op_type in ("Mul", "MatMul", "Einsum"):
+                found_mul = True
+                break
+            if node.op_type in _PASSTHROUGH_OPS:
+                for out in node.output:
+                    next_frontier.extend(consumers.get(out, []))
+        if found_mul:
+            break
+        frontier = next_frontier
+    if not found_mul:
+        raise ValueError(
+            f"{name}: constant output {output_name!r} does not reach a Mul/MatMul/Einsum consumer"
+        )
+
+
+def _verify_matmul_bias_consumer(
+    node,
+    expected_bias_init: str,
+    consumers: dict[str, list],
+    cast_source: dict[str, str],
+) -> None:
+    if not node.output:
+        raise ValueError(f"{node.name}: MatMul node has no output")
+    frontier = list(consumers.get(node.output[0], []))
+    if not frontier:
+        raise ValueError(f"{node.name}: MatMul output {node.output[0]!r} has no consuming nodes")
+    visited: set[int] = set()
+    for _ in range(4):
+        next_frontier = []
+        for consumer in frontier:
+            cid = id(consumer)
+            if cid in visited:
+                continue
+            visited.add(cid)
+            if consumer.op_type == "Add":
+                if any(
+                    inp == expected_bias_init or cast_source.get(inp) == expected_bias_init
+                    for inp in consumer.input
+                ):
+                    return
+            if consumer.op_type in _PASSTHROUGH_OPS:
+                for out in consumer.output:
+                    next_frontier.extend(consumers.get(out, []))
+        frontier = next_frontier
+    raise ValueError(
+        f"{node.name}: MatMul output {node.output[0]!r} does not reach Add consumer with bias {expected_bias_init!r}"
+    )
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -58,19 +151,24 @@ def main() -> int:
     graph = model.graph
     initializers = {tensor.name: tensor for tensor in graph.initializer}
 
+    consumers = _build_consumers(graph.node)
+
     cast_source: dict[str, str] = {}
     for node in graph.node:
         if node.op_type == "Cast" and len(node.input) == 1 and node.input[0] in initializers:
             cast_source[node.output[0]] = node.input[0]
 
     matmul_source: dict[str, str] = {}
+    matmul_nodes: dict[str, object] = {}
     for node in graph.node:
         if node.op_type == "MatMul" and len(node.input) >= 2:
             src = node.input[1]
             if src in cast_source:
                 matmul_source[node.name] = cast_source[src]
+                matmul_nodes[node.name] = node
             elif src in initializers:
                 matmul_source[node.name] = src
+                matmul_nodes[node.name] = node
 
     tensors: dict[str, np.ndarray] = {}
     used: set[str] = set()
@@ -93,9 +191,16 @@ def main() -> int:
         tensors[out_name] = arr
         return arr
 
-    def take_matmul(node_name: str, out_name: str, expected_shape: tuple[int, ...]) -> None:
+    def take_matmul(
+        node_name: str,
+        out_name: str,
+        expected_shape: tuple[int, ...],
+        expected_bias_init: str | None = None,
+    ) -> None:
         if node_name not in matmul_source:
             raise ValueError(f"MatMul node not found or unbacked: {node_name}")
+        if expected_bias_init is not None:
+            _verify_matmul_bias_consumer(matmul_nodes[node_name], expected_bias_init, consumers, cast_source)
         take_f32(matmul_source[node_name], out_name, expected_shape)
 
     def named(suffix: str) -> str:
@@ -110,12 +215,20 @@ def main() -> int:
             arr = numpy_helper.to_array(node.attribute[0].t)
             if arr.shape != (1, 128):
                 raise ValueError(f"time_freq: unexpected shape {arr.shape}")
-            tensors["time_freq"] = np.ascontiguousarray(arr.astype(np.float32).reshape(128))
+            freq = np.ascontiguousarray(arr.astype(np.float32).reshape(128))
+            _validate_frequency_constant("time_freq", freq, node.output[0], consumers)
+            tensors["time_freq"] = freq
         elif node.op_type == "Constant" and node.output[0] == "/Constant_8_output_0":
             arr = numpy_helper.to_array(node.attribute[0].t)
             if arr.shape != (32,):
                 raise ValueError(f"rope_freq: unexpected shape {arr.shape}")
-            tensors["rope_freq"] = np.ascontiguousarray(arr.astype(np.float32))
+            freq = np.ascontiguousarray(arr.astype(np.float32))
+            _validate_frequency_constant("rope_freq", freq, node.output[0], consumers)
+            tensors["rope_freq"] = freq
+    if "time_freq" not in tensors:
+        raise ValueError("cfm_step.onnx is missing required time_freq constant")
+    if "rope_freq" not in tensors:
+        raise ValueError("cfm_step.onnx is missing required rope_freq constant")
 
     # Time embedding MLP (Gemm transB=1 -> [out, in]).
     take_f32(named("time_embed.time_mlp.0.weight"), "time_mlp.0.weight", (1024, 256))
@@ -138,8 +251,9 @@ def main() -> int:
     # Final AdaLN + projection.
     take_f32(named("norm_out.linear.weight"), "norm_out.linear.weight", (2048, 1024))
     take_f32(named("norm_out.linear.bias"), "norm_out.linear.bias", (2048,))
-    take_f32(named("proj_out.bias"), "proj_out.bias", (MEL,))
-    take_matmul("/proj_out/MatMul", "proj_out.weight", (1024, MEL))
+    proj_out_bias = named("proj_out.bias")
+    take_f32(proj_out_bias, "proj_out.bias", (MEL,))
+    take_matmul("/proj_out/MatMul", "proj_out.weight", (1024, MEL), expected_bias_init=proj_out_bias)
 
     # Transformer blocks.
     for n in range(BLOCKS):
@@ -148,14 +262,18 @@ def main() -> int:
         take_f32(named(f"{base}.attn_norm.linear.weight"), f"{out}.attn_norm.weight", (6144, 1024))
         take_f32(named(f"{base}.attn_norm.linear.bias"), f"{out}.attn_norm.bias", (6144,))
         for proj_name in ("to_q", "to_k", "to_v"):
-            take_matmul(f"/{base}/attn/{proj_name}/MatMul", f"{out}.{proj_name}.weight", (1024, 1024))
-            take_f32(named(f"{base}.attn.{proj_name}.bias"), f"{out}.{proj_name}.bias", (1024,))
-        take_matmul(f"/{base}/attn/to_out.0/MatMul", f"{out}.to_out.weight", (1024, 1024))
-        take_f32(named(f"{base}.attn.to_out.0.bias"), f"{out}.to_out.bias", (1024,))
-        take_matmul(f"/{base}/ff/ff/ff.0/ff.0.0/MatMul", f"{out}.ff1.weight", (1024, FFN))
-        take_f32(named(f"{base}.ff.ff.0.0.bias"), f"{out}.ff1.bias", (FFN,))
-        take_matmul(f"/{base}/ff/ff/ff.2/MatMul", f"{out}.ff2.weight", (FFN, 1024))
-        take_f32(named(f"{base}.ff.ff.2.bias"), f"{out}.ff2.bias", (1024,))
+            bias_init = named(f"{base}.attn.{proj_name}.bias")
+            take_matmul(f"/{base}/attn/{proj_name}/MatMul", f"{out}.{proj_name}.weight", (1024, 1024), expected_bias_init=bias_init)
+            take_f32(bias_init, f"{out}.{proj_name}.bias", (1024,))
+        to_out_bias = named(f"{base}.attn.to_out.0.bias")
+        take_matmul(f"/{base}/attn/to_out.0/MatMul", f"{out}.to_out.weight", (1024, 1024), expected_bias_init=to_out_bias)
+        take_f32(to_out_bias, f"{out}.to_out.bias", (1024,))
+        ff1_bias = named(f"{base}.ff.ff.0.0.bias")
+        take_matmul(f"/{base}/ff/ff/ff.0/ff.0.0/MatMul", f"{out}.ff1.weight", (1024, FFN), expected_bias_init=ff1_bias)
+        take_f32(ff1_bias, f"{out}.ff1.bias", (FFN,))
+        ff2_bias = named(f"{base}.ff.ff.2.bias")
+        take_matmul(f"/{base}/ff/ff/ff.2/MatMul", f"{out}.ff2.weight", (FFN, 1024), expected_bias_init=ff2_bias)
+        take_f32(ff2_bias, f"{out}.ff2.bias", (1024,))
 
     expected_count = 15 + BLOCKS * 14
     if len(tensors) != expected_count:

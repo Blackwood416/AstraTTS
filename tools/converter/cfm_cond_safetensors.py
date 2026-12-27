@@ -99,6 +99,7 @@ def main() -> int:
         })
 
     tensors: dict[str, np.ndarray] = {}
+    used: set[str] = set()
     for name, shape in expected_shapes.items():
         init_name = cast_source.get(name, name)
         if init_name not in initializers:
@@ -107,6 +108,7 @@ def main() -> int:
         if tuple(tensor.dims) != shape:
             raise ValueError(f"{name}: expected shape {shape}, got {tuple(tensor.dims)}")
         value = to_f32(tensor, name)
+        used.add(init_name)
         short = name.replace("dit.", "").replace("text_embed.text_blocks.", "text_blocks.")
         tensors[short] = value
 
@@ -135,12 +137,22 @@ def main() -> int:
         pw2_node = f"/text_embed/text_blocks/text_blocks.{block}/pwconv2/MatMul"
         if pw1_node not in matmul_weights or pw2_node not in matmul_weights:
             raise ValueError(f"missing pwconv MatMul weight mapping for block {block}")
-        pw1 = to_f32(initializers[matmul_weights[pw1_node]], matmul_weights[pw1_node])
-        pw2 = to_f32(initializers[matmul_weights[pw2_node]], matmul_weights[pw2_node])
+        pw1_init = matmul_weights[pw1_node]
+        pw2_init = matmul_weights[pw2_node]
+        pw1 = to_f32(initializers[pw1_init], pw1_init)
+        pw2 = to_f32(initializers[pw2_init], pw2_init)
         if pw1.shape != (512, 1024) or pw2.shape != (1024, 512):
             raise ValueError(f"block {block}: unexpected pwconv shapes {pw1.shape} / {pw2.shape}")
+        used.update((pw1_init, pw2_init))
         tensors[f"text_blocks.{block}.pwconv1.weight"] = pw1
         tensors[f"text_blocks.{block}.pwconv2.weight"] = pw2
+
+    expected_count = 3 + BLOCKS * 10
+    if len(tensors) != expected_count:
+        raise ValueError(f"expected {expected_count} canonical tensors, got {len(tensors)}")
+    unused = sorted(set(initializers) - used)
+    if unused:
+        raise ValueError(f"unused initializers in cfm_cond.onnx: {unused[:8]}")
 
     save_file(tensors, str(output), metadata={
         "schema": "astratts-cfm-cond-inference-v1",

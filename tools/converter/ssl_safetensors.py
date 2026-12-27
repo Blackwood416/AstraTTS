@@ -145,6 +145,9 @@ def main() -> int:
         take(f"{base}.final_layer_norm.weight", f"{out}.final_layer_norm.weight", (HIDDEN,))
         take(f"{base}.final_layer_norm.bias", f"{out}.final_layer_norm.bias", (HIDDEN,))
 
+    expected_count = 210
+    if len(tensors) != expected_count:
+        raise ValueError(f"expected {expected_count} canonical tensors, got {len(tensors)}")
     unused = sorted(set(initializers) - used_initializers)
     if unused:
         raise ValueError(f"unused initializers in ssl.onnx: {unused[:8]}")
