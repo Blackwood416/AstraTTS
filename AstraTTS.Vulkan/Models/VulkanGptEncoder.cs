@@ -279,12 +279,17 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         => new(s.Buffer, s.Offset + elemOffset * 4UL, elemCount * 4UL);
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+        => Encode(phonemeIds, prompts, bertFeature, null, null);
+
+    public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest)
     {
         lock (_runtime.ExecutionLock)
-            return EncodeCore(phonemeIds, prompts, bertFeature);
+            return EncodeCore(phonemeIds, prompts, bertFeature, kCacheDest, vCacheDest);
     }
 
-    private GptEncoderOutput EncodeCore(long[] phonemeIds, long[] prompts, float[] bertFeature)
+    private GptEncoderOutput EncodeCore(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanGptEncoder));
         if (phonemeIds == null) throw new ArgumentNullException(nameof(phonemeIds));
@@ -300,6 +305,11 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         if (l > MaxCache)
             throw new ArgumentException($"text + prompt length {l} exceeds cache length {MaxCache}");
         int rows = Math.Max(MinCacheRows, l);
+        int expectedCacheLen = checked(Layers * rows * Hidden);
+        if (kCacheDest != null && kCacheDest.Length != expectedCacheLen)
+            throw new ArgumentException($"kCacheDest must have {expectedCacheLen} floats, got {kCacheDest.Length}", nameof(kCacheDest));
+        if (vCacheDest != null && vCacheDest.Length != expectedCacheLen)
+            throw new ArgumentException($"vCacheDest must have {expectedCacheLen} floats, got {vCacheDest.Length}", nameof(vCacheDest));
 
         var ids = new uint[l];
         for (int i = 0; i < t; i++)
@@ -318,8 +328,8 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         }
 
         var logits = new float[PredictVocab];
-        float[] kCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
-        float[] vCache = GC.AllocateUninitializedArray<float>(Layers * rows * Hidden);
+        float[] kCache = kCacheDest ?? GC.AllocateUninitializedArray<float>(expectedCacheLen);
+        float[] vCache = vCacheDest ?? GC.AllocateUninitializedArray<float>(expectedCacheLen);
 
         uint uT = (uint)t, uP = (uint)p, uL = (uint)l;
         uint bertKs = ChooseBertKs(t);

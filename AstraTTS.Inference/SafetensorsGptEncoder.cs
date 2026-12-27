@@ -10,8 +10,8 @@ public sealed class GptEncoderOutput
 {
     public required float[] TopkValues { get; init; }   // [50]
     public required long[] TopkIndices { get; init; }   // [50]
-    public required float[] KCache { get; init; }       // [24, 1, rows, 512], rows >= 512 (CPU 2000, Vulkan max(512, T+P))
-    public required float[] VCache { get; init; }       // [24, 1, rows, 512], rows >= 512
+    public required float[] KCache { get; init; }       // [24, 1, rows, 512], rows = max(1024, T+P)
+    public required float[] VCache { get; init; }       // [24, 1, rows, 512], rows = max(1024, T+P)
     public required long[] XLen { get; init; }          // [1]
     public required long[] YLen { get; init; }          // [1]
 }
@@ -28,6 +28,15 @@ public interface IGptEncoder
     /// <param name="prompts">Reference audio prompt tokens [P], values in [0, 1025).</param>
     /// <param name="bertFeature">Channel-major BERT features [1024, T] (d * T + t).</param>
     GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature);
+
+    /// <summary>
+    /// Runs the text encoder, optionally writing K/V caches into caller-owned buffers of length
+    /// <c>24 * max(1024, T + P) * 512</c>. Padding rows <c>[T + P, rows)</c> are zeroed when writing
+    /// into caller-provided buffers.
+    /// </summary>
+    GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest)
+        => Encode(phonemeIds, prompts, bertFeature);
 }
 
 /// <summary>
@@ -47,6 +56,7 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
     private const int PredictVocab = 1025;
     private const int MaxPositions = 4000;
     private const int MaxCache = 2000;
+    private const int MinCacheRows = 1024;
     private const int TopK = 50;
     private const int AttnQueryBlock = 8;
     private const float LayerNormEps = 1e-5f;
@@ -97,7 +107,7 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         return tensor.Data;
     }
 
-    private SafetensorsGptEncoder(Dictionary<string, SafeTensor> tensors)
+    internal SafetensorsGptEncoder(Dictionary<string, SafeTensor> tensors)
     {
         if (tensors.Count != 296)
             throw new InvalidDataException($"Expected 296 gpt_encoder tensors, found {tensors.Count}");
@@ -138,7 +148,11 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         }
     }
 
-    public unsafe GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+    public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+        => Encode(phonemeIds, prompts, bertFeature, null, null);
+
+    public unsafe GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest)
     {
         if (phonemeIds == null) throw new ArgumentNullException(nameof(phonemeIds));
         if (prompts == null) throw new ArgumentNullException(nameof(prompts));
@@ -152,6 +166,12 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         int l = checked(t + p);
         if (l > MaxCache)
             throw new ArgumentException($"text + prompt length {l} exceeds cache length {MaxCache}");
+        int rows = Math.Max(MinCacheRows, l);
+        int expectedCacheLen = checked(Layers * rows * Hidden);
+        if (kCacheDest != null && kCacheDest.Length != expectedCacheLen)
+            throw new ArgumentException($"kCacheDest must have {expectedCacheLen} floats, got {kCacheDest.Length}", nameof(kCacheDest));
+        if (vCacheDest != null && vCacheDest.Length != expectedCacheLen)
+            throw new ArgumentException($"vCacheDest must have {expectedCacheLen} floats, got {vCacheDest.Length}", nameof(vCacheDest));
         int threads = Math.Max(1, NativeBlas.Threads);
         int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
@@ -165,8 +185,10 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         var attnOut = ArrayPool<float>.Shared.Rent(l * Hidden);
         var proj = ArrayPool<float>.Shared.Rent(l * Hidden);
         var inter = ArrayPool<float>.Shared.Rent(l * Ffn);
-        var kCache = new float[Layers * MaxCache * Hidden];
-        var vCache = new float[Layers * MaxCache * Hidden];
+        bool clearKPadding = kCacheDest != null;
+        bool clearVPadding = vCacheDest != null;
+        var kCache = kCacheDest ?? new float[expectedCacheLen];
+        var vCache = vCacheDest ?? new float[expectedCacheLen];
         var logits = new float[PredictVocab];
         try
         {
@@ -225,7 +247,7 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
 
             // 2. 24 layers. K/V caches store the raw unscaled per-layer K/V projections [L, 512].
             for (int n = 0; n < Layers; n++)
-                ForwardLayer(hidden, t, l, n, _layers[n], kCache, vCache, st, po, qkv, attnOut, proj, inter);
+                ForwardLayer(hidden, t, l, rows, n, _layers[n], kCache, vCache, clearKPadding, clearVPadding, st, po, qkv, attnOut, proj, inter);
 
             // 3. Predict top-50 next tokens from the last position (Gather axis=1 index=-1).
             int lastBase = (l - 1) * Hidden;
@@ -306,21 +328,28 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         };
     }
 
-    private static void ForwardLayer(float[] hidden, int t, int l, int layerIndex, Layer layer,
-        float[] kCache, float[] vCache, int st, ParallelOptions po,
+    private static void ForwardLayer(float[] hidden, int t, int l, int rows, int layerIndex, Layer layer,
+        float[] kCache, float[] vCache, bool clearKPadding, bool clearVPadding, int st, ParallelOptions po,
         float[] qkv, float[] attnOut, float[] proj, float[] inter)
     {
         const int qkvStride = 3 * Hidden;
         NativeBlas.SgemmPackedB(l, qkvStride, Hidden, hidden, Hidden, layer.InProjWeight, qkv, qkvStride, maxThreads: st);
         AddBiasRows(qkv, l, qkvStride, layer.InProjBias, po);
 
-        // Cache raw K and V (unscaled, biased), padded to MaxCache rows.
-        int cacheOffset = layerIndex * MaxCache * Hidden;
+        // Cache raw K and V (unscaled, biased), padded to `rows` rows.
+        int cacheOffset = layerIndex * rows * Hidden;
         for (int i = 0; i < l; i++)
         {
             int src = i * qkvStride;
             Array.Copy(qkv, src + Hidden, kCache, cacheOffset + i * Hidden, Hidden);
             Array.Copy(qkv, src + 2 * Hidden, vCache, cacheOffset + i * Hidden, Hidden);
+        }
+        int padElems = (rows - l) * Hidden;
+        if (padElems > 0)
+        {
+            int padOffset = cacheOffset + l * Hidden;
+            if (clearKPadding) Array.Clear(kCache, padOffset, padElems);
+            if (clearVPadding) Array.Clear(vCache, padOffset, padElems);
         }
 
         AttentionAvx2(qkv, attnOut, t, l, po);

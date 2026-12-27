@@ -233,7 +233,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
                 throw new InvalidDataException($"{name}: expected shape [{string.Join(",", shape)}], got [{string.Join(",", tensor.Shape)}]");
     }
 
-    private SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors, int? gptStepBatchSize = null)
+    internal SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors, int? gptStepBatchSize = null)
     {
         if (tensors.Count != 292)
             throw new InvalidDataException($"Expected 292 gpt_step F32 tensors, found {tensors.Count}");
@@ -272,13 +272,19 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
         InitBatch(gptStepBatchSize);
     }
 
-    private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+    private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest = null, float[]? vNewDest = null)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
         long expectedCache = (long)Layers * CacheSeq * Hidden;
         if (kCache.LongLength != expectedCache || vCache.LongLength != expectedCache)
             throw new ArgumentException($"kCache/vCache must contain {expectedCache} floats each");
+        int expectedNew = Layers * Hidden;
+        if (kNewDest != null && kNewDest.Length != expectedNew)
+            throw new ArgumentException($"kNewDest must contain {expectedNew} floats, got {kNewDest.Length}", nameof(kNewDest));
+        if (vNewDest != null && vNewDest.Length != expectedNew)
+            throw new ArgumentException($"vNewDest must contain {expectedNew} floats, got {vNewDest.Length}", nameof(vNewDest));
         if (token < 0 || token >= AudioVocab)
             throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
         if (xLen < 0 || yLen < 0 || idx < 0)
@@ -293,8 +299,8 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             throw new ArgumentOutOfRangeException(nameof(idx), $"position {posL} out of range [0, {MaxPositions})");
         int pos = (int)posL;
 
-        var kNew = new float[Layers * Hidden];
-        var vNew = new float[Layers * Hidden];
+        var kNew = kNewDest ?? new float[expectedNew];
+        var vNew = vNewDest ?? new float[expectedNew];
         var topkValues = new float[TopK];
         var topkIndices = new long[TopK];
 
