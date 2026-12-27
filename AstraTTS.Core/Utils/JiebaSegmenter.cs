@@ -10,15 +10,19 @@ namespace AstraTTS.Core.Utils
     /// </summary>
     public class JiebaSegmenter
     {
+        private static readonly object _initLock = new object();
         private readonly PosSegmenter _posSeg;
 
         public JiebaSegmenter(string dictDir)
         {
-            if (!string.IsNullOrEmpty(dictDir))
+            lock (_initLock)
             {
-                ConfigManager.ConfigFileBaseDir = dictDir;
+                if (!string.IsNullOrEmpty(dictDir))
+                {
+                    ConfigManager.ConfigFileBaseDir = dictDir;
+                }
+                _posSeg = new PosSegmenter();
             }
-            _posSeg = new PosSegmenter();
         }
 
         /// <summary>
