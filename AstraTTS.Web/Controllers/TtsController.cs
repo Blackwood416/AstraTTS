@@ -9,6 +9,8 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Controllers
 {
@@ -19,13 +21,50 @@ namespace AstraTTS.Web.Controllers
     [Route("api/tts")]
     public class TtsController : ControllerBase
     {
+        public const int MaxStreamTextLength = 20000;
+        private const string StreamRetryAfterSeconds = "5";
+
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
+        private readonly AdminEndpointGuard? _adminGuard;
 
-        public TtsController(AstraTtsSdk sdk, StreamSessionManager sessionManager)
+        public TtsController(
+            AstraTtsSdk sdk,
+            StreamSessionManager sessionManager,
+            AdminEndpointGuard? adminGuard = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
+            _adminGuard = adminGuard;
+        }
+
+        private AdminEndpointGuard ResolveAdminGuard()
+        {
+            return _adminGuard
+                ?? HttpContext?.RequestServices?.GetService<AdminEndpointGuard>()
+                ?? new AdminEndpointGuard(_sdk, NullLogger<AdminEndpointGuard>.Instance);
+        }
+
+        private static List<string> ExtractStreamTokens(HttpRequest request)
+        {
+            var tokens = new List<string>(2);
+
+            var streamToken = request.Headers["X-Stream-Token"].ToString();
+            if (!string.IsNullOrEmpty(streamToken))
+            {
+                var trimmed = streamToken.Trim();
+                if (trimmed.Length > 0) tokens.Add(trimmed);
+            }
+
+            var authorization = request.Headers.Authorization.ToString();
+            if (!string.IsNullOrEmpty(authorization)
+                && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                var bearer = authorization.Substring("Bearer ".Length).Trim();
+                if (bearer.Length > 0) tokens.Add(bearer);
+            }
+
+            return tokens;
         }
 
         /// <summary>
@@ -506,14 +545,17 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
-        /// 创建流式合成会话。返回会话 ID 和流式播放 URL。
+        /// 创建流式合成会话。返回会话 ID、一次性能力令牌和流式播放 URL。
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
-        public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest request)
+        public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest? request)
         {
-            if (string.IsNullOrWhiteSpace(request.Text))
+            if (request == null || string.IsNullOrWhiteSpace(request.Text))
                 return BadRequest(new { error = "Text cannot be empty" });
+
+            if (request.Text.Length > MaxStreamTextLength)
+                return BadRequest(new { error = $"Text length too large (max {MaxStreamTextLength} characters)" });
 
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(new { error = validationError });
@@ -529,7 +571,7 @@ namespace AstraTTS.Web.Controllers
                 return new EmptyResult();
             }
 
-            var sessionId = _sessionManager.CreateSession(
+            if (!_sessionManager.TryCreateSession(
                     request.Text,
                     request.AvatarId,
                     request.ReferenceId,
@@ -540,15 +582,24 @@ namespace AstraTTS.Web.Controllers
                     request.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
                     request.G2PPriorityMode,
                     request.Languages,
+                    out var created,
                     request.SampleSteps,
-                    request.CfgRate
-                );
+                    request.CfgRate))
+            {
+                Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                return StatusCode(StatusCodes.Status429TooManyRequests, new
+                {
+                    error = "Too many active stream sessions. Please retry later."
+                });
+            }
 
-            var streamUrl = Url.Action(nameof(GetStream), new { sessionId = sessionId });
+            var streamUrl = Url?.Action(nameof(GetStream), new { sessionId = created.SessionId })
+                ?? $"/api/tts/stream/{created.SessionId}";
 
             return Ok(new
             {
-                sessionId,
+                sessionId = created.SessionId,
+                sessionToken = created.SessionToken,
                 streamUrl,
                 contentType = "audio/pcm",
                 sampleRate,
@@ -560,16 +611,34 @@ namespace AstraTTS.Web.Controllers
 
         /// <summary>
         /// 获取流式音频数据。返回 PCM Float32 音频流。
+        /// 需要通过 Authorization: Bearer &lt;token&gt; 或 X-Stream-Token 请求头提供会话能力令牌。
         /// 同一会话只允许被原子启动一次；并发/重复请求返回 409 Conflict。
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpGet("stream/{sessionId}")]
         public async Task GetStream(string sessionId)
         {
-            var session = _sessionManager.TryStartSession(sessionId);
-            if (session == null)
+            var providedTokens = ExtractStreamTokens(Request);
+            if (providedTokens.Count == 0)
             {
-                if (_sessionManager.GetSession(sessionId) != null)
+                Response.Headers.WWWAuthenticate = "Bearer";
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await Response.WriteAsJsonAsync(new
+                {
+                    error = "Stream session token is required. Provide Authorization: Bearer <token> or X-Stream-Token: <token>."
+                });
+                return;
+            }
+
+            var access = _sessionManager.TryStartSession(sessionId, providedTokens, out var session);
+            if (access != StreamSessionAccessResult.Success || session == null)
+            {
+                if (access == StreamSessionAccessResult.Unauthorized)
+                {
+                    Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await Response.WriteAsJsonAsync(new { error = "Invalid stream session token." });
+                }
+                else if (access == StreamSessionAccessResult.AlreadyStarted)
                 {
                     Response.StatusCode = StatusCodes.Status409Conflict;
                     await Response.WriteAsJsonAsync(new { error = "Stream session has already been started or completed." });
@@ -657,22 +726,58 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
-        /// 取消流式合成会话。活跃流只发取消信号，由 GetStream 的 finally 移除并释放；
+        /// 取消流式合成会话。需要匹配的会话能力令牌或有效的管理员凭据。
+        /// 活跃流只发取消信号，由 GetStream 的 finally 移除并释放；
         /// 未启动/已完成的会话立即移除并释放。
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpDelete("stream/{sessionId}")]
         public IActionResult CancelStreamSession(string sessionId)
         {
-            if (!_sessionManager.CancelSession(sessionId))
-                return NotFound(new { error = "Session not found" });
+            var adminGuard = ResolveAdminGuard();
+            if (adminGuard.HasValidAdminCredentials(HttpContext))
+            {
+                if (!_sessionManager.CancelSession(sessionId))
+                    return NotFound(new { error = "Session not found" });
 
-            return Ok(new { message = "Session cancelled" });
+                return Ok(new { message = "Session cancelled" });
+            }
+
+            var providedTokens = ExtractStreamTokens(Request);
+            if (providedTokens.Count == 0)
+            {
+                if (!string.IsNullOrWhiteSpace(Request.Headers["X-Admin-Key"].ToString()))
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden, new
+                    {
+                        error = "Invalid admin API key or admin endpoints are disabled."
+                    });
+                }
+
+                Response.Headers.WWWAuthenticate = "Bearer";
+                return Unauthorized(new
+                {
+                    error = "Stream session token or valid admin API key is required."
+                });
+            }
+
+            var cancelResult = _sessionManager.TryCancelSession(sessionId, providedTokens);
+            return cancelResult switch
+            {
+                StreamSessionAccessResult.Success => Ok(new { message = "Session cancelled" }),
+                StreamSessionAccessResult.Unauthorized => StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    error = "Invalid stream session token."
+                }),
+                _ => NotFound(new { error = "Session not found" })
+            };
         }
 
         /// <summary>
-        /// 获取所有活动的流式会话。
+        /// 获取所有活动的流式会话（仅管理员可用）。
         /// </summary>
+        [AdminEndpoint]
+        [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("stream/sessions")]
         public IActionResult GetStreamSessions()
         {

@@ -62,6 +62,19 @@ namespace AstraTTS.Web.Middleware
                 "Invalid admin API key.");
         }
 
+        /// <summary>
+        /// 检查请求是否携带了有效的管理员凭据（要求 EnableAdminEndpoints=true 且已配置非空 AdminApiKey 且凭据匹配）。
+        /// 用于同时支持会话令牌与管理员凭据的端点，避免未配置 AdminApiKey 时绕过会话令牌鉴权。
+        /// </summary>
+        public bool HasValidAdminCredentials(HttpContext context)
+        {
+            var config = _sdk.Config;
+            if (!config.EnableAdminEndpoints || string.IsNullOrEmpty(config.AdminApiKey))
+                return false;
+
+            return Authorize(context) == null;
+        }
+
         private static List<string> ExtractProvidedKeys(HttpRequest request)
         {
             var keys = new List<string>();
