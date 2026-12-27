@@ -42,7 +42,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             { "b", new[] { "B", "IY1" } },
             { "c", new[] { "S", "IY1" } },
             { "d", new[] { "D", "IY1" } },
-            { "e", new[] { "IY1", "IY0", "SP"} },
+            { "e", new[] { "IY1" } },
             { "f", new[] { "EH1", "F" } },
             { "g", new[] { "JH", "IY1" } },
             { "h", new[] { "EY1", "CH" } },
@@ -52,9 +52,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
             { "l", new[] { "EH1", "L" } },
             { "m", new[] { "EH1", "M" } },
             { "n", new[] { "EH1", "N" } },
-            { "o", new[] { "OW1", "SP" } },
+            { "o", new[] { "OW1" } },
             { "p", new[] { "P", "IY1" } },
-            { "q", new[] { "K", "Y", "Y", "UW1" } },
+            { "q", new[] { "K", "Y", "UW1" } },
             { "r", new[] { "AA1", "R" } },
             { "s", new[] { "EH1", "S" } },
             { "t", new[] { "T", "IY1" } },
@@ -63,7 +63,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             { "w", new[] { "D", "AH1", "B", "L", "Y", "UW1" } },
             { "x", new[] { "EH1", "K", "S" } },
             { "y", new[] { "W", "AY1" } },
-            { "z", new[] { "Z", "IY1", "SP" } }
+            { "z", new[] { "Z", "IY1" } }
         };
 
         public EnglishG2P(string cmuDictPath, string? neuralG2PModelPath = null, string? customDictPath = null,
@@ -436,33 +436,12 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     {
                         var partPhones = QueryWord(parts[j], null, priorityMode);
                         combined.AddRange(partPhones);
-                        // Add SP between parts if not already there and if not at the end
-                        if (j < parts.Length - 1 && partPhones.Count > 0 && partPhones.Last() != "SP")
-                        {
-                            combined.Add("SP");
-                        }
                     }
                     return combined;
                 }
             }
 
-            // 7. Compound Word Segmentation
-            if (_wordSegmenter != null)
-            {
-                var segments = _wordSegmenter.Segment(lower);
-                if (segments.Length > 1)
-                {
-                    List<string> combinedPhones = new List<string>();
-                    foreach (var segment in segments)
-                    {
-                        var segPhones = QueryWord(segment, null, priorityMode);
-                        combinedPhones.AddRange(segPhones.Where(p => p != "SP"));
-                    }
-                    if (combinedPhones.Count > 0) return combinedPhones;
-                }
-            }
-
-            // 8. Possessives
+            // 7. Possessives (before compound segmentation so OOV possessives resolve their base word first)
             if (lower.EndsWith("'s") && lower.Length > 2)
             {
                 var basePron = QueryWord(lower.Substring(0, lower.Length - 2), tag, priorityMode);
@@ -475,6 +454,22 @@ namespace AstraTTS.Core.Frontend.G2P.English
                         basePron.Add("S");
                     else basePron.Add("Z");
                     return basePron;
+                }
+            }
+
+            // 8. Compound Word Segmentation
+            if (_wordSegmenter != null)
+            {
+                var segments = _wordSegmenter.Segment(lower);
+                if (segments.Length > 1)
+                {
+                    List<string> combinedPhones = new List<string>();
+                    foreach (var segment in segments)
+                    {
+                        var segPhones = QueryWord(segment, null, priorityMode);
+                        combinedPhones.AddRange(segPhones.Where(p => p != "SP"));
+                    }
+                    if (combinedPhones.Count > 0) return combinedPhones;
                 }
             }
 

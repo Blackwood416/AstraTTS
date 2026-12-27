@@ -123,6 +123,58 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  docker:
+    name: docker-slim
+    if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build slim Docker image
+        run: docker build -t astratts-server:slim .
+
+      - name: Verify non-root user and ffmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          uid="$(docker run --rm --entrypoint id astratts-server:slim -u)"
+          echo "Container UID: ${uid}"
+          test "${uid}" -ne 0
+          docker run --rm --entrypoint ffmpeg astratts-server:slim -version
+
+      - name: Verify /healthz and Docker HEALTHCHECK
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name astratts-ci \
+            -p 5000:5000 \
+            --health-interval=2s \
+            --health-start-period=2s \
+            astratts-server:slim
+
+          for i in $(seq 1 30); do
+            status="$(docker inspect --format='{{.State.Health.Status}}' astratts-ci)"
+            echo "Attempt ${i}: health status = ${status}"
+            if [ "${status}" = "healthy" ]; then
+              curl -fsS http://localhost:5000/healthz
+              echo ""
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Container failed to become healthy:"
+          docker inspect --format='{{json .State.Health}}' astratts-ci || true
+          docker logs astratts-ci || true
+          exit 1
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f astratts-ci || true
+
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true

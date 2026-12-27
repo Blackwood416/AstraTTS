@@ -50,12 +50,30 @@ namespace AstraTTS.Core.Frontend.TextNorm
             { "i.e.", "that is" },
         };
 
-        private static readonly Dictionary<string, string> RomanMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        private static readonly Dictionary<string, string> RomanMap = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            { "ii", "two" }, { "iii", "three" }, { "iv", "four" }, { "v", "five" }, { "vi", "six" }, { "vii", "seven" },
-            { "viii", "eight" }, { "ix", "nine" }, { "x", "ten" }, { "xi", "eleven" }, { "xii", "twelve" },
-            { "xiii", "thirteen" }, { "xiv", "fourteen" }, { "xv", "fifteen" }, { "xvi", "sixteen" },
-            { "xvii", "seventeen" }, { "xviii", "eighteen" }, { "xix", "nineteen" }
+            { "II", "two" }, { "III", "three" }, { "IV", "four" }, { "V", "five" }, { "VI", "six" }, { "VII", "seven" },
+            { "VIII", "eight" }, { "IX", "nine" }, { "X", "ten" }, { "XI", "eleven" }, { "XII", "twelve" },
+            { "XIII", "thirteen" }, { "XIV", "fourteen" }, { "XV", "fifteen" }, { "XVI", "sixteen" },
+            { "XVII", "seventeen" }, { "XVIII", "eighteen" }, { "XIX", "nineteen" }
+        };
+
+        private static readonly HashSet<string> RomanSingleLetterContextWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "chapter", "part", "section", "volume", "vol", "book", "act", "scene",
+            "episode", "phase", "stage", "tier", "level", "grade", "class", "type",
+            "version", "edition", "series", "article", "rule", "appendix", "figure",
+            "table", "mark", "mk", "war", "bowl",
+            "king", "queen", "pope", "prince", "princess", "emperor", "empress",
+            "duke", "duchess", "lord", "saint", "st",
+            "henry", "louis", "charles", "george", "edward", "richard", "elizabeth",
+            "philip", "james", "william", "john", "paul", "benedict", "francis",
+            "pius", "leo", "gregory", "alexander", "nicholas", "peter", "frederick"
+        };
+
+        private static readonly HashSet<string> RomanTitleWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "king", "queen", "pope", "prince", "princess", "emperor", "empress", "duke", "duchess", "saint", "st"
         };
 
         private static readonly string MeasurementUnitsRegexPart = string.Join("|", MeasurementMap.Keys);
@@ -96,6 +114,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = ExpandMeasurements(text); // 5km
             text = ExpandFractions(text); // 1/2
             text = ExpandDecimals(text); // 3.14
+            text = ExpandOrdinals(text); // 1st, 2nd, 3rd, 12th
             text = ExpandAlphanumeric(text); // GPT4
             // text = ExpandAcronyms(text); // HTML - Deprecated, G2P handles this better
 
@@ -187,12 +206,41 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandRomanNumerals(string text)
         {
-            // \b(XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|X|IX|VIII|VII|VI|V|IV|III|II)\b
-            return Regex.Replace(text, @"\b(XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|X|IX|VIII|VII|VI|V|IV|III|II)\b", m =>
+            // Match uppercase Roman numerals only, rejecting hyphen-attached tokens like X-ray or V-neck.
+            return Regex.Replace(text, @"(?<![A-Za-z0-9-])(XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|X|IX|VIII|VII|VI|V|IV|III|II)(?![A-Za-z0-9-])", m =>
             {
-                if (RomanMap.TryGetValue(m.Value, out var val)) return val;
-                return m.Value;
-            }, RegexOptions.IgnoreCase);
+                if (!RomanMap.TryGetValue(m.Value, out var val)) return m.Value;
+                if (m.Value.Length == 1 && !HasRomanSingleLetterContext(text, m.Index))
+                {
+                    return m.Value;
+                }
+                return val;
+            });
+        }
+
+        private static bool HasRomanSingleLetterContext(string text, int matchIndex)
+        {
+            if (matchIndex <= 0) return false;
+            string before = text.Substring(0, matchIndex);
+
+            var prevWordMatch = Regex.Match(before, @"\b([A-Za-z]+)\.?\s+$");
+            if (!prevWordMatch.Success) return false;
+
+            string prevWord = prevWordMatch.Groups[1].Value;
+            if (RomanSingleLetterContextWords.Contains(prevWord)) return true;
+
+            // Allow "<Title> <Name> V/X" (e.g. "Pope Innocent X")
+            if (char.IsUpper(prevWord[0]))
+            {
+                string beforePrev = before.Substring(0, prevWordMatch.Index);
+                var titleMatch = Regex.Match(beforePrev, @"\b([A-Za-z]+)\.?\s+$");
+                if (titleMatch.Success && RomanTitleWords.Contains(titleMatch.Groups[1].Value))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static string ExpandDecades(string text)
@@ -359,6 +407,30 @@ namespace AstraTTS.Core.Frontend.TextNorm
             });
         }
 
+        private static string ExpandOrdinals(string text)
+        {
+            return Regex.Replace(text, @"\b(\d+)(st|nd|rd|th)\b", m =>
+            {
+                string numStr = m.Groups[1].Value;
+                string suffix = m.Groups[2].Value.ToLowerInvariant();
+                if (!int.TryParse(numStr, out int num)) return m.Value;
+
+                int mod100 = num % 100;
+                string expectedSuffix = (mod100 >= 11 && mod100 <= 13)
+                    ? "th"
+                    : (num % 10) switch
+                    {
+                        1 => "st",
+                        2 => "nd",
+                        3 => "rd",
+                        _ => "th"
+                    };
+
+                if (suffix != expectedSuffix) return m.Value;
+                return ConvertOrdinal(numStr);
+            }, RegexOptions.IgnoreCase);
+        }
+
         private static string ExpandAlphanumeric(string text)
         {
             // \b([a-zA-Z]+[0-9]+|[0-9]+[a-zA-Z]+)\b
@@ -436,9 +508,15 @@ namespace AstraTTS.Core.Frontend.TextNorm
         {
             if (!long.TryParse(numStr, out long num)) return numStr;
             // 处理年份等特殊规律
-            if (num >= 2000 && num < 2010) return $"two thousand and {ConvertNumber((num % 100).ToString())}";
+            if (num == 2000) return "two thousand";
+            if (num > 2000 && num < 2010) return $"two thousand and {ConvertNumber((num % 100).ToString())}";
             if (num >= 1100 && num < 2100 && num % 100 != 0)
-                return $"{ConvertNumber((num / 100).ToString())} {ConvertNumber((num % 100).ToString())}";
+            {
+                long rem = num % 100;
+                string prefix = ConvertNumber((num / 100).ToString());
+                string suffix = ConvertNumber(rem.ToString());
+                return rem < 10 ? $"{prefix} oh {suffix}" : $"{prefix} {suffix}";
+            }
             return ConvertNumber(numStr);
         }
 
@@ -448,6 +526,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
         {
             if (!int.TryParse(numStr, out int num)) return numStr;
             string numWord = ConvertNumber(numStr);
+            if (numWord.EndsWith("twelve")) return numWord.Substring(0, numWord.Length - 2) + "fth";
             if (num % 100 >= 11 && num % 100 <= 13) return numWord + "th";
             switch (num % 10)
             {
@@ -459,7 +538,6 @@ namespace AstraTTS.Core.Frontend.TextNorm
                     if (numWord.EndsWith("eight")) return numWord + "h";
                     if (numWord.EndsWith("five")) return numWord.Substring(0, numWord.Length - 2) + "fth";
                     if (numWord.EndsWith("nine")) return numWord.Substring(0, numWord.Length - 1) + "th";
-                    if (numWord.EndsWith("twelve")) return numWord.Substring(0, numWord.Length - 2) + "fth";
                     return numWord + "th";
             }
         }

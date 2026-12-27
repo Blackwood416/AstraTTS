@@ -97,55 +97,110 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             // --- 3. Segmentation with POS ---
             var rawSegments = _segmenter.Cut(processed);
 
-            // --- 4. Pre-Merge (Sentence level) ---
-            var segments = _toneSandhi.PreMergeForModify(rawSegments);
-
-            List<string> finalPhones = new List<string>();
-            List<int> word2phList = new List<int>();
-
-            foreach (var (word, pos) in segments)
+            // --- 4. Resolve Initial Pinyin & Polyphonic Correction (before Pre-Merge) ---
+            var resolvedSegments = new List<ToneSandhiSegment>(rawSegments.Count);
+            foreach (var (word, pos) in rawSegments)
             {
-                // Punctuation / whitespace handling
-                if (Symbols.Punctuation.Contains(word) || word.All(c => char.IsPunctuation(c) || char.IsSeparator(c)))
+                if (ToneSandhi.IsPunctuationOrSeparator(word))
                 {
-                    finalPhones.Add(MapPunctuation(word));
-                    word2phList.Add(1);
+                    resolvedSegments.Add(new ToneSandhiSegment(word, pos, new List<string>(), isCustom: false, isPunctuation: true));
                     continue;
                 }
 
-                // Get initial pinyin (user custom dictionary has highest priority and bypasses
-                // automatic polyphone correction / tone sandhi so user pronunciations are exact).
+                // User custom dictionary has highest priority and bypasses automatic
+                // polyphone correction / pre-merge / tone sandhi so user pronunciations are exact.
                 bool isCustomWord = _customWordToPinyin.TryGetValue(word, out var customPinyins);
-                List<string> pinyins = isCustomWord ? new List<string>(customPinyins!) : GetPinyin(word);
+                List<string> pinyins;
+                if (isCustomWord)
+                {
+                    pinyins = new List<string>(customPinyins!);
+                }
+                else
+                {
+                    pinyins = GetPinyin(word);
+                    if (pinyins.Count > 0 && pinyins[0] != "SP")
+                    {
+                        // --- 5. Correct Pronunciation (Polyphonic) ---
+                        pinyins = _corrector.Correct(word, pinyins);
+                    }
+                }
+
+                resolvedSegments.Add(new ToneSandhiSegment(word, pos, pinyins, isCustom: isCustomWord, isPunctuation: false));
+            }
+
+            // --- 6. Pre-Merge (Sentence level) ---
+            var segments = _toneSandhi.PreMergeForModify(resolvedSegments);
+
+            List<string> finalPhones = new List<string>();
+            List<int> word2phList = new List<int>();
+            List<PhoneSpan> phoneSpans = new List<PhoneSpan>();
+            int charCursor = 0;
+
+            foreach (var seg in segments)
+            {
+                string word = seg.Word;
+                string pos = seg.Pos;
+                int wordStart = normalized.IndexOf(word, charCursor, StringComparison.Ordinal);
+                if (wordStart < 0) wordStart = Math.Min(charCursor, normalized.Length);
+                int wordEnd = Math.Min(wordStart + word.Length, normalized.Length);
+                charCursor = wordEnd;
+
+                // Punctuation / whitespace handling
+                if (seg.IsPunctuation || ToneSandhi.IsPunctuationOrSeparator(word))
+                {
+                    string mapped = MapPunctuation(word);
+                    int phoneStart = finalPhones.Count;
+                    finalPhones.Add(mapped);
+                    word2phList.Add(1);
+                    phoneSpans.Add(new PhoneSpan(wordStart, wordEnd, phoneStart, 1, ZeroBert: mapped == "SP"));
+                    continue;
+                }
+
+                bool isCustomWord = seg.IsCustom;
+                List<string> pinyins = seg.Pinyins;
+                if (!isCustomWord && _customWordToPinyin.TryGetValue(word, out var mergedCustomPinyins))
+                {
+                    isCustomWord = true;
+                    pinyins = new List<string>(mergedCustomPinyins);
+                }
+
                 if (pinyins.Count == 0 || pinyins[0] == "SP")
                 {
-                    foreach (var c in word)
+                    for (int ci = 0; ci < word.Length; ci++)
                     {
+                        int phoneStart = finalPhones.Count;
                         finalPhones.Add("SP");
                         word2phList.Add(1);
+                        int cs = Math.Min(wordStart + ci, normalized.Length);
+                        int ce = Math.Min(cs + 1, normalized.Length);
+                        phoneSpans.Add(new PhoneSpan(cs, ce, phoneStart, 1, ZeroBert: true));
                     }
                     continue;
                 }
 
+                List<string> initials;
+                List<string> finals;
                 if (!isCustomWord)
                 {
-                    // --- 5. Correct Pronunciation (Polyphonic) ---
-                    pinyins = _corrector.Correct(word, pinyins);
-
-                    // --- 6. Tone Sandhi ---
+                    // --- 7. Tone Sandhi ---
                     pinyins = _toneSandhi.ModifyTones(word, pos, pinyins);
+
+                    // --- 8. Erhua Processing (R-coloring) ---
+                    // Need to split into initials/finals for Erhua
+                    (initials, finals) = SplitPinyin(pinyins);
+                    (initials, finals) = _erhuaProcessor.MergeErhua(initials, finals, word, pos);
+                }
+                else
+                {
+                    (initials, finals) = SplitPinyin(pinyins);
                 }
 
-                // --- 7. Erhua Processing (R-coloring) ---
-                // Need to split into initials/finals for Erhua
-                var (initials, finals) = SplitPinyin(pinyins);
-                (initials, finals) = _erhuaProcessor.MergeErhua(initials, finals, word, pos);
-
-                // --- 8. Final Phoneme Mapping ---
+                // --- 9. Final Phoneme Mapping ---
                 for (int i = 0; i < finals.Count; i++)
                 {
                     string ini = initials[i];
                     string fin = finals[i];
+                    int phoneStart = finalPhones.Count;
 
                     int phoneCount = 0;
                     if (!string.IsNullOrEmpty(ini))
@@ -159,6 +214,25 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                         phoneCount++;
                     }
                     word2phList.Add(phoneCount);
+
+                    bool zeroBert = string.IsNullOrEmpty(ini) && fin == "SP";
+                    int cs, ce;
+                    if (finals.Count == word.Length)
+                    {
+                        cs = Math.Min(wordStart + i, normalized.Length);
+                        ce = Math.Min(cs + 1, normalized.Length);
+                    }
+                    else if (finals.Count == 1)
+                    {
+                        cs = wordStart;
+                        ce = wordEnd;
+                    }
+                    else
+                    {
+                        cs = Math.Min(wordStart + Math.Min(i, Math.Max(0, word.Length - 1)), normalized.Length);
+                        ce = Math.Min(cs + 1, normalized.Length);
+                    }
+                    phoneSpans.Add(new PhoneSpan(cs, ce, phoneStart, phoneCount, ZeroBert: zeroBert));
                 }
             }
 
@@ -167,7 +241,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 NormalizedText = normalized,
                 Phones = finalPhones,
                 PhoneIds = Symbols.GetIds(finalPhones),
-                Word2Ph = word2phList.ToArray()
+                Word2Ph = word2phList.ToArray(),
+                PhoneSpans = phoneSpans.ToArray()
             };
         }
 
@@ -229,9 +304,20 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             List<string> phones = new List<string>();
             List<int> w2p = new List<int>();
+            List<PhoneSpan> spans = new List<PhoneSpan>();
+            int searchPos = 0;
 
             foreach (var unit in units)
             {
+                int phoneStart = phones.Count;
+                int unitIdx = text.IndexOf(unit, searchPos, StringComparison.Ordinal);
+                int charStart = unitIdx >= 0 ? unitIdx : Math.Min(searchPos, text.Length);
+                int charEnd = Math.Min(charStart + unit.Length, text.Length);
+                if (charStart > 0 && text[charStart - 1] == '{') charStart--;
+                if (charEnd < text.Length && text[charEnd] == '}') charEnd++;
+                searchPos = charEnd;
+
+                int count;
                 // If it's a pinyin like "ni3"
                 if (char.IsDigit(unit[^1]) || _pinyinToPhonemes.ContainsKey(unit))
                 {
@@ -243,19 +329,21 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     {
                         phones.Add(ps[0]); // initial
                         phones.Add(ps[1] + tone); // final+tone
-                        w2p.Add(2);
+                        count = 2;
                     }
                     else
                     {
                         phones.Add(unit);
-                        w2p.Add(1);
+                        count = 1;
                     }
                 }
                 else
                 {
                     phones.Add(unit);
-                    w2p.Add(1);
+                    count = 1;
                 }
+                w2p.Add(count);
+                spans.Add(new PhoneSpan(charStart, charEnd, phoneStart, count, ZeroBert: true));
             }
 
             return new G2PResult
@@ -263,7 +351,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 NormalizedText = text,
                 Phones = phones,
                 PhoneIds = Symbols.GetIds(phones),
-                Word2Ph = w2p.ToArray()
+                Word2Ph = w2p.ToArray(),
+                PhoneSpans = spans.ToArray()
             };
         }
 
