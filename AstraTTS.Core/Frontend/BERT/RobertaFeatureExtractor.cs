@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using AstraTTS.Core.Core;
 using AstraTTS.Inference;
 using Microsoft.ML.OnnxRuntime;
@@ -14,7 +15,10 @@ namespace AstraTTS.Core.Frontend.BERT
         private readonly Tokenizers.HuggingFace.Tokenizer.Tokenizer _tokenizer;
         private readonly InferenceSession? _session;
         private readonly IBertEncoder? _nativeBert;
+        private readonly BertBatcher? _batcher;
+        private readonly bool _ownsBatcher;
         public bool DebugMode { get; set; } = false;
+        public BertBatcher? Batcher => _batcher;
 
         public sealed class BertInput
         {
@@ -23,13 +27,26 @@ namespace AstraTTS.Core.Frontend.BERT
             public required long[] Repeats { get; init; }
         }
 
-        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null)
+        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null, BertBatcher? batcher = null)
         {
             if (!File.Exists(tokenizerJsonPath)) throw new FileNotFoundException(tokenizerJsonPath);
 
             _tokenizer = Tokenizers.HuggingFace.Tokenizer.Tokenizer.FromFile(tokenizerJsonPath);
             _nativeBert = nativeBert;
-            if (nativeBert == null)
+            if (nativeBert != null)
+            {
+                if (batcher != null)
+                {
+                    _batcher = batcher;
+                    _ownsBatcher = false;
+                }
+                else
+                {
+                    _batcher = new BertBatcher(nativeBert);
+                    _ownsBatcher = true;
+                }
+            }
+            else
             {
                 if (!File.Exists(modelPath)) throw new FileNotFoundException(modelPath);
                 options ??= new SessionOptions();
@@ -109,10 +126,11 @@ namespace AstraTTS.Core.Frontend.BERT
 
         /// <summary>
         /// Run the native/ONNX encoder for a prepared input. Thread-safe for the native
-        /// encoder (readonly weights + ThreadStatic scratch); maxThreads caps internal parallelism.
+        /// encoder (readonly weights + coalescing batcher); maxThreads caps internal parallelism.
         /// </summary>
-        public float[,] ExtractPrepared(BertInput input, int maxThreads = 0)
+        public float[,] ExtractPrepared(BertInput input, int maxThreads = 0, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var ids = input.Ids;
             var mask = input.Mask;
             var inferenceRepeats = input.Repeats;
@@ -120,25 +138,12 @@ namespace AstraTTS.Core.Frontend.BERT
             // 4. 推理（native 或 ONNX）
             if (_nativeBert != null)
             {
-                float[] flat = _nativeBert is SafetensorsBertEncoder nativeBert
-                    ? nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats, maxThreads)
-                    : _nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats);
-                int nativeRows = flat.Length / 1024;
-                float[,] nativeFeatures = new float[nativeRows, 1024];
-                if (flat.Length > 0)
-                {
-                    Buffer.BlockCopy(flat, 0, nativeFeatures, 0, flat.Length * sizeof(float));
-                }
-                if (DebugMode)
-                {
-                    float sum = 0, sumSq = 0;
-                    int total = flat.Length;
-                    foreach (var f in flat) { sum += f; sumSq += f * f; }
-                    float mean = total > 0 ? sum / total : 0;
-                    float std = total > 0 ? (float)Math.Sqrt(Math.Max(0, sumSq / total - mean * mean)) : 0;
-                    Console.WriteLine($"[BERT] Native Output Shape: ({nativeRows}, 1024), mean={mean}, std={std}");
-                }
-                return nativeFeatures;
+                float[] flat = _batcher != null
+                    ? _batcher.EncodePhoneFeatures(ids, mask, inferenceRepeats, maxThreads, cancellationToken)
+                    : (_nativeBert is SafetensorsBertEncoder nativeBert
+                        ? nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats, maxThreads)
+                        : _nativeBert.EncodePhoneFeatures(ids, mask, inferenceRepeats));
+                return ToFeatureMatrix(flat);
             }
 
             var inputs = new List<NamedOnnxValue>
@@ -190,14 +195,74 @@ namespace AstraTTS.Core.Frontend.BERT
             return features;
         }
 
+        /// <summary>
+        /// Run the encoder for multiple prepared inputs, coalescing through the shared
+        /// <see cref="BertBatcher"/> when using the native safetensors backend.
+        /// </summary>
+        public float[][,] ExtractPreparedBatch(IReadOnlyList<BertInput> inputs, int maxThreads = 0, CancellationToken cancellationToken = default)
+        {
+            if (inputs == null) throw new ArgumentNullException(nameof(inputs));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (inputs.Count == 0) return Array.Empty<float[,]>();
+            if (inputs.Count == 1)
+                return new[] { ExtractPrepared(inputs[0], maxThreads, cancellationToken) };
+
+            if (_nativeBert != null)
+            {
+                var batchInputs = new BertPhoneFeaturesInput[inputs.Count];
+                for (int i = 0; i < inputs.Count; i++)
+                {
+                    var item = inputs[i] ?? throw new ArgumentNullException(nameof(inputs), "batch item is null");
+                    batchInputs[i] = new BertPhoneFeaturesInput(item.Ids, item.Mask, item.Repeats);
+                }
+
+                float[][] flatBatch = _batcher != null
+                    ? _batcher.EncodePhoneFeaturesBatch(batchInputs, maxThreads, cancellationToken)
+                    : (_nativeBert is SafetensorsBertEncoder nativeBert
+                        ? nativeBert.EncodePhoneFeaturesBatch(batchInputs, maxThreads)
+                        : _nativeBert.EncodePhoneFeaturesBatch(batchInputs));
+
+                var results = new float[flatBatch.Length][,];
+                for (int i = 0; i < flatBatch.Length; i++)
+                    results[i] = ToFeatureMatrix(flatBatch[i]);
+                return results;
+            }
+
+            var onnxResults = new float[inputs.Count][,];
+            for (int i = 0; i < inputs.Count; i++)
+                onnxResults[i] = ExtractPrepared(inputs[i], maxThreads, cancellationToken);
+            return onnxResults;
+        }
+
+        private float[,] ToFeatureMatrix(float[] flat)
+        {
+            int nativeRows = flat.Length / 1024;
+            float[,] nativeFeatures = new float[nativeRows, 1024];
+            if (flat.Length > 0)
+            {
+                Buffer.BlockCopy(flat, 0, nativeFeatures, 0, flat.Length * sizeof(float));
+            }
+            if (DebugMode)
+            {
+                float sum = 0, sumSq = 0;
+                int total = flat.Length;
+                foreach (var f in flat) { sum += f; sumSq += f * f; }
+                float mean = total > 0 ? sum / total : 0;
+                float std = total > 0 ? (float)Math.Sqrt(Math.Max(0, sumSq / total - mean * mean)) : 0;
+                Console.WriteLine($"[BERT] Native Output Shape: ({nativeRows}, 1024), mean={mean}, std={std}");
+            }
+            return nativeFeatures;
+        }
+
         public float[,] Extract(string text, int[] word2ph)
             => ExtractPrepared(Prepare(text, word2ph));
 
         public void Dispose()
         {
-            // _nativeBert 归 InferenceEngineV2 的共享资源持有者所有，这里只释放本类自有的 ONNX session，
-            // 避免与引擎 Dispose 重复释放 native BERT。
+            // _nativeBert 归 InferenceEngineV2 的共享资源持有者所有，这里只释放本类自有的 ONNX session
+            // 和内部创建的 batcher（外部共享 batcher 由 TtsEngineV2 的 SharedFrontendResources 释放）。
             _session?.Dispose();
+            if (_ownsBatcher) _batcher?.Dispose();
         }
     }
 }

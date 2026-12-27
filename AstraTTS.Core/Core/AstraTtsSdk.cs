@@ -285,7 +285,7 @@ namespace AstraTTS.Core.Core
             var opt = PrepareOptions(options, config, avatarId, referenceId);
             using var lease = await router.LeaseAsync(opt.AvatarId, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            return await lease.Engine.PredictAsync(text, opt).ConfigureAwait(false);
+            return await lease.Engine.PredictAsync(text, opt, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>

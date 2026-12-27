@@ -62,5 +62,55 @@ namespace AstraTTS.Tests
                 extractor.Dispose();
             }
         }
+
+        [SkippableFact]
+        public void NativeBert_EncodeBatchAndPhoneFeaturesBatch_MatchSingleSequence_IdenticalAndMixedLengths()
+        {
+            string? shared = ResolveSharedDir();
+            string weights = shared == null ? "" : Path.Combine(shared, "v1_extra", "bert", "bert.safetensors");
+            string tokenizer = shared == null ? "" : Path.Combine(shared, "v1_extra", "bert", "tokenizer", "tokenizer.json");
+            Skip.If(shared == null || !File.Exists(weights) || !File.Exists(tokenizer), "shared BERT resources unavailable");
+
+            var native = SafetensorsBertEncoder.Load(weights);
+            using var extractor = new RobertaFeatureExtractor("unused.onnx", tokenizer, null, native);
+
+            var seg1 = extractor.Prepare("你好世界", new[] { 2, 2, 2, 2 });
+            var seg2 = extractor.Prepare("今天天气不错我们一起去公园散步吧", Enumerable.Repeat(2, 15).ToArray());
+            var seg3 = extractor.Prepare("人工智能语音合成系统", Enumerable.Repeat(2, 10).ToArray());
+            var seg4 = extractor.Prepare("早上好", new[] { 2, 2, 2 });
+
+            var mixedPhoneInputs = new[]
+            {
+                new BertPhoneFeaturesInput(seg1.Ids, seg1.Mask, seg1.Repeats),
+                new BertPhoneFeaturesInput(seg2.Ids, seg2.Mask, seg2.Repeats),
+                new BertPhoneFeaturesInput(seg3.Ids, seg3.Mask, seg3.Repeats),
+                new BertPhoneFeaturesInput(seg4.Ids, seg4.Mask, seg4.Repeats),
+            };
+
+            var batchedPhone = native.EncodePhoneFeaturesBatch(mixedPhoneInputs);
+            for (int i = 0; i < mixedPhoneInputs.Length; i++)
+            {
+                var single = native.EncodePhoneFeatures(mixedPhoneInputs[i].InputIds, mixedPhoneInputs[i].AttentionMask, mixedPhoneInputs[i].Repeats);
+                Assert.Equal(single.Length, batchedPhone[i].Length);
+                float maxDiff = 0f;
+                for (int j = 0; j < single.Length; j++)
+                    maxDiff = MathF.Max(maxDiff, MathF.Abs(single[j] - batchedPhone[i][j]));
+                Assert.True(maxDiff < 1e-5f, $"mixed phone[{i}] maxDiff={maxDiff}");
+            }
+
+            var encodeInputs = mixedPhoneInputs
+                .Select(x => new BertEncodeInput(x.InputIds, x.AttentionMask, new long[x.InputIds.Length]))
+                .ToArray();
+            var batchedEncode = native.EncodeBatch(encodeInputs);
+            for (int i = 0; i < encodeInputs.Length; i++)
+            {
+                var single = native.Encode(encodeInputs[i].InputIds, encodeInputs[i].AttentionMask, encodeInputs[i].TokenTypeIds);
+                Assert.Equal(single.Length, batchedEncode[i].Length);
+                float maxDiff = 0f;
+                for (int j = 0; j < single.Length; j++)
+                    maxDiff = MathF.Max(maxDiff, MathF.Abs(single[j] - batchedEncode[i][j]));
+                Assert.True(maxDiff < 1e-5f, $"mixed encode[{i}] maxDiff={maxDiff}");
+            }
+        }
     }
 }

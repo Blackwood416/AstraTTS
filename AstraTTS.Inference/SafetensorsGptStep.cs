@@ -98,6 +98,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         private int _disposed;
 
         public int ThreadCount => _threads;
+        public bool IsActive => Volatile.Read(ref _active);
 
         public StepWorkerPool(int threads)
         {

@@ -29,6 +29,12 @@ namespace AstraTTS.Core.Core
         Task<TtsResult> PredictAsync(string text, TtsOptions options);
 
         /// <summary>
+        /// 执行可取消的异步推理并返回完整的音频数据及元数据。
+        /// </summary>
+        Task<TtsResult> PredictAsync(string text, TtsOptions options, CancellationToken cancellationToken)
+            => PredictAsync(text, options);
+
+        /// <summary>
         /// 执行流式推理，持续返回音频片段。
         /// </summary>
         /// <param name="text">待生成的文本。</param>
