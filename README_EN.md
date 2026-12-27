@@ -146,33 +146,63 @@ Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs; both V1 and V2 CPU inferenc
 > Note: V2 CPU inference is cross-platform; Vulkan acceleration requires a system Vulkan driver and falls back to CPU when unavailable.
 
 ### 2. Docker Deployment (Recommended for Servers)
-The project includes a Dockerfile optimized by multi-stage builds. You can deploy it by downloading the standalone model package (`resources-minimal`):
+The project includes a multi-stage `Dockerfile` with two runtime targets:
+- **`slim` (default)**: Built on `.NET 10` runtime with `ffmpeg` (for OpenAI `/v1/audio/speech` default MP3 output) and `curl` (for the built-in `/healthz` `HEALTHCHECK`), without Python/PyTorch. Compact and recommended for production serving.
+- **`full` (optional, `--target full`)**: Extends `slim` with `python3` and `/opt/venv` converter dependencies (including CPU `torch`) for running the WebUI model converter inside the container.
 
-- **Resource Acquisition**: Due to the large size of the core models, they are no longer hosted via Git LFS. Please go to [GitHub Releases](https://github.com/Blackwood416/AstraTTS/releases) to download `resources-minimal.zip`, and extract it into the `resources-minimal` folder within the source root directory.
+The container runs as the **non-root `app` user (UID `1654`)** and does not bake model weights into the image; mount your host model directory via `-v` at runtime:
+
+- **Resource Acquisition**: Due to the large size of core models, they are no longer hosted via Git LFS. Download `resources-minimal.zip` from [GitHub Releases](https://github.com/Blackwood416/AstraTTS/releases), extract it, and mount it to `/app/resources`.
 
 ```bash
-# 1. Clone the code repository
+# 1. Clone the repository
 git clone https://github.com/Blackwood416/AstraTTS.git
 cd AstraTTS
 
-# 2. Prepare model resources
-# Fast download and extract core resources from GitHub Releases
+# 2. Prepare model resources (download and extract into ./resources-minimal)
 wget https://github.com/Blackwood416/AstraTTS/releases/latest/download/resources-minimal.zip
 unzip resources-minimal.zip
 rm resources-minimal.zip
 
-# 3. Super-fast Docker image build (Optimized for domestic networks, apt and pip dependencies use Tsinghua mirrors by default. The docker image utilizes acceleration nodes provided by the Dodo mirror sync station https://docker.aityp.com/. If you find the node inaccessible, you can manually modify the registry mirror in the Dockerfile)
+# 3. Build the Docker image (defaults to the slim target; builds cleanly without pre-downloading resources-minimal)
 docker build -t astratts-server:latest .
 
-# 4. Run the container
-# It is recommended to mount the local resources directory into the container via the -v parameter, so you can manage and update model files on the host machine at any time.
+# To include Python and /opt/venv for in-container WebUI model conversion, build the full target:
+# docker build --target full -t astratts-server:full .
+
+# 4. Set host directory permissions and run the container
+# The container runs as UID 1654 (app user):
+# - If you need WebUI writes (uploading reference audio, managing avatars, converting models), grant UID 1654 ownership:
+sudo chown -R 1654:1654 ./resources-minimal
 docker run -d --name astratts \
   -p 5000:5000 \
-  -v ./resources:/app/resources \
+  -v ./resources-minimal:/app/resources \
   astratts-server:latest
+
+# For read-only inference (no WebUI writes to the resources folder), mount with :ro instead of changing ownership:
+# docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
+# For a full V2/V5 resources directory, replace ./resources-minimal with ./resources and mount your config.yaml.
 ```
 
-After the container starts, access `http://localhost:5000` in your browser to see the complete Web management dashboard. Config hot-reloading, voice bank management, AND model conversion UI are all fully supported while running inside the container.
+#### Optional Mainland China Mirror Overrides
+By default, `Dockerfile` uses official upstream registries (`mcr.microsoft.com`, Ubuntu, PyPI, and PyTorch CPU wheels). Operators in mainland China can pass mirror build arguments without editing `Dockerfile`:
+
+```bash
+docker build \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  -t astratts-server:latest .
+
+# When building the full target, also override PyPI and PyTorch CPU wheel indexes:
+docker build --target full \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
+  -t astratts-server:full .
+```
+
+After the container starts, access `http://localhost:5000` in your browser to see the Web management dashboard; Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
 
 ### 3. LAN Access (Cross-Device Usage)
 
