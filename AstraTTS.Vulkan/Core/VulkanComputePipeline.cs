@@ -34,118 +34,126 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
             throw new VulkanException($"Shader {shaderName} has invalid SPIR-V size {spv.Length}");
 
         var api = context.DeviceApi;
-        VkShaderModule module = default;
-        fixed (byte* code = spv)
-        {
-            var smci = new VkShaderModuleCreateInfo
-            {
-                sType = VkStructureType.ShaderModuleCreateInfo,
-                codeSize = (nuint)spv.Length,
-                pCode = (uint*)code,
-            };
-            context.Check(api.vkCreateShaderModule(&smci, null, &module), $"vkCreateShaderModule({shaderName})");
-        }
-        ShaderModule = module;
-
-        var bindings = new VkDescriptorSetLayoutBinding[bindingCount];
-        for (int i = 0; i < bindingCount; i++)
-        {
-            bindings[i] = new VkDescriptorSetLayoutBinding
-            {
-                binding = (uint)i,
-                descriptorType = VkDescriptorType.StorageBuffer,
-                descriptorCount = 1,
-                stageFlags = VkShaderStageFlags.Compute,
-            };
-        }
-        VkDescriptorSetLayout dsl = default;
-        fixed (VkDescriptorSetLayoutBinding* bp = bindings)
-        {
-            var dslci = new VkDescriptorSetLayoutCreateInfo
-            {
-                sType = VkStructureType.DescriptorSetLayoutCreateInfo,
-                flags = UsesPushDescriptors ? VkDescriptorSetLayoutCreateFlags.PushDescriptor : VkDescriptorSetLayoutCreateFlags.None,
-                bindingCount = (uint)bindingCount,
-                pBindings = bp,
-            };
-            context.Check(api.vkCreateDescriptorSetLayout(&dslci, null, &dsl), "vkCreateDescriptorSetLayout");
-        }
-        SetLayout = dsl;
-
-        var range = new VkPushConstantRange
-        {
-            stageFlags = VkShaderStageFlags.Compute,
-            offset = 0,
-            size = pushConstantSize,
-        };
-        VkPipelineLayout pl = default;
-        {
-            var plci = new VkPipelineLayoutCreateInfo
-            {
-                sType = VkStructureType.PipelineLayoutCreateInfo,
-                setLayoutCount = 1,
-                pSetLayouts = &dsl,
-                pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u,
-                pPushConstantRanges = pushConstantSize > 0 ? &range : null,
-            };
-            context.Check(api.vkCreatePipelineLayout(&plci, null, &pl), "vkCreatePipelineLayout");
-        }
-        PipelineLayout = pl;
-
-        var poolSize = new VkDescriptorPoolSize
-        {
-            type = VkDescriptorType.StorageBuffer,
-            descriptorCount = (uint)bindingCount,
-        };
-        VkDescriptorPool pool = default;
-        VkDescriptorSet set = default;
-        if (!UsesPushDescriptors)
-        {
-            var dpci = new VkDescriptorPoolCreateInfo
-            {
-                sType = VkStructureType.DescriptorPoolCreateInfo,
-                maxSets = 1,
-                poolSizeCount = 1,
-                pPoolSizes = &poolSize,
-            };
-            context.Check(api.vkCreateDescriptorPool(&dpci, null, &pool), "vkCreateDescriptorPool");
-            DescriptorPool = pool;
-
-            var dsai = new VkDescriptorSetAllocateInfo
-            {
-                sType = VkStructureType.DescriptorSetAllocateInfo,
-                descriptorPool = pool,
-                descriptorSetCount = 1,
-                pSetLayouts = &dsl,
-            };
-            context.Check(api.vkAllocateDescriptorSets(&dsai, &set), "vkAllocateDescriptorSets");
-            DescriptorSet = set;
-        }
-
-        byte* entry = (byte*)Marshal.StringToCoTaskMemUTF8("main");
-        VkPipeline pipeline = default;
         try
         {
-            var stage = new VkPipelineShaderStageCreateInfo
+            VkShaderModule module = default;
+            fixed (byte* code = spv)
             {
-                sType = VkStructureType.PipelineShaderStageCreateInfo,
-                stage = VkShaderStageFlags.Compute,
-                module = module,
-                pName = entry,
-            };
-            var ci = new VkComputePipelineCreateInfo
+                var smci = new VkShaderModuleCreateInfo
+                {
+                    sType = VkStructureType.ShaderModuleCreateInfo,
+                    codeSize = (nuint)spv.Length,
+                    pCode = (uint*)code,
+                };
+                context.Check(api.vkCreateShaderModule(&smci, null, &module), $"vkCreateShaderModule({shaderName})");
+            }
+            ShaderModule = module;
+
+            var bindings = new VkDescriptorSetLayoutBinding[bindingCount];
+            for (int i = 0; i < bindingCount; i++)
             {
-                sType = VkStructureType.ComputePipelineCreateInfo,
-                stage = stage,
-                layout = pl,
+                bindings[i] = new VkDescriptorSetLayoutBinding
+                {
+                    binding = (uint)i,
+                    descriptorType = VkDescriptorType.StorageBuffer,
+                    descriptorCount = 1,
+                    stageFlags = VkShaderStageFlags.Compute,
+                };
+            }
+            VkDescriptorSetLayout dsl = default;
+            fixed (VkDescriptorSetLayoutBinding* bp = bindings)
+            {
+                var dslci = new VkDescriptorSetLayoutCreateInfo
+                {
+                    sType = VkStructureType.DescriptorSetLayoutCreateInfo,
+                    flags = UsesPushDescriptors ? VkDescriptorSetLayoutCreateFlags.PushDescriptor : VkDescriptorSetLayoutCreateFlags.None,
+                    bindingCount = (uint)bindingCount,
+                    pBindings = bp,
+                };
+                context.Check(api.vkCreateDescriptorSetLayout(&dslci, null, &dsl), "vkCreateDescriptorSetLayout");
+            }
+            SetLayout = dsl;
+
+            var range = new VkPushConstantRange
+            {
+                stageFlags = VkShaderStageFlags.Compute,
+                offset = 0,
+                size = pushConstantSize,
             };
-            context.Check(api.vkCreateComputePipelines(pipelineCache?.Handle ?? default, 1, &ci, null, &pipeline), $"vkCreateComputePipelines({shaderName})");
+            VkPipelineLayout pl = default;
+            {
+                var plci = new VkPipelineLayoutCreateInfo
+                {
+                    sType = VkStructureType.PipelineLayoutCreateInfo,
+                    setLayoutCount = 1,
+                    pSetLayouts = &dsl,
+                    pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u,
+                    pPushConstantRanges = pushConstantSize > 0 ? &range : null,
+                };
+                context.Check(api.vkCreatePipelineLayout(&plci, null, &pl), "vkCreatePipelineLayout");
+            }
+            PipelineLayout = pl;
+
+            var poolSize = new VkDescriptorPoolSize
+            {
+                type = VkDescriptorType.StorageBuffer,
+                descriptorCount = (uint)bindingCount,
+            };
+            VkDescriptorPool pool = default;
+            VkDescriptorSet set = default;
+            if (!UsesPushDescriptors)
+            {
+                var dpci = new VkDescriptorPoolCreateInfo
+                {
+                    sType = VkStructureType.DescriptorPoolCreateInfo,
+                    maxSets = 1,
+                    poolSizeCount = 1,
+                    pPoolSizes = &poolSize,
+                };
+                context.Check(api.vkCreateDescriptorPool(&dpci, null, &pool), "vkCreateDescriptorPool");
+                DescriptorPool = pool;
+
+                var dsai = new VkDescriptorSetAllocateInfo
+                {
+                    sType = VkStructureType.DescriptorSetAllocateInfo,
+                    descriptorPool = pool,
+                    descriptorSetCount = 1,
+                    pSetLayouts = &dsl,
+                };
+                context.Check(api.vkAllocateDescriptorSets(&dsai, &set), "vkAllocateDescriptorSets");
+                DescriptorSet = set;
+            }
+
+            byte* entry = (byte*)Marshal.StringToCoTaskMemUTF8("main");
+            VkPipeline pipeline = default;
+            try
+            {
+                var stage = new VkPipelineShaderStageCreateInfo
+                {
+                    sType = VkStructureType.PipelineShaderStageCreateInfo,
+                    stage = VkShaderStageFlags.Compute,
+                    module = module,
+                    pName = entry,
+                };
+                var ci = new VkComputePipelineCreateInfo
+                {
+                    sType = VkStructureType.ComputePipelineCreateInfo,
+                    stage = stage,
+                    layout = pl,
+                };
+                context.Check(api.vkCreateComputePipelines(pipelineCache?.Handle ?? default, 1, &ci, null, &pipeline), $"vkCreateComputePipelines({shaderName})");
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem((IntPtr)entry);
+            }
+            Pipeline = pipeline;
         }
-        finally
+        catch
         {
-            Marshal.FreeCoTaskMem((IntPtr)entry);
+            Dispose();
+            throw;
         }
-        Pipeline = pipeline;
     }
 
     public void SetBuffers(params VulkanBuffer[] buffers)

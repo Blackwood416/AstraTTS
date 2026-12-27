@@ -16,7 +16,8 @@
 **/publish
 **/publish-linux
 **/releases
-!resources-minimal/
+resources-minimal/
+resources-minimal.zip
 !tools/
 **/tools/converter/runtime
 **/venv

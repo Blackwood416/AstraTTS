@@ -89,6 +89,41 @@ namespace AstraTTS.Tests
                 Assert.Equal(baseline[i].VNew, batch3[i].VNew);
             }
 
+            // Direct B=2 batch.
+            var batch2 = batched.StepBatch(inputs.Take(2).ToArray());
+            Assert.Equal(2, batch2.Length);
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.Equal(baseline[i].TopkIndices, batch2[i].TopkIndices);
+                Assert.Equal(baseline[i].TopkValues, batch2[i].TopkValues);
+                Assert.Equal(baseline[i].KNew, batch2[i].KNew);
+                Assert.Equal(baseline[i].VNew, batch2[i].VNew);
+                Assert.Equal(baseline[i].WriteIdx, batch2[i].WriteIdx);
+            }
+
+            // Segment boundary coverage: writePos == 63 (validLen == 64) vs writePos == 64 (validLen == 65)
+            // mixed in the same batch.
+            var boundaryInputs = new[]
+            {
+                MakeInput(4, 64), // writePos = 63 (< 64)
+                MakeInput(5, 65), // writePos = 64 (>= 64 segment boundary)
+            };
+            var boundaryBaseline = new GptStepOutput[boundaryInputs.Length];
+            for (int i = 0; i < boundaryInputs.Length; i++)
+                boundaryBaseline[i] = single.Step(boundaryInputs[i].Token, boundaryInputs[i].KCache,
+                    boundaryInputs[i].VCache, boundaryInputs[i].XLen, boundaryInputs[i].YLen, boundaryInputs[i].Idx);
+
+            var boundaryBatch = batched.StepBatch(boundaryInputs);
+            Assert.Equal(boundaryInputs.Length, boundaryBatch.Length);
+            for (int i = 0; i < boundaryInputs.Length; i++)
+            {
+                Assert.Equal(boundaryBaseline[i].TopkIndices, boundaryBatch[i].TopkIndices);
+                Assert.Equal(boundaryBaseline[i].TopkValues, boundaryBatch[i].TopkValues);
+                Assert.Equal(boundaryBaseline[i].KNew, boundaryBatch[i].KNew);
+                Assert.Equal(boundaryBaseline[i].VNew, boundaryBatch[i].VNew);
+                Assert.Equal(boundaryBaseline[i].WriteIdx, boundaryBatch[i].WriteIdx);
+            }
+
             // Transparent concurrent Step calls on the shared batched backend.
             var concurrent = new GptStepOutput[inputs.Length];
             using var start = new ManualResetEventSlim(false);
