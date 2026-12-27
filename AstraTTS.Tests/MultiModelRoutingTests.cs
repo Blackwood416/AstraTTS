@@ -551,6 +551,7 @@ namespace AstraTTS.Tests
             res.CreateModelDir("models_v2", "default");
             var config = CreateConfig(res, poolCapacity: 3);
             config.ReuseMemory = false;
+            config.MaxLoadedModels = 5;
             config.UseDirectML = true;
             config.VulkanModules = new List<string> { "cfm", "vocoder" };
             config.AllowedBrowseRoots = new List<string> { res.Root };
@@ -581,6 +582,7 @@ namespace AstraTTS.Tests
             Assert.Equal(res.Root, poolConfig.ResourcesDir);
             Assert.Equal(3, poolConfig.PoolCapacity);
             Assert.False(poolConfig.ReuseMemory);
+            Assert.Equal(5, poolConfig.MaxLoadedModels);
             Assert.True(poolConfig.UseDirectML);
             Assert.Equal(2, poolConfig.G2P.PriorityMode);
             Assert.Equal(new[] { "zh", "ja" }, poolConfig.G2P.Languages);
@@ -659,14 +661,16 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task Router_EvictsIdlePools_AfterTimeout_AndKeepsActiveLeasePool()
+        public async Task Router_EvictsIdlePools_AfterTimeout_AndKeepsDefaultAndActiveLeasePools()
         {
             using var res = new TempResources();
             res.CreateModelDir("models_v2", "default");
             res.CreateModelDir("models_v2", "v5model");
+            res.CreateModelDir("models_v2", "idlemodel");
             var config = CreateConfig(res);
             config.ModelPoolIdleTimeoutSeconds = 60;
             config.Avatars.Add(new Avatar { Id = "v5", ModelId = "v5model" });
+            config.Avatars.Add(new Avatar { Id = "idle", ModelId = "idlemodel" });
 
             DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             var engines = new List<FakeEngine>();
@@ -681,25 +685,171 @@ namespace AstraTTS.Tests
             }, () => now);
 
             await router.InitializeAsync();
+            using (await router.LeaseAsync("idle")) { }
             var lease = await router.LeaseAsync("v5");
-            Assert.Equal(2, router.PoolCount);
+            Assert.Equal(3, router.PoolCount);
 
             now = now.AddSeconds(61);
-            Assert.Equal(1, router.EvictIdlePools(now)); // 默认池空闲可回收，v5 有活跃租约保留
-            Assert.Equal(1, router.PoolCount);
+            // 空闲非默认池 idlemodel 被回收；默认池固定保留；v5 有活跃租约保留
+            Assert.Equal(1, router.EvictIdlePools(now));
+            Assert.Equal(2, router.PoolCount);
+            Assert.True(router.IsInitialized);
             var statuses = router.GetPoolStatuses();
-            var status = Assert.Single(statuses);
-            Assert.Equal("v2:v5model", status.Key);
-            Assert.Equal("v5model", status.ModelId);
-            Assert.True(status.Initialized);
-            Assert.Equal(48000, status.SamplingRate);
-            Assert.Equal(1, status.ActiveLeases);
+            Assert.Equal(new[] { "v2:default", "v2:v5model" }, statuses.Select(s => s.Key).ToArray());
+            var v5Status = statuses.Single(s => s.Key == "v2:v5model");
+            Assert.Equal("v5model", v5Status.ModelId);
+            Assert.True(v5Status.Initialized);
+            Assert.Equal(48000, v5Status.SamplingRate);
+            Assert.Equal(1, v5Status.ActiveLeases);
 
             lease.Dispose();
             now = now.AddSeconds(61);
             Assert.Equal(1, router.EvictIdlePools(now));
-            Assert.Equal(0, router.PoolCount);
-            Assert.All(engines, e => Assert.Equal(1, e.DisposeCount));
+            Assert.Equal(1, router.PoolCount);
+            Assert.True(router.IsInitialized);
+            Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
+
+            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "idlemodel").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "v5model").DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_MaxLoadedModels_EvictsLeastRecentlyUsedIdleNonDefaultPool_AndPinsDefault()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.MaxLoadedModels = 3;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+            config.Avatars.Add(new Avatar { Id = "m3", ModelId = "model3" });
+
+            DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new List<FakeEngine>();
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var engine = new FakeEngine();
+                lock (engines) engines.Add(engine);
+                return engine;
+            }, () => now);
+
+            await router.InitializeAsync(); // default at T=0
+
+            now = now.AddSeconds(10);
+            using (await router.LeaseAsync("m1")) { } // model1 at T=10
+
+            now = now.AddSeconds(10);
+            using (await router.LeaseAsync("m2")) { } // model2 at T=20
+
+            // Touch model1 at T=30 so model2 becomes the least-recently-used idle non-default pool.
+            now = now.AddSeconds(10);
+            using (await router.LeaseAsync("m1")) { }
+
+            Assert.Equal(3, router.PoolCount);
+
+            // Loading model3 at capacity (3) must evict model2, keeping default (pinned) and model1 (MRU).
+            now = now.AddSeconds(10);
+            using (await router.LeaseAsync("m3")) { }
+
+            Assert.Equal(3, router.PoolCount);
+            Assert.True(router.IsInitialized);
+            Assert.Equal(
+                new[] { "v2:default", "v2:model1", "v2:model3" },
+                router.ModelKeys.OrderBy(k => k).ToArray());
+
+            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "model1").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "model2").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "model3").DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_MaxLoadedModels_FailsFast_WhenAllSlotsPinnedOrBusy()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.MaxLoadedModels = 2;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var engines = new List<FakeEngine>();
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var engine = new FakeEngine();
+                lock (engines) engines.Add(engine);
+                return engine;
+            });
+
+            await router.InitializeAsync();
+            using var activeLease = await router.LeaseAsync("m1");
+            Assert.Equal(2, router.PoolCount);
+
+            // default is pinned and m1 is actively leased -> cannot evict anything to load m2.
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => router.LeaseAsync("m2"));
+            Assert.Contains("capacity", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, router.PoolCount);
+            Assert.True(router.IsInitialized);
+            Assert.All(engines, e => Assert.Equal(0, e.DisposeCount));
+        }
+
+        [Fact]
+        public async Task Router_MaxLoadedModelsOne_NeverEvictsDefaultPool()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+
+            using var router = new TtsModelPoolRouter(config, _ => new FakeEngine());
+            await router.InitializeAsync();
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => router.LeaseAsync("m1"));
+            Assert.Contains("capacity", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, router.PoolCount);
+            Assert.True(router.IsInitialized);
+            Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
+        }
+
+        [Fact]
+        public async Task Router_ReturningLeaseAfterLongSynthesis_RefreshesLastUsedUtc_AndPreventsImmediateEviction()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.ModelPoolIdleTimeoutSeconds = 60;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+
+            DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new List<FakeEngine>();
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var engine = new FakeEngine();
+                lock (engines) engines.Add(engine);
+                return engine;
+            }, () => now);
+
+            await router.InitializeAsync();
+            var lease = await router.LeaseAsync("m1");
+
+            // Long synthesis runs for 90 seconds (> 60s idle timeout) before returning the lease.
+            now = now.AddSeconds(90);
+            lease.Dispose();
+
+            // 30 seconds after lease return (T=120): only 30s idle, must NOT be evicted.
+            now = now.AddSeconds(30);
+            Assert.Equal(0, router.EvictIdlePools(now));
+            Assert.Equal(2, router.PoolCount);
+
+            // 61 seconds after lease return (T=151): now idle past timeout, must be evicted while default stays.
+            now = now.AddSeconds(31);
+            Assert.Equal(1, router.EvictIdlePools(now));
+            Assert.Equal(1, router.PoolCount);
+            Assert.True(router.IsInitialized);
+            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "model1").DisposeCount);
         }
 
         [Fact]

@@ -586,7 +586,12 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
                 }
             }
         }
-        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
+        bool targetMatchesPrompt =
+            (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
+            (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
+        var feaTodo = targetMatchesPrompt
+            ? (float[])feaRef.Clone()
+            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
