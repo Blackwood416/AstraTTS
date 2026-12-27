@@ -157,12 +157,18 @@ Text
   `tools/eval_seed_tts.py` 另提供 `--normalize_numbers` 选项，把阿拉伯数字/百分比转为中文读法。
 - 复现：
   ```powershell
-  dotnet run --project test_outputs/seed_eval/seed_eval.csproj -c Release --no-build -- `
+  dotnet run --project tools/seed_eval/seed_eval.csproj -c Release --no-build -- `
     test_outputs/qps_pool4_both.yaml test_outputs/seedtts_testset/seedtts_testset/zh/meta.lst `
     test_outputs/seed_eval/v5_zh_final --sample 30 --seed 42
   python tools/eval_seed_tts.py --manifest test_outputs/seed_eval/v5_zh_final/manifest.jsonl `
     --language zh --model medium --json_out test_outputs/seed_eval/v5_zh_final/eval.json
   ```
+  - 支持 `--language zh|en|ja` 及 `--normalize_numbers`，并在 JSON 报告中输出 `error_breakdown`
+    （`polyphone` / `numbers_and_dates` / `mixed_language` / `punctuation` / `acoustic_or_asr`）。
+  - 无需加载声学模型即可诊断单句 G2P：
+    ```bash
+    dotnet run --project AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -- --g2p-dump --json "请于2024-10-01 10:30到A座3楼。"
+    ```
 
 ### 6.2 结果
 

@@ -2,6 +2,8 @@ using Xunit;
 using Xunit.Abstractions;
 using AstraTTS.Core.Frontend.G2P;
 using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Core.Frontend.G2P.Chinese;
+using AstraTTS.Core.Frontend.G2P.English;
 using AstraTTS.Core.Frontend.G2P.Japanese;
 using AstraTTS.Core.Frontend.TextNorm;
 using System;
@@ -18,48 +20,40 @@ namespace AstraTTS.Tests
         private readonly ITestOutputHelper _output;
         private readonly JapaneseG2P? _g2p;
 
-        // 词典相对路径（从测试项目输出目录到 GenieData）
-        private static readonly string DictPath = GetDictPath();
-
         private static string GetDictPath()
         {
-            // 尝试多个可能的词典位置（跨平台路径拼接）
-            string sharedEnv = Environment.GetEnvironmentVariable("ASTRATTS_SHARED_DIR") ?? "";
-            var possiblePaths = new[]
-            {
-                !string.IsNullOrWhiteSpace(sharedEnv)
-                    ? Path.Combine(sharedEnv, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")
-                    : "",
-                // 从测试项目 bin 目录向上查找 (新位置)
-                Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                    "..", "..", "..", "..", "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")),
-                Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(),
-                    "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11")),
-            };
+            string sharedDir = G2PTestResources.ResolveSharedDir();
+            string resolved = Path.Combine(sharedDir, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
+            if (Directory.Exists(resolved))
+                return resolved;
 
-            foreach (var path in possiblePaths)
-            {
-                if (Directory.Exists(path))
-                    return path;
-            }
+            string cwdPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(),
+                "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11"));
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASTRATTS_SHARED_DIR")) && Directory.Exists(cwdPath))
+                return cwdPath;
 
-            return possiblePaths[0]; // 返回第一个路径，让测试失败时显示
+            return resolved;
         }
 
         public JapaneseG2PTests(ITestOutputHelper output)
         {
             _output = output;
+            string dictPath = GetDictPath();
 
-            if (Directory.Exists(DictPath))
+            if (Directory.Exists(dictPath))
             {
-                _g2p = new JapaneseG2P(DictPath);
-                _output.WriteLine($"[Setup] Loaded dictionary from: {DictPath}");
+                _g2p = new JapaneseG2P(dictPath);
+                _output.WriteLine($"[Setup] Loaded dictionary from: {dictPath}");
             }
             else
             {
-                _output.WriteLine($"[Setup] Dictionary not found at: {DictPath}");
-                _output.WriteLine("[Setup] Tests will be skipped.");
+                _output.WriteLine($"[Setup] Dictionary not found at: {dictPath}");
             }
+        }
+
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_g2p == null, "Japanese G2P dictionary unavailable (resources/shared/g2p)");
         }
 
         public void Dispose()
@@ -70,7 +64,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void JapaneseG2P_Hiragana_ReturnsPhonemes()
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             // 测试平假名
             var result = _g2p!.Process("こんにちは");
@@ -90,7 +84,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void JapaneseG2P_Katakana_ReturnsPhonemes()
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             // 测试片假名
             var result = _g2p!.Process("コンニチハ");
@@ -105,7 +99,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void JapaneseG2P_Kanji_ReturnsPhonemes()
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             // 测试汉字（日语读音）
             var result = _g2p!.Process("今日");
@@ -120,7 +114,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void JapaneseG2P_MixedText_ReturnsPhonemes()
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             // 测试混合文本
             var result = _g2p!.Process("今日は良い天気です。");
@@ -135,7 +129,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void JapaneseG2P_EmptyInput_ReturnsDefault()
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             var result = _g2p!.Process("");
 
@@ -151,7 +145,7 @@ namespace AstraTTS.Tests
         [InlineData("お", "o")]
         public void JapaneseG2P_SingleVowel_ReturnsCorrectPhoneme(string input, string expectedPhoneme)
         {
-            Skip.If(_g2p == null, "Dictionary not available");
+            EnsureResources();
 
             var result = _g2p!.Process(input);
 
@@ -221,42 +215,107 @@ namespace AstraTTS.Tests
     }
 
     /// <summary>
-    /// 混合语言 G2P 日语检测测试
+    /// 混合语言 G2P 日语检测与路由测试（直接调用生产 LanguageDetector 与 MixedLanguageG2P）
     /// </summary>
-    public class MixedLanguageG2PJapaneseTests
+    public class MixedLanguageG2PJapaneseTests : IDisposable
     {
-        [SkippableFact]
-        public void CharDetection_Hiragana_DetectedAsJapanese()
+        private readonly JapaneseG2P? _japanese;
+        private readonly MixedLanguageG2P? _mixed;
+
+        public MixedLanguageG2PJapaneseTests()
         {
-            // 测试平假名字符范围
-            char hiragana = 'あ'; // U+3042
-            Assert.True(hiragana >= 0x3040 && hiragana <= 0x309F);
+            string shared = G2PTestResources.ResolveSharedDir();
+            string dictDir = Path.Combine(shared, "g2p", "dicts", "chinese");
+            string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
+            string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
+            string poly = Path.Combine(dictDir, "polyphonic.json");
+            string jieba = Path.Combine(dictDir, "jieba");
+            string customDict = Path.Combine(shared, "custom_dict.txt");
+
+            string cmu = Path.Combine(shared, "g2p", "dicts", "english", "cmudict.dict");
+            string g2pBase = Path.Combine(shared, "g2p", "models", "english");
+            string? g2pModel = G2PTestResources.ResolveNeuralG2PModelPath(shared);
+            string posDir = Path.Combine(g2pBase, "taggers", "averaged_perceptron_tagger_eng");
+            string segDir = Path.Combine(g2pBase, "wordsegment");
+            string special = Path.Combine(shared, "g2p", "dicts", "english", "en_special_words.txt");
+            string jpDictDir = Path.Combine(shared, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
+
+            if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba) ||
+                !File.Exists(cmu) || !File.Exists(special) || g2pModel == null ||
+                !Directory.Exists(posDir) || !Directory.Exists(segDir) || !Directory.Exists(jpDictDir))
+                return;
+
+            var chinese = new ChineseG2P(vocab, dict, customDict, poly, jieba);
+            var english = new EnglishG2P(cmu, g2pModel, customDict, posDir, segDir, special);
+            _japanese = new JapaneseG2P(jpDictDir, customDict);
+            _mixed = new MixedLanguageG2P(chinese, english, _japanese, new[] { "zh", "en", "ja" });
+        }
+
+        public void Dispose()
+        {
+            _japanese?.Dispose();
+        }
+
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+        }
+
+        [Fact]
+        public void LanguageDetector_HiraganaAndKatakana_DetectedAsJapanese()
+        {
+            Assert.Equal(LanguageDetector.LanguageMode.Japanese, LanguageDetector.DetectMode("こんにちは"));
+            Assert.Equal(LanguageDetector.LanguageMode.Japanese, LanguageDetector.DetectMode("コンニチハ"));
+            Assert.Equal(LanguageDetector.LanguageMode.Japanese, LanguageDetector.DetectMode("この場合"));
+        }
+
+        [Fact]
+        public void LanguageDetector_PureKanji_DetectedAsChineseByDefault()
+        {
+            Assert.Equal(LanguageDetector.LanguageMode.Chinese, LanguageDetector.DetectMode("今日"));
         }
 
         [SkippableFact]
-        public void CharDetection_Katakana_DetectedAsJapanese()
+        public void MixedG2P_HiraganaAndKatakana_RoutedToJapanese()
         {
-            // 测试片假名字符范围
-            char katakana = 'ア'; // U+30A2
-            Assert.True(katakana >= 0x30A0 && katakana <= 0x30FF);
+            EnsureResources();
+
+            var hiragana = _mixed!.Process("こんにちは");
+            Assert.NotNull(hiragana.Segments);
+            Assert.Contains(hiragana.Segments!, s => s.Language == PhoneLanguage.Japanese);
+            Assert.DoesNotContain(hiragana.Segments!, s => s.Language == PhoneLanguage.Chinese);
+
+            var katakana = _mixed.Process("コンニチハ");
+            Assert.NotNull(katakana.Segments);
+            Assert.Contains(katakana.Segments!, s => s.Language == PhoneLanguage.Japanese);
+            Assert.DoesNotContain(katakana.Segments!, s => s.Language == PhoneLanguage.Chinese);
         }
 
         [SkippableFact]
-        public void CharDetection_Kanji_DetectedAsChineseByDefault()
+        public void MixedG2P_PureKanji_DefaultsToChinese_AndRespectsExplicitJapanese()
         {
-            // 在没有上下文时，汉字默认检测为中文
-            char kanji = '日'; // U+65E5
-            Assert.True(kanji >= 0x4E00 && kanji <= 0x9FFF);
+            EnsureResources();
+
+            var autoResult = _mixed!.Process("今日");
+            Assert.NotNull(autoResult.Segments);
+            Assert.Contains(autoResult.Segments!, s => s.Language == PhoneLanguage.Chinese);
+
+            var explicitJa = _mixed.Process("今日", explicitLanguage: "ja");
+            Assert.NotNull(explicitJa.Segments);
+            Assert.Contains(explicitJa.Segments!, s => s.Language == PhoneLanguage.Japanese);
+            Assert.DoesNotContain(explicitJa.Segments!, s => s.Language == PhoneLanguage.Chinese);
         }
 
         [SkippableFact]
-        public void ContextDetection_KanjiWithKana_ReturnsJapanese()
+        public void MixedG2P_KanjiWithHiraganaContext_RoutedToJapanese()
         {
-            // 这个测试验证我们新增的启示逻辑：如果包含假名，则 CJK 应该判定为日语
-            //由于测试类没有完整 MixedLanguageG2P 实例，这里仅验证该启发式逻辑的组成部分
-            string text = "この場合";
-            bool hasKana = text.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF));
-            Assert.True(hasKana, "Should detect kana in 'この場合'");
+            EnsureResources();
+
+            var res = _mixed!.Process("この場合");
+            Assert.NotNull(res.Segments);
+            Assert.Contains(res.Segments!, s => s.Language == PhoneLanguage.Japanese);
+            Assert.DoesNotContain(res.Segments!, s => s.Language == PhoneLanguage.Chinese);
+            Assert.NotEmpty(res.Phones);
         }
     }
 }

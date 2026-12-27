@@ -61,7 +61,48 @@ jobs:
       - name: Build (Release)
         run: dotnet build AstraTTS.sln -c Release --no-restore --nologo
 
+      - name: Cache G2P resources
+        id: g2p-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/shared/g2p
+            resources/shared/custom_dict.txt
+          key: g2p-resources-1.2.2
+
+      - name: Download G2P resources
+        if: steps.g2p-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
+            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q resources-minimal.zip \
+              'resources-minimal/shared/g2p/*' \
+              'resources-minimal/shared/custom_dict.txt' \
+              -d resources-minimal-extract
+          else
+            PYTHON_BIN=$(command -v python3 || command -v python)
+            "$PYTHON_BIN" - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('resources-minimal.zip') as z:
+              for info in z.infolist():
+                  if info.filename.startswith('resources-minimal/shared/g2p/') or info.filename == 'resources-minimal/shared/custom_dict.txt':
+                      z.extract(info, 'resources-minimal-extract')
+          PY
+          fi
+          mkdir -p resources/shared
+          cp -R resources-minimal-extract/resources-minimal/shared/g2p resources/shared/
+          cp resources-minimal-extract/resources-minimal/shared/custom_dict.txt resources/shared/
+          rm -rf resources-minimal.zip resources-minimal-extract
+          test -f resources/shared/g2p/dicts/chinese/opencpop-strict.txt
+          test -f resources/shared/g2p/dicts/english/cmudict.dict
+          test -d resources/shared/g2p/dicts/japanese/open_jtalk_dic_utf_8-1.11
+
       - name: Test core
+        env:
+          ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
         run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=core.trx" --results-directory TestResults
 
       - name: Test web

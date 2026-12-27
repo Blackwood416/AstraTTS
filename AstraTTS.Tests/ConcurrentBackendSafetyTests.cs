@@ -272,24 +272,25 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void SharedG2P_ConcurrentProcessFrontend_MatchesSerialBaseline()
         {
-            string? sharedDir = ResolveSharedDir();
-            string dictDir = sharedDir == null ? "" : Path.Combine(sharedDir, "g2p", "dicts", "chinese");
+            string sharedDir = G2PTestResources.ResolveSharedDir();
+            string dictDir = Path.Combine(sharedDir, "g2p", "dicts", "chinese");
             string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
             string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
             string poly = Path.Combine(dictDir, "polyphonic.json");
             string jieba = Path.Combine(dictDir, "jieba");
-            string cmu = sharedDir == null ? "" : Path.Combine(sharedDir, "g2p", "dicts", "english", "cmudict.dict");
-            string special = sharedDir == null ? "" : Path.Combine(sharedDir, "g2p", "dicts", "english", "en_special_words.txt");
-            string g2pBase = sharedDir == null ? "" : Path.Combine(sharedDir, "g2p", "models", "english");
+            string cmu = Path.Combine(sharedDir, "g2p", "dicts", "english", "cmudict.dict");
+            string special = Path.Combine(sharedDir, "g2p", "dicts", "english", "en_special_words.txt");
+            string g2pBase = Path.Combine(sharedDir, "g2p", "models", "english");
             string posDir = Path.Combine(g2pBase, "taggers", "averaged_perceptron_tagger_eng");
             string segDir = Path.Combine(g2pBase, "wordsegment");
-            string g2pModel = Path.Combine(g2pBase, "checkpoint20.npz");
-            string jpDictDir = sharedDir == null ? "" : Path.Combine(sharedDir, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
+            string? g2pModel = G2PTestResources.ResolveNeuralG2PModelPath(sharedDir);
+            string jpDictDir = Path.Combine(sharedDir, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
 
-            Skip.If(sharedDir == null || !File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) ||
-                    !Directory.Exists(jieba) || !File.Exists(cmu) || !File.Exists(special) ||
-                    !Directory.Exists(posDir) || !Directory.Exists(segDir),
-                "shared G2P resources unavailable");
+            G2PTestResources.RequireOrSkip(
+                !Directory.Exists(sharedDir) || !File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) ||
+                !Directory.Exists(jieba) || !File.Exists(cmu) || !File.Exists(special) ||
+                !Directory.Exists(posDir) || !Directory.Exists(segDir),
+                "shared G2P resources unavailable (resources/shared/g2p)");
 
             JapaneseG2P? japanese = Directory.Exists(jpDictDir) ? new JapaneseG2P(jpDictDir) : null;
             var template = new TtsEngineV2();
@@ -297,7 +298,7 @@ namespace AstraTTS.Tests
             try
             {
                 var chinese = new ChineseG2P(vocab, dict, "", poly, jieba);
-                var english = new EnglishG2P(cmu, File.Exists(g2pModel) ? g2pModel : null, null, posDir, segDir, special);
+                var english = new EnglishG2P(cmu, g2pModel, null, posDir, segDir, special);
                 var mixed = new MixedLanguageG2P(chinese, english, japanese, new[] { "zh", "en", "ja" });
 
                 SetPrivateField(template, "_config", new TTSConfig { DebugMode = false });

@@ -1,5 +1,11 @@
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
+using AstraTTS.Core.Frontend.G2P;
+using AstraTTS.Core.Frontend.G2P.Chinese;
+using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Core.Frontend.G2P.English;
+using AstraTTS.Core.Frontend.G2P.Japanese;
+using AstraTTS.Core.Frontend.TextNorm;
 using AstraTTS.Core.Utils;
 using System.Diagnostics;
 using System.Buffers;
@@ -26,6 +32,8 @@ namespace AstraTTS.CLI
         private static int _benchRuns = 3;
         private static bool _jsonOutput;
         private static string? _benchJsonPath;
+        private static bool _g2pDump;
+        private static string? _explicitLanguage;
         private static WasapiLowLatencyHelper? _latencyHelper;
 
         // CLI 合成参数覆盖值（未指定时沿用 TtsOptions 默认值）
@@ -278,6 +286,18 @@ namespace AstraTTS.CLI
                                 _cfgOverride = cfg;
                                 break;
 
+                            case "--g2p-dump":
+                                _g2pDump = true;
+                                break;
+
+                            case "--lang":
+                                if (!TryReadOptionValue(flag, value, args, ref i, out var langValue, out var langError))
+                                    return Fail(langError!, showUsage: true);
+                                if (string.IsNullOrWhiteSpace(langValue))
+                                    return Fail("Missing value for --lang.", showUsage: true);
+                                _explicitLanguage = langValue.Trim();
+                                break;
+
                             default:
                                 return Fail($"Unknown flag '{flag}'.", showUsage: true);
                         }
@@ -295,7 +315,7 @@ namespace AstraTTS.CLI
                     return ExitSuccess;
                 }
 
-                bool quietJson = _bench && _jsonOutput;
+                bool quietJson = (_bench || _g2pDump) && _jsonOutput;
                 if (quietJson)
                 {
                     realOut = Console.Out;
@@ -330,11 +350,23 @@ namespace AstraTTS.CLI
                 // TTSConfig.Load 内部会吞掉解析异常并回退默认配置，这里通过其输出识别加载失败。
                 if (configLoadLog.Contains("Error loading config from", StringComparison.Ordinal))
                     return Fail(configLoadLog.Trim());
-                if (configLoadLog.Length > 0)
+                if (configLoadLog.Length > 0 && !_g2pDump)
                     Console.Write(configLoadLog);
 
                 if (forceDebug.HasValue) config.DebugMode = forceDebug.Value;
                 if (langsOverride != null) config.G2P.Languages = langsOverride;
+
+                if (_g2pDump)
+                {
+                    string dumpText = remainingArgs.Count > 0
+                        ? string.Join(" ", remainingArgs)
+                        : (Console.IsInputRedirected ? Console.In.ReadToEnd().Trim() : "");
+                    if (string.IsNullOrWhiteSpace(dumpText))
+                        return Fail("No input text provided for --g2p-dump.", showUsage: true);
+
+                    return RunG2PDump(config, dumpText, _explicitLanguage, langsOverride != null, _jsonOutput, realOut ?? Console.Out);
+                }
+
                 Console.WriteLine($"Loading config from: {TTSConfig.LoadedPath}");
 
                 // 如果命令行未强制开启 (-s)，则遵循配置文件
@@ -1352,6 +1384,175 @@ namespace AstraTTS.CLI
                 }
             }
         }
+        static int RunG2PDump(
+            TTSConfig config,
+            string text,
+            string? explicitLanguage,
+            bool hasLangsOverride,
+            bool jsonOutput,
+            TextWriter outWriter)
+        {
+            string? sharedDir = ResolveG2PSharedDir(config);
+            if (sharedDir == null)
+            {
+                return Fail(
+                    "G2P resources not found. Expected 'resources/shared/g2p' in config ResourcesDir, " +
+                    "ASTRATTS_SHARED_DIR, or current repository directory.");
+            }
+
+            string zhDir = Path.Combine(sharedDir, "g2p", "dicts", "chinese");
+            string vocab = Path.Combine(zhDir, "opencpop-strict.txt");
+            string pinyinDict = Path.Combine(zhDir, "mandarin_pinyin.dict");
+            string polyJson = Path.Combine(zhDir, "polyphonic.json");
+            string jiebaDir = Path.Combine(zhDir, "jieba");
+
+            string enDictDir = Path.Combine(sharedDir, "g2p", "dicts", "english");
+            string cmuDict = Path.Combine(enDictDir, "cmudict.dict");
+            string enSpecial = Path.Combine(enDictDir, "en_special_words.txt");
+            string enModelBase = Path.Combine(sharedDir, "g2p", "models", "english");
+            string posDir = Path.Combine(enModelBase, "taggers", "averaged_perceptron_tagger_eng");
+            string segDir = Path.Combine(enModelBase, "wordsegment");
+            string? neuralModel = ResolveNeuralG2PModel(sharedDir);
+
+            if (!File.Exists(vocab) || !File.Exists(pinyinDict) || !File.Exists(polyJson) || !Directory.Exists(jiebaDir) ||
+                !File.Exists(cmuDict) || !File.Exists(enSpecial) || !Directory.Exists(posDir) || !Directory.Exists(segDir))
+            {
+                return Fail($"Incomplete G2P resources under '{sharedDir}'. Expected Chinese/English dictionaries and taggers.");
+            }
+
+            string customDict = "";
+            if (!string.IsNullOrWhiteSpace(config.CustomDictFullPath) && File.Exists(config.CustomDictFullPath))
+                customDict = config.CustomDictFullPath;
+            else
+            {
+                string candidate = Path.Combine(sharedDir, "custom_dict.txt");
+                if (File.Exists(candidate)) customDict = candidate;
+            }
+
+            string jpDictDir = Path.Combine(sharedDir, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
+            JapaneseG2P? japanese = null;
+            try
+            {
+                var chinese = new ChineseG2P(vocab, pinyinDict, customDict, polyJson, jiebaDir);
+                var english = new EnglishG2P(cmuDict, neuralModel, string.IsNullOrEmpty(customDict) ? null : customDict,
+                    posDir, segDir, enSpecial, _priorityMode ?? config.G2P.PriorityMode);
+                english.DebugMode = config.DebugMode;
+
+                if (Directory.Exists(jpDictDir))
+                {
+                    japanese = new JapaneseG2P(jpDictDir, string.IsNullOrEmpty(customDict) ? null : customDict);
+                    japanese.DebugMode = config.DebugMode;
+                }
+
+                var allowedLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
+                if (!hasLangsOverride && japanese != null && !allowedLangs.Contains("ja", StringComparer.OrdinalIgnoreCase))
+                {
+                    if (LanguageDetector.DetectMode(text) == LanguageDetector.LanguageMode.Japanese)
+                        allowedLangs.Add("ja");
+                }
+                if (!string.IsNullOrWhiteSpace(explicitLanguage))
+                {
+                    string normLang = explicitLanguage.Equals("jp", StringComparison.OrdinalIgnoreCase) ? "ja" : explicitLanguage.ToLowerInvariant();
+                    if (!allowedLangs.Contains(normLang, StringComparer.OrdinalIgnoreCase))
+                        allowedLangs.Add(normLang);
+                }
+
+                var mixed = new MixedLanguageG2P(chinese, english, japanese, allowedLangs);
+                mixed.DebugMode = config.DebugMode;
+
+                string preprocessed = LanguageDetector.NormalizePunctuation(text);
+                var res = mixed.Process(preprocessed, explicitLanguage, _priorityMode ?? config.G2P.PriorityMode);
+                long[] phoneIds = res.PhoneIds is { Length: > 0 } ? res.PhoneIds : Symbols.GetIds(res.Phones);
+                var segments = res.Segments ?? new List<LanguageSegment>();
+                var langTags = (res.LanguageTags ?? Array.Empty<PhoneLanguage>()).Select(l => l.ToString()).ToArray();
+
+                if (jsonOutput)
+                {
+                    var payload = new
+                    {
+                        input = text,
+                        normalizedText = res.NormalizedText,
+                        phones = res.Phones,
+                        phoneIds = phoneIds,
+                        word2Ph = res.Word2Ph,
+                        languageTags = langTags,
+                        segments = segments.Select(s => new
+                        {
+                            text = s.Text,
+                            language = s.Language.ToString(),
+                            startPhoneIndex = s.StartPhoneIndex,
+                            phoneCount = s.PhoneCount,
+                            word2Ph = s.Word2Ph ?? Array.Empty<int>()
+                        }).ToArray()
+                    };
+                    outWriter.WriteLine(JsonSerializer.Serialize(payload, BenchJsonOptions));
+                }
+                else
+                {
+                    outWriter.WriteLine($"Input:          {text}");
+                    outWriter.WriteLine($"NormalizedText: {res.NormalizedText}");
+                    outWriter.WriteLine($"Phones ({res.Phones.Count}):    {string.Join(" ", res.Phones)}");
+                    outWriter.WriteLine($"PhoneIds ({phoneIds.Length}):  {string.Join(" ", phoneIds)}");
+                    outWriter.WriteLine($"Word2Ph ({res.Word2Ph.Length}):   [{string.Join(", ", res.Word2Ph)}]");
+                    outWriter.WriteLine($"Segments ({segments.Count}):");
+                    for (int i = 0; i < segments.Count; i++)
+                    {
+                        var seg = segments[i];
+                        var segW2P = seg.Word2Ph != null ? string.Join(", ", seg.Word2Ph) : "";
+                        outWriter.WriteLine($"  [{i}] ({seg.Language}) \"{seg.Text}\" phones=[{seg.StartPhoneIndex}..{seg.StartPhoneIndex + seg.PhoneCount}) count={seg.PhoneCount} word2ph=[{segW2P}]");
+                    }
+                }
+
+                return ExitSuccess;
+            }
+            catch (Exception ex)
+            {
+                return Fail($"G2P dump failed: {ex.Message}");
+            }
+            finally
+            {
+                japanese?.Dispose();
+            }
+        }
+
+        static string? ResolveG2PSharedDir(TTSConfig config)
+        {
+            static bool HasG2P(string? dir) =>
+                !string.IsNullOrWhiteSpace(dir) &&
+                File.Exists(Path.Combine(dir, "g2p", "dicts", "chinese", "opencpop-strict.txt"));
+
+            if (HasG2P(config.SharedDir))
+                return config.SharedDir;
+
+            string? envShared = Environment.GetEnvironmentVariable("ASTRATTS_SHARED_DIR");
+            if (HasG2P(envShared))
+                return Path.GetFullPath(envShared!);
+
+            string cwdShared = Path.Combine(Directory.GetCurrentDirectory(), "resources", "shared");
+            if (HasG2P(cwdShared))
+                return cwdShared;
+
+            string? cur = AppDomain.CurrentDomain.BaseDirectory;
+            for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(cur); depth++)
+            {
+                string candidate = Path.Combine(cur, "resources", "shared");
+                if (HasG2P(candidate))
+                    return candidate;
+                cur = Directory.GetParent(cur)?.FullName;
+            }
+
+            return null;
+        }
+
+        static string? ResolveNeuralG2PModel(string sharedDir)
+        {
+            string nested = Path.Combine(sharedDir, "g2p", "models", "english", "checkpoint20.npz");
+            if (File.Exists(nested)) return nested;
+            string root = Path.Combine(sharedDir, "g2p", "models", "checkpoint20.npz");
+            if (File.Exists(root)) return root;
+            return null;
+        }
+
         static string GetVersion()
         {
             var assembly = Assembly.GetExecutingAssembly();
@@ -1397,8 +1598,10 @@ namespace AstraTTS.CLI
             writer.WriteLine("  --sample-steps <int> CFM ODE steps (4|8|16|32)");
             writer.WriteLine("  --cfg <float>        CFM CFG rate (0-2.0)");
             writer.WriteLine("  --debug              Enable detailed debug logging");
+            writer.WriteLine("  --g2p-dump           Inference-free G2P diagnostic dump (normalized text, segments, phones, IDs, Word2Ph)");
+            writer.WriteLine("  --lang <zh|en|ja>    Explicit language hint for --g2p-dump");
             writer.WriteLine("  --bench [runs]       Benchmark: warmup + N runs, print per-stage timings and RTF");
-            writer.WriteLine("  --json               With --bench, print machine-readable JSON to stdout only");
+            writer.WriteLine("  --json               With --bench or --g2p-dump, print machine-readable JSON to stdout only");
             writer.WriteLine("  --bench-json [path]  With --bench, print JSON to stdout and optionally write it to path");
             writer.WriteLine("                       (use --bench-json=path for an unambiguous path)");
             writer.WriteLine("  -h, --help           Show this help information");

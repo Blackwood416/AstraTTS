@@ -40,12 +40,9 @@ namespace AstraTTS.Tests
         private readonly MixedLanguageG2P? _mixed;
         private MixedLanguageG2P Mixed => _mixed ?? throw new InvalidOperationException("G2P resources unavailable");
 
-        private static readonly string ProjectDir =
-            Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-
         public G2PNormalizationTests()
         {
-            string shared = Path.Combine(ProjectDir, "resources", "shared");
+            string shared = G2PTestResources.ResolveSharedDir();
             string dictDir = Path.Combine(shared, "g2p", "dicts", "chinese");
             string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
             string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
@@ -55,12 +52,12 @@ namespace AstraTTS.Tests
 
             string cmu = Path.Combine(shared, "g2p", "dicts", "english", "cmudict.dict");
             string g2pBase = Path.Combine(shared, "g2p", "models", "english");
-            string g2pModel = Path.Combine(g2pBase, "checkpoint20.npz");
+            string? g2pModel = G2PTestResources.ResolveNeuralG2PModelPath(shared);
             string posDir = Path.Combine(g2pBase, "taggers", "averaged_perceptron_tagger_eng");
             string segDir = Path.Combine(g2pBase, "wordsegment");
             string special = Path.Combine(shared, "g2p", "dicts", "english", "en_special_words.txt");
             if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba) ||
-                !File.Exists(cmu) || !File.Exists(special) || !File.Exists(g2pModel) ||
+                !File.Exists(cmu) || !File.Exists(special) || g2pModel == null ||
                 !Directory.Exists(posDir) || !Directory.Exists(segDir))
                 return;
             var chinese = new ChineseG2P(vocab, dict, customDict, poly, jieba);
@@ -71,10 +68,15 @@ namespace AstraTTS.Tests
             _mixed = new MixedLanguageG2P(chinese, english, japanese, new[] { "zh", "en", "ja" });
         }
 
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+        }
+
         [SkippableFact]
         public void ChinesePercent_IsSpokenInChinese_NotEnglishPercent()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("便宜了20%。");
             Assert.Contains("百分之二十", res.NormalizedText);
             Assert.DoesNotContain("percent", res.NormalizedText, StringComparison.OrdinalIgnoreCase);
@@ -90,7 +92,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void ChineseDateAndTime_AreNormalizedWithoutRawSymbolPhones()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("请于2024-10-01 10:30到A座3楼。");
             Assert.Contains("二零二四年十月一日", res.NormalizedText);
             Assert.Contains("十点三十分", res.NormalizedText);
@@ -104,7 +106,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void Quotes_AreStrippedAndDoNotBecomePhones()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("“你好，”他说，“今天天气不错。”");
             Assert.DoesNotContain("“", res.NormalizedText);
             Assert.DoesNotContain("”", res.NormalizedText);
@@ -116,7 +118,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void ChineseUnit_IsNormalizedInChineseContext()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("他买了3kg苹果。");
             Assert.Contains("三公斤", res.NormalizedText);
             Assert.DoesNotContain("kg", res.NormalizedText, StringComparison.OrdinalIgnoreCase);
@@ -126,7 +128,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void CurrencyYen_IsSpokenInChinese()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("售价￥8999。");
             Assert.Contains("八千九百九十九元", res.NormalizedText);
             Assert.DoesNotContain("￥", res.NormalizedText);
@@ -135,7 +137,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void EnglishWords_DoNotInsertInterWordSpacePhoneme()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Seed-TTS-Eval A/B 表明模型训练时英文词间是连续音素；插入 SP 会明显抬高 WER。
             var res = Mixed.Process("Hello World");
             Assert.DoesNotContain("SP", res.Phones);
@@ -146,7 +148,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void FullWidthLatinLetters_ArePronouncedAsEnglishLetters()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("建议您更换四Ｇ网络。");
             Assert.Contains("四G网络", res.NormalizedText);
             Assert.Contains("JH", res.Phones);
@@ -157,7 +159,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void NasalInterjection_UsesEnSymbols_NotUnknown()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("嗯，我知道了。");
             Assert.Contains("En2", res.Phones);
             Assert.DoesNotContain("n2", res.Phones);
@@ -167,7 +169,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void EnglishArticleA_RemainsSchwa_WhileLetterAInChineseIsLetterName()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var article = Mixed.Process("a live show");
             Assert.Contains("AH0", article.Phones);
 
