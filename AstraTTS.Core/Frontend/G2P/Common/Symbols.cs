@@ -780,6 +780,27 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         }
 
         /// <summary>
+        /// 获取当前动态符号表快照（用于测试隔离与状态恢复）
+        /// </summary>
+        public static Dictionary<string, int>? SnapshotDynamicSymbols() => _dynamicSymbolToId;
+
+        /// <summary>
+        /// 恢复动态符号表状态（传入 null 等效于清除动态符号表）
+        /// </summary>
+        public static void RestoreDynamicSymbols(Dictionary<string, int>? symbolToId)
+        {
+            _dynamicSymbolToId = symbolToId;
+        }
+
+        /// <summary>
+        /// 清除动态符号表，回退到静态符号表
+        /// </summary>
+        public static void ResetDynamicSymbols()
+        {
+            _dynamicSymbolToId = null;
+        }
+
+        /// <summary>
         /// 使用动态符号表获取 ID（优先使用动态表）
         /// </summary>
         public static int GetIdV2(string symbol)

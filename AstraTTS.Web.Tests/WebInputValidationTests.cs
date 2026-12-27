@@ -64,7 +64,7 @@ namespace AstraTTS.Web.Tests
             Assert.False(WebInputValidation.IsPathWithinRoot(traversal, root));
         }
 
-        [Fact]
+        [SkippableFact]
         public void IsPathWithinRoot_RejectsSymlinkEscapingRoot()
         {
             var baseDir = Path.Combine(Path.GetTempPath(), "astratts-web-tests-" + Guid.NewGuid().ToString("N"));
@@ -82,7 +82,7 @@ namespace AstraTTS.Web.Tests
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
                 {
-                    return; // 无符号链接权限的环境跳过
+                    Skip.If(true, $"无符号链接权限的环境跳过: {ex.Message}");
                 }
 
                 Assert.False(WebInputValidation.IsPathWithinRoot(Path.Combine(link, "secret.txt"), root));
