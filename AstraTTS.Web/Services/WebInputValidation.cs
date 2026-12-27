@@ -172,6 +172,95 @@ namespace AstraTTS.Web.Services
         }
 
         /// <summary>
+        /// 归一化浏览路径：在 Windows 上将裸盘符（如 "C:"）规范化为根目录 "C:\"，
+        /// 避免 Path.GetFullPath("C:") 按进程当前工作目录解析。
+        /// </summary>
+        public static string NormalizeBrowsePath(string path) =>
+            NormalizeBrowsePath(path, OperatingSystem.IsWindows());
+
+        /// <summary>
+        /// 归一化浏览路径（显式指定是否为 Windows，便于跨平台单元测试）。
+        /// </summary>
+        public static string NormalizeBrowsePath(string path, bool isWindows)
+        {
+            if (isWindows
+                && path.Length == 2
+                && char.IsAsciiLetter(path[0])
+                && path[1] == ':')
+            {
+                return path + "\\";
+            }
+            return path;
+        }
+
+        /// <summary>
+        /// 计算 fs/browse 返回的根目录/驱动器导航列表：
+        /// - 配置了 AllowedBrowseRoots 时，仅返回其中实际存在的白名单目录；
+        /// - 未配置白名单时，Windows 仅返回就绪的本地/可移动/网络驱动器，非 Windows 仅返回 "/"。
+        /// </summary>
+        public static string[] GetBrowseDrives(
+            IReadOnlyList<string> allowedRoots,
+            bool isWindows,
+            Func<string, bool>? directoryExists = null,
+            IEnumerable<(string Name, DriveType DriveType, bool IsReady)>? hostDrives = null)
+        {
+            var exists = directoryExists ?? Directory.Exists;
+
+            if (allowedRoots != null && allowedRoots.Count > 0)
+            {
+                return allowedRoots
+                    .Where(root => !string.IsNullOrWhiteSpace(root) && exists(root))
+                    .ToArray();
+            }
+
+            if (!isWindows)
+            {
+                return new[] { "/" };
+            }
+
+            IEnumerable<(string Name, DriveType DriveType, bool IsReady)> drives = hostDrives ?? EnumerateHostDrives();
+            return drives
+                .Where(d => d.IsReady && IsBrowsableWindowsDriveType(d.DriveType))
+                .Select(d => d.Name)
+                .ToArray();
+        }
+
+        private static bool IsBrowsableWindowsDriveType(DriveType driveType) =>
+            driveType is DriveType.Fixed or DriveType.Removable or DriveType.Network;
+
+        private static IEnumerable<(string Name, DriveType DriveType, bool IsReady)> EnumerateHostDrives()
+        {
+            DriveInfo[] allDrives;
+            try
+            {
+                allDrives = DriveInfo.GetDrives();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                yield break;
+            }
+
+            foreach (var d in allDrives)
+            {
+                string name;
+                DriveType driveType;
+                bool isReady;
+                try
+                {
+                    name = d.Name;
+                    driveType = d.DriveType;
+                    isReady = d.IsReady;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                yield return (name, driveType, isReady);
+            }
+        }
+
+        /// <summary>
         /// 将配置中的 AllowedBrowseRoots 归一化为绝对路径；相对路径按应用基目录解析，
         /// 无效项忽略。返回列表为空表示未配置有效白名单。
         /// </summary>

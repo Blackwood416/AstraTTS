@@ -6,6 +6,7 @@ using AstraTTS.Web.Controllers;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
@@ -207,6 +208,67 @@ namespace AstraTTS.Web.Tests
             }
         }
 
+        private sealed class FakeResponseBodyFeature : IHttpResponseBodyFeature
+        {
+            private readonly StreamResponseBodyFeature _inner;
+
+            public FakeResponseBodyFeature(Stream stream)
+            {
+                _inner = new StreamResponseBodyFeature(stream);
+            }
+
+            public Stream Stream => _inner.Stream;
+            public System.IO.Pipelines.PipeWriter Writer => _inner.Writer;
+            public bool DisableBufferingCalled { get; private set; }
+
+            public void DisableBuffering()
+            {
+                DisableBufferingCalled = true;
+                _inner.DisableBuffering();
+            }
+
+            public Task StartAsync(CancellationToken cancellationToken = default) => _inner.StartAsync(cancellationToken);
+            public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) => _inner.SendFileAsync(path, offset, count, cancellationToken);
+            public Task CompleteAsync() => _inner.CompleteAsync();
+        }
+
+        private sealed class DelayedFakeEngine : ITtsEngine
+        {
+            private readonly TaskCompletionSource _slowStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public int SamplingRate => 32000;
+            public bool SlowItemCompleted { get; private set; }
+            public Task SlowStarted => _slowStarted.Task;
+
+            public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
+
+            public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
+            {
+                if (text == "slow")
+                {
+                    _slowStarted.TrySetResult();
+                    await Task.Delay(150);
+                    SlowItemCompleted = true;
+                }
+                return new TtsResult
+                {
+                    Audio = new float[32],
+                    TokenCount = 1,
+                    SampleRate = SamplingRate
+                };
+            }
+
+            public async IAsyncEnumerable<float[]> PredictStreamAsync(
+                string text,
+                TtsOptions options,
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                yield return new float[32];
+            }
+
+            public void Dispose() { }
+        }
+
         [Fact]
         public async Task PredictBatchStream_RejectsEmptyEnvelope()
         {
@@ -222,6 +284,122 @@ namespace AstraTTS.Web.Tests
                 sdk.Dispose();
                 res.Dispose();
             }
+        }
+
+        [Fact]
+        public async Task PredictStream_SetsAntiBufferingHeaders_AndDisablesBuffering()
+        {
+            var (controller, sdk, res, http, body) = await CreateControllerAsync();
+            var bodyFeature = new FakeResponseBodyFeature(body);
+            http.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>(bodyFeature);
+            try
+            {
+                await controller.PredictStream("hello");
+
+                Assert.Equal("audio/pcm", http.Response.ContentType);
+                Assert.Equal("no-cache, no-transform", http.Response.Headers["Cache-Control"].ToString());
+                Assert.Equal("no", http.Response.Headers["X-Accel-Buffering"].ToString());
+                Assert.True(bodyFeature.DisableBufferingCalled);
+                Assert.True(body.Length > 0);
+            }
+            finally
+            {
+                sdk.Dispose();
+                res.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task GetStream_SetsAntiBufferingHeaders_AndDisablesBuffering()
+        {
+            var res = new TempResources();
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+            await sdk.InitializeAsync();
+            var sessionManager = new StreamSessionManager();
+            var http = new DefaultHttpContext();
+            var body = new MemoryStream();
+            http.Response.Body = body;
+            var bodyFeature = new FakeResponseBodyFeature(body);
+            http.Features.Set<IHttpResponseBodyFeature>(bodyFeature);
+            var controller = new TtsController(sdk, sessionManager)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+            try
+            {
+                var created = sessionManager.CreateSession(
+                    text: "hello",
+                    avatarId: "default",
+                    referenceId: null,
+                    speed: 1.0f,
+                    noiseScale: 0.5f,
+                    temperature: 1.0f,
+                    topK: 15,
+                    streamingChunkSize: 24,
+                    priorityMode: null,
+                    languages: null,
+                    sampleSteps: null,
+                    cfgRate: null);
+
+                http.Request.Headers["X-Stream-Token"] = created.SessionToken;
+                await controller.GetStream(created.SessionId);
+
+                Assert.Equal("audio/pcm", http.Response.ContentType);
+                Assert.Equal("no-cache, no-transform", http.Response.Headers["Cache-Control"].ToString());
+                Assert.Equal("no", http.Response.Headers["X-Accel-Buffering"].ToString());
+                Assert.True(bodyFeature.DisableBufferingCalled);
+                Assert.True(body.Length > 0);
+            }
+            finally
+            {
+                sdk.Dispose();
+                res.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task PredictBatchStreamAsync_EarlyBreak_DrainsBackgroundTasksBeforeDisposingLinkedCts()
+        {
+            using var res = new TempResources();
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 2,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            var slowEngine = new DelayedFakeEngine();
+            using var sdk = new AstraTtsSdk(config, _ => slowEngine);
+            await sdk.InitializeAsync();
+
+            var items = new List<TtsBatchRequestItem>
+            {
+                new("slow", new TtsOptions { AvatarId = "default" }, "default"),
+                new("fast", new TtsOptions { AvatarId = "default" }, "default"),
+                new("queued", new TtsOptions { AvatarId = "default" }, "default")
+            };
+
+            int received = 0;
+            await foreach (var item in sdk.PredictBatchStreamAsync(items))
+            {
+                received++;
+                // Wait briefly until the slow background task is definitely running, then break early.
+                await slowEngine.SlowStarted.WaitAsync(TimeSpan.FromSeconds(5));
+                break;
+            }
+
+            Assert.Equal(1, received);
+            // PredictBatchStreamAsync must await Task.WhenAll(tasks) in finally before returning.
+            Assert.True(slowEngine.SlowItemCompleted);
         }
     }
 }
