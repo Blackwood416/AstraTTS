@@ -780,11 +780,40 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         }
 
         /// <summary>
+        /// 获取当前动态符号表快照（用于测试隔离与状态恢复）
+        /// </summary>
+        public static Dictionary<string, int>? SnapshotDynamicSymbols() => _dynamicSymbolToId;
+
+        /// <summary>
+        /// 恢复动态符号表状态（传入 null 等效于清除动态符号表）
+        /// </summary>
+        public static void RestoreDynamicSymbols(Dictionary<string, int>? symbolToId)
+        {
+            _dynamicSymbolToId = symbolToId;
+        }
+
+        /// <summary>
+        /// 清除动态符号表，回退到静态符号表
+        /// </summary>
+        public static void ResetDynamicSymbols()
+        {
+            _dynamicSymbolToId = null;
+        }
+
+        /// <summary>
         /// 使用动态符号表获取 ID（优先使用动态表）
         /// </summary>
         public static int GetIdV2(string symbol)
         {
-            if (_dynamicSymbolToId != null && _dynamicSymbolToId.TryGetValue(symbol, out int id))
+            return GetIdV2(symbol, _dynamicSymbolToId);
+        }
+
+        /// <summary>
+        /// 使用指定符号表获取 ID（优先使用传入映射，未命中或映射为空时回退到静态表）
+        /// </summary>
+        public static int GetIdV2(string symbol, IReadOnlyDictionary<string, int>? symbolToId)
+        {
+            if (symbolToId != null && symbolToId.TryGetValue(symbol, out int id))
             {
                 return id;
             }
@@ -796,6 +825,18 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         /// 使用动态符号表获取 ID 序列
         /// </summary>
         public static long[] GetIdsV2(IEnumerable<string> symbols) => symbols.Select(s => (long)GetIdV2(s)).ToArray();
+
+        /// <summary>
+        /// 使用指定符号表获取 ID 序列（映射为空时回退到静态表）
+        /// </summary>
+        public static long[] GetIdsV2(IEnumerable<string> symbols, IReadOnlyDictionary<string, int>? symbolToId)
+        {
+            if (symbolToId == null)
+            {
+                return GetIds(symbols);
+            }
+            return symbols.Select(s => (long)GetIdV2(s, symbolToId)).ToArray();
+        }
 
         /// <summary>
         /// 检查是否已加载动态符号表

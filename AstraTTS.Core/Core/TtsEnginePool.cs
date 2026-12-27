@@ -14,6 +14,7 @@ namespace AstraTTS.Core.Core
     {
         private readonly TTSConfig _config;
         private readonly Func<TTSConfig, ITtsEngine> _engineFactory;
+        private readonly Action? _onLeaseReturned;
         private readonly int _capacity;
         private readonly ConcurrentStack<ITtsEngine> _pool = new();
         private readonly SemaphoreSlim _semaphore;
@@ -27,7 +28,7 @@ namespace AstraTTS.Core.Core
         private int _activeLeases;
 
         public TtsEnginePool(TTSConfig config)
-            : this(config, null)
+            : this(config, null, null)
         {
         }
 
@@ -35,9 +36,15 @@ namespace AstraTTS.Core.Core
         /// 可注入引擎工厂（供单元测试使用）。
         /// </summary>
         public TtsEnginePool(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory)
+            : this(config, engineFactory, null)
+        {
+        }
+
+        internal TtsEnginePool(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory, Action? onLeaseReturned)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _engineFactory = engineFactory ?? CreateEngine;
+            _onLeaseReturned = onLeaseReturned;
             _capacity = Math.Max(1, config.PoolCapacity);
             _semaphore = new SemaphoreSlim(_capacity, _capacity);
         }
@@ -208,6 +215,11 @@ namespace AstraTTS.Core.Core
 
         internal void Return(ITtsEngine engine)
         {
+            // 在持锁递减 _activeLeases 之前刷新池的最近使用时间：
+            // 1. 避免在持有 _stateLock 时反向获取路由器 _gate（消除锁序死锁）；
+            // 2. 避免 _activeLeases 归零后、LastUsedUtc 刷新前的竞态窗口导致长合成刚结束就被误回收。
+            try { _onLeaseReturned?.Invoke(); } catch { /* best effort */ }
+
             bool disposed;
             List<ITtsEngine>? toDispose = null;
             lock (_stateLock)

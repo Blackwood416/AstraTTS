@@ -390,7 +390,6 @@ public sealed class SafetensorsSovits : ISovits
         // Deterministic per-absolute-frame noise so overlapping windows see identical noise
         // for the same absolute frames (improves crossfade continuity).
         var result = new float[checked(frameCount * channels)];
-        int pos = 0;
         for (int f = 0; f < frameCount; f++)
         {
             ulong state = 0x5EED1234UL + (ulong)(frameStart + f) * 0x9E3779B97F4A7C15UL;
@@ -400,10 +399,10 @@ public sealed class SafetensorsSovits : ISovits
                 double u2 = NextUnit(ref state);
                 double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
                 double theta = 2.0 * Math.PI * u2;
-                result[pos + c] = (float)(r * Math.Cos(theta));
-                if (c + 1 < channels) result[pos + c + 1] = (float)(r * Math.Sin(theta));
+                // EncodeZ stores stats/z in channel-major [channels, frameCount] layout.
+                result[c * frameCount + f] = (float)(r * Math.Cos(theta));
+                if (c + 1 < channels) result[(c + 1) * frameCount + f] = (float)(r * Math.Sin(theta));
             }
-            pos += channels;
         }
         return result;
     }

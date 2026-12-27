@@ -206,12 +206,17 @@ const App = {
     // --- SSE helper (fetch-based so X-Admin-Key can be attached; EventSource cannot send headers) ---
 
     async fetchSse(url, onEvent, options = {}) {
-        const resp = await fetch(url, {
-            method: 'GET',
-            headers: { 'Accept': 'text/event-stream' },
+        const headers = Object.assign({ 'Accept': 'text/event-stream' }, options.headers || {});
+        const fetchInit = {
+            method: options.method || 'GET',
+            headers,
             signal: options.signal,
             cache: 'no-cache'
-        });
+        };
+        if (options.body !== undefined) {
+            fetchInit.body = options.body;
+        }
+        const resp = await fetch(url, fetchInit);
         if (!resp.ok || !resp.body) {
             throw new Error('SSE 请求失败: HTTP ' + resp.status);
         }
