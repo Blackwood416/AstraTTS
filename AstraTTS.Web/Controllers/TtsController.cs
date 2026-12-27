@@ -1150,7 +1150,7 @@ namespace AstraTTS.Web.Controllers
                 }
                 else
                 {
-                    dir = path!;
+                    dir = WebInputValidation.NormalizeBrowsePath(path!, isWindows);
                 }
 
                 string fullDir;
@@ -1178,7 +1178,7 @@ namespace AstraTTS.Web.Controllers
                 // Subdirectories
                 foreach (var d in dirInfo.GetDirectories().OrderBy(d => d.Name))
                 {
-                    try { entries.Add(new { name = d.Name, isDir = true, size = (long?)null }); }
+                    try { entries.Add(new { name = d.Name, fullPath = d.FullName, isDir = true, size = (long?)null }); }
                     catch { /* skip inaccessible */ }
                 }
 
@@ -1189,7 +1189,7 @@ namespace AstraTTS.Web.Controllers
 
                 foreach (var f in files.OrderBy(f => f.Name))
                 {
-                    try { entries.Add(new { name = f.Name, isDir = false, size = (long?)f.Length }); }
+                    try { entries.Add(new { name = f.Name, fullPath = f.FullName, isDir = false, size = (long?)f.Length }); }
                     catch { /* skip inaccessible */ }
                 }
 
@@ -1200,11 +1200,8 @@ namespace AstraTTS.Web.Controllers
                     parent = null;
                 }
 
-                // Drive list for root navigation
-                var drives = DriveInfo.GetDrives()
-                    .Where(d => d.IsReady)
-                    .Select(d => d.Name)
-                    .ToArray();
+                // Drive / root list for root navigation
+                var drives = WebInputValidation.GetBrowseDrives(allowedRoots, isWindows);
 
                 return Ok(new
                 {
