@@ -638,10 +638,18 @@ namespace AstraTTS.Core.Config
         [YamlIgnore]
         public static string LegacyConfigName => "config.json";
 
+        public const string ConfigPathEnvVar = "ASTRATTS_CONFIG";
+
         public static string DefaultConfigPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, DefaultConfigName);
 
         public static TTSConfig Load()
         {
+            var envConfigPath = Environment.GetEnvironmentVariable(ConfigPathEnvVar);
+            if (!string.IsNullOrWhiteSpace(envConfigPath))
+            {
+                return LoadOrCreate(envConfigPath.Trim());
+            }
+
             // Try CWD first
             if (File.Exists(DefaultConfigName)) return Load(DefaultConfigName);
             if (File.Exists(LegacyConfigName)) return Load(LegacyConfigName);
@@ -694,16 +702,17 @@ namespace AstraTTS.Core.Config
 
         public static TTSConfig LoadOrCreate(string path)
         {
-            _loadedPath = path;
-            if (!File.Exists(path))
+            var fullPath = Path.GetFullPath(path);
+            _loadedPath = fullPath;
+            if (!File.Exists(fullPath))
             {
-                Console.WriteLine($"Config file not found at '{path}'. Creating default config...");
+                Console.WriteLine($"Config file not found at '{fullPath}'. Creating default config...");
                 var defaultConfig = new TTSConfig();
-                defaultConfig.Save(path);
-                Console.WriteLine($"Default config created at '{path}'.");
+                defaultConfig.Save(fullPath);
+                Console.WriteLine($"Default config created at '{fullPath}'.");
                 return defaultConfig;
             }
-            return Load(path);
+            return Load(fullPath);
         }
 
         public static TTSConfig Reload()
@@ -715,20 +724,27 @@ namespace AstraTTS.Core.Config
 
         public void Save(string path)
         {
-            var extension = Path.GetExtension(path).ToLower();
+            var fullPath = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var extension = Path.GetExtension(fullPath).ToLower();
             if (extension == ".yaml" || extension == ".yml")
             {
                 var serializer = new SerializerBuilder()
                     .WithNamingConvention(PascalCaseNamingConvention.Instance)
                     .Build();
                 var yaml = serializer.Serialize(this);
-                File.WriteAllText(path, yaml);
+                File.WriteAllText(fullPath, yaml);
             }
             else
             {
                 var options = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
                 var json = System.Text.Json.JsonSerializer.Serialize(this, options);
-                File.WriteAllText(path, json);
+                File.WriteAllText(fullPath, json);
             }
         }
 

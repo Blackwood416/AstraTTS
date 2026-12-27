@@ -59,45 +59,115 @@ build_app_for_arch() {
     cat > "$macos_dir/$APP_NAME" <<'LAUNCHER_EOF'
 #!/bin/bash
 # AstraTTS .app 启动器
-set -e
+set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_RES="$DIR/../Resources/app"
+APP_RES="$(cd "$DIR/../Resources/app" && pwd)"
 
-cd "$APP_RES"
-
-# 解除 quarantine（首次运行后无害）
+# 解除 quarantine（只读镜像下静默忽略）
 xattr -dr com.apple.quarantine "$APP_RES" 2>/dev/null || true
 
-# 日志目录
+# 可写数据目录与日志目录（避免向只读 .app 包内写入）
+DATA_DIR="$HOME/Library/Application Support/AstraTTS"
 LOG_DIR="$HOME/Library/Logs/AstraTTS"
-mkdir -p "$LOG_DIR"
+mkdir -p "$DATA_DIR" "$LOG_DIR"
+
+CONFIG_FILE="$DATA_DIR/config.yaml"
+STATE_FILE="$DATA_DIR/server.state"
 LOG_FILE="$LOG_DIR/astra-server.log"
 
-# 若已有同名服务在跑，直接打开浏览器后退出（避免端口冲突）
-if pgrep -f "$APP_RES/astra-server" >/dev/null 2>&1; then
-    echo "$(date) AstraTTS 已经在运行，仅打开浏览器" >> "$LOG_FILE"
-    PORT="${ASTRATTS_PORT:-5000}"
-    open "http://localhost:$PORT/" || true
-    exit 0
+cd "$DATA_DIR"
+
+# 若状态文件记录的服务仍在运行，直接打开对应端口的浏览器后退出
+if [ -f "$STATE_FILE" ]; then
+    EXISTING_PID=""
+    EXISTING_PORT=""
+    read -r EXISTING_PID EXISTING_PORT < "$STATE_FILE" || true
+    if [[ "$EXISTING_PID" =~ ^[0-9]+$ ]] && [[ "$EXISTING_PORT" =~ ^[0-9]+$ ]] && kill -0 "$EXISTING_PID" 2>/dev/null; then
+        if curl -fsS "http://127.0.0.1:$EXISTING_PORT/healthz" 2>/dev/null | grep -q '"AstraTTS"'; then
+            echo "$(date) AstraTTS 已经在运行 (PID=$EXISTING_PID, PORT=$EXISTING_PORT)，仅打开浏览器" >> "$LOG_FILE"
+            open "http://127.0.0.1:$EXISTING_PORT/" || true
+            exit 0
+        fi
+        if ps -p "$EXISTING_PID" -o comm= 2>/dev/null | grep -q 'astra-server'; then
+            echo "$(date) AstraTTS 正在启动中 (PID=$EXISTING_PID, PORT=$EXISTING_PORT)，仅打开浏览器" >> "$LOG_FILE"
+            open "http://127.0.0.1:$EXISTING_PORT/" || true
+            exit 0
+        fi
+    fi
+    rm -f "$STATE_FILE"
 fi
 
-# 后台异步等待端口可用后再打开浏览器（不阻塞前台进程）
-PORT="${ASTRATTS_PORT:-5000}"
+# 首次启动时复制默认配置到用户可写目录（升级时不覆盖已有配置）
+if [ ! -f "$CONFIG_FILE" ]; then
+    if [ -f "$APP_RES/config.yaml" ]; then
+        cp "$APP_RES/config.yaml" "$CONFIG_FILE"
+        chmod u+w "$CONFIG_FILE" 2>/dev/null || true
+    elif [ -f "$APP_RES/config.template.yaml" ]; then
+        cp "$APP_RES/config.template.yaml" "$CONFIG_FILE"
+        chmod u+w "$CONFIG_FILE" 2>/dev/null || true
+    fi
+fi
+
+# 从 ASTRATTS_PORT 或默认 5050 开始选择可用端口，避开 macOS 12+ AirPlay Receiver (5000)
+is_port_in_use() {
+    local p="$1"
+    if command -v lsof >/dev/null 2>&1; then
+        if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if command -v nc >/dev/null 2>&1; then
+        if nc -z 127.0.0.1 "$p" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+BASE_PORT="${ASTRATTS_PORT:-5050}"
+if ! [[ "$BASE_PORT" =~ ^[0-9]+$ ]] || [ "$BASE_PORT" -lt 1 ] || [ "$BASE_PORT" -gt 65535 ]; then
+    BASE_PORT=5050
+fi
+
+PORT="$BASE_PORT"
+for offset in $(seq 0 50); do
+    CANDIDATE=$((BASE_PORT + offset))
+    if [ "$CANDIDATE" -gt 65535 ]; then
+        break
+    fi
+    if ! is_port_in_use "$CANDIDATE"; then
+        PORT="$CANDIDATE"
+        break
+    fi
+done
+
+# 后台异步等待 /healthz 返回 AstraTTS 后再打开浏览器（不阻塞前台进程）
+SERVER_PID="$$"
 (
-    for i in {1..60}; do
-        if curl -s "http://localhost:$PORT/" >/dev/null 2>&1; then
-            open "http://localhost:$PORT/" || true
+    for _ in $(seq 1 60); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            exit 0
+        fi
+        if curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null | grep -q '"AstraTTS"'; then
+            open "http://127.0.0.1:$PORT/" || true
             exit 0
         fi
         sleep 1
     done
 ) &
 
+# 记录主进程 PID 与端口（exec 后 PID 保持不变）
+printf '%s %s\n' "$$" "$PORT" > "$STATE_FILE"
+
 # 关键：使用 exec 把当前 shell 进程替换为 astra-server，
 # 这样 .app 的主进程（Contents/MacOS/AstraTTS）就持续存在，
 # Dock 中会显示图标，Cmd+Q / 程序坞右键“退出”都能正常关闭进程。
-exec "$APP_RES/astra-server" >> "$LOG_FILE" 2>&1
+exec "$APP_RES/astra-server" \
+    --contentRoot "$APP_RES" \
+    --config "$CONFIG_FILE" \
+    --urls "http://127.0.0.1:$PORT" \
+    >> "$LOG_FILE" 2>&1
 LAUNCHER_EOF
     chmod +x "$macos_dir/$APP_NAME"
 

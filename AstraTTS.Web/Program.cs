@@ -6,6 +6,12 @@ using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var fallbackUrl = ServerBindingResolver.ResolveFallbackUrl(args);
+if (!string.IsNullOrEmpty(fallbackUrl))
+{
+    builder.WebHost.UseUrls(fallbackUrl);
+}
+
 // Parse config path from args
 string? configPath = null;
 for (int i = 0; i < args.Length; i++)

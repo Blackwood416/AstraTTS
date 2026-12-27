@@ -862,6 +862,24 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
+        /// 解析 config.template.yaml 路径：优先查找当前配置所在目录，其次回退到程序根目录。
+        /// </summary>
+        public static string? ResolveConfigTemplatePath(string loadedConfigPath, string? baseDirectory = null)
+        {
+            var configDir = Path.GetDirectoryName(Path.GetFullPath(loadedConfigPath));
+            var configDirTemplate = Path.Combine(configDir ?? "", "config.template.yaml");
+            if (System.IO.File.Exists(configDirTemplate))
+                return configDirTemplate;
+
+            var appBaseDir = baseDirectory ?? AppDomain.CurrentDomain.BaseDirectory;
+            var appDirTemplate = Path.Combine(appBaseDir, "config.template.yaml");
+            if (System.IO.File.Exists(appDirTemplate))
+                return appDirTemplate;
+
+            return null;
+        }
+
+        /// <summary>
         /// 重置设置为默认配置
         /// </summary>
         [AdminEndpoint]
@@ -874,15 +892,22 @@ namespace AstraTTS.Web.Controllers
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "No config file loaded." });
 
-                var configDir = Path.GetDirectoryName(Path.GetFullPath(TTSConfig.LoadedPath));
-                var templatePath = Path.Combine(configDir ?? "", "config.template.yaml");
-
-                if (!System.IO.File.Exists(templatePath))
+                var templatePath = ResolveConfigTemplatePath(TTSConfig.LoadedPath);
+                if (templatePath == null)
                 {
-                    return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {templatePath}." });
+                    var configDir = Path.GetDirectoryName(Path.GetFullPath(TTSConfig.LoadedPath));
+                    var primaryPath = Path.Combine(configDir ?? "", "config.template.yaml");
+                    var fallbackPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.template.yaml");
+                    return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {primaryPath} or {fallbackPath}." });
                 }
 
-                System.IO.File.Copy(templatePath, TTSConfig.LoadedPath, true);
+                var targetPath = Path.GetFullPath(TTSConfig.LoadedPath);
+                var targetDir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(targetDir))
+                    Directory.CreateDirectory(targetDir);
+
+                // 读取内容后写入目标文件，避免从只读 .app 包复制只读权限位导致后续写入失败
+                System.IO.File.WriteAllBytes(targetPath, System.IO.File.ReadAllBytes(templatePath));
                 await _sdk.ReloadConfigAsync();
                 ModelCatalogService.InvalidateSharedCache();
 
