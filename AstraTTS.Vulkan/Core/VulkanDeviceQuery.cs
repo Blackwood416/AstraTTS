@@ -6,7 +6,7 @@ namespace AstraTTS.Vulkan;
 /// <summary>Queries physical-device capabilities using an existing instance (no temporary instance).</summary>
 public static unsafe class VulkanDeviceQuery
 {
-    public static VulkanDeviceInfo Describe(VkInstanceApi api, VkPhysicalDevice dev, int index)
+    public static VulkanDeviceInfo Describe(VkInstanceApi api, VkPhysicalDevice dev, int index, VkVersion instanceApiVersion = default)
     {
         var info = new VulkanDeviceInfo { DeviceIndex = index };
         VkPhysicalDeviceProperties props = default;
@@ -77,11 +77,15 @@ public static unsafe class VulkanDeviceQuery
             });
         }
 
-        // Vulkan 1.0 devices do not expose vkGetPhysicalDeviceFeatures2/Properties2; keep defaults.
-        if (info.ApiVersion >= new VkVersion(1, 1, 0))
+        VkVersion effectiveVersion = instanceApiVersion == default
+            ? info.ApiVersion
+            : VulkanLoader.MinVersion(info.ApiVersion, instanceApiVersion);
+
+        // Vulkan 1.0 devices or loaders do not expose vkGetPhysicalDeviceFeatures2/Properties2; keep defaults.
+        if (effectiveVersion >= new VkVersion(1, 1, 0))
         {
-            bool api12 = info.ApiVersion >= new VkVersion(1, 2, 0);
-            bool api13 = info.ApiVersion >= new VkVersion(1, 3, 0);
+            bool api12 = effectiveVersion >= new VkVersion(1, 2, 0);
+            bool api13 = effectiveVersion >= new VkVersion(1, 3, 0);
             bool hasCoopExt = info.Extensions.Contains("VK_KHR_cooperative_matrix");
             bool hasBf16Ext = info.Extensions.Contains("VK_KHR_shader_bfloat16");
 

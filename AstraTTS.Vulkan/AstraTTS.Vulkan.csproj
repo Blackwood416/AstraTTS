@@ -9,6 +9,9 @@
     <RootNamespace>AstraTTS.Vulkan</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Vortice.Vulkan" Version="3.4.0" />
     <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
     <EmbeddedResource Include="Shaders\spv\*.spv" LogicalName="AstraTTS.Vulkan.Shaders.%(Filename)%(Extension)" />

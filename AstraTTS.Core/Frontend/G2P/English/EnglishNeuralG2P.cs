@@ -34,7 +34,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             "JH", "K", "L", "M", "N", "NG",
             "OW0", "OW1", "OW2", "OY0", "OY1", "OY2",
             "P", "R", "S", "SH", "T", "TH",
-            "UH0", "UH1", "UH2", "UW", "UW0", "UW1", "UW2",
+            "UH0", "UH1", "UH2", "UW1", "UW0", "UW1", "UW2",
             "V", "W", "Y", "Z", "ZH"
         };
 
@@ -250,8 +250,15 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     dec = np.array(startEmb).reshape(1, embDim);
                 }
 
-                // 4. 转换为音素
-                return preds.Select(idx => _idx2p.GetValueOrDefault(idx, "<unk>")).ToList();
+                // 4. 转换为音素，过滤特殊控制符号并规范化
+                var result = new List<string>(preds.Count);
+                foreach (int idx in preds)
+                {
+                    if (!_idx2p.TryGetValue(idx, out var ph)) continue;
+                    if (IsSpecialToken(ph)) continue;
+                    result.Add(ph == "UW" ? "UW1" : ph);
+                }
+                return result;
             }
             catch (Exception ex)
             {
@@ -259,6 +266,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 return new List<string>();
             }
         }
+
+        private static bool IsSpecialToken(string phoneme) =>
+            phoneme == "<pad>" || phoneme == "<unk>" || phoneme == "<s>" || phoneme == "</s>";
 
         /// <summary>
         /// 将单词编码为嵌入序列。

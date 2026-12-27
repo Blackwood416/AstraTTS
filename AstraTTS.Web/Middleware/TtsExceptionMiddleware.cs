@@ -9,13 +9,21 @@ namespace AstraTTS.Web.Middleware
     /// </summary>
     public class TtsExceptionMiddleware
     {
+        private const string GenericInternalServerErrorMessage = "An internal server error occurred.";
+        private const string GenericInternalServerErrorType = "InternalServerError";
+
         private readonly RequestDelegate _next;
         private readonly ILogger<TtsExceptionMiddleware> _logger;
+        private readonly IHostEnvironment _environment;
 
-        public TtsExceptionMiddleware(RequestDelegate next, ILogger<TtsExceptionMiddleware> logger)
+        public TtsExceptionMiddleware(
+            RequestDelegate next,
+            ILogger<TtsExceptionMiddleware> logger,
+            IHostEnvironment environment)
         {
             _next = next;
             _logger = logger;
+            _environment = environment;
         }
 
         public async Task InvokeAsync(HttpContext context)
@@ -23,6 +31,11 @@ namespace AstraTTS.Web.Middleware
             try
             {
                 await _next(context);
+            }
+            catch (BadHttpRequestException ex)
+            {
+                _logger.LogWarning("[AstraTTS.Web] Bad HTTP request ({StatusCode}): {Message}", ex.StatusCode, ex.Message);
+                await HandleExceptionAsync(context, ex, (HttpStatusCode)ex.StatusCode);
             }
             catch (TtsValidationException ex)
             {
@@ -47,7 +60,7 @@ namespace AstraTTS.Web.Middleware
             }
         }
 
-        private static async Task HandleExceptionAsync(HttpContext context, Exception exception, HttpStatusCode code)
+        private async Task HandleExceptionAsync(HttpContext context, Exception exception, HttpStatusCode code)
         {
             if (context.Response.HasStarted)
             {
@@ -58,11 +71,13 @@ namespace AstraTTS.Web.Middleware
             context.Response.ContentType = "application/json";
             context.Response.StatusCode = (int)code;
 
+            bool redactInternalError = code == HttpStatusCode.InternalServerError && !_environment.IsDevelopment();
+
             var result = JsonSerializer.Serialize(new
             {
                 success = false,
-                message = exception.Message,
-                type = exception.GetType().Name
+                message = redactInternalError ? GenericInternalServerErrorMessage : exception.Message,
+                type = redactInternalError ? GenericInternalServerErrorType : exception.GetType().Name
             });
 
             await context.Response.WriteAsync(result);

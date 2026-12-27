@@ -10,8 +10,8 @@ Supported model families
 * ``v2`` / v2ProPlus: ``ssl``, ``bert``, ``gpt_encoder``, ``gpt_step``,
   ``vq_encoder``, ``sovits`` (+ ``sv_emb.npy`` copied from templates if needed).
 * ``v5`` (v5turbo / v5dev): the common graphs above plus ``v5_frontend``,
-  ``cfm_cond``, ``cfm_step``, ``v5_encp`` and ``vocoder`` (built from the raw
-  ``vocoder.pth`` checkpoint).
+  ``cfm_cond``, ``cfm_step``, ``v5_encp`` and ``vocoder`` (built from
+  ``vocoder.pth`` / ``vocoder.pt`` or ``vocoder_48k.onnx``).
 
 Usage::
 
@@ -68,6 +68,7 @@ ONNX_SOURCE = {
     "cfm_cond": "cfm_cond.onnx",
     "cfm_step": "cfm_step.onnx",
     "v5_encp": "v5_encp.onnx",
+    "vocoder": "vocoder_48k.onnx",
 }
 
 
@@ -114,12 +115,17 @@ def resolve_source(part: str, model_dir: Path, templates: Path | None, vocoder: 
         candidates.extend([model_dir / "vocoder.pth", model_dir / "vocoder.pt"])
         if templates is not None:
             candidates.extend([templates / "vocoder.pth", templates / "vocoder.pt"])
+        onnx_name = ONNX_SOURCE["vocoder"]
+        candidates.append(model_dir / onnx_name)
+        if templates is not None:
+            candidates.append(templates / onnx_name)
         for candidate in candidates:
             if candidate.is_file():
                 return candidate.resolve()
         raise FileNotFoundError(
-            "v5 vocoder conversion needs the raw vocoder.pth checkpoint; pass --vocoder <path> "
-            "(vocoder_48k.onnx is not accepted by the native converter)"
+            f"v5 vocoder conversion needs vocoder.pth, vocoder.pt, or {onnx_name}; "
+            f"pass --vocoder <path> or place one in {model_dir}"
+            + (f" or {templates}" if templates is not None else "")
         )
 
     name = ONNX_SOURCE[part]
@@ -238,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="shared base model directory (default: resources/models_v2/default)")
     parser.add_argument("--format", choices=["auto", "v2", "v5"], default="auto")
     parser.add_argument("--vocoder", type=Path, default=None,
-                        help="raw v5 vocoder.pth checkpoint (required for v5)")
+                        help="v5 vocoder checkpoint or vocoder_48k.onnx (optional if present in model-dir/templates)")
     parser.add_argument("--only", default=None,
                         help="comma-separated subset: " + ",".join(SCRIPTS))
     parser.add_argument("--skip-verify", action="store_true",

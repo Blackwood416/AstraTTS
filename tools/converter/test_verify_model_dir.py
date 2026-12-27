@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
 import os
+import pickle
 import shutil
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -764,63 +767,399 @@ class VerifyModelDirTests(unittest.TestCase):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
 
-    def test_v5_vocoder_validate_state_rejects_non_finite(self) -> None:
-        import importlib
-        import types
+    def test_check_sources_accepts_vocoder_48k_onnx(self) -> None:
+        model_dir = make_model_dir(self.root / "check_sources_onnx", "v5")
+        onnx_path = model_dir / "vocoder_48k.onnx"
+        onnx_path.write_bytes(b"fake-vocoder-onnx-bytes")
+        digest = hashlib.sha256(onnx_path.read_bytes()).hexdigest()
 
-        class _FakeTorchTensor:
-            def __init__(self, shape, finite=True):
-                self.shape = tuple(shape)
-                self.dtype = "torch.float32"
-                self._finite = finite
+        spec = verifier.COMPONENT_SPECS["vocoder"]
+        schema = "astratts-v5-vocoder-inference-v1"
+        schema_spec = spec["schemas"][schema]
+        tensors = [(name, dtype, list(shape)) for name, (shape, dtype) in schema_spec["key_tensors"].items()]
+        index = 0
+        while len(tensors) < schema_spec["tensor_count"]:
+            tensors.append((f"filler.{index}", "F32", [0]))
+            index += 1
+        write_safetensors(
+            model_dir / "vocoder.safetensors",
+            {
+                "schema": schema,
+                "component": "vocoder_48k",
+                "format": "onnx",
+                "source_sha256": digest,
+            },
+            tensors,
+        )
 
-            def all(self):
-                return self._finite
+        # Also place a vocoder.pth with different bytes to verify format=onnx prefers vocoder_48k.onnx.
+        (model_dir / "vocoder.pth").write_bytes(b"different-pth-bytes")
+
+        report = self._verify(model_dir, check_sources=True)
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "verified")
+        self.assertEqual(Path(voc_source["source"]).name, "vocoder_48k.onnx")
+
+        # Tampering with vocoder_48k.onnx must fail --check-sources.
+        onnx_path.write_bytes(b"tampered-vocoder-onnx-bytes")
+        bad_report = self._verify(model_dir, check_sources=True)
+        self.assertFalse(bad_report["valid"])
+        self.assertEqual(bad_report["sources"]["vocoder.safetensors"]["status"], "mismatch")
+
+
+class _FakeDtype:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FakeDtype):
+            return self.name == other.name
+        return self.name == other
+
+
+class _FakeArray:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        dtype: str | _FakeDtype = "float32",
+        values: tuple[float, ...] = (0.0,),
+        contiguous: bool = True,
+    ) -> None:
+        self.shape = tuple(shape)
+        self.dtype = dtype if isinstance(dtype, _FakeDtype) else _FakeDtype(str(dtype))
+        self.values = tuple(values)
+        self.contiguous_flag = contiguous
+
+    def astype(self, dtype: str | _FakeDtype) -> _FakeArray:
+        return _FakeArray(self.shape, dtype, self.values, contiguous=True)
+
+    def all(self) -> bool:
+        return all(bool(v) for v in self.values)
+
+
+class _FakeTensor:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        dtype: str = "torch.float32",
+        values: tuple[float, ...] = (0.0,),
+        contiguous: bool = True,
+    ) -> None:
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.values = tuple(values)
+        self.contiguous_flag = contiguous
+
+    def detach(self) -> _FakeTensor:
+        return self
+
+    def cpu(self) -> _FakeTensor:
+        return self
+
+    def contiguous(self) -> _FakeTensor:
+        return _FakeTensor(self.shape, self.dtype, self.values, contiguous=True)
+
+    def float(self) -> _FakeTensor:
+        return _FakeTensor(self.shape, "torch.float32", self.values, contiguous=self.contiguous_flag)
+
+    def numpy(self) -> _FakeArray:
+        if self.dtype == "torch.bfloat16":
+            raise TypeError("Got unsupported ScalarType BFloat16")
+        short = self.dtype.replace("torch.", "")
+        return _FakeArray(self.shape, short, self.values, contiguous=self.contiguous_flag)
+
+
+def _make_fake_numpy() -> types.ModuleType:
+    mod = types.ModuleType("numpy")
+    mod.float16 = _FakeDtype("float16")
+    mod.float32 = _FakeDtype("float32")
+    mod.float64 = _FakeDtype("float64")
+    mod.int64 = _FakeDtype("int64")
+
+    def ascontiguousarray(arr: _FakeArray, dtype: _FakeDtype | str | None = None) -> _FakeArray:
+        target = arr.dtype if dtype is None else (dtype if isinstance(dtype, _FakeDtype) else _FakeDtype(str(dtype)))
+        return _FakeArray(arr.shape, target, arr.values, contiguous=True)
+
+    def isfinite(arr: _FakeArray) -> _FakeArray:
+        return _FakeArray(arr.shape, "bool", tuple(math.isfinite(v) for v in arr.values), contiguous=True)
+
+    mod.ascontiguousarray = ascontiguousarray
+    mod.isfinite = isfinite
+    return mod
+
+
+class V5VocoderConverterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="astratts_vocoder_test_")
+        cls.root = Path(cls._tmp.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _build_full_state(
+        self,
+        *,
+        kind: str = "torch",
+        dtype: str = "torch.float32",
+        override_values: dict[str, tuple[float, ...]] | None = None,
+        override_dtypes: dict[str, str] | None = None,
+        prefix: str = "",
+    ) -> dict[str, object]:
+        import v5_vocoder_safetensors as voc
+
+        override_values = override_values or {}
+        override_dtypes = override_dtypes or {}
+        state: dict[str, object] = {}
+        for name, shape in voc._expected_shapes().items():
+            dt = override_dtypes.get(name, dtype)
+            vals = override_values.get(name, (0.25,))
+            if kind == "torch":
+                state[prefix + name] = _FakeTensor(shape, dtype=dt, values=vals, contiguous=False)
+            else:
+                state[prefix + name] = _FakeArray(shape, dtype=dt, values=vals, contiguous=False)
+        return state
+
+    def test_validate_state_casts_fp16_bf16_and_rejects_non_floating(self) -> None:
+        import v5_vocoder_safetensors as voc
+
+        fake_np = _make_fake_numpy()
+        with mock.patch.dict(sys.modules, {"numpy": fake_np}):
+            for dtype in ("torch.float16", "torch.bfloat16", "torch.float32"):
+                state = self._build_full_state(kind="torch", dtype=dtype)
+                validated = voc.validate_state(state)
+                self.assertEqual(len(validated), 194)
+                for arr in validated.values():
+                    self.assertEqual(arr.dtype, fake_np.float32)
+                    self.assertTrue(arr.contiguous_flag)
+
+            # ONNX/numpy float16 and bfloat16 arrays also cast cleanly.
+            for dtype in ("float16", "bfloat16", "float32"):
+                state = self._build_full_state(kind="numpy", dtype=dtype)
+                validated = voc.validate_state(state)
+                self.assertEqual(len(validated), 194)
+                self.assertEqual(validated["conv_pre.weight"].dtype, fake_np.float32)
+
+            # Non-floating dtypes are rejected.
+            bad_int = self._build_full_state(kind="torch", dtype="torch.float32", override_dtypes={"conv_pre.bias": "torch.int64"})
+            with self.assertRaisesRegex(ValueError, "FP16/BF16/FP32"):
+                voc.validate_state(bad_int)
+
+            bad_bool = self._build_full_state(kind="numpy", dtype="float32", override_dtypes={"conv_post.bias": "bool"})
+            with self.assertRaisesRegex(ValueError, "FP16/BF16/FP32"):
+                voc.validate_state(bad_bool)
+
+    def test_validate_state_rejects_nan_inf_and_weight_norm(self) -> None:
+        import v5_vocoder_safetensors as voc
+
+        fake_np = _make_fake_numpy()
+        with mock.patch.dict(sys.modules, {"numpy": fake_np}):
+            nan_state = self._build_full_state(
+                kind="torch",
+                dtype="torch.float16",
+                override_values={"resblocks.0.convs1.0.weight": (0.1, float("nan"))},
+            )
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                voc.validate_state(nan_state)
+
+            inf_state = self._build_full_state(
+                kind="numpy",
+                dtype="float32",
+                override_values={"ups.0.bias": (float("inf"),)},
+            )
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                voc.validate_state(inf_state)
+
+            wn_state = self._build_full_state(kind="torch", dtype="torch.float32")
+            wn_state["conv_pre.weight_g"] = _FakeTensor((512, 1, 1))
+            wn_state["conv_pre.weight_v"] = _FakeTensor((512, 100, 7))
+            with self.assertRaisesRegex(ValueError, "weight-norm"):
+                voc.validate_state(wn_state)
+
+    def test_load_state_falls_back_from_weights_only_true_to_false(self) -> None:
+        import v5_vocoder_safetensors as voc
 
         fake_torch = types.ModuleType("torch")
-        fake_torch.float32 = "torch.float32"
-        fake_torch.Tensor = _FakeTorchTensor
-        fake_torch.isfinite = lambda t: t
+        fake_torch.Tensor = _FakeTensor
+        calls: list[bool] = []
+        payload = {"weight": {"conv_pre.bias": _FakeTensor((512,), "torch.float16")}}
+
+        def fake_load(path, map_location="cpu", weights_only=True):
+            calls.append(weights_only)
+            if weights_only:
+                raise pickle.UnpicklingError("Weights only load failed: unsupported global")
+            return payload
+
+        fake_torch.load = fake_load
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            state = voc.load_state(self.root / "dummy.pth")
+        self.assertEqual(calls, [True, False])
+        self.assertIn("conv_pre.bias", state)
+        self.assertTrue(state["conv_pre.bias"].contiguous_flag)
+
+    def test_onnx_extraction_strips_gen_prefix_without_importing_torch(self) -> None:
+        import v5_vocoder_safetensors as voc
+
+        fake_np = _make_fake_numpy()
+        onnx_source = self.root / "vocoder_48k.onnx"
+        onnx_source.write_bytes(b"synthetic-vocoder-onnx-payload")
+        output_path = self.root / "vocoder_from_onnx.safetensors"
+
+        prefixed = self._build_full_state(kind="numpy", dtype="float16", prefix="gen.")
+        initializers = [types.SimpleNamespace(name=k, data=v) for k, v in prefixed.items()]
+
+        fake_onnx = types.ModuleType("onnx")
+        fake_onnx.load = lambda _path: types.SimpleNamespace(graph=types.SimpleNamespace(initializer=initializers))
+        fake_numpy_helper = types.ModuleType("onnx.numpy_helper")
+        fake_numpy_helper.to_array = lambda init: init.data
+        fake_onnx.numpy_helper = fake_numpy_helper
+
+        saved: dict[str, object] = {}
+
+        def fake_save_file(tensors, path, metadata=None):
+            saved["tensors"] = tensors
+            saved["metadata"] = dict(metadata or {})
+            Path(path).write_bytes(b"stub-safetensors")
 
         fake_st = types.ModuleType("safetensors")
-        fake_st_torch = types.ModuleType("safetensors.torch")
-        fake_st_torch.save_file = lambda *args, **kwargs: None
+        fake_st_np = types.ModuleType("safetensors.numpy")
+        fake_st_np.save_file = fake_save_file
+        fake_st.numpy = fake_st_np
 
         with mock.patch.dict(
             sys.modules,
-            {"torch": fake_torch, "safetensors": fake_st, "safetensors.torch": fake_st_torch},
+            {
+                "torch": None,  # Guarantee torch is NOT imported on the .onnx path.
+                "numpy": fake_np,
+                "onnx": fake_onnx,
+                "onnx.numpy_helper": fake_numpy_helper,
+                "safetensors": fake_st,
+                "safetensors.numpy": fake_st_np,
+            },
+        ), contextlib.redirect_stdout(io.StringIO()):
+            code = voc.main(["--source", str(onnx_source), "--output", str(output_path), "--force"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(saved["tensors"]), 194)
+        self.assertIn("conv_pre.weight", saved["tensors"])
+        self.assertNotIn("gen.conv_pre.weight", saved["tensors"])
+        self.assertEqual(saved["metadata"]["schema"], "astratts-v5-vocoder-inference-v1")
+        self.assertEqual(saved["metadata"]["format"], "onnx")
+        self.assertEqual(saved["metadata"]["source_sha256"], hashlib.sha256(onnx_source.read_bytes()).hexdigest())
+
+        # Unexpected ONNX initializer names must raise ValueError.
+        bad_inits = initializers + [types.SimpleNamespace(name="gen.unexpected.weight", data=_FakeArray((1,), "float32"))]
+        fake_onnx.load = lambda _path: types.SimpleNamespace(graph=types.SimpleNamespace(initializer=bad_inits))
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch": None,
+                "numpy": fake_np,
+                "onnx": fake_onnx,
+                "onnx.numpy_helper": fake_numpy_helper,
+            },
         ):
-            sys.modules.pop("v5_vocoder_safetensors", None)
-            voc_mod = importlib.import_module("v5_vocoder_safetensors")
+            with self.assertRaisesRegex(ValueError, "vocoder state mismatch"):
+                voc.validate_state(voc.load_onnx_state(onnx_source))
 
-            state: dict = {
-                "conv_pre.weight": _FakeTorchTensor((512, 100, 7)),
-                "conv_pre.bias": _FakeTorchTensor((512,)),
-                "conv_post.weight": _FakeTorchTensor((1, 16, 7)),
-                "conv_post.bias": _FakeTorchTensor((1,)),
-            }
-            for i, (_rate, kernel) in enumerate(zip(voc_mod.UPSAMPLE_RATES, voc_mod.UPSAMPLE_KERNELS)):
-                state[f"ups.{i}.weight"] = _FakeTorchTensor((512 >> i, 512 >> (i + 1), kernel))
-                state[f"ups.{i}.bias"] = _FakeTorchTensor((512 >> (i + 1),))
-            for block, kernel in enumerate(voc_mod.RESBLOCK_KERNELS * len(voc_mod.UPSAMPLE_RATES)):
-                channels = 512 >> ((block // len(voc_mod.RESBLOCK_KERNELS)) + 1)
-                for group in ("convs1", "convs2"):
-                    for layer in range(3):
-                        state[f"resblocks.{block}.{group}.{layer}.weight"] = _FakeTorchTensor(
-                            (channels, channels, kernel)
-                        )
-                        state[f"resblocks.{block}.{group}.{layer}.bias"] = _FakeTorchTensor((channels,))
+    def test_pt_cli_writes_pt_format_metadata(self) -> None:
+        import v5_vocoder_safetensors as voc
 
-            # Valid finite state passes.
-            voc_mod.validate_state(state)
+        fake_np = _make_fake_numpy()
+        pth_source = self.root / "vocoder.pth"
+        pth_source.write_bytes(b"synthetic-vocoder-pth-payload")
+        output_path = self.root / "vocoder_from_pt.safetensors"
 
-            # Injecting a single non-finite tensor fails with ValueError naming the tensor.
-            state["conv_post.bias"] = _FakeTorchTensor((1,), finite=False)
-            with self.assertRaises(ValueError) as ctx:
-                voc_mod.validate_state(state)
-            self.assertIn("conv_post.bias", str(ctx.exception))
-            self.assertIn("non-finite", str(ctx.exception))
-            sys.modules.pop("v5_vocoder_safetensors", None)
+        fake_torch = types.ModuleType("torch")
+        fake_torch.Tensor = _FakeTensor
+        fake_torch.load = lambda _path, map_location="cpu", weights_only=True: self._build_full_state(
+            kind="torch", dtype="torch.bfloat16"
+        )
+
+        saved: dict[str, object] = {}
+
+        def fake_save_file(tensors, path, metadata=None):
+            saved["tensors"] = tensors
+            saved["metadata"] = dict(metadata or {})
+            Path(path).write_bytes(b"stub-safetensors")
+
+        fake_st = types.ModuleType("safetensors")
+        fake_st_np = types.ModuleType("safetensors.numpy")
+        fake_st_np.save_file = fake_save_file
+        fake_st.numpy = fake_st_np
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "numpy": fake_np,
+                "safetensors": fake_st,
+                "safetensors.numpy": fake_st_np,
+            },
+        ), contextlib.redirect_stdout(io.StringIO()):
+            code = voc.main(["--source", str(pth_source), "--output", str(output_path), "--force"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(saved["metadata"]["schema"], "astratts-v5-vocoder-inference-v1")
+        self.assertEqual(saved["metadata"]["format"], "pt")
+        self.assertEqual(saved["metadata"]["source_sha256"], hashlib.sha256(pth_source.read_bytes()).hexdigest())
+
+    def test_resolve_source_vocoder_priority(self) -> None:
+        import native_safetensors
+
+        self.assertEqual(native_safetensors.ONNX_SOURCE["vocoder"], "vocoder_48k.onnx")
+
+        base = self.root / "resolve_priority"
+        model_dir = base / "model"
+        templates = base / "templates"
+        explicit = base / "explicit_vocoder.pth"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        templates.mkdir(parents=True, exist_ok=True)
+
+        # Nothing present -> FileNotFoundError.
+        with self.assertRaises(FileNotFoundError):
+            native_safetensors.resolve_source("vocoder", model_dir, templates, None)
+
+        # Lowest priority: templates/vocoder_48k.onnx
+        tpl_onnx = templates / "vocoder_48k.onnx"
+        tpl_onnx.write_bytes(b"tpl-onnx")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), tpl_onnx.resolve())
+
+        # Next: model_dir/vocoder_48k.onnx
+        model_onnx = model_dir / "vocoder_48k.onnx"
+        model_onnx.write_bytes(b"model-onnx")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), model_onnx.resolve())
+
+        # Next: templates/vocoder.pt > templates/vocoder.pth
+        tpl_pt = templates / "vocoder.pt"
+        tpl_pt.write_bytes(b"tpl-pt")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), tpl_pt.resolve())
+
+        tpl_pth = templates / "vocoder.pth"
+        tpl_pth.write_bytes(b"tpl-pth")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), tpl_pth.resolve())
+
+        # Next: model_dir/vocoder.pt > model_dir/vocoder.pth
+        model_pt = model_dir / "vocoder.pt"
+        model_pt.write_bytes(b"model-pt")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), model_pt.resolve())
+
+        model_pth = model_dir / "vocoder.pth"
+        model_pth.write_bytes(b"model-pth")
+        self.assertEqual(native_safetensors.resolve_source("vocoder", model_dir, templates, None), model_pth.resolve())
+
+        # Highest priority: explicit --vocoder
+        explicit.write_bytes(b"explicit")
+        self.assertEqual(
+            native_safetensors.resolve_source("vocoder", model_dir, templates, explicit),
+            explicit.resolve(),
+        )
 
 
 if __name__ == "__main__":

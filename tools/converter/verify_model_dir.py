@@ -263,7 +263,7 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
     "cfm_cond": ("cfm_cond.onnx",),
     "cfm_step": ("cfm_step.onnx",),
     "v5_encp": ("v5_encp.onnx",),
-    "vocoder": ("vocoder.pth", "vocoder.pt"),
+    "vocoder": ("vocoder.pth", "vocoder.pt", "vocoder_48k.onnx"),
 }
 
 SV_EMB_ELEMENTS = 20480
@@ -1034,6 +1034,8 @@ def _check_sources_impl(
             continue
 
         names = SOURCE_FILES.get(component, ())
+        if component == "vocoder" and metadata.get("format") == "onnx" and "vocoder_48k.onnx" in names:
+            names = ("vocoder_48k.onnx",) + tuple(n for n in names if n != "vocoder_48k.onnx")
         candidates: list[Path] = []
         if component == "bert" and entry.get("shared") and shared_bert_path is not None:
             for name in ("roberta.onnx", "bert.onnx"):
