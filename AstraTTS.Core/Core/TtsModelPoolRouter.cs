@@ -268,9 +268,9 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
-        /// 回收空闲超过 <see cref="TTSConfig.ModelPoolIdleTimeoutSeconds"/> 的模型池。
-        /// 仅当池无活跃租约、无在途初始化/租借（InUse=0）时才会移除；
-        /// 移除后旧池的 Dispose 延迟至在途租约归还，下一次请求会重建该模型池。
+        /// 回收空闲超过 <see cref="TTSConfig.ModelPoolIdleTimeoutSeconds"/> 的非默认模型池。
+        /// 默认模型池始终固定在内存中不会被回收；非默认池仅在无活跃租约、无在途初始化/租借（InUse=0）时才会移除；
+        /// 移除后旧池的 Dispose 在锁外执行，下一次请求会重建该模型池。
         /// </summary>
         public int EvictIdlePools() => EvictIdlePools(_utcNow());
 
@@ -279,6 +279,7 @@ namespace AstraTTS.Core.Core
             int timeoutSeconds = _config.ModelPoolIdleTimeoutSeconds;
             if (timeoutSeconds <= 0) return 0;
             var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            string defaultKey = ResolveRoute(null).Key;
             var toDispose = new List<TtsEnginePool>();
 
             lock (_gate)
@@ -286,6 +287,7 @@ namespace AstraTTS.Core.Core
                 if (_disposed) return 0;
                 foreach (var pair in _pools.ToList())
                 {
+                    if (string.Equals(pair.Key, defaultKey, StringComparison.Ordinal)) continue;
                     var slot = pair.Value;
                     if (slot.Evicted || slot.InUse > 0 || !slot.Initialized) continue;
                     if (slot.Pool.ActiveLeases > 0) continue;
@@ -348,20 +350,78 @@ namespace AstraTTS.Core.Core
 
         private PoolSlot AcquireSlot((string Key, string ModelId, bool UseEngineV2) route)
         {
+            string defaultKey = ResolveRoute(null).Key;
+            List<TtsEnginePool>? toDispose = null;
+            PoolSlot slot;
+
             lock (_gate)
             {
-                ThrowIfDisposed();
-                if (!_pools.TryGetValue(route.Key, out var slot))
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+
+                DateTime now = _utcNow();
+                if (!_pools.TryGetValue(route.Key, out slot!))
                 {
+                    int maxLoadedModels = _config.MaxLoadedModels;
+                    if (maxLoadedModels > 0 && _pools.Count >= maxLoadedModels)
+                    {
+                        int evictNeeded = _pools.Count - maxLoadedModels + 1;
+                        var candidates = _pools.Values
+                            .Where(s => !string.Equals(s.Key, defaultKey, StringComparison.Ordinal)
+                                        && !s.Evicted
+                                        && s.InUse == 0
+                                        && s.Pool.ActiveLeases == 0)
+                            .OrderBy(s => s.LastUsedUtc)
+                            .ThenBy(s => s.Key, StringComparer.Ordinal)
+                            .ToList();
+
+                        if (candidates.Count < evictNeeded)
+                        {
+                            throw new InvalidOperationException(
+                                $"Model pool capacity limit ({maxLoadedModels}) reached; all loaded pools are either pinned or currently in use and cannot be evicted to load '{route.Key}'.");
+                        }
+
+                        toDispose = new List<TtsEnginePool>(evictNeeded);
+                        for (int i = 0; i < evictNeeded; i++)
+                        {
+                            var victim = candidates[i];
+                            victim.Evicted = true;
+                            _pools.Remove(victim.Key);
+                            toDispose.Add(victim.Pool);
+                        }
+                    }
+
                     var poolConfig = CreatePoolConfig(_config, route.ModelId, route.UseEngineV2);
-                    var pool = new TtsEnginePool(poolConfig, _engineFactory);
-                    slot = new PoolSlot(route.Key, route.ModelId, route.UseEngineV2, pool, _utcNow());
+                    PoolSlot? createdSlot = null;
+                    var pool = new TtsEnginePool(poolConfig, _engineFactory, () =>
+                    {
+                        var s = Volatile.Read(ref createdSlot);
+                        if (s != null) TouchSlot(s);
+                    });
+                    slot = new PoolSlot(route.Key, route.ModelId, route.UseEngineV2, pool, now);
+                    Volatile.Write(ref createdSlot, slot);
                     _pools[route.Key] = slot;
                 }
 
                 slot.InUse++;
-                slot.LastUsedUtc = _utcNow();
-                return slot;
+                slot.LastUsedUtc = now;
+            }
+
+            if (toDispose != null)
+            {
+                foreach (var pool in toDispose)
+                    pool.Dispose();
+            }
+
+            return slot;
+        }
+
+        private void TouchSlot(PoolSlot slot)
+        {
+            lock (_gate)
+            {
+                if (!_disposed && !slot.Evicted)
+                    slot.LastUsedUtc = _utcNow();
             }
         }
 
@@ -370,6 +430,8 @@ namespace AstraTTS.Core.Core
             lock (_gate)
             {
                 if (slot.InUse > 0) slot.InUse--;
+                if (!_disposed && !slot.Evicted)
+                    slot.LastUsedUtc = _utcNow();
             }
         }
 
@@ -508,6 +570,7 @@ namespace AstraTTS.Core.Core
                 PoolCapacity = source.PoolCapacity,
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
+                MaxLoadedModels = source.MaxLoadedModels,
                 GptStepBatchSize = source.GptStepBatchSize,
                 CfmStepBatchSize = source.CfmStepBatchSize,
 

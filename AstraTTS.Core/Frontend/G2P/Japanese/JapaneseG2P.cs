@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using AstraTTS.Core.Frontend.TextNorm;
 using SharpOpenJTalk.Lang;
 using AstraTTS.Core.Frontend.G2P.Common;
@@ -15,44 +16,53 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
     /// </summary>
     public class JapaneseG2P : IG2P, IDisposable
     {
-        private readonly OpenJTalkAPI _api;
+        private readonly OpenJTalkAPI? _api;
+        private readonly Func<string, IEnumerable<string>?> _labelProvider;
         private readonly string _dictPath;
         private readonly Dictionary<string, string[]> _customDict;
+        private string[] _customDictKeys = Array.Empty<string>();
         private bool _initialized;
         private bool _disposed;
         public bool DebugMode { get; set; } = false;
 
-        // OpenJTalk 不是线程安全的，需要使用锁来同步所有 API 调用
+        // OpenJTalk 不是线程安全的，需要使用锁来同步所有 API 调用及生命周期状态
         private static readonly object _lock = new object();
 
-        // 缓存频繁出现的短语或词组，避免重复调用昂贵的 OpenJTalk API
-        private static readonly Dictionary<string, G2PResult> _cache = new Dictionary<string, G2PResult>(512);
+        // 实例级缓存频繁出现的短语或词组，避免跨实例污染并减少重复调用昂贵的 OpenJTalk API
+        private readonly Dictionary<string, G2PResult> _cache = new Dictionary<string, G2PResult>(MaxCacheSize);
         private const int MaxCacheSize = 512;
 
-        // 日语音素到 Symbols 的映射
-        private static readonly Dictionary<string, string> PhonemeMapping = new Dictionary<string, string>()
+        // 句子标点切分正则 (保留分隔符，后续经 PostReplacePunctuation 映射)
+        private static readonly Regex SentencePunctuationSplitRegex = new Regex(@"([。、！？：；，…\n·])", RegexOptions.Compiled);
+
+        // 日语音素到 Symbols 的映射 (ty/fy/vy 展开为有效音素对)
+        private static readonly Dictionary<string, string[]> PhonemeMapping = new Dictionary<string, string[]>()
         {
-            { "sil", "SP" }, { "pau", "," }, { "cl", "cl" },
-            { "a", "a" }, { "i", "i" }, { "u", "u" }, { "e", "e" }, { "o", "o" },
-            { "A", "a" }, { "I", "i" }, { "U", "u" }, { "E", "e" }, { "O", "o" },
-            { "N", "N" }, { "n", "n" }, { "m", "m" }, { "ny", "ny" }, { "my", "my" },
-            { "k", "k" }, { "ky", "ky" }, { "g", "g" }, { "gy", "gy" },
-            { "s", "s" }, { "sh", "sh" }, { "z", "z" }, { "j", "j" },
-            { "t", "t" }, { "ts", "ts" }, { "ch", "ch" }, { "d", "d" }, { "dy", "dy" },
-            { "h", "h" }, { "hy", "hy" }, { "f", "f" }, { "b", "b" }, { "by", "by" },
-            { "p", "p" }, { "py", "py" }, { "r", "r" }, { "ry", "ry" },
-            { "w", "w" }, { "y", "y" }, { "v", "v" },
+            { "sil", new[] { "SP" } }, { "pau", new[] { "," } }, { "cl", new[] { "cl" } },
+            { "a", new[] { "a" } }, { "i", new[] { "i" } }, { "u", new[] { "u" } }, { "e", new[] { "e" } }, { "o", new[] { "o" } },
+            { "A", new[] { "a" } }, { "I", new[] { "i" } }, { "U", new[] { "u" } }, { "E", new[] { "e" } }, { "O", new[] { "o" } },
+            { "N", new[] { "N" } }, { "n", new[] { "n" } }, { "m", new[] { "m" } }, { "ny", new[] { "ny" } }, { "my", new[] { "my" } },
+            { "k", new[] { "k" } }, { "ky", new[] { "ky" } }, { "g", new[] { "g" } }, { "gy", new[] { "gy" } },
+            { "s", new[] { "s" } }, { "sh", new[] { "sh" } }, { "z", new[] { "z" } }, { "j", new[] { "j" } },
+            { "t", new[] { "t" } }, { "ts", new[] { "ts" } }, { "ch", new[] { "ch" } }, { "ty", new[] { "t", "y" } },
+            { "d", new[] { "d" } }, { "dy", new[] { "dy" } },
+            { "h", new[] { "h" } }, { "hy", new[] { "hy" } }, { "f", new[] { "f" } }, { "fy", new[] { "f", "y" } },
+            { "b", new[] { "b" } }, { "by", new[] { "by" } },
+            { "p", new[] { "p" } }, { "py", new[] { "py" } }, { "r", new[] { "r" } }, { "ry", new[] { "ry" } },
+            { "w", new[] { "w" } }, { "y", new[] { "y" } }, { "v", new[] { "v" } }, { "vy", new[] { "v", "y" } },
         };
 
         public JapaneseG2P(string dictPath, string? customDictPath = null)
         {
             _api = new OpenJTalkAPI();
+            _labelProvider = segment => _api.GetLabels(segment);
             _dictPath = dictPath;
             _customDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
             if (!Directory.Exists(dictPath))
             {
                 Console.WriteLine($"[JapaneseG2P] Warning: Dictionary not found at {dictPath}");
+                LoadCustomDictionary(customDictPath);
                 return;
             }
 
@@ -74,6 +84,17 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             LoadCustomDictionary(customDictPath);
         }
 
+        internal JapaneseG2P(Func<string, IEnumerable<string>?> labelProvider, string? customDictPath = null, bool initialized = true)
+        {
+            _api = null;
+            _labelProvider = labelProvider ?? throw new ArgumentNullException(nameof(labelProvider));
+            _dictPath = string.Empty;
+            _customDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            _initialized = initialized;
+
+            LoadCustomDictionary(customDictPath);
+        }
+
         private void LoadCustomDictionary(string? path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
@@ -89,10 +110,22 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                     {
                         string word = parts[0].Trim();
                         string[] phones = parts[1].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        _customDict[word] = phones;
-                        count++;
+                        if (!string.IsNullOrEmpty(word) && phones.Length > 0)
+                        {
+                            _customDict[word] = phones;
+                            string normalizedWord = JapaneseTextNormalizer.Normalize(word);
+                            if (!string.IsNullOrEmpty(normalizedWord) && !_customDict.ContainsKey(normalizedWord))
+                            {
+                                _customDict[normalizedWord] = phones;
+                            }
+                            count++;
+                        }
                     }
                 }
+                _customDictKeys = _customDict.Keys
+                    .OrderByDescending(k => k.Length)
+                    .ThenBy(k => k, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
                 if (count > 0)
                     Console.WriteLine($"[JapaneseG2P] Loaded {count} custom Japanese words from {path}");
             }
@@ -109,64 +142,39 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
 
             var normalized = JapaneseTextNormalizer.Normalize(text);
 
-            // 1. 检查自定义词典 (精确匹配，优先于缓存)
-            if (_customDict.TryGetValue(normalized, out var customPhones) || _customDict.TryGetValue(text, out customPhones))
-            {
-                var customResult = new G2PResult
-                {
-                    NormalizedText = normalized,
-                    Phones = customPhones.ToList(),
-                    PhoneIds = Symbols.GetIds(customPhones),
-                    Word2Ph = Enumerable.Repeat(1, customPhones.Length).ToArray()
-                };
-                return customResult;
-            }
-
-            // 2. 检查缓存
+            // 1. 检查生命周期状态与实例缓存
             lock (_lock)
             {
-                if (_cache.TryGetValue(normalized, out var cached)) return cached;
+                if (_disposed || !_initialized)
+                    return CreateFallbackResult(normalized);
+
+                if (_cache.TryGetValue(normalized, out var cached))
+                    return CloneResult(cached);
             }
 
-            // 3. 获取 HTS 标签
-            List<string>? labelList = null;
-            lock (_lock)
+            // 2. 最长匹配自定义词典切分，与 OpenJTalk 片段和标点韵律拼接
+            var phones = new List<string>();
+            var spans = SegmentWithCustomDict(normalized);
+
+            foreach (var (spanText, customPhones) in spans)
             {
-                try
+                if (customPhones != null)
                 {
-                    if (_api == null) throw new InvalidOperationException("OpenJTalkAPI is not initialized.");
-                    var labels = _api.GetLabels(normalized);
-                    if (labels != null) labelList = labels.ToList();
-                    else if (DebugMode) Console.WriteLine($"[JapaneseG2P] API returned NULL for input: '{normalized}'");
+                    phones.AddRange(customPhones);
+                    continue;
                 }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[JapaneseG2P Error] Extract labels failed: {ex.Message}");
-                }
-            }
 
-            if (labelList == null || labelList.Count == 0) return CreateFallbackResult(normalized);
+                if (string.IsNullOrEmpty(spanText))
+                    continue;
 
-            // 3. 提取音素 (优化: 使用字符串操作代替 Regex)
-            var phones = new List<string>(labelList.Count);
-            foreach (var label in labelList)
-            {
-                int start = label.IndexOf('-');
-                int end = label.IndexOf('+', start + 1);
-                if (start >= 0 && end > start)
+                if (!ProcessPlainSpan(spanText, phones))
                 {
-                    string rawPhoneme = label.Substring(start + 1, end - start - 1);
-                    if (PhonemeMapping.TryGetValue(rawPhoneme, out string? mapped)) phones.Add(mapped);
-                    else if (DebugMode) Console.WriteLine($"[JapaneseG2P] Warning: Unknown phoneme '{rawPhoneme}'");
+                    return CreateFallbackResult(normalized);
                 }
             }
 
-            if (phones.Count == 0) phones.Add("SP");
-
-            // 过滤首尾多余的 SP
-            while (phones.Count > 1 && phones[0] == "SP") phones.RemoveAt(0);
-            while (phones.Count > 1 && phones[phones.Count - 1] == "SP") phones.RemoveAt(phones.Count - 1);
-            if (phones.Count == 0) phones.Add("SP");
+            if (phones.Count == 0)
+                return CreateFallbackResult(normalized);
 
             var result = new G2PResult
             {
@@ -176,11 +184,14 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                 Word2Ph = Enumerable.Repeat(1, phones.Count).ToArray()
             };
 
-            // 4. 更新缓存
+            // 3. 更新实例缓存 (存储副本，防止调用方修改污染缓存)
             lock (_lock)
             {
+                if (_disposed)
+                    return CreateFallbackResult(normalized);
+
                 if (_cache.Count >= MaxCacheSize) _cache.Remove(_cache.Keys.First());
-                _cache[normalized] = result;
+                _cache[normalized] = CloneResult(result);
 
                 if (DebugMode)
                 {
@@ -189,6 +200,139 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             }
 
             return result;
+        }
+
+        private List<(string Text, string[]? CustomPhones)> SegmentWithCustomDict(string text)
+        {
+            var segments = new List<(string Text, string[]? CustomPhones)>();
+            if (_customDictKeys.Length == 0)
+            {
+                segments.Add((text, null));
+                return segments;
+            }
+
+            int pos = 0;
+            int plainStart = 0;
+
+            while (pos < text.Length)
+            {
+                string? matchedKey = null;
+                foreach (var key in _customDictKeys)
+                {
+                    if (key.Length <= text.Length - pos &&
+                        string.Compare(text, pos, key, 0, key.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                    {
+                        matchedKey = key;
+                        break;
+                    }
+                }
+
+                if (matchedKey != null)
+                {
+                    if (pos > plainStart)
+                    {
+                        segments.Add((text.Substring(plainStart, pos - plainStart), null));
+                    }
+                    segments.Add((matchedKey, _customDict[matchedKey]));
+                    pos += matchedKey.Length;
+                    plainStart = pos;
+                }
+                else
+                {
+                    pos++;
+                }
+            }
+
+            if (plainStart < text.Length)
+            {
+                segments.Add((text.Substring(plainStart), null));
+            }
+
+            return segments;
+        }
+
+        private bool ProcessPlainSpan(string spanText, List<string> targetPhones)
+        {
+            var parts = SentencePunctuationSplitRegex.Split(spanText);
+            foreach (var part in parts)
+            {
+                if (string.IsNullOrEmpty(part))
+                    continue;
+
+                if (part.Length == 1 && SentencePunctuationSplitRegex.IsMatch(part))
+                {
+                    string mappedPunc = JapaneseTextNormalizer.PostReplacePunctuation(part);
+                    if (!string.IsNullOrEmpty(mappedPunc) && Symbols.Punctuation.Contains(mappedPunc))
+                    {
+                        // 避免与前一个子句末尾已有的相同停顿标点重复
+                        if (targetPhones.Count == 0 || targetPhones[targetPhones.Count - 1] != mappedPunc)
+                        {
+                            targetPhones.Add(mappedPunc);
+                        }
+                    }
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(part))
+                    continue;
+
+                List<string>? labelList = null;
+                lock (_lock)
+                {
+                    if (_disposed || !_initialized)
+                        return false;
+
+                    try
+                    {
+                        var labels = _labelProvider(part);
+                        if (labels != null) labelList = labels.ToList();
+                        else if (DebugMode) Console.WriteLine($"[JapaneseG2P] API returned NULL for input: '{part}'");
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[JapaneseG2P Error] Extract labels failed: {ex.Message}");
+                    }
+                }
+
+                if (labelList == null || labelList.Count == 0)
+                    continue;
+
+                var clausePhones = new List<string>(labelList.Count);
+                foreach (var label in labelList)
+                {
+                    int start = label.IndexOf('-');
+                    int end = label.IndexOf('+', start + 1);
+                    if (start >= 0 && end > start)
+                    {
+                        string rawPhoneme = label.Substring(start + 1, end - start - 1);
+                        if (PhonemeMapping.TryGetValue(rawPhoneme, out string[]? mapped))
+                            clausePhones.AddRange(mapped);
+                        else if (DebugMode)
+                            Console.WriteLine($"[JapaneseG2P] Warning: Unknown phoneme '{rawPhoneme}'");
+                    }
+                }
+
+                // 过滤子句首尾多余的 SP
+                while (clausePhones.Count > 0 && clausePhones[0] == "SP") clausePhones.RemoveAt(0);
+                while (clausePhones.Count > 0 && clausePhones[clausePhones.Count - 1] == "SP") clausePhones.RemoveAt(clausePhones.Count - 1);
+
+                targetPhones.AddRange(clausePhones);
+            }
+
+            return true;
+        }
+
+        private static G2PResult CloneResult(G2PResult source)
+        {
+            return new G2PResult
+            {
+                NormalizedText = source.NormalizedText,
+                Phones = new List<string>(source.Phones),
+                PhoneIds = (long[])source.PhoneIds.Clone(),
+                Word2Ph = (int[])source.Word2Ph.Clone(),
+                LanguageTags = source.LanguageTags != null ? (PhoneLanguage[])source.LanguageTags.Clone() : null,
+                Segments = source.Segments != null ? new List<LanguageSegment>(source.Segments) : null
+            };
         }
 
         private G2PResult CreateFallbackResult(string normalized)
@@ -204,10 +348,15 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
 
         public void Dispose()
         {
-            if (!_disposed)
+            lock (_lock)
             {
-                _api?.Dispose();
-                _disposed = true;
+                if (!_disposed)
+                {
+                    _api?.Dispose();
+                    _cache.Clear();
+                    _disposed = true;
+                    _initialized = false;
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 using AstraTTS.Core.Core;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace AstraTTS.Web.Controllers
 {
@@ -8,6 +9,7 @@ namespace AstraTTS.Web.Controllers
     /// 不需要鉴权，也不会触发模型加载。
     /// </summary>
     [ApiController]
+    [DisableRateLimiting]
     public class HealthController : ControllerBase
     {
         private readonly AstraTtsSdk _sdk;
