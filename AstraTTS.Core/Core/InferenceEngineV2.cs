@@ -1742,7 +1742,7 @@ namespace AstraTTS.Core.Core
             return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
         }
 
-        private float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
+        internal float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
                                                 int melCh, float stepSize)
         {
@@ -1752,12 +1752,17 @@ namespace AstraTTS.Core.Core
             for (int index = 0; index < steps; index++)
             {
                 float t = index * stepSize;
-                var velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
+                float[] velocity;
                 if (cfg > 1e-5f)
                 {
-                    var vneg = RunV5CfmStepNative(x, t, negative, melCh, frames);
+                    var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames);
+                    velocity = vpos;
                     for (int i = 0; i < velocity.Length; i++)
                         velocity[i] += cfg * (velocity[i] - vneg[i]);
+                }
+                else
+                {
+                    velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
                 }
                 for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
                 for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
@@ -1774,6 +1779,18 @@ namespace AstraTTS.Core.Core
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return velocity;
+        }
+
+        private (float[] Positive, float[] Negative) RunV5CfmStepPairNative(
+            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames)
+        {
+            var backend = _v5CfmStepBackend
+                ?? throw new InvalidOperationException("cfm_step 后端未加载");
+            long t0 = Stopwatch.GetTimestamp();
+            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond);
+            Stats.CfmStepCalls++;
+            Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return pair;
         }
 
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
