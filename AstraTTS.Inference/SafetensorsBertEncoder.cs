@@ -36,7 +36,7 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
     private const int HeadDim = 64;
     private const int Ffn = 4096;
     private const int Vocab = 21128;
-    private const int MaxPositions = 512;
+    public const int MaxPositions = 512;
     private const int TokenTypes = 2;
     private const int AttnQueryBlock = 8;
     private const float LayerNormEps = 1e-12f;
