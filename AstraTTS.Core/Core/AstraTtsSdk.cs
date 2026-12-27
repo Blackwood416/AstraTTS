@@ -332,7 +332,7 @@ namespace AstraTTS.Core.Core
                 SingleReader = true,
                 SingleWriter = false
             });
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var ct = linkedCts.Token;
             var tasks = new Task[items.Count];
             for (int i = 0; i < items.Count; i++)
@@ -342,7 +342,7 @@ namespace AstraTTS.Core.Core
                 tasks[index] = RunBatchItemToChannelAsync(index, item, channel.Writer, ct);
             }
 
-            _ = Task.WhenAll(tasks).ContinueWith(t =>
+            var completionTask = Task.WhenAll(tasks).ContinueWith(t =>
             {
                 if (t.IsCanceled) channel.Writer.TryComplete(new OperationCanceledException(ct));
                 else if (t.IsFaulted) channel.Writer.TryComplete(t.Exception!.GetBaseException());
@@ -356,7 +356,34 @@ namespace AstraTTS.Core.Core
             }
             finally
             {
-                linkedCts.Cancel();
+                try
+                {
+                    linkedCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // best effort
+                }
+
+                try
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Background cancellations/faults are isolated per item or propagated via channel.
+                }
+
+                try
+                {
+                    await completionTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Ensure continuation completes before disposing linkedCts.
+                }
+
+                linkedCts.Dispose();
             }
         }
 

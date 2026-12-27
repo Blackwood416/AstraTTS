@@ -393,7 +393,10 @@ const Converter = {
             };
 
             try {
-                await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, { signal: controller.signal });
+                await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, {
+                    method: 'POST',
+                    signal: controller.signal
+                });
             } catch (err) {
                 if (!err || err.name !== 'AbortError') throw err;
             } finally {

@@ -21,4 +21,8 @@
     <InternalsVisibleTo Include="AstraTTS.Web.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Web.Tests" />
+  </ItemGroup>
+
 </Project>
