@@ -207,6 +207,18 @@ namespace AstraTTS.Core.Core
             if (!finished && n < neededTokens)
                 return emitted;
 
+            long expectedTotal = (long)n * _framesPerToken;
+            if (_cursor >= expectedTotal)
+            {
+                if (finished && _pending != null)
+                {
+                    emitted.Add(_pending);
+                    EmittedSamples += _pending.Length;
+                    _pending = null;
+                }
+                return emitted;
+            }
+
             var targetTokens = new long[n];
             for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
 

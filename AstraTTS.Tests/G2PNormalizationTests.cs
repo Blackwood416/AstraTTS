@@ -29,9 +29,63 @@ namespace AstraTTS.Tests
         [InlineData("10001", "一万零一")]
         [InlineData("12万", "十二万")]
         [InlineData("138" + "0013" + "8000", "一三八零零一三八零零零")]
+        // 五位/六位基数词与内部一十/零规则
+        [InlineData("11000", "一万一千")]
+        [InlineData("10100", "一万零一百")]
+        [InlineData("10010", "一万零一十")]
+        [InlineData("110", "一百一十")]
+        [InlineData("120000", "十二万")]
+        [InlineData("123456", "十二万三千四百五十六")]
+        [InlineData("100,010,000", "一亿零一万")]
+        // 千分位逗号与非千分位逗号
+        [InlineData("1,000,000", "一百万")]
+        [InlineData("￥12,800", "一万两千八百元")]
+        [InlineData("123,456.78", "十二万三千四百五十六点七八")]
+        [InlineData("1,2,3", "一,二,三")]
+        // 长小数与百万级货币/百分比/单位（不被 7+ 位数字规则破坏）
+        [InlineData("3.1415926", "三点一四一五九二六")]
+        [InlineData("￥1000000", "一百万元")]
+        [InlineData("1000000%", "百分之一百万")]
+        [InlineData("1000000Hz", "一百万赫兹")]
+        [InlineData("12345678", "一二三四五六七八")]
+        // 负百分比/千分比/货币/分数
+        [InlineData("-5%", "负百分之五")]
+        [InlineData("-3.5%", "负百分之三点五")]
+        [InlineData("-5‰", "负千分之五")]
+        [InlineData("-￥100", "负一百元")]
+        [InlineData("-1/2", "负二分之一")]
+        // 带单位/百分比/温度的范围
+        [InlineData("10-20%", "百分之十到百分之二十")]
+        [InlineData("10~20℃", "十到二十摄氏度")]
+        [InlineData("3-5kg", "三到五公斤")]
+        [InlineData("100-200km/h", "一百到两百公里每小时")]
+        // 序数词不误改为“两”
+        [InlineData("第2个", "第二个")]
+        [InlineData("第2名", "第二名")]
+        // 减法与中文连字符
+        [InlineData("5 - 3 = 2", "五 减 三 等于 二")]
+        [InlineData("步骤-1", "步骤-一")]
+        // YYYY-MM 日期与三段式热线
+        [InlineData("2024-10", "二零二四年十月")]
+        [InlineData("400-800-1234", "四零零 八零零 一二三四")]
+        // 时间边界与零秒处理
+        [InlineData("10:00:00", "十点")]
+        [InlineData("10:00:05", "十点零五秒")]
+        [InlineData("10:30:05", "十点三十分零五秒")]
+        [InlineData("98:85", "九十八:八十五")]
+        // 版本号与 IP 地址（不残留原始点号）
+        [InlineData("v2.1.0", "v二点一点零")]
+        [InlineData("192.168.1.1", "一百九十二点一百六十八点一点一")]
         public void Normalize_HandlesStructuredChineseText(string input, string expected)
         {
             Assert.Equal(expected, ChineseTextNormalizer.Normalize(input));
+        }
+
+        [Fact]
+        public void ConvertCardinal_ExceedingSixteenDigits_DoesNotThrow()
+        {
+            Assert.Equal("一零零零零零零零零零零零零零零零零",
+                ChineseTextNormalizer.ConvertCardinal("10000000000000000"));
         }
     }
 

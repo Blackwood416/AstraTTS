@@ -121,8 +121,10 @@ CoreMLFlags: 2
 PoolCapacity: 4
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
-# 多模型空闲池回收超时（秒）；0 = 不回收。启用后下次请求时惰性回收空闲模型以释放内存
+# 多模型空闲池回收超时（秒）；0 = 不回收。启用后将定期回收空闲非默认模型以释放内存（默认模型始终保留）
 ModelPoolIdleTimeoutSeconds: 0
+# 多模型允许同时驻留的最大模型池数量；0 = 不限制。达到上限时按 LRU 回收最久未使用的空闲非默认模型
+MaxLoadedModels: 0
 # gpt_step 自动批大小（1..4）：V5 量化 INT8 与 v2ProPlus dense F32 均支持；
 # 并发请求共享后端时自动合并，提高 QPS
 GptStepBatchSize: 4
