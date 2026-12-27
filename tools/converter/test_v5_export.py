@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for FP16 weight shrinking guards and FP32 verification."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+_CONVERTER_DIR = str(Path(__file__).resolve().parent)
+_TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+for _p in (_CONVERTER_DIR, _TOOLS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import v5_export as V  # noqa: E402
+import verify_v5_streaming as S  # noqa: E402
+
+
+def _make_test_onnx(path: Path) -> None:
+    """Create an ONNX graph with normal, overflow, underflow, small-constant, and int64 initializers."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(42)
+    normal_w = (rng.standard_normal((16, 16)).astype(np.float32) * 0.25)
+    normal_w[0, 0] = 0.0  # exact zeros must still allow FP16 conversion
+
+    overflow_w = np.full((16, 16), 1.0, dtype=np.float32)
+    overflow_w[3, 4] = 70000.0  # > 65504 -> becomes inf in fp16
+
+    boundary_over_w = np.full((16, 16), 1.0, dtype=np.float32)
+    boundary_over_w[1, 2] = -65505.0  # |x| > 65504 -> must stay fp32
+
+    underflow_w = np.full((16, 16), 0.5, dtype=np.float32)
+    underflow_w[2, 5] = 1e-8  # 0 < |x| < 5.96e-8 -> flushes to 0 in fp16
+
+    small_scalar = np.array(1e-4, dtype=np.float32)  # 0-D scalar (size 1 < 16)
+    small_vec = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)  # size 4 < 16
+    int_indices = np.arange(16, dtype=np.int64)
+
+    inits = [
+        numpy_helper.from_array(normal_w, name="normal_w"),
+        numpy_helper.from_array(overflow_w, name="overflow_w"),
+        numpy_helper.from_array(boundary_over_w, name="boundary_over_w"),
+        numpy_helper.from_array(underflow_w, name="underflow_w"),
+        numpy_helper.from_array(small_scalar, name="small_scalar"),
+        numpy_helper.from_array(small_vec, name="small_vec"),
+        numpy_helper.from_array(int_indices, name="int_indices"),
+    ]
+
+    x_in = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 16])
+    y_out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])
+    idx_out = helper.make_tensor_value_info("idx", TensorProto.INT64, [16])
+
+    nodes = [
+        helper.make_node("MatMul", ["x", "normal_w"], ["h1"]),
+        helper.make_node("Add", ["h1", "small_scalar"], ["h2"]),
+        helper.make_node("MatMul", ["h2", "underflow_w"], ["h3"]),
+        helper.make_node("MatMul", ["h3", "overflow_w"], ["h4"]),
+        helper.make_node("MatMul", ["h4", "boundary_over_w"], ["y"]),
+        helper.make_node("Identity", ["int_indices"], ["idx"]),
+    ]
+
+    graph = helper.make_graph(nodes, "fp16_guard_test", [x_in], [y_out, idx_out], initializer=inits)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+
+
+class ShrinkWeightsToFp16Tests(unittest.TestCase):
+    def test_guards_keep_unsafe_initializers_fp32_and_convert_normal_weights(self) -> None:
+        import onnx
+        import onnxruntime as ort
+        from onnx import TensorProto, numpy_helper
+
+        with tempfile.TemporaryDirectory(prefix="v5_fp16_guard_") as tmp:
+            model_path = Path(tmp) / "test.onnx"
+            _make_test_onnx(model_path)
+
+            stats = V.shrink_weights_to_fp16(str(model_path))
+
+            self.assertEqual(stats["converted"], 1)
+            self.assertEqual(stats["skipped"], 5)
+            self.assertEqual(stats["skipped_reasons"]["small_constant"], 2)
+            self.assertEqual(stats["skipped_reasons"]["overflow_or_nonfinite"], 2)
+            self.assertEqual(stats["skipped_reasons"]["underflow"], 1)
+
+            model = onnx.load(str(model_path))
+            inits = {init.name: init for init in model.graph.initializer}
+
+            # Normal weight converted to FP16 + Cast node added
+            self.assertIn("normal_w__fp16", inits)
+            self.assertNotIn("normal_w", inits)
+            self.assertEqual(inits["normal_w__fp16"].data_type, TensorProto.FLOAT16)
+            arr16 = numpy_helper.to_array(inits["normal_w__fp16"])
+            self.assertTrue(np.all(np.isfinite(arr16)))
+
+            # Unsafe FLOAT initializers remain FP32 with exact original values
+            for name in ("overflow_w", "boundary_over_w", "underflow_w", "small_scalar", "small_vec"):
+                self.assertIn(name, inits, f"{name} should remain in FP32")
+                self.assertNotIn(name + "__fp16", inits)
+                self.assertEqual(inits[name].data_type, TensorProto.FLOAT)
+
+            self.assertEqual(float(numpy_helper.to_array(inits["underflow_w"])[2, 5]), float(np.float32(1e-8)))
+            self.assertEqual(float(numpy_helper.to_array(inits["overflow_w"])[3, 4]), 70000.0)
+
+            # INT64 initializer untouched
+            self.assertIn("int_indices", inits)
+            self.assertEqual(inits["int_indices"].data_type, TensorProto.INT64)
+
+            # Graph remains valid and runnable in ORT with optimizations disabled
+            onnx.checker.check_model(model)
+            sess = V._ort_session(str(model_path))
+            x = np.ones((1, 16), dtype=np.float32) * 0.1
+            y, idx = sess.run(None, {"x": x})
+            self.assertTrue(np.all(np.isfinite(y)))
+            np.testing.assert_array_equal(idx, np.arange(16, dtype=np.int64))
+
+
+class CheckErrorMessageTests(unittest.TestCase):
+    def test_fp16_weights_failure_mentions_subgraph_and_fp32_flag(self) -> None:
+        ref = np.ones((1, 4), dtype=np.float32)
+        got = np.ones((1, 4), dtype=np.float32) * 1.1
+        with self.assertRaises(AssertionError) as ctx:
+            V._check("velocity", ref, got, tol=2e-3, subgraph="cfm_step.onnx", precision="fp16-weights")
+        msg = str(ctx.exception)
+        self.assertIn("cfm_step.onnx", msg)
+        self.assertIn("--precision fp32", msg)
+
+    def test_fp32_failure_does_not_recommend_fp32_flag(self) -> None:
+        ref = np.ones((1, 4), dtype=np.float32)
+        got = np.ones((1, 4), dtype=np.float32) * 1.1
+        with self.assertRaises(AssertionError) as ctx:
+            V._check("velocity", ref, got, tol=2e-3, subgraph="cfm_step.onnx", precision="fp32")
+        msg = str(ctx.exception)
+        self.assertIn("cfm_step.onnx", msg)
+        self.assertNotIn("--precision fp32", msg)
+
+    def test_nan_output_fails_check(self) -> None:
+        ref = np.ones((1, 4), dtype=np.float32)
+        got = np.array([[1.0, np.nan, 1.0, 1.0]], dtype=np.float32)
+        with self.assertRaises(AssertionError) as ctx:
+            V._check("velocity", ref, got, tol=2e-3, subgraph="cfm_step.onnx", precision="fp16-weights")
+        self.assertIn("cfm_step.onnx", str(ctx.exception))
+
+
+def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
+    """Build lightweight PyTorch modules matching all 7 V5 subgraph contracts."""
+    import torch
+    import torch.nn as nn
+
+    STATIC_DIM = 32
+
+    class SyntheticDit(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Two-branch weight pair for optional catastrophic-cancellation FP16 drift test.
+            self.w_pos = nn.Parameter(torch.randn(STATIC_DIM, 100) * 0.1)
+            self.w_neg = nn.Parameter(torch.randn(STATIC_DIM, 100) * 0.1)
+            self.proj_cond = nn.Linear(512, STATIC_DIM)
+            self.proj_prompt = nn.Linear(100, STATIC_DIM)
+            self.proj_out = nn.Linear(STATIC_DIM, 100)
+            self.register_buffer("fp32_buf", torch.linspace(0.1001, 0.2001, STATIC_DIM))
+
+            with torch.no_grad():
+                # Add deliberate FP32-only weight perturbations that round differently in FP16.
+                if cancel_perturbation:
+                    # 10.003 rounds to 10.0 in FP16 (ULP at 10 is 0.0078125), while
+                    # (10.003 - 10.0) == 0.003 in FP32. Creates large drift under fp16-weights
+                    # (> 2e-3) while staying well within tolerance in fp32.
+                    self.w_pos.fill_(10.003)
+                    self.w_neg.fill_(-10.0)
+                    self.proj_cond.weight.mul_(0.05)
+                    self.proj_cond.bias.zero_()
+                    self.proj_prompt.weight.mul_(0.05)
+                    self.proj_prompt.bias.zero_()
+                    self.proj_out.weight.fill_(0.05)
+                    self.proj_out.bias.zero_()
+                else:
+                    # Small FP32-only perturbation: measurable non-zero drift (~1e-4) within tolerance.
+                    self.proj_out.weight.add_(1.3e-4)
+
+        def prepare_static_cache(self, prompt, x_lens, text0):
+            cond = text0.transpose(2, 1)  # [1, T, 512]
+            p = prompt.transpose(2, 1)    # [1, T, 100]
+            pos = self.proj_prompt(p) + self.proj_cond(cond)
+            neg = self.proj_prompt(torch.zeros_like(p)) + self.proj_cond(cond)
+            return (pos, neg)
+
+        def forward(self, x, prompt, x_lens, t_batch, _none, text0,
+                    drop_audio_cond=False, drop_text=False,
+                    static_cache=None, infer=True, text_cache=None):
+            pos, neg = static_cache
+            static = neg if drop_audio_cond else pos
+            x_t = x.transpose(2, 1)
+            h = torch.nn.functional.linear(x_t, self.w_pos) + torch.nn.functional.linear(x_t, self.w_neg)
+            h = h + static + t_batch.view(1, 1, 1) * self.fp32_buf.view(1, 1, -1)
+            out = self.proj_out(h)
+            return out, None, None
+
+    class SyntheticVits(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ssl_proj = nn.Conv1d(768, 16, kernel_size=2, stride=2)
+            self.cfm = nn.Module()
+            self.cfm.estimator = SyntheticDit()
+
+    class SyntheticVocoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv1d(100, 1, kernel_size=1)
+
+        def forward(self, mel):
+            return self.conv(mel)
+
+    class RefFrontend(nn.Module):
+        def forward(self, wav):
+            # Produce deterministic shapes [1, 1025, Tr] and [1, 100, Tm]
+            b = wav.shape[0]
+            s = wav[:, :1025].unsqueeze(-1).expand(b, 1025, 4)
+            m = wav[:, :100].unsqueeze(-1).expand(b, 100, 8)
+            return s, m
+
+    class VqEncoder(nn.Module):
+        def __init__(self, vits):
+            super().__init__()
+            self.ssl_proj = vits.ssl_proj
+
+        def forward(self, ssl_content):
+            h = self.ssl_proj(ssl_content)  # [1, 16, T/2]
+            return torch.argmax(h, dim=1, keepdim=True)
+
+    class EncpEncoder(nn.Module):
+        def __init__(self, vits):
+            super().__init__()
+            self.proj = nn.Linear(1, 512)
+
+        def forward(self, prompt_semantic, prompt_phones, target_semantic, target_phones, refer_spec):
+            ps = prompt_semantic.float().transpose(1, 2)  # [1, Tp, 1]
+            ts = target_semantic.float().transpose(1, 2)  # [1, Tt, 1]
+            p_bias = prompt_phones.float().mean() * 1e-4
+            t_bias = target_phones.float().mean() * 1e-4
+            fea_ref = (self.proj(ps) + p_bias).transpose(1, 2).repeat_interleave(4, dim=2)
+            fea_todo = (self.proj(ts) + t_bias).transpose(1, 2).repeat_interleave(4, dim=2)
+            ge = refer_spec[:, :512, :1]
+            return fea_ref, fea_todo, ge
+
+    class CfmCond(nn.Module):
+        def __init__(self, dit):
+            super().__init__()
+            self.dit = dit
+
+        def forward(self, prompt_x, condition):
+            p = prompt_x.transpose(2, 1)
+            pos = self.dit.proj_prompt(p) + self.dit.proj_cond(condition)
+            neg = self.dit.proj_prompt(torch.zeros_like(p)) + self.dit.proj_cond(condition)
+            return pos, neg
+
+    class CfmStep(nn.Module):
+        def __init__(self, dit):
+            super().__init__()
+            self.dit = dit
+
+        def forward(self, x, t, static):
+            x_t = x.transpose(2, 1)
+            h = torch.nn.functional.linear(x_t, self.dit.w_pos) + torch.nn.functional.linear(x_t, self.dit.w_neg)
+            h = h + static + t.view(1, 1, 1) * self.dit.fp32_buf.view(1, 1, -1)
+            return self.dit.proj_out(h).transpose(2, 1)
+
+    class CfmStepMasked(CfmStep):
+        def forward(self, x, t, static, mask):
+            m = (mask > 0.5).unsqueeze(-1)  # [1, T, 1]
+            x_t = x.transpose(2, 1).masked_fill(~m, 0.0)
+            st = static.masked_fill(~m, 0.0)
+            h = torch.nn.functional.linear(x_t, self.dit.w_pos) + torch.nn.functional.linear(x_t, self.dit.w_neg)
+            h = (h + st + t.view(1, 1, 1) * self.dit.fp32_buf.view(1, 1, -1)).masked_fill(~m, 0.0)
+            out = self.dit.proj_out(h).masked_fill(~m, 0.0)
+            return out.transpose(2, 1)
+
+    class VocoderGraph(nn.Module):
+        def __init__(self, gen):
+            super().__init__()
+            self.gen = gen
+
+        def forward(self, mel):
+            return self.gen(mel)
+
+    vits = SyntheticVits().eval()
+    gen = SyntheticVocoder().eval()
+    wrappers = {
+        "RefFrontend": RefFrontend,
+        "VqEncoder": VqEncoder,
+        "EncpEncoder": EncpEncoder,
+        "CfmCond": CfmCond,
+        "CfmStep": CfmStep,
+        "CfmStepMasked": CfmStepMasked,
+        "VocoderGraph": VocoderGraph,
+        "torch": torch,
+        "F": torch.nn.functional,
+    }
+    return vits, gen, wrappers
+
+
+class ExportV5IntegrationTests(unittest.TestCase):
+    def _run_synthetic_export(self, tmp_dir: Path, precision: str, cancel_perturbation: bool = False):
+        vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
+        param_snap = {k: v.detach().clone() for k, v in vits.named_parameters()}
+        buf_snap = {k: v.detach().clone() for k, v in vits.named_buffers()}
+
+        sovits_file = tmp_dir / "dummy_sovits.pth"
+        vocoder_file = tmp_dir / "dummy_vocoder.pth"
+        sovits_file.write_bytes(b"synthetic-sovits")
+        vocoder_file.write_bytes(b"synthetic-vocoder")
+        out_dir = tmp_dir / f"out_{precision}"
+
+        ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": "v5turbo"}}}
+        hps = ckpt["config"]
+
+        with mock.patch.object(V, "bootstrap_upstream", return_value=tmp_dir), \
+             mock.patch.object(V, "detect_version", return_value="v5turbo"), \
+             mock.patch.object(V, "build_vits", return_value=(vits, hps)), \
+             mock.patch.object(V, "build_vocoder", return_value=gen), \
+             mock.patch.object(V, "_make_wrappers", return_value=wrappers), \
+             mock.patch.object(V, "round_modules_to_fp16", side_effect=AssertionError("must not round vits")) as mock_round:
+            result = V.export_v5(
+                sovits_path=str(sovits_file),
+                vocoder_path=str(vocoder_file),
+                out_dir=str(out_dir),
+                model_version="v5turbo",
+                verify=True,
+                ckpt=ckpt,
+                precision=precision,
+            )
+            mock_round.assert_not_called()
+
+        return result, out_dir, vits, param_snap, buf_snap
+
+    def test_export_v5_preserves_fp32_reference_and_verifies_cfm_masked(self) -> None:
+        import torch
+
+        with tempfile.TemporaryDirectory(prefix="v5_export_test_") as tmp:
+            result, out_dir, vits, param_snap, buf_snap = self._run_synthetic_export(
+                Path(tmp), precision="fp16-weights", cancel_perturbation=False
+            )
+
+            # 1. PyTorch reference parameters and buffers are never mutated
+            for k, orig in param_snap.items():
+                self.assertTrue(torch.equal(dict(vits.named_parameters())[k], orig), f"param {k} mutated")
+            for k, orig in buf_snap.items():
+                self.assertTrue(torch.equal(dict(vits.named_buffers())[k], orig), f"buffer {k} mutated")
+
+            # 2. config.json contains ORT parity metrics for cfm_step_masked (all-ones + padded) and all subgraphs
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            nc = cfg["export_options"]["numeric_check"]
+            for required_key in (
+                "v5_frontend_32000",
+                "vq_encoder_200",
+                "encp_fearef_ref_len50",
+                "cfm_cond_80",
+                "cfm_step_80",
+                "cfm_step_masked_ones_80",
+                "cfm_step_masked_ones_173",
+                "cfm_step_masked_pad_80_to_128",
+                "cfm_step_masked_pad_173_to_192",
+                "vocoder_60",
+            ):
+                self.assertIn(required_key, nc, f"missing numeric_check key: {required_key}")
+
+            # 3. Deliberate FP32-only perturbation produces measurable non-zero drift in fp16-weights mode
+            self.assertGreater(nc["cfm_step_80"], 0.0)
+            self.assertGreater(nc["cfm_step_masked_ones_80"], 0.0)
+            self.assertGreater(nc["cfm_step_masked_pad_80_to_128"], 0.0)
+
+            # 4. fp16_weights_summary is recorded for all 5 compressed subgraphs, excluding skipped subgraphs
+            summary = cfg["export_options"]["fp16_weights_summary"]
+            self.assertEqual(
+                set(summary.keys()),
+                {"vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx", "cfm_cond.onnx"},
+            )
+            for name, entry in summary.items():
+                self.assertIn("converted", entry, name)
+                self.assertIn("skipped", entry, name)
+                self.assertGreaterEqual(entry["converted"], 0)
+                self.assertGreaterEqual(entry["skipped"], 0)
+
+    def test_export_v5_fp16_drift_failure_recommends_fp32_and_fp32_passes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_drift_fail_") as tmp:
+            tmp_path = Path(tmp)
+            with self.assertRaises(AssertionError) as ctx:
+                self._run_synthetic_export(tmp_path, precision="fp16-weights", cancel_perturbation=True)
+            msg = str(ctx.exception)
+            self.assertIn("cfm_step.onnx", msg)
+            self.assertIn("--precision fp32", msg)
+
+            # Retrying the exact same checkpoint with --precision fp32 succeeds cleanly
+            result, out_dir, _, _, _ = self._run_synthetic_export(
+                tmp_path, precision="fp32", cancel_perturbation=True
+            )
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["export_options"]["precision"], "fp32")
+            self.assertNotIn("fp16_weights_summary", cfg["export_options"])
+            self.assertIn("cfm_step_masked_pad_80_to_128", cfg["export_options"]["numeric_check"])
+
+
+class VerifyV5StreamingOptionTests(unittest.TestCase):
+    def test_reference_precision_option_defaults_to_fp32(self) -> None:
+        parser = S.build_arg_parser()
+        args_default = parser.parse_args([])
+        self.assertEqual(args_default.reference_precision, "fp32")
+        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_default.reference_precision))
+
+        args_match = parser.parse_args(["--reference-precision", "match-export"])
+        self.assertEqual(args_match.reference_precision, "match-export")
+        self.assertTrue(S.should_round_reference_to_fp16("fp16-weights", args_match.reference_precision))
+        self.assertFalse(S.should_round_reference_to_fp16("fp32", args_match.reference_precision))
+
+        args_alias = parser.parse_args(["--reference_precision", "fp32"])
+        self.assertEqual(args_alias.reference_precision, "fp32")
+        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_alias.reference_precision))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

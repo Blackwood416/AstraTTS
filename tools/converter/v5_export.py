@@ -67,6 +67,13 @@ DEFAULT_PRECISION = "fp16-weights"
 #   vocoder_48k      参数在 checkpoint 里本来就是 fp32，降精度会引入 1e-2 量级波形误差
 #   v5_frontend      只有 0.3 MB，里面是 STFT 窗与 mel 滤波器组，不值得动
 FP16_WEIGHT_SKIP = {"vocoder_48k.onnx", "v5_frontend.onnx"}
+# FP16 安全转换阈值：
+#   FP16_MAX_VALUE      超过 65504 的值在 fp16 中会饱和或溢出成 inf
+#   FP16_MIN_SUBNORMAL  低于 5.96e-8 的非零值在 fp16 中会下溢或被清零
+#   FP16_MIN_ELEMENTS   元素数小于该阈值的小常量（如 eps/缩放标量）保留 fp32
+FP16_MAX_VALUE = float(np.finfo(np.float16).max)
+FP16_MIN_SUBNORMAL = 5.96e-8
+FP16_MIN_ELEMENTS = 16
 
 # Upstream V5 constants (module/models_v5.py).
 V5_TEMPERATURE = 0.875
@@ -538,30 +545,60 @@ def _ort_session(path):
     return ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
 
 
-def shrink_weights_to_fp16(path: str) -> int:
-    """Store float32 initializers as fp16 and insert Cast(fp16)->fp32 producers.
+def shrink_weights_to_fp16(path: str, min_elements: int = FP16_MIN_ELEMENTS) -> dict:
+    """Store safe float32 initializers as fp16 and insert Cast(fp16)->fp32 producers.
 
-    Every operator keeps computing in fp32, so the graph's numerics are unchanged
-    (v5 SoVITS weights are natively fp16, so the round-trip is even lossless for the
-    DiT / encp graphs) while the serialized file roughly halves.
+    Every operator keeps computing in fp32 while the serialized file roughly halves.
+    Initializers that would overflow (> 65504 / non-finite), underflow non-zero
+    values (< 5.96e-8 or flushed to 0), or are small constants (< ``min_elements``)
+    are kept in fp32 to prevent silent weight corruption.
     ORT constant-folds these Cast nodes at session init, which requires
     ``GraphOptimizationLevel >= 1``; callers must warn users on level 0.
     """
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
+    before = os.path.getsize(path)
     model = onnx.load(path, load_external_data=False)
     graph = model.graph
     cast_nodes = []
     initializers = []
     converted = 0
+    skipped_small = 0
+    skipped_overflow = 0
+    skipped_underflow = 0
+
     for init in graph.initializer:
         if init.data_type != TensorProto.FLOAT:
             initializers.append(init)  # int64 indices etc. must stay untouched
             continue
         arr = numpy_helper.to_array(init)
+        if arr.size < min_elements:
+            initializers.append(init)
+            skipped_small += 1
+            continue
+        if not np.all(np.isfinite(arr)) or bool(np.any(np.abs(arr) > FP16_MAX_VALUE)):
+            initializers.append(init)
+            skipped_overflow += 1
+            continue
+        nonzero_mask = arr != 0
+        if bool(np.any(nonzero_mask & (np.abs(arr) < FP16_MIN_SUBNORMAL))):
+            initializers.append(init)
+            skipped_underflow += 1
+            continue
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            arr16 = arr.astype(np.float16)
+        if not np.all(np.isfinite(arr16)):
+            initializers.append(init)
+            skipped_overflow += 1
+            continue
+        if bool(np.any(nonzero_mask & (arr16 == 0))):
+            initializers.append(init)
+            skipped_underflow += 1
+            continue
+
         initializers.append(
-            numpy_helper.from_array(arr.astype(np.float16), name=init.name + "__fp16")
+            numpy_helper.from_array(arr16, name=init.name + "__fp16")
         )
         cast_nodes.append(
             helper.make_node(
@@ -580,7 +617,19 @@ def shrink_weights_to_fp16(path: str) -> int:
     del graph.node[:]
     graph.node.extend(nodes)
     onnx.save(model, path)
-    return converted
+    after = os.path.getsize(path)
+    skipped = skipped_small + skipped_overflow + skipped_underflow
+    return {
+        "converted": converted,
+        "skipped": skipped,
+        "skipped_reasons": {
+            "small_constant": skipped_small,
+            "overflow_or_nonfinite": skipped_overflow,
+            "underflow": skipped_underflow,
+        },
+        "bytes_before": before,
+        "bytes_after": after,
+    }
 
 
 def round_modules_to_fp16(*modules) -> None:
@@ -595,17 +644,22 @@ def round_modules_to_fp16(*modules) -> None:
                 b.data = b.data.half().float()
 
 
-def _check(name, ref, got, tol=2e-3):
+def _check(name, ref, got, tol=2e-3, subgraph=None, precision=None):
     import numpy as np
 
     if ref.shape != got.shape:
-        raise AssertionError(f"{name}: 形状不匹配 torch{ref.shape} vs ort{got.shape}")
+        target = f"{subgraph} ({name})" if subgraph else name
+        raise AssertionError(f"{target}: 形状不匹配 torch{ref.shape} vs ort{got.shape}")
     denom = max(float(np.abs(ref).max()), 1e-6)
     err = float(np.abs(ref - got).max())
     rel = err / denom
     log.info("  %-14s shape=%-18s maxabs=%.3e rel=%.3e", name, str(ref.shape), err, rel)
-    if rel > tol:
-        raise AssertionError(f"{name}: ORT 与 PyTorch 偏差过大 rel={rel:.3e} > {tol:.0e}")
+    if not np.isfinite(rel) or rel > tol:
+        target = f"{subgraph} ({name})" if subgraph else name
+        msg = f"{target}: ORT 与 PyTorch 偏差过大 rel={rel:.3e} > {tol:.0e}"
+        if precision == "fp16-weights":
+            msg += "（fp16-weights 量化漂移超出容差，请改用 --precision fp32 重试）"
+        raise AssertionError(msg)
     return rel
 
 
@@ -641,13 +695,8 @@ def export_v5(
     log.info("SynthesizerTrnV3 加载完成 (%.1fM 参数)", sum(p.numel() for p in vits.parameters()) / 1e6)
     gen = build_vocoder(vocoder_path)
 
-    # 权重先舍入到 fp16 再导出：
-    # 这样 ONNX 里的值与“``p.data.half().float()``”完全一致，后续 shrink_weights_to_fp16
-    # 只是把同一批值以 fp16 存储（无损），而 PyTorch 参考侧不需要再做一次独立的舍入，
-    # 数值门禁可以继续用 1e-6 级容差。
-    # 只有由 s2Gv5*.pth 导出的子图参与：vocoder / frontend 保持 fp32。
-    if precision == "fp16-weights":
-        round_modules_to_fp16(vits)
+    # 保持 PyTorch 参考模型为原始 FP32，不提前就地舍入权重，
+    # 以便后续等价性校验与 ORT 数值门禁能真实反映 fp16-weights 压缩引入的量化漂移。
 
     W = _make_wrappers()
     torch = W["torch"]
@@ -746,8 +795,9 @@ def export_v5(
 
     # ---------------- 4b. 带 padding mask 的变体（定长桶专用） ----------------
     cfm_masked = W["CfmStepMasked"](vits.cfm.estimator).eval()
+    cfm_masked_path = str(out / "cfm_step_masked.onnx")
     _export(
-        cfm_masked, (x0, tt0, st0, m0), str(out / "cfm_step_masked.onnx"),
+        cfm_masked, (x0, tt0, st0, m0), cfm_masked_path,
         ["x", "t", "static", "mask"], ["velocity"],
         {
             "x": {2: "frames"},
@@ -771,6 +821,7 @@ def export_v5(
     )
 
     # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
+    fp16_summary = {}
     if precision == "fp16-weights":
         total_before = sum(os.path.getsize(out / n) for n in (
             "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
@@ -779,10 +830,16 @@ def export_v5(
             if name in FP16_WEIGHT_SKIP:
                 continue
             src = out / name
-            before = os.path.getsize(src)
-            n = shrink_weights_to_fp16(str(src))
-            log.info("  %-18s fp16 权重: %d 个 initializer, %.1f -> %.1f MB",
-                     name, n, before / 1048576, os.path.getsize(src) / 1048576)
+            stats = shrink_weights_to_fp16(str(src))
+            fp16_summary[name] = stats
+            log.info(
+                "  %-18s fp16 权重: 转换 %d 个, 跳过 %d 个 (保留 fp32), %.1f -> %.1f MB",
+                name,
+                stats["converted"],
+                stats["skipped"],
+                stats["bytes_before"] / 1048576,
+                stats["bytes_after"] / 1048576,
+            )
         total_after = sum(os.path.getsize(out / n) for n in (
             "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
             "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
@@ -797,8 +854,8 @@ def export_v5(
                 ref_s, ref_m = fe(w)
                 got = _ort_session(fe_path).run(None, {"wav": w.numpy()})
                 reports["v5_frontend_%d" % n] = max(
-                    _check("refer_spec", ref_s.numpy(), got[0]),
-                    _check("refer_mel", ref_m.numpy(), got[1]),
+                    _check("refer_spec", ref_s.numpy(), got[0], subgraph="v5_frontend.onnx", precision=precision),
+                    _check("refer_mel", ref_m.numpy(), got[1], subgraph="v5_frontend.onnx", precision=precision),
                 )
 
             vq_sess = _ort_session(vq_path)
@@ -807,7 +864,11 @@ def export_v5(
                 ref_c = vq(s)
                 got_c = vq_sess.run(None, {"ssl_content": s.numpy()})[0]
                 if not (ref_c.numpy() == got_c).all():
-                    raise AssertionError("vq_encoder: codes 与 PyTorch 不一致")
+                    msg = "vq_encoder.onnx (codes): codes 与 PyTorch 不一致"
+                    if precision == "fp16-weights":
+                        msg += "（fp16-weights 量化漂移导致离散码不一致，请改用 --precision fp32 重试）"
+                    raise AssertionError(msg)
+                reports[f"vq_encoder_{n}"] = 0.0
                 log.info("  %-14s shape=%-18s codes 完全一致", "codes", str(ref_c.shape))
 
             encp_sess = _ort_session(encp_path)
@@ -827,13 +888,17 @@ def export_v5(
                     "refer_spec": e.numpy(),
                 })
                 tag = f"ref_len{r_len}"
-                reports["encp_fearef_" + tag] = _check("fea_ref", refs[0].numpy(), gots[0])
-                reports["encp_featodo_" + tag] = _check("fea_todo", refs[1].numpy(), gots[1])
-                reports["encp_ge_" + tag] = _check("ge", refs[2].numpy(), gots[2])
+                reports["encp_fearef_" + tag] = _check(
+                    "fea_ref", refs[0].numpy(), gots[0], subgraph="v5_encp.onnx", precision=precision)
+                reports["encp_featodo_" + tag] = _check(
+                    "fea_todo", refs[1].numpy(), gots[1], subgraph="v5_encp.onnx", precision=precision)
+                reports["encp_ge_" + tag] = _check(
+                    "ge", refs[2].numpy(), gots[2], subgraph="v5_encp.onnx", precision=precision)
 
             cfm_sess = _ort_session(cfm_path)
+            cfm_masked_sess = _ort_session(cfm_masked_path)
             cond_sess = _ort_session(str(out / "cfm_cond.onnx"))
-            for frames in (80, 173):
+            for frames, pad_to in ((80, 128), (173, 192)):
                 xx = torch.randn(1, 100, frames)
                 pxx = torch.randn(1, 100, frames)
                 pxx[..., 33:] = 0
@@ -842,22 +907,45 @@ def export_v5(
                 st, nst = cond_net(pxx, cc)
                 rv = cfm(xx, tv, st)
                 gst, gnst = cond_sess.run(None, {"prompt_x": pxx.numpy(), "condition": cc.numpy()})
-                reports[f"cfm_cond_{frames}"] = _check("static", st.numpy(), gst, tol=5e-3)
-                reports[f"cfm_cond_neg_{frames}"] = _check("negative_static", nst.numpy(), gnst, tol=5e-3)
+                reports[f"cfm_cond_{frames}"] = _check(
+                    "static", st.numpy(), gst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
+                reports[f"cfm_cond_neg_{frames}"] = _check(
+                    "negative_static", nst.numpy(), gnst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
                 gv = cfm_sess.run(None, {
                     "x": xx.numpy(), "t": tv.numpy(), "static": gst,
                 })[0]
-                reports[f"cfm_step_{frames}"] = _check("velocity", rv.numpy(), gv)
+                reports[f"cfm_step_{frames}"] = _check(
+                    "velocity", rv.numpy(), gv, subgraph="cfm_step.onnx", precision=precision)
+
+                ones = np.ones((1, frames), dtype=np.float32)
+                gm_ones = cfm_masked_sess.run(None, {
+                    "x": xx.numpy(), "t": tv.numpy(), "static": gst, "mask": ones,
+                })[0]
+                reports[f"cfm_step_masked_ones_{frames}"] = _check(
+                    "velocity", rv.numpy(), gm_ones, subgraph="cfm_step_masked.onnx", precision=precision)
+
+                xp = np.zeros((1, 100, pad_to), dtype=np.float32)
+                xp[..., :frames] = xx.numpy()
+                sp = np.zeros((1, pad_to, gst.shape[-1]), dtype=np.float32)
+                sp[:, :frames] = gst
+                mp = np.zeros((1, pad_to), dtype=np.float32)
+                mp[:, :frames] = 1.0
+                gm_pad = cfm_masked_sess.run(None, {
+                    "x": xp, "t": tv.numpy(), "static": sp, "mask": mp,
+                })[0][..., :frames]
+                reports[f"cfm_step_masked_pad_{frames}_to_{pad_to}"] = _check(
+                    "velocity", rv.numpy(), gm_pad, subgraph="cfm_step_masked.onnx", precision=precision)
 
             voc_sess = _ort_session(voc_path)
             for frames in (60, 131):
                 mm = torch.randn(1, 100, frames) * 2
                 ra = voc(mm)
                 ga = voc_sess.run(None, {"mel": mm.numpy()})[0]
-                reports[f"vocoder_{frames}"] = _check("audio", ra.numpy(), ga, tol=5e-3)
+                reports[f"vocoder_{frames}"] = _check(
+                    "audio", ra.numpy(), ga, tol=5e-3, subgraph="vocoder_48k.onnx", precision=precision)
 
     # ---------------- config.json ----------------
-    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision)
+    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision, fp16_summary=fp16_summary)
 
     # ---------------- shared base models ----------------
     if templates_dir:
@@ -870,11 +958,15 @@ def export_v5(
 def _assert_masked_equals_padded(cfm, cfm_masked, torch, reports) -> None:
     """masked 变体必须满足：全 1 mask == maskless；而填充分桶 == 不填充（关键）。"""
     log.info("CFM masked 变体：全 1 等价 + 分桶填充等价性校验")
+    static_dim = 1024
+    dit = getattr(cfm, "dit", None)
+    if dit is not None and hasattr(dit, "proj_out") and hasattr(dit.proj_out, "weight"):
+        static_dim = int(dit.proj_out.weight.shape[1])
     with torch.inference_mode():
         for frames, pad_to in ((80, 128), (173, 192), (173, 256), (440, 512)):
             torch.manual_seed(11 + frames)
             x = torch.randn(1, 100, frames)
-            static = torch.randn(1, frames, 1024)
+            static = torch.randn(1, frames, static_dim)
             t = torch.full((1,), 0.5)
             base = cfm(x, t, static)
 
@@ -883,7 +975,7 @@ def _assert_masked_equals_padded(cfm, cfm_masked, torch, reports) -> None:
                 "velocity", base.numpy(), cfm_masked(x, t, static, ones).numpy())
 
             xp = torch.zeros(1, 100, pad_to); xp[..., :frames] = x
-            sp = torch.zeros(1, pad_to, 1024); sp[:, :frames] = static
+            sp = torch.zeros(1, pad_to, static_dim); sp[:, :frames] = static
             mp = torch.zeros(1, pad_to); mp[:, :frames] = 1.0
             padded = cfm_masked(xp, t, sp, mp)[..., :frames]
             reports[f"cfm_pad_{frames}_to_{pad_to}"] = _check(
@@ -963,7 +1055,8 @@ V5_META = {
 
 
 def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: str,
-                 vocoder_path: str, reports: dict, precision: str = "fp32") -> dict:
+                 vocoder_path: str, reports: dict, precision: str = "fp32",
+                 fp16_summary: dict | None = None) -> dict:
     import hashlib
 
     def sha256(path, limit=None):
@@ -1018,6 +1111,8 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
         },
         "numeric_check": {k: float(v) for k, v in reports.items()},
     }
+    if fp16_summary:
+        cfg["export_options"]["fp16_weights_summary"] = fp16_summary
     cfg["v5"] = dict(V5_META)
 
     path = out / "config.json"
