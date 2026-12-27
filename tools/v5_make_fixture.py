@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from v5_ort_util import cfm_feed  # noqa: E402
+from v5_ort_util import V5CfmRunner  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
@@ -73,7 +73,8 @@ def main(argv=None) -> int:
                                     providers=["CPUExecutionProvider"])
 
     encp_sess = sess("v5_encp.onnx")
-    cfm_sess = sess("cfm_step.onnx")
+    cfm_runner = V5CfmRunner.from_model_dir(
+        args.models, temperature=V5_TEMPERATURE, mel_channels=MEL_CH)
     voc_sess = sess("vocoder_48k.onnx")
 
     for spec in SCENARIOS:
@@ -124,34 +125,11 @@ def main(argv=None) -> int:
 
             mu = np.concatenate((features, target), axis=-1).transpose(0, 2, 1)  # [1, T, 512]
             frames = mu.shape[1]
-            prompt_len = prompt.shape[2]
 
             noise = rng.standard_normal((1, MEL_CH, frames)).astype(np.float32)
             noises.append(noise)
 
-            x = noise[0] * V5_TEMPERATURE
-            x[:, :prompt_len] = 0.0
-            prompt_x = np.zeros((MEL_CH, frames), dtype=np.float32)
-            prompt_x[:, :prompt_len] = prompt[0]
-            zero_prompt = np.zeros_like(prompt_x)
-
-            step = 1.0 / steps
-            for i in range(steps):
-                t = i * step
-                v = cfm_sess.run(None, cfm_feed(
-                    cfm_sess, x[None], prompt_x[None],
-                    np.array([t], dtype=np.float32), mu,
-                ))[0][0]
-                if cfg > 1e-5:
-                    neg = cfm_sess.run(None, cfm_feed(
-                        cfm_sess, x[None], zero_prompt[None],
-                        np.array([t], dtype=np.float32), mu,
-                    ))[0][0]
-                    v = v + cfg * (v - neg)
-                x = x + step * v
-                x[:, :prompt_len] = 0.0
-
-            generated = x[None][:, :, prompt_len:]
+            generated = cfm_runner.run(mu, prompt, steps=steps, cfg=cfg, noise=noise)
             results.append(generated)
             rolling_mel = generated[:, :, -ref_frames:]
             rolling_fea = target[:, :, -ref_frames:]

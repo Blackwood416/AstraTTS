@@ -516,5 +516,37 @@ namespace AstraTTS.Tests
             Assert.Equal(("》", MixedLanguageG2P.Language.Symbol), jaSegs[2]);
             Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), jaSegs[3]);
         }
+
+        [SkippableFact]
+        public void TestKatakanaAdjacentKanjiCompoundRoutesToJapanese()
+        {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+
+            var zhJaMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "ja" });
+            var res = zhJaMixed.Process("東京タワー");
+            var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
+
+            Assert.Single(segments);
+            Assert.Equal(PhoneLanguage.Japanese, segments[0].Language);
+            Assert.Contains("東京タワー", segments[0].Text);
+        }
+
+        [SkippableFact]
+        public void TestExplicitLanguageAndInlineTagsStillOverride()
+        {
+            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+
+            var zhJaMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "ja" });
+
+            var inlineJa = zhJaMixed.Process("{ja 今天天气真好}");
+            Assert.All(inlineJa.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
+                s => Assert.Equal(PhoneLanguage.Japanese, s.Language));
+
+            var explicitJa = zhJaMixed.Process("今天天气真好", explicitLanguage: "ja");
+            Assert.All(explicitJa.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
+                s => Assert.Equal(PhoneLanguage.Japanese, s.Language));
+        }
     }
 }

@@ -241,7 +241,8 @@ namespace AstraTTS.Core.Frontend.G2P
                         Language = phoneLang,
                         StartPhoneIndex = startIdx,
                         PhoneCount = result.Phones.Count,
-                        Word2Ph = result.Word2Ph
+                        Word2Ph = result.Word2Ph,
+                        PhoneSpans = result.PhoneSpans
                     });
                 }
             }
@@ -321,6 +322,46 @@ namespace AstraTTS.Core.Frontend.G2P
             return false;
         }
 
+        private static bool ContainsKatakana(string text)
+        {
+            foreach (char c in text)
+            {
+                if ((c >= 0x30A0 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)) return true;
+            }
+            return false;
+        }
+
+        // 中文语气/结构助词、常见代词虚词与高频简体专用汉字：
+        // 这些字紧邻片假名时通常是中文句子成分（如“吃ラーメン吧”“喜欢アニメ的”），不应被归为日语汉字复合词。
+        private static readonly HashSet<char> ChineseContextMarkers = new()
+        {
+            // 中文语气/结构助词、高频虚词与代词
+            '吧', '的', '了', '吗', '呢', '啊', '呀', '哇', '嘛', '哦', '啦', '呗', '哟', '么',
+            '们', '这', '那', '哪', '谁', '啥', '咱', '您', '个', '把', '被', '给', '让', '跟',
+            '很', '挺', '真', '就', '才', '都', '也', '还', '没', '别', '着', '过', '和', '与',
+            '并', '却', '但', '只',
+            // 高频简体专用字（日语常用汉字使用不同字形）
+            '东', '车', '电', '风', '飞', '书', '长', '头', '买', '卖', '读', '写', '听', '见',
+            '觉', '认', '请', '谢', '欢', '爱', '热', '开', '关', '点', '发', '动', '对', '说',
+            '时', '会', '为', '从', '进', '来', '里', '后', '门', '问', '间', '国', '图', '团',
+            '园', '场', '块', '报', '饭', '馆', '饿', '鱼', '鸟', '马', '龙', '话', '语', '课',
+            '计', '证', '识', '词', '试', '该', '变', '记', '讲', '许', '华', '单', '卫', '厂',
+            '厅', '历', '压', '双', '叶', '号', '员', '响', '严', '圆', '圣', '坏', '坚', '执',
+            '扩', '扫', '扬', '拥', '拦', '拨', '择', '挡', '挥', '损', '换', '据', '摄', '摆',
+            '摊', '网', '线', '级', '红', '经', '结', '统', '续', '维', '练', '织', '组', '细',
+            '终', '绝', '约', '纪', '纸', '钱', '钟', '铁', '银', '镜'
+        };
+
+        private static bool IsLikelyJapaneseKanjiKatakanaCompound(string hanText)
+        {
+            if (hanText.Length < 1 || hanText.Length > 2) return false;
+            foreach (char c in hanText)
+            {
+                if (ChineseContextMarkers.Contains(c)) return false;
+            }
+            return true;
+        }
+
         internal List<(string segment, Language lang)> SplitByLanguage(string text, Language? preference = null)
         {
             var result = new List<(string, Language)>();
@@ -388,6 +429,10 @@ namespace AstraTTS.Core.Frontend.G2P
                             {
                                 hasJaContext = true;
                             }
+                            else if (ContainsKatakana(prev) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
+                            {
+                                hasJaContext = true;
+                            }
                             else if (seg.text.Length <= 2 && i > 1 && segments[i - 2].lang == Language.Japanese && ContainsHiragana(segments[i - 2].text))
                             {
                                 hasJaContext = true;
@@ -399,6 +444,10 @@ namespace AstraTTS.Core.Frontend.G2P
                         {
                             var next = segments[i + 1].text;
                             if (ContainsHiragana(next))
+                            {
+                                hasJaContext = true;
+                            }
+                            else if (ContainsKatakana(next) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
                             {
                                 hasJaContext = true;
                             }
