@@ -97,26 +97,64 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             // --- 3. Segmentation with POS ---
             var rawSegments = _segmenter.Cut(processed);
 
-            // --- 4. Pre-Merge (Sentence level) ---
-            var segments = _toneSandhi.PreMergeForModify(rawSegments);
+            // --- 4. Resolve Initial Pinyin & Polyphonic Correction (before Pre-Merge) ---
+            var resolvedSegments = new List<ToneSandhiSegment>(rawSegments.Count);
+            foreach (var (word, pos) in rawSegments)
+            {
+                if (ToneSandhi.IsPunctuationOrSeparator(word))
+                {
+                    resolvedSegments.Add(new ToneSandhiSegment(word, pos, new List<string>(), isCustom: false, isPunctuation: true));
+                    continue;
+                }
+
+                // User custom dictionary has highest priority and bypasses automatic
+                // polyphone correction / pre-merge / tone sandhi so user pronunciations are exact.
+                bool isCustomWord = _customWordToPinyin.TryGetValue(word, out var customPinyins);
+                List<string> pinyins;
+                if (isCustomWord)
+                {
+                    pinyins = new List<string>(customPinyins!);
+                }
+                else
+                {
+                    pinyins = GetPinyin(word);
+                    if (pinyins.Count > 0 && pinyins[0] != "SP")
+                    {
+                        // --- 5. Correct Pronunciation (Polyphonic) ---
+                        pinyins = _corrector.Correct(word, pinyins);
+                    }
+                }
+
+                resolvedSegments.Add(new ToneSandhiSegment(word, pos, pinyins, isCustom: isCustomWord, isPunctuation: false));
+            }
+
+            // --- 6. Pre-Merge (Sentence level) ---
+            var segments = _toneSandhi.PreMergeForModify(resolvedSegments);
 
             List<string> finalPhones = new List<string>();
             List<int> word2phList = new List<int>();
 
-            foreach (var (word, pos) in segments)
+            foreach (var seg in segments)
             {
+                string word = seg.Word;
+                string pos = seg.Pos;
+
                 // Punctuation / whitespace handling
-                if (Symbols.Punctuation.Contains(word) || word.All(c => char.IsPunctuation(c) || char.IsSeparator(c)))
+                if (seg.IsPunctuation || ToneSandhi.IsPunctuationOrSeparator(word))
                 {
                     finalPhones.Add(MapPunctuation(word));
                     word2phList.Add(1);
                     continue;
                 }
 
-                // Get initial pinyin (user custom dictionary has highest priority and bypasses
-                // automatic polyphone correction / tone sandhi so user pronunciations are exact).
-                bool isCustomWord = _customWordToPinyin.TryGetValue(word, out var customPinyins);
-                List<string> pinyins = isCustomWord ? new List<string>(customPinyins!) : GetPinyin(word);
+                bool isCustomWord = seg.IsCustom;
+                List<string> pinyins = seg.Pinyins;
+                if (!isCustomWord && _customWordToPinyin.TryGetValue(word, out var mergedCustomPinyins))
+                {
+                    isCustomWord = true;
+                    pinyins = new List<string>(mergedCustomPinyins);
+                }
+
                 if (pinyins.Count == 0 || pinyins[0] == "SP")
                 {
                     foreach (var c in word)
@@ -127,21 +165,24 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     continue;
                 }
 
+                List<string> initials;
+                List<string> finals;
                 if (!isCustomWord)
                 {
-                    // --- 5. Correct Pronunciation (Polyphonic) ---
-                    pinyins = _corrector.Correct(word, pinyins);
-
-                    // --- 6. Tone Sandhi ---
+                    // --- 7. Tone Sandhi ---
                     pinyins = _toneSandhi.ModifyTones(word, pos, pinyins);
+
+                    // --- 8. Erhua Processing (R-coloring) ---
+                    // Need to split into initials/finals for Erhua
+                    (initials, finals) = SplitPinyin(pinyins);
+                    (initials, finals) = _erhuaProcessor.MergeErhua(initials, finals, word, pos);
+                }
+                else
+                {
+                    (initials, finals) = SplitPinyin(pinyins);
                 }
 
-                // --- 7. Erhua Processing (R-coloring) ---
-                // Need to split into initials/finals for Erhua
-                var (initials, finals) = SplitPinyin(pinyins);
-                (initials, finals) = _erhuaProcessor.MergeErhua(initials, finals, word, pos);
-
-                // --- 8. Final Phoneme Mapping ---
+                // --- 9. Final Phoneme Mapping ---
                 for (int i = 0; i < finals.Count; i++)
                 {
                     string ini = initials[i];
