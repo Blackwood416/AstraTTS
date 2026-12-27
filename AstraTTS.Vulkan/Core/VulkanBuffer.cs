@@ -78,7 +78,8 @@ public sealed unsafe class VulkanBuffer : IDisposable
         lock (Context.SyncRoot)
         {
             using var staging = Context.CreateBuffer((ulong)destination.Length, VkBufferUsageFlags.TransferDst,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostCached);
             var ctx = Context;
             ctx.ResetCommandBuffer();
             ctx.BeginCommandBuffer();

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
 using Xunit;
@@ -102,6 +103,199 @@ namespace AstraTTS.Tests
             Console.WriteLine($"[VulkanSovits] stream len={vkOut.Count} max={rs.MaxAbs:E3} rel={rs.RelL2:E3} cos={rs.Cos:F8}");
             Assert.Equal(codeCount * 1280, vkOut.Count);
             Assert.True(rs.RelL2 < 2e-3 && rs.Cos > 0.99999, $"stream parity failed: rel={rs.RelL2:E3} max={rs.MaxAbs:E3} cos={rs.Cos:F8}");
+        }
+
+        private static double CpuNextUnit(ref ulong state)
+        {
+            state += 0x9E3779B97F4A7C15UL;
+            ulong z = state;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            z ^= z >> 31;
+            return ((z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+        }
+
+        private static float[] CpuGaussianNoise(int count, ulong seed)
+        {
+            var result = new float[count];
+            ulong state = seed;
+            int i = 0;
+            while (i < count)
+            {
+                double u1 = CpuNextUnit(ref state);
+                double u2 = CpuNextUnit(ref state);
+                double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
+                double theta = 2.0 * Math.PI * u2;
+                result[i++] = (float)(r * Math.Cos(theta));
+                if (i < count) result[i++] = (float)(r * Math.Sin(theta));
+            }
+            return result;
+        }
+
+        private static float[] CpuGaussianNoiseFrames(int frameStart, int frameCount, int channels)
+        {
+            var result = new float[checked(frameCount * channels)];
+            int pos = 0;
+            for (int f = 0; f < frameCount; f++)
+            {
+                ulong state = 0x5EED1234UL + (ulong)(frameStart + f) * 0x9E3779B97F4A7C15UL;
+                for (int c = 0; c < channels; c += 2)
+                {
+                    double u1 = CpuNextUnit(ref state);
+                    double u2 = CpuNextUnit(ref state);
+                    double r = Math.Sqrt(-2.0 * Math.Log(Math.Max(u1, 1e-12)));
+                    double theta = 2.0 * Math.PI * u2;
+                    result[pos + c] = (float)(r * Math.Cos(theta));
+                    if (c + 1 < channels) result[pos + c + 1] = (float)(r * Math.Sin(theta));
+                }
+                pos += channels;
+            }
+            return result;
+        }
+
+        private static float[] CpuSampleZ(float[] stats, int frames, int channels, float noiseScale, bool perFrameNoise, int frameOffset)
+        {
+            var z = new float[frames * channels];
+            if (noiseScale == 0f)
+            {
+                for (int t = 0; t < frames; t++)
+                    Array.Copy(stats, t * channels * 2, z, t * channels, channels);
+                return z;
+            }
+            var noise = perFrameNoise
+                ? CpuGaussianNoiseFrames(frameOffset, frames, channels)
+                : CpuGaussianNoise(frames * channels, 0x5EED1234UL);
+            for (int t = 0; t < frames; t++)
+            {
+                int sBase = t * channels * 2;
+                int zBase = t * channels;
+                for (int c = 0; c < channels; c++)
+                {
+                    float n = perFrameNoise ? noise[zBase + c] : noise[c * frames + t];
+                    float logVar = stats[sBase + channels + c];
+                    z[zBase + c] = stats[sBase + c] + n * MathF.Exp(logVar) * noiseScale;
+                }
+            }
+            return z;
+        }
+
+        [SkippableFact]
+        public void VulkanSovits_SampleZ_MatchesCpu()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            const int frames = 34;
+            const int channels = 192;
+            var rng = new Random(707);
+            var stats = new float[frames * channels * 2];
+            for (int t = 0; t < frames; t++)
+            {
+                int sBase = t * channels * 2;
+                for (int c = 0; c < channels; c++)
+                {
+                    stats[sBase + c] = (float)(rng.NextDouble() * 4.0 - 2.0);
+                    stats[sBase + channels + c] = (float)(rng.NextDouble() * 2.0 - 1.5);
+                }
+            }
+
+            var ctx = runtime.Context;
+            using var arena = new VulkanArena(ctx, "sample_z_test", preserveOnGrow: false);
+            using var staging = new VulkanStaging(ctx);
+            var rec = new VulkanGraphRecorder(ctx, runtime.Ops);
+            var statsSlice = arena.Allocate((ulong)stats.Length * 4UL);
+            var zSlice = arena.Allocate((ulong)(frames * channels) * 4UL);
+
+            (float NoiseScale, bool PerFrame, int FrameOffset, string Label)[] cases =
+            [
+                (0f, false, 0, "zero-nonstream"),
+                (0f, true, 5, "zero-stream"),
+                (0.35f, true, 0, "stream-off0"),
+                (0.35f, true, 17, "stream-off17"),
+                (0.35f, false, 0, "nonstream"),
+            ];
+
+            foreach (var tc in cases)
+            {
+                var gpuZ = new float[frames * channels];
+                lock (ctx.SyncRoot)
+                {
+                    rec.Begin();
+                    staging.Begin((ulong)stats.Length * 4UL + 256UL, (ulong)gpuZ.Length * 4UL + 256UL);
+                    staging.Upload(rec, statsSlice, MemoryMarshal.AsBytes(stats.AsSpan()));
+                    VulkanSovitsOps.SampleZ(rec, statsSlice, zSlice, (uint)frames, (uint)channels,
+                        tc.NoiseScale, tc.PerFrame, (uint)tc.FrameOffset);
+                    staging.Download(rec, zSlice, gpuZ.Length * 4);
+                    rec.EndAndWait();
+                    staging.ReadDownload(MemoryMarshal.AsBytes(gpuZ.AsSpan()));
+                }
+
+                var cpuZ = CpuSampleZ(stats, frames, channels, tc.NoiseScale, tc.PerFrame, tc.FrameOffset);
+                var cmp = Compare(cpuZ, gpuZ);
+                Console.WriteLine($"[VulkanSovits.SampleZ] {tc.Label}: max={cmp.MaxAbs:E3} rel={cmp.RelL2:E3} cos={cmp.Cos:F8}");
+                if (tc.NoiseScale == 0f)
+                {
+                    Assert.Equal(0.0, cmp.MaxAbs);
+                }
+                else
+                {
+                    Assert.True(cmp.RelL2 < 1e-5 && cmp.Cos > 0.999999,
+                        $"SampleZ {tc.Label} parity failed: rel={cmp.RelL2:E3} max={cmp.MaxAbs:E3} cos={cmp.Cos:F8}");
+                }
+            }
+        }
+
+        [SkippableFact]
+        public void VulkanSovits_MatchesCpu_WithNoise()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "sovits.safetensors")), "sovits weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string path = Path.Combine(models!, "sovits.safetensors");
+            var cpu = SafetensorsSovits.Load(path);
+            using var vk = VulkanSovits.Load(path, runtime);
+
+            var rng = new Random(404);
+            int codeCount = 20, phoneCount = 8, refFrames = 32;
+            var codes = new long[codeCount];
+            var phones = new long[phoneCount];
+            for (int i = 0; i < codeCount; i++) codes[i] = rng.Next(1024);
+            for (int i = 0; i < phoneCount; i++) phones[i] = rng.Next(732);
+            var spec = new float[1025 * refFrames];
+            for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2 - 1);
+            var sv = new float[20480];
+            for (int i = 0; i < sv.Length; i++) sv[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+
+            const float noiseScale = 0.35f;
+            var cpuAudio = cpu.Synthesize(codes, phones, spec, refFrames, sv, noiseScale);
+            var vkAudio = vk.Synthesize(codes, phones, spec, refFrames, sv, noiseScale);
+            var r = Compare(cpuAudio, vkAudio);
+            Console.WriteLine($"[VulkanSovits noise=0.35] nonstream len={vkAudio.Length} max={r.MaxAbs:E3} rel={r.RelL2:E3} cos={r.Cos:F8}");
+            Assert.Equal(codeCount * 1280, vkAudio.Length);
+            Assert.True(r.RelL2 < 2e-3 && r.Cos > 0.99999, $"nonstream noise=0.35 parity failed: rel={r.RelL2:E3} max={r.MaxAbs:E3} cos={r.Cos:F8}");
+
+            // 3 pushes (6, 8, 6) so the final chunk has S=14 > default context=12 (winStart > 0).
+            using var cpuStream = cpu.CreateStream(phones, spec, refFrames, sv, noiseScale);
+            using var vkStream = vk.CreateStream(phones, spec, refFrames, sv, noiseScale);
+            var cpuOut = new List<float>();
+            var vkOut = new List<float>();
+            int[] chunkSizes = [6, 8, 6];
+            int offset = 0;
+            for (int c = 0; c < chunkSizes.Length; c++)
+            {
+                var chunk = new long[chunkSizes[c]];
+                Array.Copy(codes, offset, chunk, 0, chunk.Length);
+                offset += chunk.Length;
+                bool isFinal = c == chunkSizes.Length - 1;
+                cpuOut.AddRange(cpuStream.Push(chunk, isFinal));
+                vkOut.AddRange(vkStream.Push(chunk, isFinal));
+            }
+            var rs = Compare(cpuOut.ToArray(), vkOut.ToArray());
+            Console.WriteLine($"[VulkanSovits noise=0.35] stream len={vkOut.Count} max={rs.MaxAbs:E3} rel={rs.RelL2:E3} cos={rs.Cos:F8}");
+            Assert.Equal(codeCount * 1280, vkOut.Count);
+            Assert.True(rs.RelL2 < 2e-3 && rs.Cos > 0.99999, $"stream noise=0.35 parity failed: rel={rs.RelL2:E3} max={rs.MaxAbs:E3} cos={rs.Cos:F8}");
         }
     }
 }
