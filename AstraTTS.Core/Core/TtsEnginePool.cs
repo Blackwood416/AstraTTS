@@ -18,6 +18,7 @@ namespace AstraTTS.Core.Core
         private readonly ConcurrentStack<ITtsEngine> _pool = new();
         private readonly SemaphoreSlim _semaphore;
         private readonly SemaphoreSlim _initLock = new(1, 1);
+        private readonly CancellationTokenSource _disposeCts = new();
         private readonly object _stateLock = new();
         private readonly List<ITtsEngine> _retired = new();
         private ITtsEngine? _templateEngine;
@@ -153,7 +154,36 @@ namespace AstraTTS.Core.Core
             if (!_isInitialized) await InitializeAsync().ConfigureAwait(false);
             ThrowIfDisposed();
 
-            await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            CancellationTokenSource? linkedCts = null;
+            try
+            {
+                CancellationToken waitToken;
+                if (cancellationToken.CanBeCanceled)
+                {
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+                    waitToken = linkedCts.Token;
+                }
+                else
+                {
+                    waitToken = _disposeCts.Token;
+                }
+
+                await _semaphore.WaitAsync(waitToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && (_disposed || _disposeCts.IsCancellationRequested))
+            {
+                throw new ObjectDisposedException(nameof(TtsEnginePool));
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new ObjectDisposedException(nameof(TtsEnginePool));
+            }
+            finally
+            {
+                linkedCts?.Dispose();
+            }
+
             try
             {
                 lock (_stateLock)
@@ -235,6 +265,7 @@ namespace AstraTTS.Core.Core
         public void Dispose()
         {
             List<ITtsEngine>? toDispose = null;
+            bool shouldDisposeSemaphore;
             lock (_stateLock)
             {
                 if (_disposed) return;
@@ -250,7 +281,12 @@ namespace AstraTTS.Core.Core
                     toDispose = new List<ITtsEngine>(_retired);
                     _retired.Clear();
                 }
+
+                shouldDisposeSemaphore = _activeLeases == 0;
             }
+
+            // 立即唤醒所有正在 WaitAsync 排队的调用方，即使仍有在途租约未归还。
+            try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
 
             if (toDispose != null)
             {
@@ -260,10 +296,11 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            // 有在途租约时不销毁信号量：等待中的 LeaseAsync 会在获得许可后
-            // 检查 _disposed 并退出；归还路径不再 Release。
-            if (_activeLeases == 0)
-                _semaphore.Dispose();
+            // 有在途租约时不销毁信号量：归还路径在最后一个租约释放后再销毁。
+            if (shouldDisposeSemaphore)
+            {
+                try { _semaphore.Dispose(); } catch (ObjectDisposedException) { }
+            }
         }
 
         public int SamplingRate => _templateEngine?.SamplingRate ?? 32000;

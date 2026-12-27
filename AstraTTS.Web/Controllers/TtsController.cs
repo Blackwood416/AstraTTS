@@ -19,6 +19,7 @@ namespace AstraTTS.Web.Controllers
     [Route("api/tts")]
     public class TtsController : ControllerBase
     {
+        private static readonly SemaphoreSlim _configMutationLock = new(1, 1);
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
 
@@ -845,19 +846,28 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("config")]
         public async Task<IActionResult> UpdateConfig([FromBody] TTSConfig newConfig)
         {
+            if (newConfig is null)
+                return BadRequest(new { success = false, message = "Configuration body is required." });
+
+            await _configMutationLock.WaitAsync();
             try
             {
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "No config file loaded to save to." });
 
-                newConfig.Save(TTSConfig.LoadedPath);
-                await _sdk.ReloadConfigAsync();
+                var updatedConfig = newConfig.Clone();
+                updatedConfig.Save(TTSConfig.LoadedPath);
+                await _sdk.ApplyConfigAsync(updatedConfig);
                 ModelCatalogService.InvalidateSharedCache();
                 return Ok(new { success = true, message = "Configuration updated and saved successfully." });
             }
             catch (Exception ex)
             {
                 return StatusCode(500, new { success = false, message = ex.Message });
+            }
+            finally
+            {
+                _configMutationLock.Release();
             }
         }
 
@@ -869,20 +879,41 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("config/reset")]
         public async Task<IActionResult> ResetConfig()
         {
+            await _configMutationLock.WaitAsync();
             try
             {
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "No config file loaded." });
 
-                var configDir = Path.GetDirectoryName(Path.GetFullPath(TTSConfig.LoadedPath));
-                var templatePath = Path.Combine(configDir ?? "", "config.template.yaml");
+                var targetPath = Path.GetFullPath(TTSConfig.LoadedPath);
+                var configDir = Path.GetDirectoryName(targetPath) ?? "";
+                var templatePath = Path.Combine(configDir, "config.template.yaml");
 
                 if (!System.IO.File.Exists(templatePath))
                 {
                     return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {templatePath}." });
                 }
 
-                System.IO.File.Copy(templatePath, TTSConfig.LoadedPath, true);
+                var tempPath = Path.Combine(configDir, $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    System.IO.File.Copy(templatePath, tempPath, overwrite: true);
+                    System.IO.File.Move(tempPath, targetPath, overwrite: true);
+                }
+                catch
+                {
+                    try
+                    {
+                        if (System.IO.File.Exists(tempPath))
+                            System.IO.File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // best effort cleanup
+                    }
+                    throw;
+                }
+
                 await _sdk.ReloadConfigAsync();
                 ModelCatalogService.InvalidateSharedCache();
 
@@ -891,6 +922,10 @@ namespace AstraTTS.Web.Controllers
             catch (Exception ex)
             {
                 return StatusCode(500, new { success = false, message = ex.Message });
+            }
+            finally
+            {
+                _configMutationLock.Release();
             }
         }
 
@@ -922,14 +957,24 @@ namespace AstraTTS.Web.Controllers
                     message = "Invalid reference ID."
                 });
 
-            var existing = _sdk.Config.Avatars.Find(a => a.Id == avatar.Id);
-            if (existing != null)
+            await _configMutationLock.WaitAsync();
+            try
             {
-                _sdk.Config.Avatars.Remove(existing);
-            }
-            _sdk.Config.Avatars.Add(avatar);
+                var updatedConfig = _sdk.Config.Clone();
+                var existing = updatedConfig.Avatars.Find(a => a.Id == avatar.Id);
+                if (existing != null)
+                {
+                    updatedConfig.Avatars.Remove(existing);
+                }
+                avatar.References ??= new List<ReferenceAudio>();
+                updatedConfig.Avatars.Add(avatar);
 
-            return await SaveAndReloadConfig();
+                return await SaveAndApplyConfigAsync(updatedConfig);
+            }
+            finally
+            {
+                _configMutationLock.Release();
+            }
         }
 
         /// <summary>
@@ -943,16 +988,25 @@ namespace AstraTTS.Web.Controllers
             if (!WebInputValidation.IsValidResourceId(id))
                 return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
 
-            var avatar = _sdk.Config.Avatars.Find(a => a.Id == id);
-            if (avatar == null) return NotFound($"Avatar '{id}' not found.");
-
-            _sdk.Config.Avatars.Remove(avatar);
-            if (_sdk.Config.DefaultAvatarId == id)
+            await _configMutationLock.WaitAsync();
+            try
             {
-                _sdk.Config.DefaultAvatarId = _sdk.Config.Avatars.FirstOrDefault()?.Id ?? "";
-            }
+                var updatedConfig = _sdk.Config.Clone();
+                var avatar = updatedConfig.Avatars.Find(a => a.Id == id);
+                if (avatar == null) return NotFound($"Avatar '{id}' not found.");
 
-            return await SaveAndReloadConfig();
+                updatedConfig.Avatars.Remove(avatar);
+                if (updatedConfig.DefaultAvatarId == id)
+                {
+                    updatedConfig.DefaultAvatarId = updatedConfig.Avatars.FirstOrDefault()?.Id ?? "";
+                }
+
+                return await SaveAndApplyConfigAsync(updatedConfig);
+            }
+            finally
+            {
+                _configMutationLock.Release();
+            }
         }
 
         /// <summary>
@@ -968,17 +1022,26 @@ namespace AstraTTS.Web.Controllers
             if (reference is null || !WebInputValidation.IsValidResourceId(reference.Id))
                 return BadRequest(new { error = "Invalid reference ID.", message = "Invalid reference ID." });
 
-            var avatar = _sdk.Config.Avatars.Find(a => a.Id == avatarId);
-            if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
-
-            var existing = avatar.References.Find(r => r.Id == reference.Id);
-            if (existing != null)
+            await _configMutationLock.WaitAsync();
+            try
             {
-                avatar.References.Remove(existing);
-            }
-            avatar.References.Add(reference);
+                var updatedConfig = _sdk.Config.Clone();
+                var avatar = updatedConfig.Avatars.Find(a => a.Id == avatarId);
+                if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 
-            return await SaveAndReloadConfig();
+                var existing = avatar.References.Find(r => r.Id == reference.Id);
+                if (existing != null)
+                {
+                    avatar.References.Remove(existing);
+                }
+                avatar.References.Add(reference);
+
+                return await SaveAndApplyConfigAsync(updatedConfig);
+            }
+            finally
+            {
+                _configMutationLock.Release();
+            }
         }
 
         /// <summary>
@@ -992,14 +1055,23 @@ namespace AstraTTS.Web.Controllers
             if (!WebInputValidation.IsValidResourceId(avatarId) || !WebInputValidation.IsValidResourceId(refId))
                 return BadRequest(new { error = "Invalid avatar or reference ID.", message = "Invalid avatar or reference ID." });
 
-            var avatar = _sdk.Config.Avatars.Find(a => a.Id == avatarId);
-            if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
+            await _configMutationLock.WaitAsync();
+            try
+            {
+                var updatedConfig = _sdk.Config.Clone();
+                var avatar = updatedConfig.Avatars.Find(a => a.Id == avatarId);
+                if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 
-            var reference = avatar.References.Find(r => r.Id == refId);
-            if (reference == null) return NotFound($"Reference '{refId}' not found.");
+                var reference = avatar.References.Find(r => r.Id == refId);
+                if (reference == null) return NotFound($"Reference '{refId}' not found.");
 
-            avatar.References.Remove(reference);
-            return await SaveAndReloadConfig();
+                avatar.References.Remove(reference);
+                return await SaveAndApplyConfigAsync(updatedConfig);
+            }
+            finally
+            {
+                _configMutationLock.Release();
+            }
         }
 
         // ============================================================
@@ -1087,15 +1159,15 @@ namespace AstraTTS.Web.Controllers
             return Ok(files);
         }
 
-        private async Task<IActionResult> SaveAndReloadConfig()
+        private async Task<IActionResult> SaveAndApplyConfigAsync(TTSConfig updatedConfig)
         {
             try
             {
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "Config path is null." });
 
-                _sdk.Config.Save(TTSConfig.LoadedPath);
-                await _sdk.ReloadConfigAsync();
+                updatedConfig.Save(TTSConfig.LoadedPath);
+                await _sdk.ApplyConfigAsync(updatedConfig);
                 ModelCatalogService.InvalidateSharedCache();
                 return Ok(new { success = true, message = "Changes saved and reloaded." });
             }

@@ -661,49 +661,51 @@ namespace AstraTTS.Core.Config
         {
             _loadedPath = Path.GetFullPath(path);
             if (!File.Exists(_loadedPath)) return new TTSConfig();
-            try
-            {
-                var content = File.ReadAllText(_loadedPath);
-                var extension = Path.GetExtension(_loadedPath).ToLower();
 
-                if (extension == ".yaml" || extension == ".yml")
-                {
-                    var deserializer = new DeserializerBuilder()
-                        .WithNamingConvention(PascalCaseNamingConvention.Instance)
-                        .IgnoreUnmatchedProperties()
-                        .Build();
-                    return deserializer.Deserialize<TTSConfig>(content) ?? new TTSConfig();
-                }
-                else
-                {
-                    // Fallback to JSON
-                    var options = new System.Text.Json.JsonSerializerOptions
-                    {
-                        PropertyNameCaseInsensitive = true,
-                        ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip
-                    };
-                    return System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options) ?? new TTSConfig();
-                }
-            }
-            catch (Exception ex)
+            var content = File.ReadAllText(_loadedPath);
+            if (string.IsNullOrWhiteSpace(content))
+                throw new InvalidDataException($"Config file '{_loadedPath}' is empty.");
+
+            var extension = Path.GetExtension(_loadedPath).ToLower();
+            TTSConfig? loaded;
+            if (extension == ".yaml" || extension == ".yml")
             {
-                Console.WriteLine($"Error loading config from {path}: {ex.Message}, using defaults.");
-                return new TTSConfig();
+                var deserializer = new DeserializerBuilder()
+                    .WithNamingConvention(PascalCaseNamingConvention.Instance)
+                    .IgnoreUnmatchedProperties()
+                    .Build();
+                loaded = deserializer.Deserialize<TTSConfig>(content);
             }
+            else
+            {
+                // Fallback to JSON
+                var options = new System.Text.Json.JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip
+                };
+                loaded = System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options);
+            }
+
+            if (loaded is null)
+                throw new InvalidDataException($"Config file '{_loadedPath}' deserialized to null.");
+
+            return loaded;
         }
 
         public static TTSConfig LoadOrCreate(string path)
         {
-            _loadedPath = path;
-            if (!File.Exists(path))
+            var fullPath = Path.GetFullPath(path);
+            _loadedPath = fullPath;
+            if (!File.Exists(fullPath))
             {
-                Console.WriteLine($"Config file not found at '{path}'. Creating default config...");
+                Console.WriteLine($"Config file not found at '{fullPath}'. Creating default config...");
                 var defaultConfig = new TTSConfig();
-                defaultConfig.Save(path);
-                Console.WriteLine($"Default config created at '{path}'.");
+                defaultConfig.Save(fullPath);
+                Console.WriteLine($"Default config created at '{fullPath}'.");
                 return defaultConfig;
             }
-            return Load(path);
+            return Load(fullPath);
         }
 
         public static TTSConfig Reload()
@@ -715,21 +717,186 @@ namespace AstraTTS.Core.Config
 
         public void Save(string path)
         {
-            var extension = Path.GetExtension(path).ToLower();
+            var fullPath = Path.GetFullPath(path);
+            var extension = Path.GetExtension(fullPath).ToLower();
+            string content;
             if (extension == ".yaml" || extension == ".yml")
             {
                 var serializer = new SerializerBuilder()
                     .WithNamingConvention(PascalCaseNamingConvention.Instance)
                     .Build();
-                var yaml = serializer.Serialize(this);
-                File.WriteAllText(path, yaml);
+                content = serializer.Serialize(this);
             }
             else
             {
                 var options = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
-                var json = System.Text.Json.JsonSerializer.Serialize(this, options);
-                File.WriteAllText(path, json);
+                content = System.Text.Json.JsonSerializer.Serialize(this, options);
             }
+
+            var directory = Path.GetDirectoryName(fullPath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            var fileName = Path.GetFileName(fullPath);
+            var tempPath = Path.Combine(directory, $".{fileName}.{Guid.NewGuid():N}.tmp");
+
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                {
+                    writer.Write(content);
+                    writer.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(tempPath, fullPath, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch
+                {
+                    // best effort cleanup
+                }
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 深拷贝当前配置对象，避免在修改或构建子池配置时污染正在生效的配置实例。
+        /// </summary>
+        public TTSConfig Clone()
+        {
+            return new TTSConfig
+            {
+                _resourcesDir = _resourcesDir,
+                DefaultAvatarId = DefaultAvatarId,
+                Avatars = Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
+                UseEngineV2 = UseEngineV2,
+
+                UseDirectML = UseDirectML,
+                CfmBucketFrames = CfmBucketFrames,
+                DirectMLWarmupFrames = DirectMLWarmupFrames != null
+                    ? new List<int>(DirectMLWarmupFrames)
+                    : null,
+                VocoderBucketFrames = VocoderBucketFrames,
+                V5VocoderBackend = V5VocoderBackend,
+                V5FrontendBackend = V5FrontendBackend,
+                VqEncoderBackend = VqEncoderBackend,
+                V5CfmCondBackend = V5CfmCondBackend,
+                SslBackend = SslBackend,
+                BertBackend = BertBackend,
+                GptEncoderBackend = GptEncoderBackend,
+                GptStepBackend = GptStepBackend,
+                SovitsBackend = SovitsBackend,
+                V5CfmStepBackend = V5CfmStepBackend,
+                V5EncpBackend = V5EncpBackend,
+                StreamPipeline = StreamPipeline,
+                IntraOpThreadsByGraph = IntraOpThreadsByGraph != null
+                    ? new Dictionary<string, int>(IntraOpThreadsByGraph)
+                    : null,
+                IntraOpSpinningByGraph = IntraOpSpinningByGraph != null
+                    ? new Dictionary<string, bool>(IntraOpSpinningByGraph)
+                    : null,
+                DirectMLSessions = DirectMLSessions != null
+                    ? new List<string>(DirectMLSessions)
+                    : null,
+                V2Accelerator = V2Accelerator,
+                VulkanDeviceIndex = VulkanDeviceIndex,
+                VulkanValidation = VulkanValidation,
+                VulkanModules = VulkanModules != null
+                    ? new List<string>(VulkanModules)
+                    : null,
+                VulkanFallbackToCpu = VulkanFallbackToCpu,
+                VulkanPrecision = VulkanPrecision,
+                UseCoreML = UseCoreML,
+                CoreMLFlags = CoreMLFlags,
+
+                IntraOpNumThreads = IntraOpNumThreads,
+                InterOpNumThreads = InterOpNumThreads,
+                GraphOptimizationLevel = GraphOptimizationLevel,
+                IntraOpAllowSpinning = IntraOpAllowSpinning,
+                PoolCapacity = PoolCapacity,
+                ReuseMemory = ReuseMemory,
+                ModelPoolIdleTimeoutSeconds = ModelPoolIdleTimeoutSeconds,
+                GptStepBatchSize = GptStepBatchSize,
+                CfmStepBatchSize = CfmStepBatchSize,
+
+                Speed = Speed,
+                NoiseScale = NoiseScale,
+                TopK = TopK,
+                Temperature = Temperature,
+
+                StreamingChunkSize = StreamingChunkSize,
+                StreamingPreBufferChunks = StreamingPreBufferChunks,
+                StreamingMode = StreamingMode,
+
+                WasapiExclusiveMode = WasapiExclusiveMode,
+                LockFreeBufferSize = LockFreeBufferSize,
+
+                DebugMode = DebugMode,
+                Inference = CloneInference(Inference),
+                G2P = CloneG2P(G2P),
+
+                EnableAdminEndpoints = EnableAdminEndpoints,
+                AdminApiKey = AdminApiKey,
+                OpenAIApiKey = OpenAIApiKey,
+                AllowedBrowseRoots = AllowedBrowseRoots != null
+                    ? new List<string>(AllowedBrowseRoots)
+                    : null,
+                ConverterPython = ConverterPython,
+            };
+        }
+
+        private static Avatar CloneAvatar(Avatar source)
+        {
+            return new Avatar
+            {
+                Id = source.Id,
+                Name = source.Name,
+                Description = source.Description,
+                UseEngineV2 = source.UseEngineV2,
+                ModelId = source.ModelId,
+                DefaultReferenceId = source.DefaultReferenceId,
+                References = source.References?.Select(r => new ReferenceAudio
+                {
+                    Id = r.Id,
+                    Name = r.Name,
+                    AudioPath = r.AudioPath,
+                    Text = r.Text,
+                    Language = r.Language,
+                }).ToList() ?? new List<ReferenceAudio>(),
+            };
+        }
+
+        private static InferenceConfig CloneInference(InferenceConfig? source)
+        {
+            if (source == null) return new InferenceConfig();
+            return new InferenceConfig
+            {
+                MaxRetries = source.MaxRetries,
+                MinTokenMultiplierChinese = source.MinTokenMultiplierChinese,
+                MinTokenMultiplierJapanese = source.MinTokenMultiplierJapanese,
+                MinTokenMultiplierEnglish = source.MinTokenMultiplierEnglish,
+                MinTokenMultiplierOther = source.MinTokenMultiplierOther,
+                SampleSteps = source.SampleSteps,
+                CfgRate = source.CfgRate,
+            };
+        }
+
+        private static G2PConfig CloneG2P(G2PConfig? source)
+        {
+            if (source == null) return new G2PConfig();
+            return new G2PConfig
+            {
+                CustomDictPath = source.CustomDictPath,
+                PriorityMode = source.PriorityMode,
+                Languages = source.Languages != null
+                    ? new List<string>(source.Languages)
+                    : null!,
+            };
         }
 
         // ============================================================
