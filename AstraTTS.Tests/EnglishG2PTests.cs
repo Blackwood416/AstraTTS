@@ -1,0 +1,339 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Core.Frontend.G2P.English;
+using AstraTTS.Core.Frontend.TextNorm;
+using Xunit;
+
+namespace AstraTTS.Tests
+{
+    public class EnglishG2PTests
+    {
+        #region EnglishTextNormalizer
+
+        [Theory]
+        [InlineData("X-ray", "X-ray")]
+        [InlineData("V-neck", "V-neck")]
+        [InlineData("Press X", "Press X")]
+        [InlineData("Press V to continue", "Press V to continue")]
+        [InlineData("Smith v. Jones", "Smith v. Jones")]
+        [InlineData("Chapter X", "Chapter ten")]
+        [InlineData("Part V", "Part five")]
+        [InlineData("Vol. X", "Vol. ten")]
+        [InlineData("Henry V", "Henry five")]
+        [InlineData("Pope Innocent X", "Pope Innocent ten")]
+        [InlineData("World War II", "World War two")]
+        [InlineData("Chapter XIV", "Chapter fourteen")]
+        public void Normalize_HandlesRomanNumeralsWithoutFalsePositives(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
+
+        [Theory]
+        [InlineData("1st", "first")]
+        [InlineData("2nd", "second")]
+        [InlineData("3rd", "third")]
+        [InlineData("12th", "twelfth")]
+        [InlineData("21st", "twenty first")]
+        [InlineData("112th", "one hundred twelfth")]
+        [InlineData("2024-10-12", "October twelfth, twenty twenty four")]
+        [InlineData("2024-10-01", "October first, twenty twenty four")]
+        public void Normalize_HandlesOrdinalsAndIsoDates(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
+
+        [Theory]
+        [InlineData("2000", "two thousand")]
+        [InlineData("2005", "two thousand and five")]
+        [InlineData("1905", "nineteen oh five")]
+        [InlineData("1990", "nineteen ninety")]
+        [InlineData("2024", "twenty twenty four")]
+        public void Normalize_HandlesYearsCorrectly(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
+
+        #endregion
+
+        #region EnglishG2P ManualDict, CamelCase, and Possessives
+
+        [Fact]
+        public void ProcessSingleLetter_CleanLetterPhonemesWithoutSpOrDuplicateY()
+        {
+            var g2p = new EnglishG2P(cmuDictPath: string.Empty);
+
+            Assert.Equal(new[] { "IY1" }, g2p.ProcessSingleLetter('e').Phones);
+            Assert.Equal(new[] { "OW1" }, g2p.ProcessSingleLetter('o').Phones);
+            Assert.Equal(new[] { "K", "Y", "UW1" }, g2p.ProcessSingleLetter('q').Phones);
+            Assert.Equal(new[] { "Z", "IY1" }, g2p.ProcessSingleLetter('z').Phones);
+
+            int unkId = Symbols.GetId("UNK");
+            for (char c = 'a'; c <= 'z'; c++)
+            {
+                var res = g2p.ProcessSingleLetter(c);
+                Assert.DoesNotContain("SP", res.Phones);
+                Assert.All(res.Phones, ph => Assert.NotEqual(unkId, Symbols.GetId(ph)));
+            }
+        }
+
+        [Fact]
+        public void Process_CamelCaseFallback_DoesNotInsertInterPartSp()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "open OW1 P AH0 N",
+                "source S AO1 R S"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+            var result = g2p.Process("OpenSource");
+
+            Assert.DoesNotContain("SP", result.Phones);
+            Assert.Equal(new[] { "OW1", "P", "AH0", "N", "S", "AO1", "R", "S" }, result.Phones);
+        }
+
+        [Fact]
+        public void Process_OovPossessives_ResolveBaseWordBeforeSegmentation()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "water W AO1 T ER0",
+                "fall F AO1 L",
+                "cat K AE1 T",
+                "bus B AH1 S"
+            }));
+
+            string segDir = temp.CreateSubDir("wordsegment");
+            File.WriteAllText(Path.Combine(segDir, "unigrams.txt"), string.Join("\n", new[]
+            {
+                "water\t100000000",
+                "fall\t100000000",
+                "cat\t100000000",
+                "bus\t100000000",
+                "s\t100000000"
+            }));
+            File.WriteAllText(Path.Combine(segDir, "bigrams.txt"), "water fall\t50000000\n");
+
+            var g2p = new EnglishG2P(cmuPath, wordSegmentDir: segDir);
+
+            // Base word "waterfall" is segmented into "water" + "fall" (ends in L) -> appends "Z"
+            var waterfallPossessive = g2p.Process("waterfall's");
+            Assert.Equal(new[] { "W", "AO1", "T", "ER0", "F", "AO1", "L", "Z" }, waterfallPossessive.Phones);
+
+            // Base word "cat" ends in T -> appends "S"
+            var catPossessive = g2p.Process("cat's");
+            Assert.Equal(new[] { "K", "AE1", "T", "S" }, catPossessive.Phones);
+
+            // Base word "bus" ends in S -> appends "AH0", "Z"
+            var busPossessive = g2p.Process("bus's");
+            Assert.Equal(new[] { "B", "AH1", "S", "AH0", "Z" }, busPossessive.Phones);
+        }
+
+        #endregion
+
+        #region EnglishPosTagger Exact Past-Marker Matching
+
+        [Fact]
+        public void PosTagger_RefineTags_UsesExactMatchNotSubstring()
+        {
+            using var temp = new TempTestDir();
+            string posDir = CreateMinimalPosTaggerDir(temp);
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "i AY1",
+                "about AH0 B AW1 T",
+                "a AH0",
+                "dragon D R AE1 G AH0 N",
+                "elastic IH0 L AE1 S T IH0 K",
+                "it IH1 T",
+                "yesterday Y EH1 S T ER0 D EY2"
+            }));
+
+            var tagger = new EnglishPosTagger(posDir);
+
+            // "dragon" contains "ago" and "elastic" contains "last", neither should trigger past-tense refinement.
+            var dragonTags = tagger.Tag(new[] { "I", "read", "about", "a", "dragon" });
+            Assert.Equal("VBP", dragonTags[1]);
+
+            var elasticTags = tagger.Tag(new[] { "I", "read", "about", "elastic" });
+            Assert.Equal("VBP", elasticTags[1]);
+
+            // Exact token "yesterday" should refine "read" from VBP to VBD.
+            var yesterdayTags = tagger.Tag(new[] { "I", "read", "it", "yesterday" });
+            Assert.Equal("VBD", yesterdayTags[1]);
+
+            // End-to-end homograph pronunciation check via EnglishG2P
+            var g2p = new EnglishG2P(cmuPath, posTaggerDir: posDir);
+
+            var presentRead = g2p.Process("I read about a dragon");
+            Assert.Contains("IY1", presentRead.Phones);
+            Assert.DoesNotContain("EH1", presentRead.Phones);
+
+            var pastRead = g2p.Process("I read it yesterday");
+            Assert.Contains("EH1", pastRead.Phones);
+            Assert.DoesNotContain("IY1", pastRead.Phones);
+        }
+
+        #endregion
+
+        #region EnglishNeuralG2P Symbol Filtering
+
+        [Theory]
+        [InlineData(0)] // <pad>
+        [InlineData(1)] // <unk>
+        [InlineData(2)] // <s>
+        public void NeuralG2P_Predict_FiltersSpecialTokensAndAllowsCleanFallback(int specialTokenIdx)
+        {
+            using var temp = new TempTestDir();
+            string npzPath = Path.Combine(temp.Root, $"special_{specialTokenIdx}.npz");
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: specialTokenIdx, stopAfterFirstStep: false);
+
+            var neural = new EnglishNeuralG2P();
+            neural.LoadModel(npzPath);
+
+            var predicted = neural.Predict("qz");
+            Assert.Empty(predicted);
+
+            // When wired into EnglishG2P, empty neural output falls back cleanly to _manualDict without UNK.
+            var g2p = new EnglishG2P(cmuDictPath: string.Empty, neuralG2PModelPath: npzPath);
+            var res = g2p.Process("qz");
+
+            int unkId = Symbols.GetId("UNK");
+            Assert.Equal(new[] { "K", "Y", "UW1", "Z", "IY1" }, res.Phones);
+            Assert.All(res.PhoneIds, id => Assert.NotEqual(unkId, (int)id));
+        }
+
+        [Fact]
+        public void NeuralG2P_Predict_NormalizesBareUwToUw1InMasterSymbolList()
+        {
+            using var temp = new TempTestDir();
+            string npzPath = Path.Combine(temp.Root, "uw_model.npz");
+            // Index 65 in EnglishNeuralG2P.Phonemes was bare "UW" and must emit "UW1".
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: 65, stopAfterFirstStep: true);
+
+            var neural = new EnglishNeuralG2P();
+            neural.LoadModel(npzPath);
+
+            var predicted = neural.Predict("foo");
+            Assert.Equal(new[] { "UW1" }, predicted);
+            Assert.NotEqual(Symbols.GetId("UNK"), Symbols.GetId(predicted[0]));
+        }
+
+        #endregion
+
+        #region Test Helpers
+
+        private static string CreateMinimalPosTaggerDir(TempTestDir temp)
+        {
+            string posDir = temp.CreateSubDir("pos");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.weights.json"), "{}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.tagdict.json"),
+                "{\"I\":\"PRP\",\"read\":\"VBP\",\"about\":\"IN\",\"a\":\"DT\",\"dragon\":\"NN\",\"elastic\":\"JJ\",\"it\":\"PRP\",\"yesterday\":\"NN\"}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.classes.json"),
+                "[\"NN\",\"VBP\",\"VBD\"]");
+            return posDir;
+        }
+
+        private static void CreateSyntheticNeuralModel(string npzPath, int firstStepIdx, bool stopAfterFirstStep)
+        {
+            const int graphemeCount = 29;
+            const int phonemeCount = 74;
+            const int eosIdx = 3; // "</s>"
+
+            float[] decEmb = new float[phonemeCount];
+            float[] decWIh = new float[3];
+            float[] decBIh = new float[3];
+            float[] fcW = new float[phonemeCount];
+            float[] fcB = new float[phonemeCount];
+
+            fcB[firstStepIdx] = 5.0f;
+
+            if (stopAfterFirstStep)
+            {
+                // On step 0, input is dec_emb[<s>=2] == 0 => h = 0 => logits = fcB => picks firstStepIdx.
+                // On step 1, input is dec_emb[firstStepIdx] == 1 => h = tanh(10) ~ 1 => logits[eos] = 10 > 5 => stops.
+                decEmb[firstStepIdx] = 1.0f;
+                decBIh[1] = -10.0f; // z ~ 0 so h_new ~ n
+                decWIh[2] = 10.0f;  // n = tanh(10 * x)
+                fcW[eosIdx] = 10.0f;
+            }
+
+            using var archive = ZipFile.Open(npzPath, ZipArchiveMode.Create);
+            WriteNpyEntry(archive, "enc_emb.npy", new float[graphemeCount], new[] { graphemeCount, 1 });
+            WriteNpyEntry(archive, "enc_w_ih.npy", new float[3], new[] { 3, 1 });
+            WriteNpyEntry(archive, "enc_w_hh.npy", new float[3], new[] { 3, 1 });
+            WriteNpyEntry(archive, "enc_b_ih.npy", new float[3], new[] { 3 });
+            WriteNpyEntry(archive, "enc_b_hh.npy", new float[3], new[] { 3 });
+
+            WriteNpyEntry(archive, "dec_emb.npy", decEmb, new[] { phonemeCount, 1 });
+            WriteNpyEntry(archive, "dec_w_ih.npy", decWIh, new[] { 3, 1 });
+            WriteNpyEntry(archive, "dec_w_hh.npy", new float[3], new[] { 3, 1 });
+            WriteNpyEntry(archive, "dec_b_ih.npy", decBIh, new[] { 3 });
+            WriteNpyEntry(archive, "dec_b_hh.npy", new float[3], new[] { 3 });
+
+            WriteNpyEntry(archive, "fc_w.npy", fcW, new[] { phonemeCount, 1 });
+            WriteNpyEntry(archive, "fc_b.npy", fcB, new[] { phonemeCount });
+        }
+
+        private static void WriteNpyEntry(ZipArchive archive, string entryName, float[] data, int[] shape)
+        {
+            var entry = archive.CreateEntry(entryName);
+            using var stream = entry.Open();
+
+            // NPY v1.0 header
+            byte[] magic = { 0x93, (byte)'N', (byte)'U', (byte)'M', (byte)'P', (byte)'Y' };
+            byte[] version = { 1, 0 };
+            string shapeStr = shape.Length == 1 ? $"({shape[0]},)" : $"({string.Join(", ", shape)})";
+            string header = $"{{'descr': '<f4', 'fortran_order': False, 'shape': {shapeStr}, }}\n";
+            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+            byte[] headerLenBytes = BitConverter.GetBytes((ushort)headerBytes.Length);
+
+            stream.Write(magic, 0, magic.Length);
+            stream.Write(version, 0, version.Length);
+            stream.Write(headerLenBytes, 0, headerLenBytes.Length);
+            stream.Write(headerBytes, 0, headerBytes.Length);
+
+            byte[] dataBytes = new byte[data.Length * sizeof(float)];
+            Buffer.BlockCopy(data, 0, dataBytes, 0, dataBytes.Length);
+            stream.Write(dataBytes, 0, dataBytes.Length);
+        }
+
+        private sealed class TempTestDir : IDisposable
+        {
+            public string Root { get; } = Path.Combine(Path.GetTempPath(), $"astratts_en_g2p_{Guid.NewGuid():N}");
+
+            public TempTestDir()
+            {
+                Directory.CreateDirectory(Root);
+            }
+
+            public string CreateSubDir(string name)
+            {
+                string path = Path.Combine(Root, name);
+                Directory.CreateDirectory(path);
+                return path;
+            }
+
+            public string WriteFile(string name, string content)
+            {
+                string path = Path.Combine(Root, name);
+                File.WriteAllText(path, content);
+                return path;
+            }
+
+            public void Dispose()
+            {
+                try { Directory.Delete(Root, recursive: true); } catch { }
+            }
+        }
+
+        #endregion
+    }
+}

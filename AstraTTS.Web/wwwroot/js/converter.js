@@ -7,6 +7,7 @@ const Converter = {
     fpCallback: null,
     fpPattern: null,
     fpCurrentDir: null,
+    fpParentDir: null,
     fpSelectedFile: null,
 
     status: null,
@@ -67,11 +68,9 @@ const Converter = {
             document.getElementById('file-picker-modal').style.display = 'none';
         });
         document.getElementById('fp-up').addEventListener('click', () => {
-             if (this.fpCurrentDir) {
-                 const separator = this.fpCurrentDir.includes('\\') ? '\\' : '/';
-                 const parent = this.fpCurrentDir.split(/[\/\\]/).slice(0, -1).join(separator) || separator;
-                 this.browseDir(parent);
-             }
+            if (this.fpParentDir) {
+                this.browseDir(this.fpParentDir);
+            }
         });
     },
 
@@ -80,12 +79,24 @@ const Converter = {
         if (!el) return;
         try {
             const r = await fetch('/api/tts/converter/status');
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            if (!r.ok) {
+                let errMsg = `HTTP ${r.status}`;
+                try {
+                    const errData = await r.json();
+                    if (errData && (errData.error || errData.message)) {
+                        errMsg = errData.error || errData.message;
+                    }
+                } catch (_) { /* ignore non-JSON error body */ }
+                throw new Error(errMsg);
+            }
             this.status = await r.json();
             this.renderEnvStatus();
             await this.probeDeps(refresh);
         } catch (e) {
-            el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${this.escapeHtml(e.message)}</span>`;
+            const span = document.createElement('span');
+            span.style.color = '#f59e0b';
+            span.textContent = `⚠ 环境检测请求失败: ${e && e.message ? e.message : String(e)}`;
+            el.replaceChildren(span);
         }
     },
 
@@ -95,29 +106,53 @@ const Converter = {
         if (!el || !s) return;
 
         const pythonPath = (this.deps && this.deps.pythonPath) ? this.deps.pythonPath : s.pythonPath;
-        const lines = [];
-        lines.push(`<div>Python: <code>${this.escapeHtml(pythonPath)}</code></div>`);
-        lines.push(s.v1?.available
-            ? '<span style="color:#22c55e">✓ V1 转换可用</span>'
-            : `<span style="color:#ef4444">⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）</span>`);
-        lines.push(s.v2?.available
-            ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）</span>'
-            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${this.escapeHtml(s.v2?.templates)} 缺失）</span>`);
+        const fragment = document.createDocumentFragment();
+
+        const appendColoredLine = (text, color) => {
+            const line = document.createElement('div');
+            line.style.color = color;
+            line.textContent = text;
+            fragment.appendChild(line);
+        };
+
+        const pyLine = document.createElement('div');
+        pyLine.appendChild(document.createTextNode('Python: '));
+        const pyCode = document.createElement('code');
+        pyCode.textContent = pythonPath ?? '';
+        pyLine.appendChild(pyCode);
+        fragment.appendChild(pyLine);
+
+        if (s.v1?.available) {
+            appendColoredLine('✓ V1 转换可用', '#22c55e');
+        } else {
+            appendColoredLine('⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）', '#ef4444');
+        }
+
+        if (s.v2?.available) {
+            appendColoredLine('✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）', '#22c55e');
+        } else {
+            appendColoredLine(
+                `⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates ?? ''} 缺失）`,
+                '#ef4444'
+            );
+        }
 
         if (this.deps && this.deps.modules) {
             const need = ['torch', 'onnx', 'onnxruntime', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
             const missing = need.filter(m => !this.deps.modules[m]);
             if (missing.length) {
-                lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${this.escapeHtml(missing.join(', '))}` +
-                           `（需装到与上方同一个 Python 环境）</span>`);
+                appendColoredLine(
+                    `⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}（需装到与上方同一个 Python 环境）`,
+                    '#f59e0b'
+                );
             } else {
-                lines.push('<span style="color:#22c55e">✓ v5 导出依赖完整</span>');
+                appendColoredLine('✓ v5 导出依赖完整', '#22c55e');
             }
         } else if (this.deps && this.deps.error) {
-            lines.push(`<span style="color:#f59e0b">⚠ 依赖探测失败: ${this.escapeHtml(this.deps.error)}</span>`);
+            appendColoredLine(`⚠ 依赖探测失败: ${this.deps.error}`, '#f59e0b');
         }
 
-        el.innerHTML = lines.join('<br/>');
+        el.replaceChildren(fragment);
     },
 
     async probeDeps(refresh = false) {
@@ -174,64 +209,164 @@ const Converter = {
     openFilePicker(pattern, callback) {
         this.fpCallback = callback;
         this.fpPattern = pattern;
+        this.fpCurrentDir = null;
+        this.fpParentDir = null;
         this.fpSelectedFile = null;
         document.getElementById('fp-selected').textContent = '';
         document.getElementById('fp-confirm').disabled = true;
+        document.getElementById('fp-up').disabled = true;
         document.getElementById('file-picker-modal').style.display = 'flex';
         document.getElementById('file-picker-title').textContent = '选择 ' + pattern + ' 文件';
         this.browseDir(null);
     },
 
+    isDriveActive(currentPath, drive) {
+        if (!currentPath || !drive) return false;
+        const isWinPath = currentPath.includes('\\') || drive.includes('\\');
+        const normCurrent = isWinPath ? currentPath.toLowerCase() : currentPath;
+        const normDrive = isWinPath ? drive.toLowerCase() : drive;
+        if (normCurrent === normDrive) return true;
+        const sep = normDrive.endsWith('\\') || normDrive.endsWith('/') ? '' : (isWinPath ? '\\' : '/');
+        return normCurrent.startsWith(normDrive + sep);
+    },
+
+    renderBrowseError(list, message, failedPath) {
+        const banner = document.createElement('div');
+        banner.className = 'fp-error-banner';
+
+        const msgEl = document.createElement('div');
+        msgEl.className = 'error fp-error-text';
+        msgEl.textContent = message;
+        banner.appendChild(msgEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'fp-error-actions';
+
+        if (this.fpCurrentDir && this.fpCurrentDir !== failedPath) {
+            const backBtn = document.createElement('button');
+            backBtn.type = 'button';
+            backBtn.className = 'text-btn';
+            backBtn.textContent = '返回当前目录';
+            backBtn.addEventListener('click', () => this.browseDir(this.fpCurrentDir));
+            actions.appendChild(backBtn);
+        }
+
+        const rootBtn = document.createElement('button');
+        rootBtn.type = 'button';
+        rootBtn.className = 'text-btn';
+        rootBtn.textContent = failedPath == null ? '重试' : '返回默认目录';
+        rootBtn.addEventListener('click', () => this.browseDir(null));
+        actions.appendChild(rootBtn);
+
+        banner.appendChild(actions);
+        list.replaceChildren(banner);
+    },
+
+    appendLogLine(logEl, text, className) {
+        const line = document.createElement('div');
+        if (className) line.className = className;
+        line.textContent = text == null ? '' : String(text);
+        logEl.appendChild(line);
+    },
+
     async browseDir(path) {
         const list = document.getElementById('fp-list');
         const driveList = document.getElementById('fp-drives');
-        list.innerHTML = '<div class="loading">读取中...</div>';
-        
+        const upBtn = document.getElementById('fp-up');
+
+        const loadingEl = document.createElement('div');
+        loadingEl.className = 'loading fp-loading';
+        loadingEl.textContent = '读取中...';
+        list.replaceChildren(loadingEl);
+
         try {
             const queryObj = {};
             if (path) queryObj.path = path;
             if (this.fpPattern) queryObj.pattern = this.fpPattern;
             const query = new URLSearchParams(queryObj).toString();
-            
+
             const r = await fetch(`/api/tts/fs/browse${query ? '?' + query : ''}`);
-            const data = await r.json();
-
-            this.fpCurrentDir = data.current;
-            document.getElementById('fp-current-path').textContent = data.current;
-
-            // Drives
-            if (data.drives) {
-                driveList.innerHTML = data.drives.map(d => `<button class="text-btn drive-btn ${data.current.startsWith(d)?'active':''}" onclick="Converter.browseDir('${d.replace(/\\/g,'\\\\')}')">${d}</button>`).join('');
+            if (!r.ok) {
+                let errMsg = `读取失败 (HTTP ${r.status})`;
+                try {
+                    const errData = await r.json();
+                    if (errData && (errData.error || errData.message)) {
+                        errMsg = errData.error || errData.message;
+                    }
+                } catch (_) { /* ignore non-JSON error body */ }
+                this.renderBrowseError(list, errMsg, path);
+                return;
             }
 
+            const data = await r.json();
+            if (!data || typeof data.current !== 'string') {
+                this.renderBrowseError(list, '服务器返回了无效的目录数据', path);
+                return;
+            }
+
+            this.fpCurrentDir = data.current;
+            this.fpParentDir = data.parent || null;
+            document.getElementById('fp-current-path').textContent = data.current;
+            if (upBtn) upBtn.disabled = !this.fpParentDir;
+
+            // Drives / allowed roots
+            const drivesFragment = document.createDocumentFragment();
+            if (Array.isArray(data.drives)) {
+                data.drives.forEach(d => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'text-btn drive-btn' + (this.isDriveActive(data.current, d) ? ' active' : '');
+                    btn.textContent = d;
+                    btn.addEventListener('click', () => this.browseDir(d));
+                    drivesFragment.appendChild(btn);
+                });
+            }
+            driveList.replaceChildren(drivesFragment);
+
             // Folders and Files
-            list.innerHTML = '';
-            (data.entries || []).forEach(e => {
+            const entriesFragment = document.createDocumentFragment();
+            (Array.isArray(data.entries) ? data.entries : []).forEach(e => {
                 const item = document.createElement('div');
                 item.className = 'fp-item ' + (e.isDir ? 'dir' : 'file');
-                
-                // 后端不直接提供 fullPath，在前端拼接
-                const separator = data.current.includes('\\') ? '\\' : '/';
-                const fullPath = data.current.replace(/[\/\\]$/, '') + separator + e.name;
 
-                item.innerHTML = `
-                    <span class="icon">${e.isDir ? '📁' : '📄'}</span>
-                    <span class="name">${e.name}</span>
-                    <span class="size">${e.isDir ? '' : (e.size / 1024 / 1024).toFixed(1) + ' MB'}</span>
-                `;
-                item.onclick = () => {
-                    if (e.isDir) this.browseDir(fullPath);
-                    else {
+                const separator = data.current.includes('\\') ? '\\' : '/';
+                const fullPath = e.fullPath || (data.current.replace(/[\/\\]$/, '') + separator + e.name);
+
+                const iconSpan = document.createElement('span');
+                iconSpan.className = 'icon';
+                iconSpan.textContent = e.isDir ? '📁' : '📄';
+
+                const nameSpan = document.createElement('span');
+                nameSpan.className = 'name';
+                nameSpan.textContent = e.name ?? '';
+
+                const sizeSpan = document.createElement('span');
+                sizeSpan.className = 'size';
+                sizeSpan.textContent = e.isDir ? '' : ((e.size || 0) / 1024 / 1024).toFixed(1) + ' MB';
+
+                item.appendChild(iconSpan);
+                item.appendChild(nameSpan);
+                item.appendChild(sizeSpan);
+
+                item.addEventListener('click', () => {
+                    if (e.isDir) {
+                        this.browseDir(fullPath);
+                    } else {
                         document.querySelectorAll('.fp-item').forEach(i => i.classList.remove('selected'));
                         item.classList.add('selected');
                         this.fpSelectedFile = fullPath;
-                        document.getElementById('fp-selected').textContent = e.name;
+                        document.getElementById('fp-selected').textContent = e.name ?? '';
                         document.getElementById('fp-confirm').disabled = false;
                     }
-                };
-                list.appendChild(item);
+                });
+                entriesFragment.appendChild(item);
             });
-        } catch (err) { console.error(err); list.innerHTML = '<div class="error">读取失败</div>'; }
+            list.replaceChildren(entriesFragment);
+        } catch (err) {
+            console.error(err);
+            const msg = err && err.message ? `读取失败: ${err.message}` : '读取失败';
+            this.renderBrowseError(list, msg, path);
+        }
     },
 
     cancel() {
@@ -341,7 +476,7 @@ const Converter = {
                         this.appendLog(data, 'log-warn');
                     } else if (type === 'error') {
                         sawError = true;
-                        this.appendLog(data, 'log-error');
+                        this.appendLog(data, 'log-err log-error');
                         App.showToast('转换过程出错', 'error');
                     } else if (type === 'success') {
                         verifiedSuccess = true;
@@ -357,7 +492,10 @@ const Converter = {
             };
 
             try {
-                await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, { signal: controller.signal });
+                await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, {
+                    method: 'POST',
+                    signal: controller.signal
+                });
             } catch (err) {
                 if (err && err.name === 'AbortError') {
                     if (this.cancelledByUser) {

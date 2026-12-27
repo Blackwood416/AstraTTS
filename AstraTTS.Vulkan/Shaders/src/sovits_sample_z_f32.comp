@@ -1,0 +1,95 @@
+#version 460
+// Sample latent z from enc_p stats [T, 2*C] -> z [T, C] on GPU using deterministic
+// SplitMix64 (emulated via uvec2 without shaderInt64) + Box-Muller transform.
+// Matches CPU GaussianNoise (perFrameNoise == 0) and GaussianNoiseFrames (perFrameNoise != 0),
+// including noiseScale == 0.0 pass-through.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Stats { float stats[]; };
+layout(set = 0, binding = 1) buffer Z { float z[]; };
+
+layout(push_constant) uniform PC {
+    uint frames;
+    uint channels;
+    float noiseScale;
+    uint perFrameNoise;
+    uint frameOffset;
+    uint seedLo;
+    uint seedHi;
+} pc;
+
+const uvec2 GAMMA = uvec2(0x7F4A7C15u, 0x9E3779B9u); // 0x9E3779B97F4A7C15
+const uvec2 M1    = uvec2(0x1CE4E5B9u, 0xBF58476Du); // 0xBF58476D1CE4E5B9
+const uvec2 M2    = uvec2(0x133111EBu, 0x94D049BBu); // 0x94D049BB133111EB
+const float TWO_PI = 6.28318530717958647692;
+
+uvec2 add64(uvec2 a, uvec2 b) {
+    uint carry;
+    uint lo = uaddCarry(a.x, b.x, carry);
+    uint hi = a.y + b.y + carry;
+    return uvec2(lo, hi);
+}
+
+uvec2 mul64(uvec2 a, uvec2 b) {
+    uint hi0, lo;
+    umulExtended(a.x, b.x, hi0, lo);
+    uint hi = hi0 + a.x * b.y + a.y * b.x;
+    return uvec2(lo, hi);
+}
+
+uvec2 shr64(uvec2 a, uint s) {
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+float splitmixUnit(uvec2 state) {
+    uvec2 z = state;
+    z = mul64(z ^ shr64(z, 30u), M1);
+    z = mul64(z ^ shr64(z, 27u), M2);
+    z = z ^ shr64(z, 31u);
+    // ((z >> 11) + 0.5) * 2^-53 = z.y * 2^-32 + ((z.x >> 11) + 0.5) * 2^-53
+    return float(z.y) * 2.3283064365386963e-10
+         + (float(z.x >> 11u) + 0.5) * 1.1102230246251565e-16;
+}
+
+void main() {
+    uint total = pc.frames * pc.channels;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+
+    uint t = i / pc.channels;
+    uint c = i - t * pc.channels;
+    uint sBase = t * (pc.channels * 2u);
+    float mean = stats[sBase + c];
+
+    if (pc.noiseScale == 0.0) {
+        z[i] = mean;
+        return;
+    }
+
+    uint pair;
+    uint isOdd;
+    uint step1;
+    if (pc.perFrameNoise != 0u) {
+        pair = c >> 1u;
+        isOdd = c & 1u;
+        step1 = pc.frameOffset + t + (pair << 1u) + 1u;
+    } else {
+        uint idx = c * pc.frames + t;
+        pair = idx >> 1u;
+        isOdd = idx & 1u;
+        step1 = (pair << 1u) + 1u;
+    }
+
+    uvec2 seed = uvec2(pc.seedLo, pc.seedHi);
+    uvec2 state1 = add64(seed, mul64(GAMMA, uvec2(step1, 0u)));
+    uvec2 state2 = add64(state1, GAMMA);
+
+    float u1 = splitmixUnit(state1);
+    float u2 = splitmixUnit(state2);
+    float r = sqrt(max(0.0, -2.0 * log(max(u1, 1e-12))));
+    float theta = TWO_PI * u2;
+    float n = (isOdd == 0u) ? (r * cos(theta)) : (r * sin(theta));
+
+    float logVar = stats[sBase + pc.channels + c];
+    z[i] = mean + n * exp(logVar) * pc.noiseScale;
+}

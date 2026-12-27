@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from v5_ort_util import cfm_feed  # noqa: E402
+from v5_ort_util import V5CfmRunner  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -60,7 +60,7 @@ def main(argv=None) -> int:
     so = ort.SessionOptions()
     so.log_severity_level = 3
     encp_sess = ort.InferenceSession(str(models / "v5_encp.onnx"), so, providers=["CPUExecutionProvider"])
-    cfm_sess = ort.InferenceSession(str(models / "cfm_step.onnx"), so, providers=["CPUExecutionProvider"])
+    cfm_runner = V5CfmRunner.from_model_dir(models, session_options=so, mel_channels=MEL)
     voc_sess = ort.InferenceSession(str(models / "vocoder_48k.onnx"), so, providers=["CPUExecutionProvider"])
 
     rng = np.random.default_rng(args.seed)
@@ -101,21 +101,7 @@ def main(argv=None) -> int:
 
     def cfm(mu, prompt, noise):
         P, T = prompt.shape[-1], mu.shape[1]
-        x = (noise * 0.875).astype(np.float32)
-        x[:, :P] = 0.0
-        px = np.zeros((MEL, T), np.float32)
-        px[:, :P] = prompt[0]
-        zpx = np.zeros_like(px)
-        step = 1.0 / args.steps
-        for i in range(args.steps):
-            t = np.array([i * step], np.float32)
-            v = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], px[None], t, mu))[0][0]
-            if args.cfg > 1e-5:
-                vn = cfm_sess.run(None, cfm_feed(cfm_sess, x[None], zpx[None], t, mu))[0][0]
-                v = v + (v - vn) * args.cfg
-            x = x + step * v
-            x[:, :P] = 0.0
-        out = x[None][..., P:]
+        out = cfm_runner.run(mu, prompt, steps=args.steps, cfg=args.cfg, noise=noise)
         windows.append({"mu": mu[0].copy(), "prompt": prompt[0].copy(),
                         "mel": out[0].copy(), "frames": T, "prompt_frames": P})
         return out

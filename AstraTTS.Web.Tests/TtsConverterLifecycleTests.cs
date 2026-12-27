@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
+    [Collection("ConverterRun")]
     public class TtsConverterLifecycleTests
     {
         private static readonly string[] V2RequiredSafetensors =
@@ -398,18 +399,15 @@ namespace AstraTTS.Web.Tests
                 }
                 Assert.True(File.Exists(readyFile));
 
-                // Second request targeting the same models_v2/shared_avatar directory must fail fast
+                // Second overlapping request must fail fast with 409 Conflict
                 await controller2.ConverterRun(
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "shared_avatar",
                     format: "v2");
 
-                var events2 = ParseSseEvents(body2.ReadAllUtf8());
-                Assert.Contains(events2, e => e.Type == "error" && e.Data.Contains("models_v2/shared_avatar"));
-                Assert.DoesNotContain(events2, e => e.Type == "success");
-                Assert.Equal("done", events2[^1].Type);
-                Assert.Equal("error", events2[^1].Status);
+                Assert.Equal(StatusCodes.Status409Conflict, controller2.HttpContext.Response.StatusCode);
+                Assert.Contains("already in progress", body2.ReadAllUtf8(), StringComparison.OrdinalIgnoreCase);
 
                 // Release first run and verify it completes cleanly
                 File.WriteAllText(releaseFile, "go");

@@ -1,10 +1,10 @@
 """Extract the trusted cfm_step.onnx (V5 22-layer DiT) into a native safetensors bundle.
 
-Weights are FP16 in the ONNX graph and cast to FP32 by Cast nodes; anonymous MatMul weights
-are mapped through their consuming MatMul nodes. Gemm weights (time MLP / AdaLN / norm_out)
-keep their ONNX [out, in] layout for the native matrix-vector path; MatMul weights stay
-[in, out]. input_embed.proj keeps only columns 0:100 (the x projection; columns 100:712 are
-used by cfm_cond's static conditioning).
+Weights are FP16 (cast to FP32 by Cast nodes) or FP32 in the ONNX graph; anonymous MatMul
+weights are mapped through their consuming MatMul nodes. Gemm weights (time MLP / AdaLN /
+norm_out) keep their ONNX [out, in] layout for the native matrix-vector path; MatMul weights
+stay [in, out]. input_embed.proj keeps only columns 0:100 (the x projection; columns 100:712
+are used by cfm_cond's static conditioning).
 """
 from __future__ import annotations
 
@@ -39,12 +39,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="trusted cfm_step.onnx graph")
     parser.add_argument("--output", required=True, type=Path, help="destination cfm_step.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     source = args.source.resolve()
     output = args.output.resolve()
@@ -82,8 +82,8 @@ def main() -> int:
         if tuple(tensor.dims) != expected_shape:
             raise ValueError(f"{out_name}: expected {expected_shape}, got {tuple(tensor.dims)}")
         arr = numpy_helper.to_array(tensor)
-        if arr.dtype != np.float16:
-            raise ValueError(f"{init_name}: expected FP16, got {arr.dtype}")
+        if arr.dtype not in (np.float16, np.float32):
+            raise ValueError(f"{init_name}: expected FP16/FP32, got {arr.dtype}")
         arr = np.ascontiguousarray(arr.astype(np.float32))
         if transpose:
             arr = np.ascontiguousarray(arr.T)
@@ -99,10 +99,15 @@ def main() -> int:
         take_f32(matmul_source[node_name], out_name, expected_shape)
 
     def named(suffix: str) -> str:
-        name = "dit." + suffix + "__fp16"
-        if name not in initializers:
-            raise ValueError(f"missing named initializer {name}")
-        return name
+        plain = "dit." + suffix
+        if plain in cast_source:
+            return cast_source[plain]
+        fp16_name = plain + "__fp16"
+        if fp16_name in initializers:
+            return fp16_name
+        if plain in initializers:
+            return plain
+        raise ValueError(f"missing named initializer {plain} (or {fp16_name})")
 
     # Constants.
     for node in graph.node:

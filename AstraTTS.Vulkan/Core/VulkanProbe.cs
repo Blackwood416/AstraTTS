@@ -166,7 +166,7 @@ public static unsafe class VulkanProbe
                 return result;
             }
             for (int i = 0; i < physical.Length; i++)
-                result.Devices.Add(VulkanDeviceQuery.Describe(api, physical[i], i));
+                result.Devices.Add(VulkanDeviceQuery.Describe(api, physical[i], i, appApiVersion));
             result.Available = true;
             return result;
         }

@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Utils;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
@@ -19,8 +21,13 @@ namespace AstraTTS.Web.Controllers
     [Route("api/tts")]
     public class TtsController : ControllerBase
     {
+        private static readonly SemaphoreSlim ConverterRunLock = new(1, 1);
+        internal static readonly TimeSpan DefaultConverterTimeout = TimeSpan.FromMinutes(30);
+
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
+
+        internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
 
         public TtsController(AstraTtsSdk sdk, StreamSessionManager sessionManager)
         {
@@ -33,6 +40,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("predict")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Predict([FromBody] TtsRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Text))
@@ -87,6 +95,7 @@ namespace AstraTTS.Web.Controllers
         /// 单项校验/推理失败不影响其他项，返回 JSON 含每项 WAV base64。
         /// </summary>
         [HttpPost("batch")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
         {
             if (ControllerContext.HttpContext?.Request != null && IsBatchStreamRequested())
@@ -223,6 +232,7 @@ namespace AstraTTS.Web.Controllers
         /// 最后写出 type=done 汇总。事件顺序为完成顺序，index 保留输入下标。
         /// </summary>
         [HttpPost("batch/stream")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatchStream([FromBody] TtsBatchRequest? request)
         {
             if (ValidateBatchEnvelope(request) is { } envelopeError)
@@ -425,6 +435,7 @@ namespace AstraTTS.Web.Controllers
         /// <param name="sampleSteps">V5 Euler 步数 4/8/16/32（可选）</param>
         /// <param name="cfgRate">V5 CFG 系数 0-2（可选）</param>
         [HttpGet("predict-stream")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task PredictStream(
             [FromQuery] string text,
             [FromQuery] string? avatarId = null,
@@ -484,9 +495,12 @@ namespace AstraTTS.Web.Controllers
 
             Response.ContentType = "audio/pcm";
             Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
+            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+            Response.Headers.Append("X-Accel-Buffering", "no");
             Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
             Response.Headers.Append("X-Audio-Channels", "1");
             Response.Headers.Append("X-Audio-Format", "f32le");
+            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
             try
             {
@@ -510,6 +524,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Text))
@@ -564,6 +579,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="sessionId">会话 ID</param>
         [HttpGet("stream/{sessionId}")]
+        [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task GetStream(string sessionId)
         {
             var session = _sessionManager.TryStartSession(sessionId);
@@ -610,9 +626,12 @@ namespace AstraTTS.Web.Controllers
 
             Response.ContentType = "audio/pcm";
             Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
+            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+            Response.Headers.Append("X-Accel-Buffering", "no");
             Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
             Response.Headers.Append("X-Audio-Channels", "1");
             Response.Headers.Append("X-Audio-Format", "f32le");
+            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
             var options = new TtsOptions
             {
@@ -1154,7 +1173,7 @@ namespace AstraTTS.Web.Controllers
                 }
                 else
                 {
-                    dir = path!;
+                    dir = WebInputValidation.NormalizeBrowsePath(path!, isWindows);
                 }
 
                 string fullDir;
@@ -1182,7 +1201,7 @@ namespace AstraTTS.Web.Controllers
                 // Subdirectories
                 foreach (var d in dirInfo.GetDirectories().OrderBy(d => d.Name))
                 {
-                    try { entries.Add(new { name = d.Name, isDir = true, size = (long?)null }); }
+                    try { entries.Add(new { name = d.Name, fullPath = d.FullName, isDir = true, size = (long?)null }); }
                     catch { /* skip inaccessible */ }
                 }
 
@@ -1193,7 +1212,7 @@ namespace AstraTTS.Web.Controllers
 
                 foreach (var f in files.OrderBy(f => f.Name))
                 {
-                    try { entries.Add(new { name = f.Name, isDir = false, size = (long?)f.Length }); }
+                    try { entries.Add(new { name = f.Name, fullPath = f.FullName, isDir = false, size = (long?)f.Length }); }
                     catch { /* skip inaccessible */ }
                 }
 
@@ -1204,11 +1223,8 @@ namespace AstraTTS.Web.Controllers
                     parent = null;
                 }
 
-                // Drive list for root navigation
-                var drives = DriveInfo.GetDrives()
-                    .Where(d => d.IsReady)
-                    .Select(d => d.Name)
-                    .ToArray();
+                // Drive / root list for root navigation
+                var drives = WebInputValidation.GetBrowseDrives(allowedRoots, isWindows);
 
                 return Ok(new
                 {
@@ -1305,9 +1321,6 @@ namespace AstraTTS.Web.Controllers
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ConverterDepCacheEntry>
             _converterDepCache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte>
-            _activeConverterRuns = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-
         internal static void ClearConverterDepCache() => _converterDepCache.Clear();
 
         internal static bool TrySetConverterDepCacheExpiresAtForTest(string pythonPath, DateTimeOffset expiresAt)
@@ -1329,6 +1342,7 @@ namespace AstraTTS.Web.Controllers
             catch (ObjectDisposedException) { /* process already disposed */ }
             catch (InvalidOperationException) { /* process already exited */ }
             catch (System.ComponentModel.Win32Exception) { /* access denied or terminating */ }
+            catch { /* best effort cleanup */ }
         }
 
         /// <summary>
@@ -1498,7 +1512,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
-        [HttpGet("converter/run")]
+        [HttpPost("converter/run")]
         public async Task ConverterRun(
             [FromQuery] string? ckpt,
             [FromQuery] string? pth,
@@ -1513,28 +1527,54 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] bool quantize = false,
             [FromQuery] bool clean = true)
         {
-            Response.ContentType = "text/event-stream";
-            Response.Headers.Append("Cache-Control", "no-cache");
-            Response.Headers.Append("X-Accel-Buffering", "no");
-
             var requestAborted = HttpContext.RequestAborted;
-            using var writeLock = new SemaphoreSlim(1, 1);
+            if (!await ConverterRunLock.WaitAsync(0))
+            {
+                Response.StatusCode = StatusCodes.Status409Conflict;
+                Response.ContentType = "application/json; charset=utf-8";
+                if (!requestAborted.IsCancellationRequested)
+                {
+                    await Response.WriteAsync(
+                        JsonSerializer.Serialize(new { error = "A model conversion is already in progress." }),
+                        requestAborted);
+                }
+                return;
+            }
+
+            using var sseWriteLock = new SemaphoreSlim(1, 1);
 
             async Task SendEvent(string type, string data, string? status = null, CancellationToken cancellationToken = default)
             {
                 var ct = cancellationToken == default ? requestAborted : cancellationToken;
-                await writeLock.WaitAsync(ct);
+                if (ct.IsCancellationRequested)
+                    return;
+
+                bool acquired = false;
                 try
                 {
+                    await sseWriteLock.WaitAsync(ct);
+                    acquired = true;
+                    if (ct.IsCancellationRequested)
+                        return;
+
                     var payload = status == null
                         ? System.Text.Json.JsonSerializer.Serialize(new { type, data })
                         : System.Text.Json.JsonSerializer.Serialize(new { type, data, status });
                     await Response.WriteAsync($"data: {payload}\n\n", ct);
                     await Response.Body.FlushAsync(ct);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // Client disconnected mid-stream; stop writing SSE events.
+                }
+                catch (ObjectDisposedException) when (ct.IsCancellationRequested)
+                {
+                    // Response stream disposed on disconnect.
+                }
                 finally
                 {
-                    writeLock.Release();
+                    if (acquired)
+                        sseWriteLock.Release();
                 }
             }
 
@@ -1550,9 +1590,12 @@ namespace AstraTTS.Web.Controllers
                 catch (ObjectDisposedException) { }
             }
 
-            string? acquiredLockKey = null;
             try
             {
+                Response.ContentType = "text/event-stream";
+                Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+                Response.Headers.Append("X-Accel-Buffering", "no");
+                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
                 // Resolve paths
                 var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
                 var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
@@ -1748,16 +1791,6 @@ namespace AstraTTS.Web.Controllers
                     }
                 }
 
-                // Per-target-directory non-blocking concurrency lock (keyed by normalized modelRoot/avatarId path)
-                var lockKey = Path.TrimEndingDirectorySeparator(outDir);
-                if (!_activeConverterRuns.TryAdd(lockKey, 0))
-                {
-                    await SendEvent("error", $"目标模型目录正在转换中（{modelRoot}/{avatarId}），请等待当前任务完成或取消后再试。");
-                    await SendEvent("done", "Process finished with error.", "error");
-                    return;
-                }
-                acquiredLockKey = lockKey;
-
                 await SendEvent("info", $"转换目标: {format switch
                 {
                     "v1" => "V1 引擎 (vits.onnx)",
@@ -1794,26 +1827,32 @@ namespace AstraTTS.Web.Controllers
                     return;
                 }
 
-                using var runCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
-                using var cancelReg = runCts.Token.Register(() => TryKillProcessTree(process));
+                using var timeoutCts = new CancellationTokenSource(ConverterTimeout);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, timeoutCts.Token);
+                var processToken = linkedCts.Token;
+                using var killReg = processToken.Register(() => TryKillProcessTree(process));
 
                 Task? stdoutTask = null;
                 Task? stderrTask = null;
                 try
                 {
-                    // Read stdout and stderr concurrently; SSE writes are serialized via writeLock
+                    // Read stdout and stderr concurrently; SSE writes are serialized via sseWriteLock
                     stdoutTask = Task.Run(async () =>
                     {
                         try
                         {
-                            while (await process.StandardOutput.ReadLineAsync(runCts.Token) is { } line)
+                            while (await process.StandardOutput.ReadLineAsync(processToken) is { } line)
                             {
-                                await SendEvent("log", line, cancellationToken: runCts.Token);
+                                await SendEvent("log", line);
                             }
+                        }
+                        catch (OperationCanceledException) when (processToken.IsCancellationRequested)
+                        {
+                            // Cancellation/timeout handled after tasks drain.
                         }
                         catch
                         {
-                            try { runCts.Cancel(); } catch { /* ignore */ }
+                            try { linkedCts.Cancel(); } catch { /* ignore */ }
                             throw;
                         }
                     }, CancellationToken.None);
@@ -1822,20 +1861,37 @@ namespace AstraTTS.Web.Controllers
                     {
                         try
                         {
-                            while (await process.StandardError.ReadLineAsync(runCts.Token) is { } line)
+                            while (await process.StandardError.ReadLineAsync(processToken) is { } line)
                             {
-                                await SendEvent("warn", line, cancellationToken: runCts.Token);
+                                await SendEvent("warn", line);
                             }
+                        }
+                        catch (OperationCanceledException) when (processToken.IsCancellationRequested)
+                        {
+                            // Cancellation/timeout handled after tasks drain.
                         }
                         catch
                         {
-                            try { runCts.Cancel(); } catch { /* ignore */ }
+                            try { linkedCts.Cancel(); } catch { /* ignore */ }
                             throw;
                         }
                     }, CancellationToken.None);
 
                     await Task.WhenAll(stdoutTask, stderrTask);
-                    await process.WaitForExitAsync(runCts.Token);
+                    await process.WaitForExitAsync(processToken);
+                    processToken.ThrowIfCancellationRequested();
+                }
+                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !requestAborted.IsCancellationRequested)
+                {
+                    TryKillProcessTree(process);
+                    await SendEvent("error", $"Conversion timed out after {ConverterTimeout.TotalSeconds:F0}s.");
+                    await SendEvent("done", "Process finished with error.", "error");
+                    return;
+                }
+                catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
+                {
+                    TryKillProcessTree(process);
+                    return;
                 }
                 finally
                 {
@@ -1910,10 +1966,7 @@ namespace AstraTTS.Web.Controllers
             }
             finally
             {
-                if (acquiredLockKey != null)
-                {
-                    _activeConverterRuns.TryRemove(acquiredLockKey, out _);
-                }
+                ConverterRunLock.Release();
             }
         }
     }
