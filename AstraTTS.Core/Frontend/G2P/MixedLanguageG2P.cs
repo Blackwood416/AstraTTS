@@ -57,7 +57,7 @@ namespace AstraTTS.Core.Frontend.G2P
         /// <summary>
         /// 处理混合语言文本（自动检测语言）。
         /// </summary>
-        public G2PResult Process(string text, int? priorityMode = null) => Process(text, null, priorityMode);
+        public G2PResult Process(string text, int? priorityMode = null) => Process(text, null, priorityMode, padShortInput: true);
 
         /// <summary>
         /// 处理文本，可选择显式指定语言。
@@ -66,7 +66,8 @@ namespace AstraTTS.Core.Frontend.G2P
         /// <param name="explicitLanguage">显式语言代码 (zh, en, jp/ja)，null 表示自动检测</param>
         /// <remarks>支持文本中的强制标签，例如 {zh 文本} 或 {en text}</remarks>
         /// <param name="priorityMode">G2P 优先级模式</param>
-        public G2PResult Process(string text, string? explicitLanguage, int? priorityMode = null)
+        /// <param name="padShortInput">是否对短输入（&lt;6 个音素）在句首补齐 SP 静音音素；默认启用以兼容目标文本推理，参考文本应设为 false</param>
+        public G2PResult Process(string text, string? explicitLanguage, int? priorityMode = null, bool padShortInput = true)
         {
             // 0. 全角 ASCII 转半角（如 四Ｇ网络 / Ｆ四 / Ｃ一驾驶证），再清理引号。
             text = NormalizeFullWidthAscii(text);
@@ -258,7 +259,7 @@ namespace AstraTTS.Core.Frontend.G2P
             // 检查音素数量是否足够 (太短的输入可能导致模型输出异常)
             const int MIN_PHONES = 6;
             int paddingCount = 0;
-            if (allPhones.Count < MIN_PHONES)
+            if (padShortInput && allPhones.Count < MIN_PHONES)
             {
                 if (DebugMode)
                     Console.WriteLine($"[MixedG2P] Warning: Input too short ({allPhones.Count} phonemes). Padding to {MIN_PHONES}.");

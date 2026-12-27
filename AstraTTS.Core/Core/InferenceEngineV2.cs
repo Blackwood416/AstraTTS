@@ -115,6 +115,7 @@ namespace AstraTTS.Core.Core
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
         public Config.V5Config V5Config => _v5Config;
+        internal int MaxKvLen => _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : _maxKvLen;
         public bool IsLoaded => _sslBackend != null && (_isV5
             ? _v5CfmStepBackend != null && _v5VocoderBackend != null && _v5EncpBackend != null &&
               _v5FrontendBackend != null && _cfmCondBackend != null
