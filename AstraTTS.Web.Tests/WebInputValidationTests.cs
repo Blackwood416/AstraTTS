@@ -64,7 +64,7 @@ namespace AstraTTS.Web.Tests
             Assert.False(WebInputValidation.IsPathWithinRoot(traversal, root));
         }
 
-        [Fact]
+        [SkippableFact]
         public void IsPathWithinRoot_RejectsSymlinkEscapingRoot()
         {
             var baseDir = Path.Combine(Path.GetTempPath(), "astratts-web-tests-" + Guid.NewGuid().ToString("N"));
@@ -82,7 +82,7 @@ namespace AstraTTS.Web.Tests
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
                 {
-                    return; // 无符号链接权限的环境跳过
+                    Skip.If(true, $"无符号链接权限的环境跳过: {ex.Message}");
                 }
 
                 Assert.False(WebInputValidation.IsPathWithinRoot(Path.Combine(link, "secret.txt"), root));
@@ -194,6 +194,88 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(2, result.Count);
             Assert.Contains(expectedRelative, result);
             Assert.Contains(expectedRoot, result);
+        }
+
+        [Theory]
+        [InlineData("C:", true, "C:\\")]
+        [InlineData("d:", true, "d:\\")]
+        [InlineData("Z:", true, "Z:\\")]
+        [InlineData("C:\\", true, "C:\\")]
+        [InlineData("C:\\models", true, "C:\\models")]
+        [InlineData("C:/models", true, "C:/models")]
+        [InlineData("C:", false, "C:")]
+        [InlineData("/", false, "/")]
+        [InlineData("/var/models", false, "/var/models")]
+        public void NormalizeBrowsePath_NormalizesBareWindowsDriveOnlyOnWindows(
+            string input, bool isWindows, string expected)
+        {
+            Assert.Equal(expected, WebInputValidation.NormalizeBrowsePath(input, isWindows));
+        }
+
+        [Fact]
+        public void GetBrowseDrives_WithAllowedRoots_ReturnsOnlyExistingConfiguredRoots()
+        {
+            var roots = new[] { "/allowed/one", "/allowed/missing", "/allowed/two" };
+            var hostDrives = new[]
+            {
+                ("C:\\", DriveType.Fixed, true),
+                ("D:\\", DriveType.Fixed, true),
+                ("/", DriveType.Fixed, true),
+                ("/proc", DriveType.Ram, true)
+            };
+
+            var existingSet = new HashSet<string> { "/allowed/one", "/allowed/two" };
+            var drives = WebInputValidation.GetBrowseDrives(
+                roots,
+                isWindows: true,
+                directoryExists: existingSet.Contains,
+                hostDrives: hostDrives);
+
+            Assert.Equal(new[] { "/allowed/one", "/allowed/two" }, drives);
+        }
+
+        [Fact]
+        public void GetBrowseDrives_WithoutAllowedRoots_OnWindows_ReturnsOnlyReadyFixedRemovableNetworkDrives()
+        {
+            var hostDrives = new[]
+            {
+                ("C:\\", DriveType.Fixed, true),
+                ("D:\\", DriveType.Removable, true),
+                ("Z:\\", DriveType.Network, true),
+                ("E:\\", DriveType.CDRom, true),
+                ("R:\\", DriveType.Ram, true),
+                ("U:\\", DriveType.Unknown, true),
+                ("N:\\", DriveType.NoRootDirectory, true),
+                ("F:\\", DriveType.Fixed, false),
+                ("G:\\", DriveType.Removable, false),
+                ("Y:\\", DriveType.Network, false)
+            };
+
+            var drives = WebInputValidation.GetBrowseDrives(
+                Array.Empty<string>(),
+                isWindows: true,
+                hostDrives: hostDrives);
+
+            Assert.Equal(new[] { "C:\\", "D:\\", "Z:\\" }, drives);
+        }
+
+        [Fact]
+        public void GetBrowseDrives_WithoutAllowedRoots_OnNonWindows_ReturnsOnlyRootSlash()
+        {
+            var hostDrives = new[]
+            {
+                ("/", DriveType.Fixed, true),
+                ("/dev", DriveType.Ram, true),
+                ("/proc", DriveType.Ram, true),
+                ("/mnt/data", DriveType.Fixed, true)
+            };
+
+            var drives = WebInputValidation.GetBrowseDrives(
+                Array.Empty<string>(),
+                isWindows: false,
+                hostDrives: hostDrives);
+
+            Assert.Equal(new[] { "/" }, drives);
         }
     }
 }

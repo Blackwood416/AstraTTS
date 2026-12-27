@@ -1,4 +1,4 @@
-"""Convert a trusted GPT-SoVITS V5 vocoder checkpoint to the native runtime bundle.
+"""Convert a trusted GPT-SoVITS V5 vocoder checkpoint or ONNX graph to the native runtime bundle.
 
 This is an offline conversion helper; the C# runtime reads only the resulting safetensors
 file and does not execute Python or ONNX for the vocoder.
@@ -7,27 +7,79 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import pickle
+import sys
 from pathlib import Path
-
-import torch
-try:
-    from safetensors.torch import save_file
-except ImportError:  # bundled runtime may not ship safetensors
-    import sys as _sys
-    from pathlib import Path as _Path
-    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-    from _safetensors_compat import save_file
+from typing import Any, Mapping
 
 UPSAMPLE_RATES = (10, 6, 2, 2, 2)
 UPSAMPLE_KERNELS = (20, 12, 4, 4, 4)
 RESBLOCK_KERNELS = (3, 7, 11)
 
+_ALLOWED_FLOATING_DTYPES = frozenset({
+    "float16",
+    "bfloat16",
+    "float32",
+    "torch.float16",
+    "torch.bfloat16",
+    "torch.float32",
+})
 
-def load_state(path: Path) -> dict[str, torch.Tensor]:
-    # Only trusted local .pth checkpoints should be passed here. weights_only=True keeps
-    # conversion from deserializing arbitrary Python objects from the checkpoint.
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    state = checkpoint.get("weight") if isinstance(checkpoint, dict) and isinstance(checkpoint.get("weight"), dict) else checkpoint
+
+def _save_safetensors(tensors: Mapping[str, Any], output: Path, metadata: Mapping[str, str]) -> None:
+    try:
+        from safetensors.numpy import save_file
+    except ImportError:  # bundled runtime may not ship safetensors
+        converter_dir = str(Path(__file__).resolve().parent)
+        if converter_dir not in sys.path:
+            sys.path.insert(0, converter_dir)
+        from _safetensors_compat import save_file
+    save_file(tensors, str(output), metadata=metadata)
+
+
+def _expected_shapes() -> dict[str, tuple[int, ...]]:
+    shapes: dict[str, tuple[int, ...]] = {
+        "conv_pre.weight": (512, 100, 7),
+        "conv_pre.bias": (512,),
+        "conv_post.weight": (1, 16, 7),
+        "conv_post.bias": (1,),
+    }
+    for i, (_rate, kernel) in enumerate(zip(UPSAMPLE_RATES, UPSAMPLE_KERNELS)):
+        shapes[f"ups.{i}.weight"] = (512 >> i, 512 >> (i + 1), kernel)
+        shapes[f"ups.{i}.bias"] = (512 >> (i + 1),)
+    for block, kernel in enumerate(RESBLOCK_KERNELS * len(UPSAMPLE_RATES)):
+        channels = 512 >> ((block // len(RESBLOCK_KERNELS)) + 1)
+        for group in ("convs1", "convs2"):
+            for layer in range(3):
+                shapes[f"resblocks.{block}.{group}.{layer}.weight"] = (channels, channels, kernel)
+                shapes[f"resblocks.{block}.{group}.{layer}.bias"] = (channels,)
+    return shapes
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    """Load a trusted local PyTorch vocoder checkpoint (.pth/.pt).
+
+    Tries ``weights_only=True`` first and falls back to ``weights_only=False`` when
+    the checkpoint contains non-primitive metadata that triggers an unpickling error.
+    """
+    import torch
+
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "weights only" in msg or "weights_only" in msg or "unpickl" in msg:
+            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        else:
+            raise
+
+    state = (
+        checkpoint.get("weight")
+        if isinstance(checkpoint, dict) and isinstance(checkpoint.get("weight"), dict)
+        else checkpoint
+    )
     if not isinstance(state, dict) or not state:
         raise TypeError("expected a non-empty vocoder state_dict")
     if any(not isinstance(value, torch.Tensor) for value in state.values()):
@@ -35,40 +87,73 @@ def load_state(path: Path) -> dict[str, torch.Tensor]:
     return {str(key): value.detach().cpu().contiguous() for key, value in state.items()}
 
 
-def validate_state(state: dict[str, torch.Tensor]) -> None:
-    expected = {"conv_pre.weight", "conv_pre.bias", "conv_post.weight", "conv_post.bias"}
-    for i in range(len(UPSAMPLE_RATES)):
-        expected.update((f"ups.{i}.weight", f"ups.{i}.bias"))
-    for block in range(len(UPSAMPLE_RATES) * len(RESBLOCK_KERNELS)):
-        for group in ("convs1", "convs2"):
-            for layer in range(3):
-                expected.update((f"resblocks.{block}.{group}.{layer}.weight",
-                                 f"resblocks.{block}.{group}.{layer}.bias"))
+def load_onnx_state(path: Path) -> dict[str, Any]:
+    """Load vocoder initializers from an exported ``vocoder_48k.onnx`` graph."""
+    import onnx
+    from onnx import numpy_helper
 
+    model = onnx.load(str(path))
+    state: dict[str, Any] = {}
+    for init in model.graph.initializer:
+        name = str(init.name)
+        if name.startswith("gen."):
+            name = name[len("gen."):]
+        if name in state:
+            raise ValueError(f"duplicate vocoder ONNX initializer after prefix stripping: {name}")
+        state[name] = numpy_helper.to_array(init)
+    if not state:
+        raise ValueError(f"vocoder ONNX graph contains no initializers: {path}")
+    return state
+
+
+def _to_f32_array(name: str, value: Any) -> Any:
+    import numpy as np
+
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+        dtype_name = str(getattr(value, "dtype", ""))
+        if dtype_name not in _ALLOWED_FLOATING_DTYPES:
+            raise ValueError(f"{name}: native V5 vocoder requires FP16/BF16/FP32 weights, got {dtype_name}")
+        # Cast in PyTorch before .numpy() so bfloat16 tensors convert cleanly.
+        tensor = value.detach().cpu()
+        if dtype_name not in ("torch.float32", "float32"):
+            tensor = tensor.float()
+        arr = np.ascontiguousarray(tensor.contiguous().numpy(), dtype=np.float32)
+    else:
+        dtype = getattr(value, "dtype", None)
+        dtype_name = getattr(dtype, "name", str(dtype))
+        if dtype_name not in _ALLOWED_FLOATING_DTYPES:
+            raise ValueError(f"{name}: native V5 vocoder requires FP16/BF16/FP32 weights, got {dtype_name}")
+        arr = np.ascontiguousarray(value.astype(np.float32))
+
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name}: contains non-finite values (NaN or Inf)")
+    return arr
+
+
+def validate_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    weight_norm_keys = sorted(k for k in state.keys() if k.endswith((".weight_g", ".weight_v")))
+    if weight_norm_keys:
+        raise ValueError(
+            "vocoder state still contains weight-norm tensors (call remove_weight_norm() first): "
+            f"{weight_norm_keys[:8]}"
+        )
+
+    shapes = _expected_shapes()
+    expected = set(shapes.keys())
     missing = expected - state.keys()
     unexpected = state.keys() - expected
     if missing or unexpected:
         raise ValueError(f"vocoder state mismatch: missing={sorted(missing)[:8]}, unexpected={sorted(unexpected)[:8]}")
     if len(state) != 194:
         raise ValueError(f"expected 194 tensors after weight-norm removal, found {len(state)}")
-    if any(t.dtype != torch.float32 for t in state.values()):
-        dtypes = sorted({str(t.dtype) for t in state.values()})
-        raise ValueError(f"native V5 vocoder currently requires F32 weights, got {dtypes}")
 
-    shapes = {
-        "conv_pre.weight": (512, 100, 7),
-        "conv_post.weight": (1, 16, 7),
-    }
-    for i, (rate, kernel) in enumerate(zip(UPSAMPLE_RATES, UPSAMPLE_KERNELS)):
-        shapes[f"ups.{i}.weight"] = (512 >> i, 512 >> (i + 1), kernel)
-    for block, kernel in enumerate(RESBLOCK_KERNELS * len(UPSAMPLE_RATES)):
-        channels = 512 >> ((block // len(RESBLOCK_KERNELS)) + 1)
-        for group in ("convs1", "convs2"):
-            for layer in range(3):
-                shapes[f"resblocks.{block}.{group}.{layer}.weight"] = (channels, channels, kernel)
-    for name, shape in shapes.items():
-        if tuple(state[name].shape) != shape:
-            raise ValueError(f"{name}: expected shape {shape}, got {tuple(state[name].shape)}")
+    validated: dict[str, Any] = {}
+    for name, expected_shape in shapes.items():
+        arr = _to_f32_array(name, state[name])
+        if tuple(arr.shape) != expected_shape:
+            raise ValueError(f"{name}: expected shape {expected_shape}, got {tuple(arr.shape)}")
+        validated[name] = arr
+    return validated
 
 
 def sha256_file(path: Path) -> str:
@@ -79,12 +164,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", required=True, type=Path, help="trusted vocoder.pth checkpoint")
+    parser.add_argument("--source", required=True, type=Path, help="trusted vocoder.pth checkpoint or vocoder_48k.onnx")
     parser.add_argument("--output", required=True, type=Path, help="destination vocoder.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     source = args.source.resolve()
     output = args.output.resolve()
@@ -94,19 +179,21 @@ def main() -> int:
         raise FileExistsError(f"destination exists (pass --force to overwrite): {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    state = load_state(source)
-    validate_state(state)
-    save_file(state, str(output), metadata={
+    is_onnx = source.suffix.lower() == ".onnx"
+    state = load_onnx_state(source) if is_onnx else load_state(source)
+    validated = validate_state(state)
+    digest = sha256_file(source)
+    _save_safetensors(validated, output, metadata={
         "schema": "astratts-v5-vocoder-inference-v1",
         "component": "vocoder_48k",
         "architecture": "GPT-SoVITS-V5-Generator",
-        "format": "pt",
-        "source_sha256": sha256_file(source),
+        "format": "onnx" if is_onnx else "pt",
+        "source_sha256": digest,
         "output_sampling_rate": "48000",
         "upsample_factor": "480",
     })
-    print(f"saved {output}: {len(state)} F32 tensors, {output.stat().st_size:,} bytes")
-    print(f"source_sha256={sha256_file(source)}")
+    print(f"saved {output}: {len(validated)} F32 tensors, {output.stat().st_size:,} bytes")
+    print(f"source_sha256={digest}")
     return 0
 
 

@@ -26,19 +26,19 @@ namespace AstraTTS.Web.Tests
                 ConverterPythonPolicy.ResolveDefaultPython(dir, configured));
         }
 
-        [Fact]
+        [SkippableFact]
         public void ResolveBundledPython_OnWindows_UsesEmbeddedRuntime()
         {
-            if (!OperatingSystem.IsWindows()) return;
+            Skip.If(!OperatingSystem.IsWindows(), "Windows-only test");
 
             var dir = NewConverterDir();
             Assert.Equal(Path.Combine(dir, "runtime", "python.exe"), ConverterPythonPolicy.ResolveBundledPython(dir));
         }
 
-        [Fact]
+        [SkippableFact]
         public void ResolveBundledPython_OnNonWindows_PrefersLocalVenv()
         {
-            if (OperatingSystem.IsWindows()) return;
+            Skip.If(OperatingSystem.IsWindows(), "Non-Windows-only test");
 
             var dir = NewConverterDir();
             var venvPython = Path.Combine(dir, ".venv", "bin", "python3");
@@ -186,10 +186,10 @@ namespace AstraTTS.Web.Tests
             }
         }
 
-        [Fact]
+        [SkippableFact]
         public void TryResolveAllowedPython_OnWindows_PathComparisonIsCaseInsensitive()
         {
-            if (!OperatingSystem.IsWindows()) return;
+            Skip.If(!OperatingSystem.IsWindows(), "Windows-only test");
 
             var dir = NewConverterDir();
             var configured = Path.Combine(dir, "Custom-Python.EXE");
