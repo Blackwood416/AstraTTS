@@ -106,6 +106,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  converter-python:
+    name: converter-python
+    if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight converter test deps
+        run: python3 -m pip install --quiet --disable-pip-version-check onnx numpy safetensors
+
+      - name: Run verify_model_dir self-tests
+        run: python3 tools/converter/test_verify_model_dir.py
+
+      - name: Run full converter unit test suite
+        run: python3 -m unittest discover -s tools/converter -p "test_*.py" -v
+
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true
@@ -115,6 +139,9 @@ jobs:
       ASTRATTS_V5_MODELS: ${{ github.workspace }}/resources/models_v2/v5opt
       ASTRATTS_V2_MODELS: ${{ github.workspace }}/resources/models_v2/default
       ASTRATTS_SHARED_DIR: ${{ github.workspace }}/resources/shared
+      ASTRATTS_V5_FIXTURE: ${{ github.workspace }}/test_models/v5_fixture
+      ASTRATTS_V5_STREAM_FIXTURE: ${{ github.workspace }}/test_models/v5_stream_fixture
+      ASTRATTS_STRICT_PARITY: '1'
 
     steps:
       - name: Checkout
@@ -194,6 +221,33 @@ jobs:
           done
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
 
+      - name: Verify native model directories (V5 + V2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/converter/verify_model_dir.py \
+            resources/models_v2/v5opt \
+            --format v5 \
+            --shared-bert resources/shared/v1_extra/bert/bert.safetensors
+          python3 tools/converter/verify_model_dir.py \
+            resources/models_v2/default \
+            --format v2 \
+            --shared-bert resources/shared/v1_extra/bert/bert.safetensors
+
+      - name: Download prebuilt V5 parity fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/Blackwood416/AstraTTS/releases/download/ci-models-v1
+          mkdir -p test_models/v5_fixture test_models/v5_stream_fixture
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o test_models/v5opt__v5_fixture.tar.gz "$base/v5opt__v5_fixture.tar.gz"
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o test_models/v5opt__v5_stream_fixture.tar.gz "$base/v5opt__v5_stream_fixture.tar.gz"
+          tar -xzf test_models/v5opt__v5_fixture.tar.gz -C test_models/v5_fixture
+          tar -xzf test_models/v5opt__v5_stream_fixture.tar.gz -C test_models/v5_stream_fixture
+          rm -f test_models/v5opt__v5_fixture.tar.gz test_models/v5opt__v5_stream_fixture.tar.gz
+          test -f test_models/v5_fixture/manifest.json
+          test -f test_models/v5_stream_fixture/manifest.json
+
       - name: Test web
         run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
@@ -245,6 +299,8 @@ jobs:
             "FullyQualifiedName~BertConcurrencyTests"
             "FullyQualifiedName~ConcurrentBackendSafetyTests"
             "FullyQualifiedName~ChineseG2PTests|FullyQualifiedName~MixedLanguageG2PTests|FullyQualifiedName~G2PNormalizationTests|FullyQualifiedName~JapaneseG2PTests"
+            "FullyQualifiedName~V5PipelineParityTests"
+            "FullyQualifiedName~V5StreamingParityTests"
           )
           for f in "${filters[@]}"; do
             echo "=== $f ===" | tee -a "$log"
