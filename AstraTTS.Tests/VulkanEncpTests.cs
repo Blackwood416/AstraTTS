@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
 using Xunit;
@@ -91,6 +93,116 @@ namespace AstraTTS.Tests
             Assert.True(r1.RelL2 < 2e-3 && r1.Cos > 0.99999, $"feaRef parity failed: rel={r1.RelL2:E3} max={r1.MaxAbs:E3} cos={r1.Cos:F8}");
             Assert.True(r2.RelL2 < 2e-3 && r2.Cos > 0.99999, $"feaTodo parity failed: rel={r2.RelL2:E3} max={r2.MaxAbs:E3} cos={r2.Cos:F8}");
             Assert.True(r3.RelL2 < 2e-3 && r3.Cos > 0.99999, $"ge parity failed: rel={r3.RelL2:E3} max={r3.MaxAbs:E3} cos={r3.Cos:F8}");
+        }
+
+        [Fact]
+        public void SafetensorsV5Encp_DuplicateInput_ShortCircuitsWithoutDecodeAndClonesOutputs()
+        {
+            static void SetField(object target, string name, object? value)
+            {
+                var field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new InvalidOperationException($"Missing field {name}");
+                field.SetValue(target, value);
+            }
+
+            // Uninitialized instance has null weights: any call to RefEncode or DecodeEncp will throw.
+            var encp = (SafetensorsV5Encp)RuntimeHelpers.GetUninitializedObject(typeof(SafetensorsV5Encp));
+            const int tr = 4, tp = 3;
+            var spec = new float[1025 * tr];
+            for (int i = 0; i < spec.Length; i++) spec[i] = (i % 17) * 0.1f;
+            var promptSem = new long[] { 11, 22, 33 };
+            var promptPh = new long[] { 5, 6, 7, 8 };
+            var cachedGe = new float[512];
+            for (int i = 0; i < cachedGe.Length; i++) cachedGe[i] = 0.25f + i * 1e-3f;
+            var cachedFeaRef = new float[512 * tp * 4];
+            for (int i = 0; i < cachedFeaRef.Length; i++) cachedFeaRef[i] = -1.5f + i * 1e-4f;
+
+            SetField(encp, "_cacheLock", new object());
+            SetField(encp, "_cachedRefSpec", (float[])spec.Clone());
+            SetField(encp, "_cachedRefSpecLen", tr);
+            SetField(encp, "_cachedGe", cachedGe);
+            SetField(encp, "_cachedPromptSem", (long[])promptSem.Clone());
+            SetField(encp, "_cachedPromptPhones", (long[])promptPh.Clone());
+            SetField(encp, "_cachedFeaRef", cachedFeaRef);
+
+            // 1) Reference-equal duplicate inputs short-circuit DecodeEncp and return distinct clones.
+            var rSameRef = encp.Compute(promptSem, promptPh, promptSem, promptPh, spec, tr);
+            Assert.Equal(tp * 4, rSameRef.FeaRefFrames);
+            Assert.Equal(tp * 4, rSameRef.FeaTodoFrames);
+            Assert.Equal(cachedFeaRef, rSameRef.FeaRef);
+            Assert.Equal(cachedFeaRef, rSameRef.FeaTodo);
+            Assert.Equal(cachedGe, rSameRef.Ge);
+            Assert.False(ReferenceEquals(rSameRef.FeaRef, rSameRef.FeaTodo));
+            Assert.False(ReferenceEquals(rSameRef.FeaRef, cachedFeaRef));
+            Assert.False(ReferenceEquals(rSameRef.FeaTodo, cachedFeaRef));
+            Assert.False(ReferenceEquals(rSameRef.Ge, cachedGe));
+
+            // Mutate returned arrays and verify cached values remain intact.
+            rSameRef.FeaRef[0] = 999f;
+            rSameRef.FeaTodo[0] = -999f;
+            rSameRef.Ge[0] = 777f;
+
+            // 2) Value-equal cloned arrays also short-circuit DecodeEncp and return uncorrupted clones.
+            var rClone = encp.Compute(promptSem, promptPh, (long[])promptSem.Clone(), (long[])promptPh.Clone(), spec, tr);
+            Assert.Equal(cachedFeaRef, rClone.FeaRef);
+            Assert.Equal(cachedFeaRef, rClone.FeaTodo);
+            Assert.Equal(cachedGe, rClone.Ge);
+            Assert.False(ReferenceEquals(rClone.FeaRef, rClone.FeaTodo));
+
+            // 3) Differing target phones must NOT short-circuit (attempts DecodeEncp on null weights).
+            var diffPh = new long[] { 5, 6, 7, 9 };
+            Assert.Throws<NullReferenceException>(() => encp.Compute(promptSem, promptPh, promptSem, diffPh, spec, tr));
+        }
+
+        [SkippableFact]
+        public void VulkanV5Encp_DuplicateInput_MatchesCpuAndDoesNotAlias()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "v5_encp.safetensors")), "v5_encp weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string path = Path.Combine(models!, "v5_encp.safetensors");
+            var cpu = SafetensorsV5Encp.Load(path);
+            using var vk = VulkanV5Encp.Load(path, runtime);
+            var rng = new Random(73);
+            int tr = 64, tp = 24, pp = 10;
+            var promptSem = new long[tp];
+            var promptPh = new long[pp];
+            for (int i = 0; i < tp; i++) promptSem[i] = rng.Next(1024);
+            for (int i = 0; i < pp; i++) promptPh[i] = rng.Next(732);
+            var spec = new float[1025 * tr];
+            for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2 - 1);
+
+            var cRef = cpu.Compute(promptSem, promptPh, promptSem, promptPh, spec, tr);
+            var vRef = vk.Compute(promptSem, promptPh, promptSem, promptPh, spec, tr);
+            Assert.Equal(cRef.FeaRef, cRef.FeaTodo);
+            Assert.Equal(vRef.FeaRef, vRef.FeaTodo);
+            Assert.False(ReferenceEquals(cRef.FeaRef, cRef.FeaTodo));
+            Assert.False(ReferenceEquals(vRef.FeaRef, vRef.FeaTodo));
+
+            // Mutate returned arrays and verify cached values on a value-equal duplicate call.
+            float expectedC0 = cRef.FeaRef[0];
+            float expectedV0 = vRef.FeaRef[0];
+            cRef.FeaRef[0] = float.NaN;
+            cRef.FeaTodo[0] = float.NaN;
+            vRef.FeaRef[0] = float.NaN;
+            vRef.FeaTodo[0] = float.NaN;
+
+            var cVal = cpu.Compute(promptSem, promptPh, (long[])promptSem.Clone(), (long[])promptPh.Clone(), spec, tr);
+            var vVal = vk.Compute(promptSem, promptPh, (long[])promptSem.Clone(), (long[])promptPh.Clone(), spec, tr);
+            Assert.Equal(expectedC0, cVal.FeaRef[0]);
+            Assert.Equal(expectedC0, cVal.FeaTodo[0]);
+            Assert.Equal(expectedV0, vVal.FeaRef[0]);
+            Assert.Equal(expectedV0, vVal.FeaTodo[0]);
+            Assert.Equal(cVal.FeaRef, cVal.FeaTodo);
+            Assert.Equal(vVal.FeaRef, vVal.FeaTodo);
+            Assert.False(ReferenceEquals(cVal.FeaRef, cVal.FeaTodo));
+            Assert.False(ReferenceEquals(vVal.FeaRef, vVal.FeaTodo));
+
+            var cmp = Compare(cVal.FeaTodo, vVal.FeaTodo);
+            Assert.True(cmp.RelL2 < 2e-3 && cmp.Cos > 0.99999,
+                $"duplicate-input parity failed: rel={cmp.RelL2:E3} max={cmp.MaxAbs:E3} cos={cmp.Cos:F8}");
         }
     }
 }
