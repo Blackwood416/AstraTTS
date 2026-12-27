@@ -97,7 +97,7 @@ namespace AstraTTS.Tests
             string jpEmptyDictDir = Path.Combine(_tempDir, "jp_dict");
             Directory.CreateDirectory(jpEmptyDictDir);
 
-            string jiebaDir = EnsureJiebaDictDir();
+            string jiebaDir = TestJiebaResources.ResolveDir();
 
             _chinese = new ChineseG2P(vocabPath, pinyinDictPath, "", polyPath, jiebaDir);
             _english = new EnglishG2P("");
@@ -105,61 +105,6 @@ namespace AstraTTS.Tests
 
             _tokenizerJsonPath = Path.Combine(_tempDir, "tokenizer.json");
             WriteMinimalBertTokenizerJson(_tokenizerJsonPath);
-        }
-
-        private static readonly object JiebaInitLock = new();
-        private static string? _sharedJiebaDir;
-
-        private static string EnsureJiebaDictDir()
-        {
-            lock (JiebaInitLock)
-            {
-                if (_sharedJiebaDir != null && Directory.Exists(_sharedJiebaDir))
-                    return _sharedJiebaDir;
-
-                string projectDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-                string repoJieba = Path.Combine(projectDir, "resources", "shared", "g2p", "dicts", "chinese", "jieba");
-                if (Directory.Exists(repoJieba) && File.Exists(Path.Combine(repoJieba, "pos_prob_start.json")))
-                {
-                    _sharedJiebaDir = repoJieba;
-                    return _sharedJiebaDir;
-                }
-
-                // Process-scoped minimal jieba dictionary so PosSegmenter static initialization succeeds
-                // even when external resources/shared/g2p archives are not downloaded.
-                string dir = Path.Combine(Path.GetTempPath(), $"astratts_test_jieba_{Environment.ProcessId}");
-                Directory.CreateDirectory(dir);
-
-                File.WriteAllText(Path.Combine(dir, "dict.txt"), string.Join("\n", new[]
-                {
-                    "今天 100 t",
-                    "天气 100 n",
-                    "真好 100 a",
-                    "我们 100 r",
-                    "去 100 v",
-                    "吃 100 v",
-                    "吧 100 y",
-                    "了 100 u",
-                    "很 100 d",
-                    "漂亮 100 a",
-                    "東 100 n",
-                    "京 100 n"
-                }), Encoding.UTF8);
-
-                File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"S-n\": -1.0}", Encoding.UTF8);
-                File.WriteAllText(Path.Combine(dir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}", Encoding.UTF8);
-                File.WriteAllText(Path.Combine(dir, "pos_prob_emit.json"), "{\"S-n\": {\"今\": -1.0}}", Encoding.UTF8);
-                File.WriteAllText(Path.Combine(dir, "char_state_tab.json"), "{}", Encoding.UTF8);
-                File.WriteAllText(Path.Combine(dir, "prob_trans.json"),
-                    "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}",
-                    Encoding.UTF8);
-                File.WriteAllText(Path.Combine(dir, "prob_emit.json"),
-                    "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}",
-                    Encoding.UTF8);
-
-                _sharedJiebaDir = dir;
-                return _sharedJiebaDir;
-            }
         }
 
         private static void WriteMinimalBertTokenizerJson(string path)
