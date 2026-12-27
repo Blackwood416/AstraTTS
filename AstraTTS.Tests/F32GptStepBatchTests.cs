@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -113,6 +114,158 @@ namespace AstraTTS.Tests
                 Assert.Equal(baseline[i].KNew, concurrent[i].KNew);
                 Assert.Equal(baseline[i].VNew, concurrent[i].VNew);
             }
+        }
+
+        private static Dictionary<string, SafeTensor> BuildSyntheticF32Tensors()
+        {
+            const int hidden = 512;
+            const int ffn = 2048;
+            const int layers = 24;
+            const int vocab = 1025;
+            const int maxPos = 4000;
+
+            static float[] MakeF32(int len, int seed, float scale = 0.05f)
+            {
+                var arr = new float[len];
+                for (int i = 0; i < len; i++)
+                    arr[i] = (((i * 31 + seed * 17) % 101) / 101f - 0.5f) * scale;
+                return arr;
+            }
+
+            var d = new Dictionary<string, SafeTensor>(292);
+            void Add(string name, int[] shape, float[] data) => d[name] = new SafeTensor(name, shape, data);
+
+            Add("position_table", new[] { maxPos, hidden }, MakeF32(maxPos * hidden, 1));
+            Add("audio_alpha", new[] { 1 }, new[] { 0.75f });
+            Add("audio_embedding", new[] { vocab, hidden }, MakeF32(vocab * hidden, 2));
+            Add("predict.weight", new[] { vocab, hidden }, MakeF32(vocab * hidden, 3, 0.02f));
+
+            var inProjW = MakeF32(3 * hidden * hidden, 10, 0.02f);
+            var inProjB = MakeF32(3 * hidden, 11);
+            var outProjW = MakeF32(hidden * hidden, 12, 0.02f);
+            var outProjB = MakeF32(hidden, 13);
+            var lin1W = MakeF32(ffn * hidden, 14, 0.02f);
+            var lin1B = MakeF32(ffn, 15);
+            var lin2W = MakeF32(hidden * ffn, 16, 0.02f);
+            var lin2B = MakeF32(hidden, 17);
+            var normW = Enumerable.Repeat(1f, hidden).ToArray();
+            var normB = new float[hidden];
+
+            for (int n = 0; n < layers; n++)
+            {
+                string p = $"layers.{n}.";
+                Add(p + "in_proj.weight", new[] { 3 * hidden, hidden }, inProjW);
+                Add(p + "in_proj.bias", new[] { 3 * hidden }, inProjB);
+                Add(p + "out_proj.weight", new[] { hidden, hidden }, outProjW);
+                Add(p + "out_proj.bias", new[] { hidden }, outProjB);
+                Add(p + "linear1.weight", new[] { ffn, hidden }, lin1W);
+                Add(p + "linear1.bias", new[] { ffn }, lin1B);
+                Add(p + "linear2.weight", new[] { hidden, ffn }, lin2W);
+                Add(p + "linear2.bias", new[] { hidden }, lin2B);
+                Add(p + "norm1.weight", new[] { hidden }, normW);
+                Add(p + "norm1.bias", new[] { hidden }, normB);
+                Add(p + "norm2.weight", new[] { hidden }, normW);
+                Add(p + "norm2.bias", new[] { hidden }, normB);
+            }
+            return d;
+        }
+
+        [Fact]
+        public void Synthetic_StepBatch_MatchesSingleStep_Exactly_AndConcurrentStepBatches()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var single = new SafetensorsGptStepF32(tensors, 1);
+            using var batched = new SafetensorsGptStepF32(tensors, 4);
+
+            var inputs = new[]
+            {
+                MakeInput(0, 7),
+                MakeInput(1, 33),
+                MakeInput(2, 64),
+                MakeInput(3, 129),
+            };
+
+            var baseline = new GptStepOutput[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+                baseline[i] = single.Step(inputs[i].Token, inputs[i].KCache, inputs[i].VCache, inputs[i].XLen, inputs[i].YLen, inputs[i].Idx);
+
+            var batch = batched.StepBatch(inputs);
+            Assert.Equal(inputs.Length, batch.Length);
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                Assert.Equal(baseline[i].TopkIndices, batch[i].TopkIndices);
+                Assert.Equal(baseline[i].TopkValues, batch[i].TopkValues);
+                Assert.Equal(baseline[i].KNew, batch[i].KNew);
+                Assert.Equal(baseline[i].VNew, batch[i].VNew);
+                Assert.Equal(baseline[i].WriteIdx, batch[i].WriteIdx);
+            }
+
+            // Concurrent direct Step calls without registered sessions still batch and stay bit-exact.
+            Assert.Equal(0, batched.ActiveSessions);
+            var concurrent = new GptStepOutput[inputs.Length];
+            using var start = new ManualResetEventSlim(false);
+            var threads = new Thread[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                int idx = i;
+                threads[i] = new Thread(() =>
+                {
+                    start.Wait();
+                    concurrent[idx] = batched.Step(inputs[idx].Token, inputs[idx].KCache,
+                        inputs[idx].VCache, inputs[idx].XLen, inputs[idx].YLen, inputs[idx].Idx);
+                });
+                threads[i].Start();
+            }
+            start.Set();
+            foreach (var t in threads) t.Join();
+
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                Assert.Equal(baseline[i].TopkIndices, concurrent[i].TopkIndices);
+                Assert.Equal(baseline[i].TopkValues, concurrent[i].TopkValues);
+                Assert.Equal(baseline[i].KNew, concurrent[i].KNew);
+                Assert.Equal(baseline[i].VNew, concurrent[i].VNew);
+            }
+        }
+
+        [Fact]
+        public void Synthetic_SoloTail_DoesNotSpin_AfterPeerSessionEnds()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var batched = new SafetensorsGptStepF32(tensors, 4);
+            batched.BatchWaitMs = 20.0;
+
+            var inputA = MakeInput(0, 17);
+            var inputB = MakeInput(1, 25);
+
+            batched.BeginDecodeSession();
+            batched.BeginDecodeSession();
+            Assert.Equal(2, batched.ActiveSessions);
+
+            using (var start = new ManualResetEventSlim(false))
+            {
+                var t1 = new Thread(() => { start.Wait(); batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx); });
+                var t2 = new Thread(() => { start.Wait(); batched.Step(inputB.Token, inputB.KCache, inputB.VCache, inputB.XLen, inputB.YLen, inputB.Idx); });
+                t1.Start();
+                t2.Start();
+                start.Set();
+                t1.Join();
+                t2.Join();
+            }
+
+            batched.EndDecodeSession();
+            Assert.Equal(1, batched.ActiveSessions);
+
+            long spinsBefore = batched.BatchWaitSpins;
+            batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx);
+            long spinsAfter = batched.BatchWaitSpins;
+
+            Assert.Equal(1, batched.LastLeaderTarget);
+            Assert.Equal(spinsBefore, spinsAfter);
+
+            batched.EndDecodeSession();
+            batched.EndDecodeSession();
+            Assert.Equal(0, batched.ActiveSessions);
         }
     }
 }

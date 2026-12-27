@@ -953,6 +953,11 @@ namespace AstraTTS.Core.Core
                     int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
                         ? svt
                         : (Environment.ProcessorCount > 10 ? Environment.ProcessorCount - 8 : Math.Max(1, Environment.ProcessorCount / 2));
+                    int stepThreads = _gptStepBackend?.StepThreads
+                        ?? (int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS"), out int gst) && gst > 0 ? gst : 8);
+                    int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
+                        ? v5t
+                        : Math.Max(1, Environment.ProcessorCount - stepThreads);
                     // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
                     // can place the unprotected seam inside the opening phrase and hurt ASR CER.
                     // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
@@ -1017,7 +1022,8 @@ namespace AstraTTS.Core.Core
                                 {
                                     if (streamPipeline)
                                     {
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS);
+                                        // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
@@ -1141,6 +1147,10 @@ namespace AstraTTS.Core.Core
 
                         if (isEOS) break;
                     }
+
+                    // 解码循环结束即注销活跃会话，避免同批其他请求在后续声学收尾期间空转等待
+                    gptKvCache.Dispose();
+                    gptKvCache = null;
 
                     if (generatedTokens.Count + 1 >= maxSteps && !generatedTokens.Any(t => t >= 1024))
                     {
@@ -1970,6 +1980,7 @@ namespace AstraTTS.Core.Core
             private readonly int _layers;
             private readonly int _seq;
             private readonly int _dim;
+            private int _disposed;
 
             public GPT_KV_NativeSlotCache(InferenceEngineV2 owner, IGptStep step, float[] kData, float[] vData)
             {
@@ -1981,6 +1992,7 @@ namespace AstraTTS.Core.Core
                 _dim = shape[3];
                 _k = TrimCache(kData, shape);
                 _v = TrimCache(vData, shape);
+                _step.BeginDecodeSession();
             }
 
             /// <summary>
@@ -2033,7 +2045,11 @@ namespace AstraTTS.Core.Core
                 return (output.TopkValues, output.TopkIndices);
             }
 
-            public void Dispose() { }
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                _step.EndDecodeSession();
+            }
         }
 
         private interface IGptStepCache : IDisposable

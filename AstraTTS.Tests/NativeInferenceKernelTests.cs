@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using AstraTTS.Inference;
 using Xunit;
 
@@ -185,6 +187,70 @@ namespace AstraTTS.Tests
                     }
             var actual = conv.Forward(x, frames);
             AssertClose(expected, actual);
+        }
+
+        [Fact]
+        public async Task NativeBlas_ThreadCap_ScopesNestedAndIsolatesConcurrentTasks()
+        {
+            NativeBlas.Initialize();
+            int baseline = NativeBlas.Threads;
+            Assert.True(baseline >= 1);
+
+            // Non-positive cap is a no-op.
+            using (NativeBlas.BeginThreadCap(0))
+                Assert.Equal(baseline, NativeBlas.Threads);
+            using (NativeBlas.BeginThreadCap(-4))
+                Assert.Equal(baseline, NativeBlas.Threads);
+
+            // Cap above baseline still respects baseline.
+            using (NativeBlas.BeginThreadCap(baseline + 100))
+                Assert.Equal(baseline, NativeBlas.Threads);
+
+            // Scoped cap, nested intersection, and restoration on dispose.
+            using (NativeBlas.BeginThreadCap(2))
+            {
+                Assert.Equal(Math.Min(baseline, 2), NativeBlas.Threads);
+                using (NativeBlas.BeginThreadCap(1))
+                    Assert.Equal(1, NativeBlas.Threads);
+                Assert.Equal(Math.Min(baseline, 2), NativeBlas.Threads);
+
+                // Wider nested cap does not loosen outer cap.
+                using (NativeBlas.BeginThreadCap(baseline + 10))
+                    Assert.Equal(Math.Min(baseline, 2), NativeBlas.Threads);
+            }
+            Assert.Equal(baseline, NativeBlas.Threads);
+
+            // Overlapping capped task must not throttle a concurrent uncapped task.
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            int cappedObserved = -1;
+            int uncappedObserved = -1;
+
+            var cappedTask = Task.Run(() =>
+            {
+                using var _ = NativeBlas.BeginThreadCap(1);
+                cappedObserved = NativeBlas.Threads;
+                // Also verify SgemmPackedB executes cleanly under thread cap.
+                var a = RandomArray(12 * 16, 201);
+                var b = NativeBlas.PackWeightB(RandomArray(16 * 32, 202), 16, 32);
+                var c = new float[12 * 32];
+                NativeBlas.SgemmPackedB(12, 32, 16, a, 16, b, c, 32, maxThreads: 16);
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            });
+
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            var uncappedTask = Task.Run(() =>
+            {
+                uncappedObserved = NativeBlas.Threads;
+            });
+            await uncappedTask;
+            release.Set();
+            await cappedTask;
+
+            Assert.Equal(1, cappedObserved);
+            Assert.Equal(baseline, uncappedObserved);
+            Assert.Equal(baseline, NativeBlas.Threads);
         }
     }
 }

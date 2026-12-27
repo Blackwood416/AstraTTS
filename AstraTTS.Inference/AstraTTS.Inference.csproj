@@ -8,6 +8,7 @@
     <DefineConstants Condition="'$(AstraTTSNativeBlas)' == 'true'">$(DefineConstants);ASTRA_NATIVE_BLAS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Core" />
     <InternalsVisibleTo Include="AstraTTS.Tests" />
     <InternalsVisibleTo Include="AstraTTS.Vulkan" />
   </ItemGroup>

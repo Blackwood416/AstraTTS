@@ -177,8 +177,12 @@ namespace AstraTTS.Core.Core
         /// 窗口之间共享 <c>_cursor/_historyMel/_pending</c> 状态，所以两次 Push <b>不能并发</b>：
         /// 调用方必须等上一个任务完成后才能发起下一个（管线里同一时刻只有一个在途任务）。
         /// </remarks>
-        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished)
-            => Task.Run(() => Push(tokensSoFar, finished));
+        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished, int maxThreads = 0)
+            => Task.Run(() =>
+            {
+                using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
+                return Push(tokensSoFar, finished);
+            });
 
         /// <summary>
         /// 推入「截至目前」的语义 token 序列（上游语义流只增不减）。

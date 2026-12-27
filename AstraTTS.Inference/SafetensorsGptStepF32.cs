@@ -188,6 +188,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
     private readonly float[] _partialMax;
 
     public string ComputeBackend => NativeBlas.BackendName;
+    public int StepThreads => _pool.ThreadCount;
 
     public static SafetensorsGptStepF32 Load(string weightsPath, int? gptStepBatchSize = null)
     {
@@ -233,7 +234,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
                 throw new InvalidDataException($"{name}: expected shape [{string.Join(",", shape)}], got [{string.Join(",", tensor.Shape)}]");
     }
 
-    private SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors, int? gptStepBatchSize = null)
+    internal SafetensorsGptStepF32(Dictionary<string, SafeTensor> tensors, int? gptStepBatchSize = null)
     {
         if (tensors.Count != 292)
             throw new InvalidDataException($"Expected 292 gpt_step F32 tensors, found {tensors.Count}");

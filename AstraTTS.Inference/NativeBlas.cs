@@ -27,6 +27,7 @@ internal static class NativeBlas
 
     private static readonly object Gate = new();
     private static int _threads = Math.Max(1, Environment.ProcessorCount);
+    private static readonly AsyncLocal<int> _threadCap = new();
     private static bool _initialized;
 #if ASTRA_NATIVE_BLAS
     private static bool _openBlasAvailable = true;
@@ -50,7 +51,47 @@ internal static class NativeBlas
         }
     }
 
-    internal static int Threads => _threads;
+    internal static int Threads
+    {
+        get
+        {
+            int cap = _threadCap.Value;
+            return cap > 0 ? Math.Min(_threads, cap) : _threads;
+        }
+    }
+
+    internal readonly struct ThreadCapScope : IDisposable
+    {
+        private readonly int _previous;
+        private readonly bool _active;
+
+        internal ThreadCapScope(int previous, bool active)
+        {
+            _previous = previous;
+            _active = active;
+        }
+
+        public void Dispose()
+        {
+            if (_active)
+                _threadCap.Value = _previous;
+        }
+    }
+
+    /// <summary>
+    /// Caps <see cref="Threads"/> and SGEMM worker counts for the current async execution context
+    /// to at most <paramref name="maxThreads"/> (values &lt;= 0 are a no-op). Nested scopes intersect
+    /// (take the minimum) and restore the prior cap on dispose.
+    /// </summary>
+    internal static ThreadCapScope BeginThreadCap(int maxThreads)
+    {
+        if (maxThreads <= 0)
+            return default;
+        int prev = _threadCap.Value;
+        int effective = prev > 0 ? Math.Min(prev, maxThreads) : maxThreads;
+        _threadCap.Value = effective;
+        return new ThreadCapScope(prev, active: true);
+    }
 
     public static void Initialize(int? threads = null)
     {
@@ -114,7 +155,8 @@ internal static class NativeBlas
         if (m <= 0 || n <= 0 || k <= 0 || packedTaps.Length == 0) return;
         int numTaps = packedTaps.Length;
         if (shifts.Length != numTaps) throw new ArgumentException("shifts length must match packedTaps length");
-        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
+        int baseThreads = Threads;
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, baseThreads) : baseThreads;
         if (!(Avx2.IsSupported && Fma.IsSupported && n >= NR))
         {
             var tmp = ArrayPool<float>.Shared.Rent(checked(m * k));
@@ -323,7 +365,8 @@ internal static class NativeBlas
         float[] c, int ldc, bool accumulate, int maxThreads, int aOffset)
     {
         if (m <= 0 || n <= 0 || k <= 0) return;
-        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
+        int baseThreads = Threads;
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, baseThreads) : baseThreads;
         if (Avx2.IsSupported && Fma.IsSupported && n >= NR)
         {
             Avx2SgemmPackedB(m, n, k, a, lda, packedB, c, ldc, accumulate, threads, aOffset);
@@ -721,7 +764,8 @@ internal static class NativeBlas
         float[] c, int ldc, bool accumulate = false, int bOffset = 0, int maxThreads = 0)
     {
         if (m <= 0 || n <= 0 || k <= 0) return;
-        int threads = maxThreads > 0 ? Math.Min(maxThreads, _threads) : _threads;
+        int baseThreads = Threads;
+        int threads = maxThreads > 0 ? Math.Min(maxThreads, baseThreads) : baseThreads;
 #if ASTRA_NATIVE_BLAS
         if (_openBlasAvailable)
         {
