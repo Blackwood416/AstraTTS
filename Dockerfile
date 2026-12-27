@@ -8,7 +8,8 @@ WORKDIR /src
 # 拷贝依赖文件并还原
 COPY ["AstraTTS.Web/AstraTTS.Web.csproj", "AstraTTS.Web/"]
 COPY ["AstraTTS.Core/AstraTTS.Core.csproj", "AstraTTS.Core/"]
-COPY ["AstraTTS.CLI/AstraTTS.CLI.csproj", "AstraTTS.CLI/"]
+COPY ["AstraTTS.Inference/AstraTTS.Inference.csproj", "AstraTTS.Inference/"]
+COPY ["AstraTTS.Vulkan/AstraTTS.Vulkan.csproj", "AstraTTS.Vulkan/"]
 RUN dotnet restore "AstraTTS.Web/AstraTTS.Web.csproj"
 
 # 拷贝全部源码
@@ -16,7 +17,7 @@ COPY . .
 
 # 编译并发布 Web 项目
 WORKDIR "/src/AstraTTS.Web"
-RUN dotnet publish "AstraTTS.Web.csproj" -c Release -o /app/publish /p:UseAppHost=false
+RUN dotnet publish "AstraTTS.Web.csproj" -c Release --no-restore -o /app/publish /p:UseAppHost=false
 
 # 准备配置文件和跨平台工具脚本
 WORKDIR "/src"
@@ -35,10 +36,15 @@ ARG REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com
 FROM ${REGISTRY}/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 
-# 安装依赖 (针对 Ubuntu Noble)
+# 安装依赖 (针对 Ubuntu Noble / Debian 镜像源)
 # 1. 系统依赖
-RUN sed -i 's/archive.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources && \
-    sed -i 's/security.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources || true && \
+RUN if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+        sed -i 's/archive.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources && \
+        sed -i 's/security.ubuntu.com/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/ubuntu.sources; \
+    elif [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources && \
+        sed -i 's/security.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources; \
+    fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
     python3 \
