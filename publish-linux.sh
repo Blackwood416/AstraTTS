@@ -1,20 +1,54 @@
 #!/bin/bash
 
+# ==========================================
 # AstraTTS 统一发布脚本 (Linux 版)
+# 用法:
+#   ./publish-linux.sh              # 自动检测主机架构 (x86_64 -> x64, aarch64/arm64 -> arm64)
+#   ./publish-linux.sh x64          # 强制构建 linux-x64
+#   ./publish-linux.sh arm64        # 强制构建 linux-arm64
+# ==========================================
 
-PublishDir="publish-linux"
-Runtime="linux-x64"
+set -euo pipefail
+
+# 解析架构参数
+ARCH_ARG="${1:-auto}"
+if [ "$ARCH_ARG" = "auto" ]; then
+    HOST_ARCH=$(uname -m)
+    case "$HOST_ARCH" in
+        arm64|aarch64) RID="linux-arm64" ;;
+        x86_64)        RID="linux-x64" ;;
+        *)             RID="linux-x64" ;;
+    esac
+elif [ "$ARCH_ARG" = "x64" ] || [ "$ARCH_ARG" = "x86_64" ]; then
+    RID="linux-x64"
+elif [ "$ARCH_ARG" = "arm64" ] || [ "$ARCH_ARG" = "aarch64" ]; then
+    RID="linux-arm64"
+else
+    echo "❌ 未识别的架构参数: $ARCH_ARG (合法值: auto | x64 | arm64)" >&2
+    exit 1
+fi
+
+PublishDir="publish-linux-${RID#linux-}"
+
+echo "🚀 目标平台: $RID"
+echo "📂 输出目录: $PublishDir"
 
 if [ -d "$PublishDir" ]; then
-    echo "正在清理旧的发布目录..."
+    echo "🧹 正在清理旧的发布目录..."
     rm -rf "$PublishDir"
 fi
 
+# 检查 dotnet
+if ! command -v dotnet &> /dev/null; then
+    echo "❌ 未检测到 dotnet。请先安装 .NET 10 SDK: https://dotnet.microsoft.com/download" >&2
+    exit 1
+fi
+
 echo "🚀 开始发布 AstraTTS.Web (astra-server)..."
-dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r $Runtime --self-contained true -o "$PublishDir" /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true
+dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r "$RID" --self-contained true -o "$PublishDir" /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true
 
 echo "🚀 开始发布 AstraTTS.CLI (astra-cli)..."
-dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r $Runtime --self-contained true -o "$PublishDir" /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true
+dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r "$RID" --self-contained true -o "$PublishDir" /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true
 
 # 清理旧的 config.json (如果残留)
 rm -f "$PublishDir/config.json"
