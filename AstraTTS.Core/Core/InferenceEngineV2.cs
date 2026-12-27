@@ -924,10 +924,12 @@ namespace AstraTTS.Core.Core
             {
                 v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
                 {
+                    CoreFrames = options.V5StreamCoreFrames,
+                    MaxCoreFrames = options.V5StreamCoreFramesMax,
                     SampleSteps = options.SampleSteps,
                     CfgRate = options.CfgRate
                 }, v5PromptState);
-                DebugLog($"[V5] 窗口流式: core={_v5Config.StreamCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
+                DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                          $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
                          $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
             }
@@ -1776,6 +1778,19 @@ namespace AstraTTS.Core.Core
             return velocity;
         }
 
+        /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动首窗核心帧数。</summary>
+        internal const int VulkanDefaultV5StreamCoreFrames = 160;
+
+        /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动后续最大核心窗口帧数。</summary>
+        internal const int VulkanDefaultV5StreamCoreFramesMax = 568;
+
+        /// <summary>当前引擎是否已加载任一 Vulkan V5 声学模块。</summary>
+        internal bool HasActiveVulkanV5AcousticModules =>
+            _v5CfmStepBackend is VulkanV5CfmStep ||
+            _v5VocoderBackend is VulkanV5Vocoder ||
+            _v5EncpBackend is VulkanV5Encp ||
+            _cfmCondBackend is VulkanV5CfmCondition;
+
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
         private static void ValidateV5Sampling(int steps, float cfg)
         {
@@ -1785,6 +1800,70 @@ namespace AstraTTS.Core.Core
             if (!float.IsFinite(cfg) || cfg < 0f || cfg > 2f)
                 throw new ArgumentOutOfRangeException(nameof(cfg), cfg,
                     "V5 CFG 系数必须是 [0, 2] 内的有限值");
+        }
+
+        /// <summary>校验 V5 流式窗口帧数覆盖值：非空时必须为正整数。</summary>
+        internal static void ValidateV5StreamWindow(int? coreFrames, int? maxCoreFrames)
+        {
+            if (coreFrames.HasValue && coreFrames.Value <= 0)
+                throw new ArgumentOutOfRangeException(nameof(coreFrames), coreFrames.Value,
+                    "V5 流式首窗核心帧数 (V5StreamCoreFrames) 必须大于 0");
+            if (maxCoreFrames.HasValue && maxCoreFrames.Value <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxCoreFrames), maxCoreFrames.Value,
+                    "V5 流式最大核心窗口帧数 (V5StreamCoreFramesMax) 必须大于 0");
+        }
+
+        /// <summary>
+        /// 解析 V5 流式窗口覆盖值，严格保持优先级：
+        /// 显式 V5StreamOptions / 单次 TtsOptions &gt; TTSConfig.Inference &gt; Vulkan 160/568 自动选择 &gt; 模型 config.json（返回 null）。
+        /// </summary>
+        internal static (int? CoreFrames, int? MaxCoreFrames) ResolveV5StreamWindowOptions(
+            int? optionCoreFrames,
+            int? optionMaxCoreFrames,
+            int? configCoreFrames,
+            int? configMaxCoreFrames,
+            bool hasActiveVulkanV5AcousticModules)
+        {
+            ValidateV5StreamWindow(optionCoreFrames, optionMaxCoreFrames);
+            ValidateV5StreamWindow(configCoreFrames, configMaxCoreFrames);
+
+            int? coreFrames = optionCoreFrames
+                ?? configCoreFrames
+                ?? (hasActiveVulkanV5AcousticModules ? VulkanDefaultV5StreamCoreFrames : null);
+            int? maxCoreFrames = optionMaxCoreFrames
+                ?? configMaxCoreFrames
+                ?? (hasActiveVulkanV5AcousticModules ? VulkanDefaultV5StreamCoreFramesMax : null);
+
+            return (coreFrames, maxCoreFrames);
+        }
+
+        /// <summary>
+        /// 将解析后的 V5 流式窗口大小截断至模型上下文上限（TotalChunkFrames - refCount - futureFrames），
+        /// 并保证 MaxCoreFrames 不小于 CoreFrames。
+        /// </summary>
+        internal static (int CoreFrames, int MaxCoreFrames) ClampV5StreamWindow(
+            int? resolvedCoreFrames,
+            int? resolvedMaxCoreFrames,
+            int modelCoreFrames,
+            int? modelMaxCoreFrames,
+            int totalChunkFrames,
+            int refCount,
+            int futureFrames)
+        {
+            ValidateV5StreamWindow(resolvedCoreFrames, resolvedMaxCoreFrames);
+
+            int maxCoreCap = totalChunkFrames - refCount - futureFrames;
+            if (maxCoreCap <= 0)
+                throw new InvalidOperationException(
+                    $"参考 {refCount} 帧 + 前视 {futureFrames} 帧超过 V5 上下文上限 {totalChunkFrames}");
+
+            int requestedCore = resolvedCoreFrames ?? modelCoreFrames;
+            int coreFrames = Math.Min(Math.Max(1, requestedCore), maxCoreCap);
+
+            int requestedMaxCore = resolvedMaxCoreFrames ?? modelMaxCoreFrames ?? coreFrames;
+            int maxCoreFrames = Math.Max(coreFrames, Math.Min(Math.Max(1, requestedMaxCore), maxCoreCap));
+
+            return (coreFrames, maxCoreFrames);
         }
 
         /// <summary>从 [C, T] 布局中截取 [start, start+count) 帧。</summary>
@@ -1922,10 +2001,13 @@ namespace AstraTTS.Core.Core
             return Math.Max(8, (int)expected);
         }
 
-        private TtsOptions ApplyConfig(TtsOptions? options)
+        internal TtsOptions ApplyConfig(TtsOptions? options)
         {
             options ??= TtsOptions.Default;
+            ValidateV5StreamWindow(options.V5StreamCoreFrames, options.V5StreamCoreFramesMax);
             if (_config == null) return options;
+
+            ValidateV5StreamWindow(_config.Inference?.V5StreamCoreFrames, _config.Inference?.V5StreamCoreFramesMax);
 
             options.DebugMode ??= _config.DebugMode;
             options.MaxRetries ??= _config.Inference.MaxRetries;
@@ -1935,6 +2017,8 @@ namespace AstraTTS.Core.Core
             options.MinTokenMultiplierOther ??= _config.Inference.MinTokenMultiplierOther;
             options.SampleSteps ??= _config.Inference.SampleSteps;
             options.CfgRate ??= _config.Inference.CfgRate;
+            options.V5StreamCoreFrames ??= _config.Inference.V5StreamCoreFrames;
+            options.V5StreamCoreFramesMax ??= _config.Inference.V5StreamCoreFramesMax;
 
             // 同步 DebugMode 实例状态，以便 DebugLog 工作
             this.DebugMode = options.DebugMode.Value;

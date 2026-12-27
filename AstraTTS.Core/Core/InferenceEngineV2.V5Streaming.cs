@@ -91,27 +91,15 @@ namespace AstraTTS.Core.Core
             _targetPhones = targetPhones;
             _prompt = prompt ?? throw new ArgumentNullException(nameof(prompt));
 
+            InferenceEngineV2.ValidateV5StreamWindow(options.CoreFrames, options.MaxCoreFrames);
+
             var v5 = engine.V5Config;
             _melCh = v5.MelChannels;
             _vocoderUpsample = v5.VocoderUpsample;
             _framesPerToken = Math.Max(1, v5.SemanticFramesPerToken);
 
-            _coreFrames = Math.Max(1, options.CoreFrames ?? v5.StreamCoreFrames);
             _futureFrames = Math.Max(0, options.LookaheadFrames ?? v5.StreamLookaheadFrames);
             _holdbackFrames = Math.Max(0, options.HoldbackFrames ?? v5.StreamHoldbackFrames);
-            int overlapFrames = Math.Min(Math.Max(0, options.OverlapFrames ?? v5.StreamOverlapFrames),
-                                         _coreFrames - 1);
-
-            // 与上游一致：多数情况下保留 24 帧声码器历史上下文
-            _leftFrames = Math.Max(options.LeftContextFrames ?? v5.StreamLeftContextFrames, overlapFrames);
-            _historyLimit = Math.Max(_leftFrames, v5.RollingTailFrames);
-            _fadeSamples = overlapFrames * _vocoderUpsample;
-            if (_fadeSamples > 0)
-            {
-                _alpha = new float[_fadeSamples];
-                for (int i = 0; i < _fadeSamples; i++)
-                    _alpha[i] = _fadeSamples == 1 ? 1f : i / (float)(_fadeSamples - 1);
-            }
 
             // count = min(500, fea_ref, refer_mel)，取尾部帧
             var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
@@ -130,13 +118,28 @@ namespace AstraTTS.Core.Core
             _refFeatures = InferenceEngineV2.TakeFrames(feaRef, feaRefFrames, start, _refCount);
             _refMel = InferenceEngineV2.TakeFrames(_prompt.ReferMel, referMelFrames, start, _refCount);
 
-            if (_refCount + _coreFrames + _futureFrames > v5.TotalChunkFrames)
-                throw new InvalidOperationException(
-                    $"参考 {_refCount} 帧 + 流式窗口 {_coreFrames}+{_futureFrames} 帧超过 V5 上下文上限 {v5.TotalChunkFrames}");
+            (_coreFrames, _coreFramesMax) = InferenceEngineV2.ClampV5StreamWindow(
+                options.CoreFrames,
+                options.MaxCoreFrames,
+                v5.StreamCoreFrames,
+                v5.StreamCoreFramesMax,
+                v5.TotalChunkFrames,
+                _refCount,
+                _futureFrames);
 
-            int requestedMaxCore = options.MaxCoreFrames ?? v5.StreamCoreFramesMax ?? _coreFrames;
-            int maxCoreCap = v5.TotalChunkFrames - _refCount - _futureFrames;
-            _coreFramesMax = Math.Max(_coreFrames, Math.Min(requestedMaxCore, maxCoreCap));
+            int overlapFrames = Math.Min(Math.Max(0, options.OverlapFrames ?? v5.StreamOverlapFrames),
+                                         _coreFrames - 1);
+
+            // 与上游一致：多数情况下保留 24 帧声码器历史上下文
+            _leftFrames = Math.Max(options.LeftContextFrames ?? v5.StreamLeftContextFrames, overlapFrames);
+            _historyLimit = Math.Max(_leftFrames, v5.RollingTailFrames);
+            _fadeSamples = overlapFrames * _vocoderUpsample;
+            if (_fadeSamples > 0)
+            {
+                _alpha = new float[_fadeSamples];
+                for (int i = 0; i < _fadeSamples; i++)
+                    _alpha[i] = _fadeSamples == 1 ? 1f : i / (float)(_fadeSamples - 1);
+            }
 
             _steps = options.SampleSteps ?? 4;
             _cfg = options.CfgRate ?? 0f;
@@ -150,6 +153,9 @@ namespace AstraTTS.Core.Core
 
         /// <summary>已提交（已产生音频）的声学帧数。</summary>
         public int Cursor => _cursor;
+
+        /// <summary>首窗实际使用的核心窗口大小（帧）。</summary>
+        public int EffectiveCoreFrames => _coreFrames;
 
         /// <summary>首窗之后实际使用的核心窗口上限（帧）。</summary>
         public int EffectiveMaxCoreFrames => _coreFramesMax;
@@ -393,12 +399,29 @@ namespace AstraTTS.Core.Core
             float cfg = opts.CfgRate ?? _modelConfig?.ExportOptions?.CfgRate
                         ?? _config?.Inference?.CfgRate ?? 0.0f;
             ValidateV5Sampling(steps, cfg);
-            opts.SampleSteps = steps;
-            opts.CfgRate = cfg;
+
+            var (resolvedCore, resolvedMaxCore) = ResolveV5StreamWindowOptions(
+                opts.CoreFrames,
+                opts.MaxCoreFrames,
+                _config?.Inference?.V5StreamCoreFrames,
+                _config?.Inference?.V5StreamCoreFramesMax,
+                HasActiveVulkanV5AcousticModules);
+
+            var resolvedOpts = new V5StreamOptions
+            {
+                CoreFrames = resolvedCore,
+                MaxCoreFrames = resolvedMaxCore,
+                LookaheadFrames = opts.LookaheadFrames,
+                OverlapFrames = opts.OverlapFrames,
+                HoldbackFrames = opts.HoldbackFrames,
+                LeftContextFrames = opts.LeftContextFrames,
+                SampleSteps = steps,
+                CfgRate = cfg
+            };
 
             var prompt = promptState ?? _v5PromptState
                 ?? throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt 或传入 V5PromptState");
-            return new V5StreamingSynthesizer(this, targetPhones, opts, prompt);
+            return new V5StreamingSynthesizer(this, targetPhones, resolvedOpts, prompt);
         }
     }
 }
