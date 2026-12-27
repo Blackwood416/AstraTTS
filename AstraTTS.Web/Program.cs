@@ -84,6 +84,7 @@ var app = builder.Build();
 
 // Configure the HTTP request pipeline.
 app.UseMiddleware<AstraTTS.Web.Middleware.TtsExceptionMiddleware>();
+app.UseMiddleware<AstraTTS.Web.Middleware.WebUiCspMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 

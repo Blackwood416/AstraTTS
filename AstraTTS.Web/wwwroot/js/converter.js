@@ -27,6 +27,8 @@ const Converter = {
         document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
         this.onFormatChange();
         document.getElementById('conv-start-btn').addEventListener('click', () => this.start());
+        document.getElementById('conv-open-output-btn')?.addEventListener('click', () => window.openConverterOutput());
+        document.getElementById('conv-import-ref-btn')?.addEventListener('click', () => window.importReferenceAudio());
 
         document.getElementById('fp-confirm').addEventListener('click', () => {
             if (this.fpSelectedFile && this.fpCallback) this.fpCallback(this.fpSelectedFile);
@@ -53,7 +55,10 @@ const Converter = {
             this.renderEnvStatus();
             this.probeDeps();
         } catch (e) {
-            el.innerHTML = `<span style="color:#f59e0b">⚠ 环境检测请求失败: ${e.message}</span>`;
+            const errSpan = document.createElement('span');
+            errSpan.style.color = '#f59e0b';
+            errSpan.textContent = `⚠ 环境检测请求失败: ${e.message}`;
+            el.replaceChildren(errSpan);
         }
     },
 
@@ -62,29 +67,54 @@ const Converter = {
         const s = this.status;
         if (!el || !s) return;
 
-        const lines = [];
-        lines.push(`<div>Python: <code>${s.pythonPath}</code></div>`);
-        lines.push(s.v1?.available
-            ? '<span style="color:#22c55e">✓ V1 转换可用</span>'
-            : `<span style="color:#ef4444">⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）</span>`);
-        lines.push(s.v2?.available
-            ? '<span style="color:#22c55e">✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）</span>'
-            : `<span style="color:#ef4444">⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates} 缺失）</span>`);
+        const items = [];
+
+        const pyDiv = document.createElement('div');
+        pyDiv.append('Python: ');
+        const pyCode = document.createElement('code');
+        pyCode.textContent = s.pythonPath ?? '';
+        pyDiv.appendChild(pyCode);
+        items.push(pyDiv);
+
+        const v1Span = document.createElement('span');
+        v1Span.style.color = s.v1?.available ? '#22c55e' : '#ef4444';
+        v1Span.textContent = s.v1?.available
+            ? '✓ V1 转换可用'
+            : '⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）';
+        items.push(v1Span);
+
+        const v2Span = document.createElement('span');
+        v2Span.style.color = s.v2?.available ? '#22c55e' : '#ef4444';
+        v2Span.textContent = s.v2?.available
+            ? '✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）'
+            : `⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates} 缺失）`;
+        items.push(v2Span);
 
         if (this.deps && this.deps.modules) {
             const need = ['torch', 'onnx', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
             const missing = need.filter(m => !this.deps.modules[m]);
+            const depSpan = document.createElement('span');
             if (missing.length) {
-                lines.push(`<span style="color:#f59e0b">⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}` +
-                           `（需装到与上方同一个 Python 环境）</span>`);
+                depSpan.style.color = '#f59e0b';
+                depSpan.textContent = `⚠ v5 导出缺 Python 依赖: ${missing.join(', ')}（需装到与上方同一个 Python 环境）`;
             } else {
-                lines.push('<span style="color:#22c55e">✓ v5 导出依赖完整</span>');
+                depSpan.style.color = '#22c55e';
+                depSpan.textContent = '✓ v5 导出依赖完整';
             }
+            items.push(depSpan);
         } else if (this.deps && this.deps.error) {
-            lines.push(`<span style="color:#f59e0b">⚠ 依赖探测失败: ${this.deps.error}</span>`);
+            const depErrSpan = document.createElement('span');
+            depErrSpan.style.color = '#f59e0b';
+            depErrSpan.textContent = `⚠ 依赖探测失败: ${this.deps.error}`;
+            items.push(depErrSpan);
         }
 
-        el.innerHTML = lines.join('<br/>');
+        const nodes = [];
+        items.forEach((item, idx) => {
+            if (idx > 0) nodes.push(document.createElement('br'));
+            nodes.push(item);
+        });
+        el.replaceChildren(...nodes);
     },
 
     async probeDeps() {
@@ -125,7 +155,10 @@ const Converter = {
     async browseDir(path) {
         const list = document.getElementById('fp-list');
         const driveList = document.getElementById('fp-drives');
-        list.innerHTML = '<div class="loading">读取中...</div>';
+        const loadingDiv = document.createElement('div');
+        loadingDiv.className = 'loading';
+        loadingDiv.textContent = '读取中...';
+        list.replaceChildren(loadingDiv);
         
         try {
             const queryObj = {};
@@ -141,12 +174,19 @@ const Converter = {
 
             // Drives
             if (data.drives) {
-                driveList.innerHTML = data.drives.map(d => `<button class="text-btn drive-btn ${data.current.startsWith(d)?'active':''}" onclick="Converter.browseDir('${d.replace(/\\/g,'\\\\')}')">${d}</button>`).join('');
+                const driveButtons = data.drives.map(d => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'text-btn drive-btn' + (data.current && data.current.startsWith(d) ? ' active' : '');
+                    btn.textContent = d;
+                    btn.addEventListener('click', () => this.browseDir(d));
+                    return btn;
+                });
+                driveList.replaceChildren(...driveButtons);
             }
 
             // Folders and Files
-            list.innerHTML = '';
-            (data.entries || []).forEach(e => {
+            const items = (data.entries || []).map(e => {
                 const item = document.createElement('div');
                 item.className = 'fp-item ' + (e.isDir ? 'dir' : 'file');
                 
@@ -154,12 +194,20 @@ const Converter = {
                 const separator = data.current.includes('\\') ? '\\' : '/';
                 const fullPath = data.current.replace(/[\/\\]$/, '') + separator + e.name;
 
-                item.innerHTML = `
-                    <span class="icon">${e.isDir ? '📁' : '📄'}</span>
-                    <span class="name">${e.name}</span>
-                    <span class="size">${e.isDir ? '' : (e.size / 1024 / 1024).toFixed(1) + ' MB'}</span>
-                `;
-                item.onclick = () => {
+                const iconSpan = document.createElement('span');
+                iconSpan.className = 'icon';
+                iconSpan.textContent = e.isDir ? '📁' : '📄';
+
+                const nameSpan = document.createElement('span');
+                nameSpan.className = 'name';
+                nameSpan.textContent = e.name ?? '';
+
+                const sizeSpan = document.createElement('span');
+                sizeSpan.className = 'size';
+                sizeSpan.textContent = e.isDir ? '' : (e.size / 1024 / 1024).toFixed(1) + ' MB';
+
+                item.append(iconSpan, nameSpan, sizeSpan);
+                item.addEventListener('click', () => {
                     if (e.isDir) this.browseDir(fullPath);
                     else {
                         document.querySelectorAll('.fp-item').forEach(i => i.classList.remove('selected'));
@@ -168,10 +216,17 @@ const Converter = {
                         document.getElementById('fp-selected').textContent = e.name;
                         document.getElementById('fp-confirm').disabled = false;
                     }
-                };
-                list.appendChild(item);
+                });
+                return item;
             });
-        } catch (err) { console.error(err); list.innerHTML = '<div class="error">读取失败</div>'; }
+            list.replaceChildren(...items);
+        } catch (err) {
+            console.error(err);
+            const errDiv = document.createElement('div');
+            errDiv.className = 'error';
+            errDiv.textContent = '读取失败';
+            list.replaceChildren(errDiv);
+        }
     },
 
     async start() {
@@ -237,11 +292,19 @@ const Converter = {
                     }
 
                     if (type === 'log') {
-                        logEl.innerHTML += `<div>${data}</div>`;
+                        const lineEl = document.createElement('div');
+                        lineEl.textContent = data ?? '';
+                        logEl.appendChild(lineEl);
                     } else if (type === 'warn') {
-                        logEl.innerHTML += `<div class="log-warn">${data}</div>`;
+                        const lineEl = document.createElement('div');
+                        lineEl.className = 'log-warn';
+                        lineEl.textContent = data ?? '';
+                        logEl.appendChild(lineEl);
                     } else if (type === 'error') {
-                        logEl.innerHTML += `<div class="log-err">${data}</div>`;
+                        const lineEl = document.createElement('div');
+                        lineEl.className = 'log-err';
+                        lineEl.textContent = data ?? '';
+                        logEl.appendChild(lineEl);
                         App.showToast('转换过程出错', 'error');
                     } else if (type === 'success') {
                         App.showToast('模型转换成功');

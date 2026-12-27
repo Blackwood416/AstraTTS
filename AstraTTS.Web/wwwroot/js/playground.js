@@ -46,19 +46,26 @@ const Playground = {
         const select = document.getElementById('pg-avatar-select');
         const defaultId = App.getProp(App.state.config, 'defaultAvatarId');
         
-        select.innerHTML = App.state.avatars.map(a => {
-            const id = App.getProp(a, 'id');
+        const avatarOpts = App.state.avatars.map(a => {
+            const id = App.getProp(a, 'id') ?? '';
             const name = App.getProp(a, 'name');
-            return `<option value="${id}"${id === defaultId ? ' selected' : ''}>${name || id} (${id})</option>`;
-        }).join('');
+            const selected = id === defaultId;
+            return new Option(`${name || id} (${id})`, id, selected, selected);
+        });
+        select.replaceChildren(...avatarOpts);
 
         const updateRefs = () => {
             const avatarId = select.value;
             const avatar = App.state.avatars.find(a => App.getProp(a, 'id') === avatarId);
             const refSelect = document.getElementById('pg-ref-id');
             const refs = App.getProp(avatar, 'references') || [];
-            refSelect.innerHTML = '<option value="">使用默认</option>' + 
-                refs.map(r => `<option value="${r.id}">${r.name || r.id}</option>`).join('');
+            const refOpts = [new Option('使用默认', '')];
+            refs.forEach(r => {
+                const rid = App.getProp(r, 'id') ?? '';
+                const rname = App.getProp(r, 'name');
+                refOpts.push(new Option(rname || rid, rid));
+            });
+            refSelect.replaceChildren(...refOpts);
 
             // Update V2 params visibility
             const globalV2 = !!App.getProp(App.state.config, 'useEngineV2');
@@ -106,7 +113,7 @@ const Playground = {
         document.getElementById('pg-play-btn').disabled = true;
         document.getElementById('playing-status').style.display = 'block';
         document.getElementById('synth-perf-panel').style.display = 'none';
-        document.getElementById('pg-download-area').innerHTML = '';
+        document.getElementById('pg-download-area').replaceChildren();
 
         const startTime = performance.now();
         try {
@@ -126,8 +133,12 @@ const Playground = {
 
             // 下载链接
             const ts = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
-            document.getElementById('pg-download-area').innerHTML =
-                `<a href="${url}" download="tts_${ts}.wav" class="download-link">💾 下载本次合成音频 (WAV)</a>`;
+            const downloadLink = document.createElement('a');
+            downloadLink.href = url;
+            downloadLink.download = `tts_${ts}.wav`;
+            downloadLink.className = 'download-link';
+            downloadLink.textContent = '💾 下载本次合成音频 (WAV)';
+            document.getElementById('pg-download-area').replaceChildren(downloadLink);
 
             App.showToast('合成成功，开始播放');
         } catch (e) { App.showToast('合成错误: ' + e.message, 'error'); }
@@ -144,7 +155,7 @@ const Playground = {
         document.getElementById('pg-play-btn').disabled = true;
         document.getElementById('playing-status').style.display = 'block';
         document.getElementById('playing-status').textContent = '正在初始化流式音频...';
-        document.getElementById('pg-download-area').innerHTML = '';
+        document.getElementById('pg-download-area').replaceChildren();
         document.getElementById('synth-perf-panel').style.display = 'none';
 
         try {
@@ -249,8 +260,12 @@ const Playground = {
             const wavBlob = this.pcmToWav(allChunks, totalSamples, sampleRate);
             const wavUrl = URL.createObjectURL(wavBlob);
             const ts = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
-            document.getElementById('pg-download-area').innerHTML =
-                `<a href="${wavUrl}" download="tts_stream_${ts}.wav" class="download-link">💾 下载流式合成音频 (WAV, ${audioDuration.toFixed(1)}s)</a>`;
+            const streamLink = document.createElement('a');
+            streamLink.href = wavUrl;
+            streamLink.download = `tts_stream_${ts}.wav`;
+            streamLink.className = 'download-link';
+            streamLink.textContent = `💾 下载流式合成音频 (WAV, ${audioDuration.toFixed(1)}s)`;
+            document.getElementById('pg-download-area').replaceChildren(streamLink);
 
             App.showToast('流式合成完毕');
         } catch (e) { App.showToast('流式错误: ' + e.message, 'error'); }
@@ -338,8 +353,8 @@ const Playground = {
         const stressRefId = document.getElementById('stress-ref-id')?.value || '';
         
         const resultsTable = document.getElementById('stress-results-body');
-        resultsTable.innerHTML = '';
-        document.getElementById('stress-stats').innerHTML = '正在初始化...';
+        resultsTable.replaceChildren();
+        document.getElementById('stress-stats').textContent = '正在初始化...';
         document.getElementById('run-stress-btn').disabled = true;
         
         const tasks = [];
@@ -356,7 +371,20 @@ const Playground = {
 
             tasks.push(async (id) => {
                 const row = document.createElement('tr');
-                row.innerHTML = `<td>#${id}</td><td>${avatarId}</td><td class="status-pending">执行中...</td><td>-</td><td>-</td><td>-</td>`;
+                const idCell = document.createElement('td');
+                idCell.textContent = `#${id}`;
+                const avatarCell = document.createElement('td');
+                avatarCell.textContent = avatarId ?? '';
+                const statusCell = document.createElement('td');
+                statusCell.className = 'status-pending';
+                statusCell.textContent = '执行中...';
+                const latencyCell = document.createElement('td');
+                latencyCell.textContent = '-';
+                const durationCell = document.createElement('td');
+                durationCell.textContent = '-';
+                const downloadCell = document.createElement('td');
+                downloadCell.textContent = '-';
+                row.append(idCell, avatarCell, statusCell, latencyCell, durationCell, downloadCell);
                 resultsTable.prepend(row);
                 
                 const body = { text, avatarId };
@@ -382,7 +410,12 @@ const Playground = {
                         // 下载链接
                         const blob = await resp.blob();
                         const url = URL.createObjectURL(blob);
-                        row.cells[5].innerHTML = `<a href="${url}" download="stress_${id}.wav" title="下载">💾</a>`;
+                        const dlLink = document.createElement('a');
+                        dlLink.href = url;
+                        dlLink.download = `stress_${id}.wav`;
+                        dlLink.title = '下载';
+                        dlLink.textContent = '💾';
+                        row.cells[5].replaceChildren(dlLink);
                     } else {
                         row.cells[2].textContent = `失败 (${resp.status})`;
                         row.cells[2].className = 'status-fail';
@@ -422,11 +455,34 @@ const Playground = {
         const failed = completed - successful;
         const minStr = minLat < Infinity ? Math.round(minLat) : '-';
         const maxStr = maxLat > 0 ? Math.round(maxLat) : '-';
-        document.getElementById('stress-stats').innerHTML = 
-            `<span>进度: <strong>${completed}/${total}</strong></span> | ` +
-            `<span style="color:var(--online-color)">成功: ${successful}</span>` +
-            (failed > 0 ? ` | <span style="color:#ef4444">失败: ${failed}</span>` : '') +
-            ` | 平均: ${avgLat}ms | 最小: ${minStr}ms | 最大: ${maxStr}ms` +
-            ` | QPS: <strong>${qps}</strong> | 总耗时: ${elapsed.toFixed(1)}s`;
+        const statsEl = document.getElementById('stress-stats');
+        const nodes = [];
+
+        const progressSpan = document.createElement('span');
+        progressSpan.append('进度: ');
+        const progressStrong = document.createElement('strong');
+        progressStrong.textContent = `${completed}/${total}`;
+        progressSpan.appendChild(progressStrong);
+        nodes.push(progressSpan, ' | ');
+
+        const successSpan = document.createElement('span');
+        successSpan.style.color = 'var(--online-color)';
+        successSpan.textContent = `成功: ${successful}`;
+        nodes.push(successSpan);
+
+        if (failed > 0) {
+            const failSpan = document.createElement('span');
+            failSpan.style.color = '#ef4444';
+            failSpan.textContent = `失败: ${failed}`;
+            nodes.push(' | ', failSpan);
+        }
+
+        nodes.push(` | 平均: ${avgLat}ms | 最小: ${minStr}ms | 最大: ${maxStr}ms | QPS: `);
+
+        const qpsStrong = document.createElement('strong');
+        qpsStrong.textContent = qps;
+        nodes.push(qpsStrong, ` | 总耗时: ${elapsed.toFixed(1)}s`);
+
+        statsEl.replaceChildren(...nodes);
     }
 };

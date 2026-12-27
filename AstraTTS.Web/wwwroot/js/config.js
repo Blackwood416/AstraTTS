@@ -87,13 +87,15 @@ const Config = {
         const defaultId = App.getProp(c, 'defaultAvatarId') || '';
         const select = form.DefaultAvatarId;
         if (App.state.avatars.length === 0) {
-            select.innerHTML = `<option value="${defaultId}">${defaultId || '(无可用音色)'}</option>`;
+            select.replaceChildren(new Option(defaultId || '(无可用音色)', defaultId));
         } else {
-            select.innerHTML = App.state.avatars.map(a => {
-                const aid = App.getProp(a, 'id');
+            const opts = App.state.avatars.map(a => {
+                const aid = App.getProp(a, 'id') ?? '';
                 const aname = App.getProp(a, 'name');
-                return `<option value="${aid}"${aid === defaultId ? ' selected' : ''}>${aname || aid} (${aid})</option>`;
-            }).join('');
+                const selected = aid === defaultId;
+                return new Option(`${aname || aid} (${aid})`, aid, selected, selected);
+            });
+            select.replaceChildren(...opts);
         }
     },
 
