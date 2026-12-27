@@ -8,6 +8,12 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [CollectionDefinition("Symbols", DisableParallelization = true)]
+    public class SymbolsCollectionDefinition
+    {
+    }
+
+    [Collection("Symbols")]
     public class V2EngineTests
     {
         private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -71,27 +77,38 @@ namespace AstraTTS.Tests
         [Fact]
         public void TestSymbols_DynamicSymbolTable()
         {
-            var dynamicDict = new Dictionary<string, int>
+            var previous = Symbols.SnapshotDynamicSymbols();
+            try
             {
-                { "CUSTOM_PHONEME_X", 9999 },
-                { "CUSTOM_PHONEME_Y", 10000 }
-            };
+                var dynamicDict = new Dictionary<string, int>
+                {
+                    { "CUSTOM_PHONEME_X", 9999 },
+                    { "CUSTOM_PHONEME_Y", 10000 }
+                };
 
-            Symbols.LoadDynamicSymbols(dynamicDict);
+                Symbols.LoadDynamicSymbols(dynamicDict);
 
-            Assert.True(Symbols.HasDynamicSymbols);
-            Assert.Equal(9999, Symbols.GetIdV2("CUSTOM_PHONEME_X"));
-            Assert.Equal(10000, Symbols.GetIdV2("CUSTOM_PHONEME_Y"));
+                Assert.True(Symbols.HasDynamicSymbols);
+                Assert.Equal(9999, Symbols.GetIdV2("CUSTOM_PHONEME_X"));
+                Assert.Equal(10000, Symbols.GetIdV2("CUSTOM_PHONEME_Y"));
 
-            long[] ids = Symbols.GetIdsV2(new[] { "CUSTOM_PHONEME_X", "CUSTOM_PHONEME_Y" });
-            Assert.Equal(new long[] { 9999, 10000 }, ids);
+                long[] ids = Symbols.GetIdsV2(new[] { "CUSTOM_PHONEME_X", "CUSTOM_PHONEME_Y" });
+                Assert.Equal(new long[] { 9999, 10000 }, ids);
+
+                Symbols.ResetDynamicSymbols();
+                Assert.False(Symbols.HasDynamicSymbols);
+            }
+            finally
+            {
+                Symbols.RestoreDynamicSymbols(previous);
+            }
         }
 
-        [Fact]
+        [SkippableFact]
         public void TestV2ModelConfig_LoadsFromDefaultResources()
         {
             string configPath = Path.Combine(ProjectDir, "resources", "models_v2", "default", "config.json");
-            if (!File.Exists(configPath)) return; // Skip if resources are not present
+            Skip.If(!File.Exists(configPath), $"Default V2 model config not found: {configPath}");
 
             var config = V2ModelConfig.Load(configPath);
             Assert.NotNull(config.Model);
