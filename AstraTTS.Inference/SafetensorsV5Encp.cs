@@ -203,9 +203,14 @@ public sealed class SafetensorsV5Encp : IV5Encp
             }
         }
         sw?.Restart();
-        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
+        bool targetMatchesPrompt =
+            (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
+            (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
+        var feaTodo = targetMatchesPrompt
+            ? (float[])feaRef.Clone()
+            : DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
         if (sw != null)
-            Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} refDec={tRefDec:F1}ms{(feaRefHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
+            Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} refDec={tRefDec:F1}ms{(feaRefHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms{(targetMatchesPrompt ? "(alias)" : "")}");
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 

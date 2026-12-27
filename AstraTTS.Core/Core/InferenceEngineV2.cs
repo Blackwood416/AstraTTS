@@ -942,6 +942,8 @@ namespace AstraTTS.Core.Core
 
             // 拼接参考和目标词 ID (用于 SoVITS)
             var generatedTokens = new List<long>();
+            var validTokens = new List<long>();
+            const long EOS_TOKEN = 1024;
 
             // ========== 1. GPT Encoder ==========
             DebugLog("运行 GPT Encoder...");
@@ -1022,6 +1024,7 @@ namespace AstraTTS.Core.Core
             {
                 retryCount++;
                 generatedTokens.Clear();
+                validTokens.Clear();
                 GptStepCache? gptKvCache = null;
                 IVitsStream? sovitsStream = null;
                 Task<(float[] Audio, double Ms)>? pendingSovits = null;
@@ -1052,11 +1055,11 @@ namespace AstraTTS.Core.Core
 
                     long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature);
                     generatedTokens.Add(currentToken);
+                    if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
                     int lastEmitPosition = 0;
                     int lastAudioLength = 0;
                     int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
-                    const long EOS_TOKEN = 1024;
 
                     float[] attemptK = kCache, attemptV = vCache;
                     if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
@@ -1074,6 +1077,7 @@ namespace AstraTTS.Core.Core
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         generatedTokens.Add(currentToken);
+                        if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
@@ -1082,8 +1086,7 @@ namespace AstraTTS.Core.Core
 
                         if ((shouldEmit || isEOS))
                         {
-                            var tokensForVocoder = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
-                            if (tokensForVocoder.Length > 0 && v5Stream != null)
+                            if (validTokens.Count > 0 && v5Stream != null)
                             {
                                 // 先把已完成的后台窗口吐出去（不阻塞）：语义 token 生成越往后走，
                                 // 就越不该停下来等 GPU。
@@ -1099,8 +1102,9 @@ namespace AstraTTS.Core.Core
 
                                 // 上一个窗口还在跑时不要压新的（游标状态非线程安全）；
                                 // 也不要把“还凑不满一个窗口”的 Push 丢到后台，那是纯开销。
-                                if (pendingBlocks == null && tokensForVocoder.Length >= v5Stream.TokensNeededToEmit)
+                                if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
                                 {
+                                    var tokensForVocoder = validTokens.ToArray();
                                     if (streamPipeline)
                                     {
                                         pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS);
@@ -1131,15 +1135,23 @@ namespace AstraTTS.Core.Core
                                     }
                                     if (pendingSovits == null)
                                     {
-                                        int validCount = tokensForVocoder.Length;
+                                        int validCount = validTokens.Count;
                                         int targetChunk = !sovitsFirstEmitted
                                             ? sovitsFirstChunk
                                             : (sovitsLocalCalls == 1 ? sovitsFirstChunk : chunkSize);
                                         if (validCount - sovitsEmittedTokens >= targetChunk || (isEOS && (validCount > sovitsEmittedTokens || !sovitsFinalized)))
                                         {
-                                            var deltaTokens = validCount > sovitsEmittedTokens
-                                                ? tokensForVocoder[sovitsEmittedTokens..]
-                                                : Array.Empty<long>();
+                                            int deltaCount = validCount - sovitsEmittedTokens;
+                                            long[] deltaTokens;
+                                            if (deltaCount > 0)
+                                            {
+                                                deltaTokens = new long[deltaCount];
+                                                validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                            }
+                                            else
+                                            {
+                                                deltaTokens = Array.Empty<long>();
+                                            }
                                             bool finalNow = isEOS;
                                             if (!sovitsFirstEmitted)
                                             {
@@ -1182,24 +1194,34 @@ namespace AstraTTS.Core.Core
                                 }
                                 else
                                 {
-                                    var deltaTokens = tokensForVocoder.Length > sovitsEmittedTokens
-                                        ? tokensForVocoder[sovitsEmittedTokens..]
-                                        : Array.Empty<long>();
-                                    if (deltaTokens.Length > 0 || isEOS)
+                                    int validCount = validTokens.Count;
+                                    int deltaCount = validCount - sovitsEmittedTokens;
+                                    if (deltaCount > 0 || isEOS)
                                     {
+                                        long[] deltaTokens;
+                                        if (deltaCount > 0)
+                                        {
+                                            deltaTokens = new long[deltaCount];
+                                            validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                        }
+                                        else
+                                        {
+                                            deltaTokens = Array.Empty<long>();
+                                        }
                                         long st = Stopwatch.GetTimestamp();
                                         var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
                                         Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                         Stats.SovitsCalls++;
-                                        sovitsEmittedTokens = tokensForVocoder.Length;
+                                        sovitsEmittedTokens = validCount;
                                         if (isEOS) sovitsFinalized = true;
                                         if (chunkAudio.Length > 0) yield return chunkAudio;
                                     }
                                     lastEmitPosition = generatedTokens.Count;
                                 }
                             }
-                            else if (tokensForVocoder.Length > 0)
+                            else if (validTokens.Count > 0)
                             {
+                                var tokensForVocoder = validTokens.ToArray();
                                 var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
@@ -1249,10 +1271,17 @@ namespace AstraTTS.Core.Core
                         {
                             if (sovitsStream is IThreadedVitsStream tsFlush)
                                 tsFlush.MaxThreads = 0;
-                            var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
-                            var delta = tailTokens.Length > sovitsEmittedTokens
-                                ? tailTokens[sovitsEmittedTokens..]
-                                : Array.Empty<long>();
+                            int tailDeltaCount = validTokens.Count - sovitsEmittedTokens;
+                            long[] delta;
+                            if (tailDeltaCount > 0)
+                            {
+                                delta = new long[tailDeltaCount];
+                                validTokens.CopyTo(sovitsEmittedTokens, delta, 0, tailDeltaCount);
+                            }
+                            else
+                            {
+                                delta = Array.Empty<long>();
+                            }
                             long st = Stopwatch.GetTimestamp();
                             var tailAudio = sovitsStream.Push(delta, true);
                             Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
@@ -1283,9 +1312,9 @@ namespace AstraTTS.Core.Core
                         }
 
                         // EOS / 步数耗尽后把剩余声学帧冲出来（若已经在 Push 中冲完则为空操作）
-                        var tailTokens = generatedTokens.Where(t => t < EOS_TOKEN).ToArray();
-                        if (tailTokens.Length > 0)
+                        if (validTokens.Count > 0)
                         {
+                            var tailTokens = validTokens.ToArray();
                             foreach (var block in v5Stream.Push(tailTokens, true))
                             {
                                 if (block.Length > 0) yield return block;
@@ -1828,7 +1857,7 @@ namespace AstraTTS.Core.Core
             return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
         }
 
-        private float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
+        internal float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
                                                 int melCh, float stepSize)
         {
@@ -1838,12 +1867,17 @@ namespace AstraTTS.Core.Core
             for (int index = 0; index < steps; index++)
             {
                 float t = index * stepSize;
-                var velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
+                float[] velocity;
                 if (cfg > 1e-5f)
                 {
-                    var vneg = RunV5CfmStepNative(x, t, negative, melCh, frames);
+                    var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames);
+                    velocity = vpos;
                     for (int i = 0; i < velocity.Length; i++)
                         velocity[i] += cfg * (velocity[i] - vneg[i]);
+                }
+                else
+                {
+                    velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
                 }
                 for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
                 for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
@@ -1860,6 +1894,18 @@ namespace AstraTTS.Core.Core
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return velocity;
+        }
+
+        private (float[] Positive, float[] Negative) RunV5CfmStepPairNative(
+            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames)
+        {
+            var backend = _v5CfmStepBackend
+                ?? throw new InvalidOperationException("cfm_step 后端未加载");
+            long t0 = Stopwatch.GetTimestamp();
+            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond);
+            Stats.CfmStepCalls++;
+            Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return pair;
         }
 
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>

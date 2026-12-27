@@ -20,7 +20,7 @@ V5 分块 CFM 链路等价性验证
 from __future__ import annotations
 
 import argparse
-import os
+import json
 import sys
 from pathlib import Path
 
@@ -29,15 +29,22 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "converter"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
-from v5_ort_util import cfm_feed  # noqa: E402
+from v5_ort_util import V5CfmRunner  # noqa: E402
 
 
-def main(argv=None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="V5 分块 CFM 链路等价性验证")
     ap.add_argument("--models", default="resources/models_v2/v5turbo")
     ap.add_argument("--sovits", default="test_models/gsv-v5-pretrained/s2Gv5turbo.pth")
     ap.add_argument("--vocoder", default="test_models/gsv-v5-pretrained/vocoder.pth")
     ap.add_argument("--upstream", default=None)
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--cfg", type=float, default=0.0)
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     import v5_export as V
@@ -50,6 +57,15 @@ def main(argv=None) -> int:
     torch = W["torch"]
     from module.models_v5 import synthesize_v5_mel
 
+    cfg_path = Path(args.models) / "config.json"
+    precision = "fp32"
+    if cfg_path.exists():
+        precision = (json.loads(cfg_path.read_text(encoding="utf-8"))
+                     .get("export_options", {}).get("precision") or "fp32")
+    if precision == "fp16-weights":
+        V.round_modules_to_fp16(vits)
+    print(f"ONNX 精度: {precision}")
+
     torch.set_num_threads(8)
     torch.manual_seed(2024)
 
@@ -61,38 +77,8 @@ def main(argv=None) -> int:
         return ort.InferenceSession(str(Path(args.models) / name), so,
                                     providers=["CPUExecutionProvider"])
 
-    cfm_sess = sess("cfm_step.onnx")
+    cfm_runner = V5CfmRunner.from_model_dir(args.models, temperature=V.V5_TEMPERATURE)
     voc_sess = sess("vocoder_48k.onnx")
-
-    def cfm_step_ort(x, prompt_x, t, condition):
-        return cfm_sess.run(None, cfm_feed(
-            cfm_sess,
-            x.astype(np.float32),
-            prompt_x.astype(np.float32),
-            np.array([t], dtype=np.float32),
-            condition.astype(np.float32),
-        ))[0]
-
-    def cfm_inference_ort(condition, prompt, steps, cfg, noise):
-        """CFMV5.inference() 的 ONNX 版本；noise 为已乘 temperature 的初始噪声。"""
-        net_ch, frames = 100, condition.shape[1]
-        prompt_len = prompt.shape[2]
-        x = np.array(noise, dtype=np.float32).reshape(net_ch, frames) * V.V5_TEMPERATURE
-        x[:, :prompt_len] = 0.0
-        prompt_x = np.zeros((net_ch, frames), dtype=np.float32)
-        prompt_x[:, :prompt_len] = prompt[0].astype(np.float32)
-        zero_prompt = np.zeros_like(prompt_x)
-        step = 1.0 / steps
-        for i in range(steps):
-            t = i * step
-            v = cfm_step_ort(x[None], prompt_x[None], t, condition)
-            v = v[0]
-            if cfg > 1e-5:
-                neg = cfm_step_ort(x[None], zero_prompt[None], t, condition)[0]
-                v = v + cfg * (v - neg)
-            x = x + step * v
-            x[:, :prompt_len] = 0.0
-        return x
 
     def synthesize_v5_mel_ort(fea_ref, fea_todo, mel_ref, steps, cfg, noises):
         """synthesize_v5_mel() 的逐行等价复刻（AstraTTS RunV5Synthesis 的算法）。"""
@@ -116,9 +102,8 @@ def main(argv=None) -> int:
                 prompt = torch.cat((original_mel[:, :, :prefix], rolling_mel[:, :, -tail:]), dim=-1).numpy()
                 features = torch.cat((original_features[:, :, :prefix], rolling_features[:, :, -tail:]), dim=-1).numpy()
             mu = np.concatenate((features, target.numpy()), axis=-1).transpose(0, 2, 1)
-            generated = cfm_inference_ort(mu, prompt, steps, cfg, noises[cursor])
+            generated = cfm_runner.run(mu, prompt, steps=steps, cfg=cfg, noise=noises[cursor])
             cursor += 1
-            generated = generated[None, :, prompt.shape[2]:]
             results.append(torch.from_numpy(generated).float())
             rolling_mel = results[-1][:, :, -ref_frames:]
             rolling_features = target[:, :, -ref_frames:]
@@ -140,7 +125,7 @@ def main(argv=None) -> int:
         captured.append(out.clone())
         return out
 
-    steps, cfg = 4, 0.0
+    steps, cfg = args.steps, args.cfg
     torch.randn = patched_randn
     try:
         torch.manual_seed(777)

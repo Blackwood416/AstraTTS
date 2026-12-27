@@ -109,6 +109,11 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private readonly int[] _staticFrames = new int[2];
     private int _staticNext;
 
+    // Persistent batch static-condition upload cache (CFG positive/negative pair repeats across Euler steps).
+    private readonly float[]?[] _batchStaticRefs = new float[]?[MaxBatchSize];
+    private readonly int[] _batchStaticFrames = new int[MaxBatchSize];
+    private int _batchStaticCount;
+
     // Persistent mapped staging buffers + reusable CPU scratch for transpose.
     private VulkanBuffer? _uploadStaging;
     private void* _uploadPtr;
@@ -532,7 +537,15 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             _bTimeH = _batchWorkspace.Allocate(bytes[5]);
             _bTimeEmb = _batchWorkspace.Allocate(bytes[6]);
             _wsMaxBatchFrames = t;
+            InvalidateBatchStaticCache();
         }
+    }
+
+    private void InvalidateBatchStaticCache()
+    {
+        _batchStaticCount = 0;
+        Array.Clear(_batchStaticRefs, 0, _batchStaticRefs.Length);
+        Array.Clear(_batchStaticFrames, 0, _batchStaticFrames.Length);
     }
 
     private void RecordLinearF32(VulkanGraphRecorder rec, VulkanBufferSlice a, VulkanBufferSlice b,
@@ -913,6 +926,21 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     }
 
     /// <summary>
+    /// Runs a CFG positive/negative pair sharing (x, frames, t) as a single B = 2 batch submission,
+    /// reading attn_norm and DiT weights once and reusing cached _bStatic across Euler steps.
+    /// </summary>
+    public (float[] Positive, float[] Negative) StepPair(
+        float[] x, int frames, float t, float[] positiveCond, float[] negativeCond)
+    {
+        var pair = StepBatch(new[]
+        {
+            new V5CfmStepInput(x, frames, t, positiveCond),
+            new V5CfmStepInput(x, frames, t, negativeCond),
+        });
+        return (pair[0], pair[1]);
+    }
+
+    /// <summary>
     /// Runs a ragged cross-request batch (B = 1..4) with variable frame counts and time values in one
     /// Vulkan command buffer submission, flattening GEMMs along sum(frames) so model weights are read once.
     /// Conv1d and Attention stay physically isolated per sample via WorkGroupID.z and metadata offsets.
@@ -1014,18 +1042,39 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             ulong timeUpOff = Align(melBytes);
             ulong metaUpOff = timeUpOff + Align(timeBytes);
             ulong staticUpOff = metaUpOff + Align(metaBytes);
-            ulong upNeed = staticUpOff + Align(hiddenBytes);
+
+            bool staticCacheHit = _batchStaticCount == batch;
+            if (staticCacheHit)
+            {
+                for (int b = 0; b < batch; b++)
+                {
+                    if (_batchStaticFrames[b] != inputs[b].Frames ||
+                        !ReferenceEquals(_batchStaticRefs[b], inputs[b].StaticCond))
+                    {
+                        staticCacheHit = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!staticCacheHit)
+                _batchStaticCount = 0;
+
+            ulong upNeed = staticCacheHit ? staticUpOff : staticUpOff + Align(hiddenBytes);
             EnsureBatchStaging(upNeed, Align(melBytes), sumFrames);
 
             MemoryMarshal.AsBytes(_xTScratch.AsSpan(0, sumFrames * Mel)).CopyTo(new Span<byte>(_uploadPtr, (int)melBytes));
             MemoryMarshal.AsBytes(_timeSinCosBatch.AsSpan(0, uniqueT * TimeIn)).CopyTo(new Span<byte>((byte*)_uploadPtr + timeUpOff, (int)timeBytes));
             MemoryMarshal.AsBytes(_batchMetaHost.AsSpan(0, batch * 4)).CopyTo(new Span<byte>((byte*)_uploadPtr + metaUpOff, (int)metaBytes));
-            for (int b = 0; b < batch; b++)
+            if (!staticCacheHit)
             {
-                int baseT = (int)_batchMetaHost[b * 4 + 0];
-                var cond = inputs[b].StaticCond;
-                ulong dstOff = staticUpOff + (ulong)baseT * Hidden * 4UL;
-                MemoryMarshal.AsBytes(cond.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + dstOff, cond.Length * 4));
+                for (int b = 0; b < batch; b++)
+                {
+                    int baseT = (int)_batchMetaHost[b * 4 + 0];
+                    var cond = inputs[b].StaticCond;
+                    ulong dstOff = staticUpOff + (ulong)baseT * Hidden * 4UL;
+                    MemoryMarshal.AsBytes(cond.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + dstOff, cond.Length * 4));
+                }
             }
 
             var xTView = Sub(_xT, 0, melBytes);
@@ -1077,11 +1126,14 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = melBytes };
             var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = timeInView.Offset, size = timeBytes };
             var upMeta = new VkBufferCopy { srcOffset = metaUpOff, dstOffset = metaView.Offset, size = metaBytes };
-            var upStatic = new VkBufferCopy { srcOffset = staticUpOff, dstOffset = staticView.Offset, size = hiddenBytes };
             api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, xTView.Buffer.Buffer, 1, &upX);
             api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, timeInView.Buffer.Buffer, 1, &upTime);
             api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, metaView.Buffer.Buffer, 1, &upMeta);
-            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &upStatic);
+            if (!staticCacheHit)
+            {
+                var upStatic = new VkBufferCopy { srcOffset = staticUpOff, dstOffset = staticView.Offset, size = hiddenBytes };
+                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &upStatic);
+            }
             ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
                 VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
 
@@ -1179,6 +1231,21 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
 
             rec.EndAndWait();
 
+            if (!staticCacheHit)
+            {
+                for (int b = 0; b < batch; b++)
+                {
+                    _batchStaticRefs[b] = inputs[b].StaticCond;
+                    _batchStaticFrames[b] = inputs[b].Frames;
+                }
+                for (int b = batch; b < MaxBatchSize; b++)
+                {
+                    _batchStaticRefs[b] = null;
+                    _batchStaticFrames[b] = 0;
+                }
+                _batchStaticCount = batch;
+            }
+
             var velSpan = new ReadOnlySpan<float>(_downloadPtr, sumFrames * Mel);
             for (int b = 0; b < batch; b++)
             {
@@ -1223,6 +1290,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         }
         catch { }
         foreach (var b in _staticSlots) { try { b?.Dispose(); } catch { } }
+        InvalidateBatchStaticCache();
         try { _batchWorkspace?.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }

@@ -86,6 +86,8 @@ internal static unsafe class VulkanLoader
         return loaderVersion >= max ? max : loaderVersion;
     }
 
+    public static VkVersion MinVersion(VkVersion a, VkVersion b) => a <= b ? a : b;
+
     public static bool HasInstanceExtension(string name)
     {
         try

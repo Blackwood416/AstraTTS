@@ -33,10 +33,13 @@
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="$(OrtVersion)" Condition="'$(OrtDirectML)' == 'true'" />
     <PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- 显式固定传递依赖的安全版本，修复 NumSharp / jieba.NET 引入的高危/严重漏洞 -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="NumSharp" Version="0.30.0" />
     <PackageReference Include="SharpOpenJTalk.Lang" Version="2.0.3" />
+    <PackageReference Include="System.Drawing.Common" Version="10.0.16" />
     <PackageReference Include="Tokenizers.HuggingFace" Version="2.21.4" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
     <ProjectReference Include="..\AstraTTS.Vulkan\AstraTTS.Vulkan.csproj" />
   </ItemGroup>
