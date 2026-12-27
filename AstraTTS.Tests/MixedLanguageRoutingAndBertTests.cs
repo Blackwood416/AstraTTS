@@ -125,6 +125,22 @@ namespace AstraTTS.Tests
                     return _sharedJiebaDir;
                 }
 
+                string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+                string jiebaPkgRoot = Path.Combine(nugetRoot, "jieba.net");
+                if (Directory.Exists(jiebaPkgRoot))
+                {
+                    foreach (var verDir in Directory.GetDirectories(jiebaPkgRoot).OrderByDescending(d => d))
+                    {
+                        string resDir = Path.Combine(verDir, "Resources");
+                        if (File.Exists(Path.Combine(resDir, "pos_prob_start.json")))
+                        {
+                            _sharedJiebaDir = resDir;
+                            return _sharedJiebaDir;
+                        }
+                    }
+                }
+
                 // Process-scoped minimal jieba dictionary so PosSegmenter static initialization succeeds
                 // even when external resources/shared/g2p archives are not downloaded.
                 string dir = Path.Combine(Path.GetTempPath(), $"astratts_test_jieba_{Environment.ProcessId}");

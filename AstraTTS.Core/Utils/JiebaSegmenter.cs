@@ -10,15 +10,24 @@ namespace AstraTTS.Core.Utils
     /// </summary>
     public class JiebaSegmenter
     {
+        private static readonly object InitLock = new();
         private readonly PosSegmenter _posSeg;
 
         public JiebaSegmenter(string dictDir)
         {
-            if (!string.IsNullOrEmpty(dictDir))
+            lock (InitLock)
             {
-                ConfigManager.ConfigFileBaseDir = dictDir;
+                if (!string.IsNullOrEmpty(dictDir))
+                {
+                    ConfigManager.ConfigFileBaseDir = dictDir;
+                }
+                _posSeg = new PosSegmenter();
+                // Force JiebaNet's process-wide static singletons to finish loading
+                // while holding InitLock so concurrent constructions with different
+                // dictDir paths cannot interleave ConfigFileBaseDir mid-load.
+                _ = WordDictionary.Instance;
+                _ = JiebaNet.Segmenter.PosSeg.Viterbi.Instance;
             }
-            _posSeg = new PosSegmenter();
         }
 
         /// <summary>
