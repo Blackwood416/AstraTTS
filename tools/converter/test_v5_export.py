@@ -20,6 +20,7 @@ for _p in (_CONVERTER_DIR, _TOOLS_DIR):
         sys.path.insert(0, _p)
 
 import v5_export as V  # noqa: E402
+import verify_v5_pipeline as P  # noqa: E402
 import verify_v5_streaming as S  # noqa: E402
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -414,21 +415,87 @@ class ExportV5IntegrationTests(unittest.TestCase):
             self.assertIn("cfm_step_masked_pad_80_to_128", cfg["export_options"]["numeric_check"])
 
 
+def _make_v5_ckpt(declared_version: str | None = None) -> dict:
+    """Create a minimal V5 checkpoint dict compatible with V.detect_version."""
+    model_cfg = {}
+    if declared_version is not None:
+        model_cfg["version"] = declared_version
+    return {
+        "weight": {
+            "cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+            "ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+        },
+        "config": {"model": model_cfg},
+    }
+
+
 class VerifyV5StreamingOptionTests(unittest.TestCase):
     def test_reference_precision_option_defaults_to_fp32(self) -> None:
-        parser = S.build_arg_parser()
-        args_default = parser.parse_args([])
-        self.assertEqual(args_default.reference_precision, "fp32")
-        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_default.reference_precision))
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__):
+                parser = mod.build_arg_parser()
+                args_default = parser.parse_args([])
+                self.assertEqual(args_default.reference_precision, "fp32")
+                self.assertFalse(mod.should_round_reference_to_fp16("fp16-weights", args_default.reference_precision))
 
-        args_match = parser.parse_args(["--reference-precision", "match-export"])
-        self.assertEqual(args_match.reference_precision, "match-export")
-        self.assertTrue(S.should_round_reference_to_fp16("fp16-weights", args_match.reference_precision))
-        self.assertFalse(S.should_round_reference_to_fp16("fp32", args_match.reference_precision))
+                args_match = parser.parse_args(["--reference-precision", "match-export"])
+                self.assertEqual(args_match.reference_precision, "match-export")
+                self.assertTrue(mod.should_round_reference_to_fp16("fp16-weights", args_match.reference_precision))
+                self.assertFalse(mod.should_round_reference_to_fp16("fp32", args_match.reference_precision))
 
-        args_alias = parser.parse_args(["--reference_precision", "fp32"])
-        self.assertEqual(args_alias.reference_precision, "fp32")
-        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_alias.reference_precision))
+                args_alias = parser.parse_args(["--reference_precision", "fp32"])
+                self.assertEqual(args_alias.reference_precision, "fp32")
+                self.assertFalse(mod.should_round_reference_to_fp16("fp16-weights", args_alias.reference_precision))
+
+    def test_model_version_cli_flag_defaults_to_none_and_accepts_aliases(self) -> None:
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__):
+                parser = mod.build_arg_parser()
+                self.assertIsNone(parser.parse_args([]).model_version)
+                self.assertEqual(parser.parse_args(["--model-version", "v5dev"]).model_version, "v5dev")
+                self.assertEqual(parser.parse_args(["--model_version", "v5turbo"]).model_version, "v5turbo")
+
+    def test_model_version_resolution_precedence(self) -> None:
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory(prefix="v5_ver_") as tmp:
+                model_dir = Path(tmp)
+                cfg_path = model_dir / "config.json"
+
+                # 1. CLI flag overrides config.json and checkpoint metadata
+                cfg_path.write_text(json.dumps({"model": {"version": "v5turbo"}}), encoding="utf-8")
+                ckpt_turbo = _make_v5_ckpt("v5turbo")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_turbo, model_dir, cli_version="v5dev"),
+                    "v5dev",
+                )
+
+                # 2. config.json model.version overrides checkpoint metadata when CLI flag is omitted
+                cfg_path.write_text(json.dumps({"model": {"version": "v5dev"}}), encoding="utf-8")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_turbo, model_dir, cli_version=None),
+                    "v5dev",
+                )
+
+                # 3. Checkpoint metadata is used when config.json omits model.version
+                cfg_path.write_text(json.dumps({"export_options": {"precision": "fp16-weights"}}), encoding="utf-8")
+                ckpt_dev = _make_v5_ckpt("v5dev")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_dev, model_dir, cli_version=None),
+                    "v5dev",
+                )
+
+                # 4. Missing config.json passes None -> uses checkpoint metadata or falls back to v5turbo
+                cfg_path.unlink()
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_dev, model_dir, cli_version=None),
+                    "v5dev",
+                )
+                ckpt_undeclared = _make_v5_ckpt(None)
+                with self.assertLogs(V.log, level="WARNING"):
+                    self.assertEqual(
+                        mod.resolve_model_version(ckpt_undeclared, model_dir, cli_version=None),
+                        "v5turbo",
+                    )
 
 
 if __name__ == "__main__":
