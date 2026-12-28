@@ -76,6 +76,37 @@ namespace AstraTTS.Tests
         // 版本号与 IP 地址（不残留原始点号）
         [InlineData("v2.1.0", "v二点一点零")]
         [InlineData("192.168.1.1", "一百九十二点一百六十八点一点一")]
+        // 座机区号（须以 0 开头且不带单位后缀）与金额范围区分
+        [InlineData("010-12345678", "零一零 一二三四五六七八")]
+        [InlineData("0755-87654321", "零七五五 八七六五四三二一")]
+        [InlineData("1000-1000000元", "一千到一百万元")]
+        [InlineData("010-12345678kg", "十到一千两百三十四万五千六百七十八公斤")]
+        // 日期分隔符一致性、必填日/号与保留号字
+        [InlineData("2023年5月20号", "二零二三年五月二十号")]
+        [InlineData("5月20号", "五月二十号")]
+        [InlineData("5月20日", "五月二十日")]
+        [InlineData("2023年5月20个苹果", "二零二三年五月二十个苹果")]
+        [InlineData("1000-12.5", "一千到十二点五")]
+        [InlineData("2024/10/01", "二零二四年十月一日")]
+        [InlineData("2024.10.01", "二零二四年十月一日")]
+        // 带空格与重复单位/货币符号的范围，以及不匹配单位不合并
+        [InlineData("10 - 20%", "百分之十到百分之二十")]
+        [InlineData("10% - 20%", "百分之十到百分之二十")]
+        [InlineData("10℃~20℃", "十到二十摄氏度")]
+        [InlineData("10℃ - 20℃", "十到二十摄氏度")]
+        [InlineData("10℉~20℉", "十到二十华氏度")]
+        [InlineData("10cm~20cm", "十到二十厘米")]
+        [InlineData("10m~20m", "十到二十米")]
+        [InlineData("10L~20L", "十到二十升")]
+        [InlineData("¥10~¥20", "十到二十元")]
+        [InlineData("￥100 - ￥200", "一百到两百元")]
+        [InlineData("10cm~20kg", "十厘米~二十公斤")]
+        [InlineData("10L~20m", "十升~二十米")]
+        // 中文上下文负数与标签前缀区分
+        [InlineData("最低-5度", "最低负五度")]
+        [InlineData("气温-10.5度", "气温负十点五度")]
+        [InlineData("图-1", "图-一")]
+        [InlineData("编号-2", "编号-二")]
         public void Normalize_HandlesStructuredChineseText(string input, string expected)
         {
             Assert.Equal(expected, ChineseTextNormalizer.Normalize(input));

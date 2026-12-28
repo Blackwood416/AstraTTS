@@ -44,8 +44,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
         private const string UnsignedNumberPattern = @"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?";
         private const string SignedNumberPattern = @"-?" + UnsignedNumberPattern;
         // 范围连接符：~ / ～ / — / – 允许右侧负数；- 仅允许右侧非负。
-        private const string RangeSepAndRight = $@"(?:\s*(?:~|～|—|–)\s*({SignedNumberPattern})|\s*-\s*({UnsignedNumberPattern}))";
+        private const string RangeSepAndRight = $@"(?:\s*(?:~|～|—|–)\s*(?<rangeRightSigned>{SignedNumberPattern})|\s*-\s*(?<rangeRightUnsigned>{UnsignedNumberPattern}))";
         private const string UnitNamesPattern = @"km/h|km²|m²|㎡|cm|mm|km|kg|mg|ml|mL|GHz|MHz|Hz|kW";
+        // 常见中文标签前缀：后接 "-数字" 时视为分隔连字符而非负号（如 "步骤-1"、"图-2"）。
+        private const string LabelPrefixPattern =
+            @"步骤|编号|型号|代码|代号|版本|阶段|任务|方案|模块|测试|实验|样例|用例|附录|附件|项目|章节|条目|选项|问题|图|表|章|节|项|条|款|型|号|版|级|类|组|区|栋|座|楼|室|层|页|题|例|卷|册|篇|期";
 
         public static string Normalize(string text)
         {
@@ -63,19 +66,20 @@ namespace AstraTTS.Core.Frontend.TextNorm
                         return ConvertDigits(m.Groups[1].Value) + " " + ConvertDigits(m.Groups[2].Value) + " " + ConvertDigits(m.Groups[3].Value);
                     return ConvertDigits(m.Groups[4].Value) + " " + ConvertDigits(m.Groups[5].Value) + " " + ConvertDigits(m.Groups[6].Value);
                 });
-            text = Regex.Replace(text, @"(?<!\d)(\d{3,4})-(\d{7,8})(?!\d)",
+            text = Regex.Replace(text,
+                $@"(?<!\d)(0\d{{2,3}})-(\d{{7,8}})(?![\d.])(?!\s*(?:[%％‰℃℉元块]|°[CcFf]|(?i:{UnitNamesPattern})(?![A-Za-z])|[Lm](?![A-Za-z])))",
                 m => ConvertDigits(m.Groups[1].Value) + " " + ConvertDigits(m.Groups[2].Value));
 
             // 2. 日期（年份逐位读，月/日按基数词；校验月日范围避免误匹配）。
-            text = Regex.Replace(text, @"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?(?!\d)",
-                m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月" + ConvertCardinal(m.Groups[3].Value) + "日");
-            text = Regex.Replace(text, @"(?<![\d.])(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?![\d.])",
+            text = Regex.Replace(text, @"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*([日号])",
+                m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月" + ConvertCardinal(m.Groups[3].Value) + m.Groups[4].Value);
+            text = Regex.Replace(text, @"(?<![\d.])(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?![\d.])",
                 m =>
                 {
-                    int month = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
-                    int day = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                    int month = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                    int day = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
                     if (month < 1 || month > 12 || day < 1 || day > 31) return m.Value;
-                    return ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月" + ConvertCardinal(m.Groups[3].Value) + "日";
+                    return ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[3].Value) + "月" + ConvertCardinal(m.Groups[4].Value) + "日";
                 });
             text = Regex.Replace(text, @"(?<![\d-/.])((?:19|20)\d{2})[-/](0[1-9]|1[0-2])(?![\d-/.])",
                 m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月");
@@ -83,33 +87,48 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月");
             text = Regex.Replace(text, @"(?<!\d)(\d{4})\s*年",
                 m => ConvertYear(m.Groups[1].Value) + "年");
-            text = Regex.Replace(text, @"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]",
-                m => ConvertCardinal(m.Groups[1].Value) + "月" + ConvertCardinal(m.Groups[2].Value) + "日");
+            text = Regex.Replace(text, @"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*([日号])",
+                m => ConvertCardinal(m.Groups[1].Value) + "月" + ConvertCardinal(m.Groups[2].Value) + m.Groups[3].Value);
 
             // 3. 时间 HH:MM(:SS)（校验时分秒范围，避免将 98:85 等误读为时钟时间）。
             text = Regex.Replace(text, @"(?<!\d)(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?(?!\d)",
                 m => ConvertTime(m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Success ? m.Groups[3].Value : null) ?? m.Value);
 
-            // 4. 算术减法（先于连字符范围规则，避免将 "5 - 3 = 2" 误读为 "五到三"）。
-            text = Regex.Replace(text, @"(?<=\d)\s+-\s+(?=\d)", " 减 ");
-            text = Regex.Replace(text, @"(?<=\d)-(?=\d+(?:\.\d+)?\s*[=+×÷])", "减");
-
-            // 5. 带后缀单位/百分比/温度/货币的范围（先于单值单位规则，避免右侧单位先消耗右操作数）。
+            // 4. 带后缀单位/百分比/温度/货币的范围（先于减法与单值单位规则，避免 "10 - 20%" 被误判为减法或右侧单位先消耗右操作数）。
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*[%％]?{RangeSepAndRight}\s*[%％]",
                 m => ConvertPercent(m.Groups[1].Value, "百分之") + "到" + ConvertPercent(GetRangeRight(m), "百分之"));
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*‰?{RangeSepAndRight}\s*‰",
                 m => ConvertPercent(m.Groups[1].Value, "千分之") + "到" + ConvertPercent(GetRangeRight(m), "千分之"));
-            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern}){RangeSepAndRight}\s*(?:℃|°C|°c)",
+            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?:℃|°C|°c))?{RangeSepAndRight}\s*(?:℃|°C|°c)",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + "摄氏度");
-            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern}){RangeSepAndRight}\s*(?:℉|°F|°f)",
+            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?:℉|°F|°f))?{RangeSepAndRight}\s*(?:℉|°F|°f)",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + "华氏度");
-            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern}){RangeSepAndRight}\s*({UnitNamesPattern})(?![A-Za-z])",
-                m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + ChineseUnitMap[m.Groups[4].Value],
+            text = Regex.Replace(text,
+                $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?<leftUnit>{UnitNamesPattern})(?![A-Za-z]))?{RangeSepAndRight}\s*(?<rightUnit>{UnitNamesPattern})(?![A-Za-z])",
+                m =>
+                {
+                    string rightUnit = ChineseUnitMap[m.Groups["rightUnit"].Value];
+                    if (m.Groups["leftUnit"].Success && ChineseUnitMap[m.Groups["leftUnit"].Value] != rightUnit)
+                        return m.Value;
+                    return ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + rightUnit;
+                },
                 RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern}){RangeSepAndRight}\s*(L|m)(?![A-Za-z])",
-                m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + (m.Groups[4].Value == "L" ? "升" : "米"));
-            text = Regex.Replace(text, $@"[¥￥]\s*({UnsignedNumberPattern}){RangeSepAndRight}",
+            text = Regex.Replace(text,
+                $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?<leftUnit>L|m)(?![A-Za-z]))?{RangeSepAndRight}\s*(?<rightUnit>L|m)(?![A-Za-z])",
+                m =>
+                {
+                    string rightUnit = m.Groups["rightUnit"].Value;
+                    if (m.Groups["leftUnit"].Success && m.Groups["leftUnit"].Value != rightUnit)
+                        return m.Value;
+                    return ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + (rightUnit == "L" ? "升" : "米");
+                });
+            text = Regex.Replace(text,
+                $@"[¥￥]\s*({UnsignedNumberPattern})(?:\s*(?:~|～|—|–)\s*[¥￥]?\s*(?<rangeRightSigned>{SignedNumberPattern})|\s*-\s*[¥￥]?\s*(?<rangeRightUnsigned>{UnsignedNumberPattern}))",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + "元");
+
+            // 5. 算术减法（先于普通连字符范围规则，避免将 "5 - 3 = 2" 误读为 "五到三"）。
+            text = Regex.Replace(text, @"(?<=\d)\s+-\s+(?=\d)", " 减 ");
+            text = Regex.Replace(text, @"(?<=\d)-(?=\d+(?:\.\d+)?\s*[=+×÷])", "减");
 
             // 6. 百分比 / 千分比（支持可选负号与千分位逗号）。
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*[%％]",
@@ -160,9 +179,9 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, @"(?<!\d)\d+(?:\.\d+){2,}(?!\d)",
                 m => string.Join("点", m.Value.Split('.').Select(ConvertCardinal)));
 
-            // 13. 负数（排除紧跟中文/字母/数字的连字符，避免 "步骤-1" 变成 "步骤负一"）。
-            text = Regex.Replace(text, $@"(^|[^\dA-Za-z\u4e00-\u9fff])-({UnsignedNumberPattern})",
-                m => m.Groups[1].Value + "负" + ConvertNumber(m.Groups[2].Value));
+            // 13. 负数（排除紧跟字母/数字及常见标签前缀的连字符，避免 "步骤-1" 变成 "步骤负一"，同时保留 "最低-5度" 的负号）。
+            text = Regex.Replace(text, $@"(?<![\dA-Za-z])(?<!(?:{LabelPrefixPattern}))-({UnsignedNumberPattern})",
+                m => "负" + ConvertNumber(m.Groups[1].Value));
 
             // 14. 数学符号。
             text = text.Replace("+", "加").Replace("=", "等于").Replace("×", "乘").Replace("÷", "除以");
@@ -195,7 +214,9 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string GetRangeRight(Match m)
         {
-            return m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+            return m.Groups["rangeRightSigned"].Success
+                ? m.Groups["rangeRightSigned"].Value
+                : m.Groups["rangeRightUnsigned"].Value;
         }
 
         private static string ConvertPercent(string numStr, string prefix)

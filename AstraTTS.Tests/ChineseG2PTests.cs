@@ -95,6 +95,23 @@ namespace AstraTTS.Tests
 
             // Cross-word consecutive third tones undergo ThreeSandhi
             Assert.Equal(new[] { "w", "o2", "h", "en2", "h", "ao3" }, g2p.Process("我很好").Phones);
+
+            // Partially unknown multi-character word ("你好": "你" is OOV in fixture, "好" is known)
+            // preserves known syllables instead of silencing the whole word.
+            var partialOov = g2p.Process("你好");
+            Assert.Equal(new[] { "SP", "h", "ao3" }, partialOov.Phones);
+            Assert.Equal(new[] { 1, 2 }, partialOov.Word2Ph);
+            Assert.NotNull(partialOov.PhoneSpans);
+            Assert.Equal(2, partialOov.PhoneSpans!.Length);
+            Assert.True(partialOov.PhoneSpans[0].ZeroBert);
+            Assert.False(partialOov.PhoneSpans[1].ZeroBert);
+
+            // Fully unknown multi-character word ("今天": neither char is in fixture) still emits SP per char.
+            var fullOov = g2p.Process("今天");
+            Assert.Equal(new[] { "SP", "SP" }, fullOov.Phones);
+            Assert.Equal(new[] { 1, 1 }, fullOov.Word2Ph);
+            Assert.NotNull(fullOov.PhoneSpans);
+            Assert.All(fullOov.PhoneSpans!, span => Assert.True(span.ZeroBert));
         }
 
         private sealed class MinimalChineseG2PFixture : IDisposable
