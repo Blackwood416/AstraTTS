@@ -491,7 +491,10 @@
                     <h2>模型转换</h2>
                     <p>将 GPT-SoVITS 权重转换为 AstraTTS 模型（V1 引擎 ONNX；V2 引擎自动生成 ONNX + native safetensors，支持 v2ProPlus / v5）</p>
                 </div>
-                <div id="converter-env-status" class="card" style="margin-bottom:1rem;padding:0.75rem 1rem;font-size:0.9rem;"></div>
+                <div class="card" style="margin-bottom:1rem;padding:0.75rem 1rem;font-size:0.9rem;display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;">
+                    <div id="converter-env-status" style="flex:1;"></div>
+                    <button type="button" class="text-btn" id="conv-env-refresh-btn" title="刷新依赖探测缓存" style="white-space:nowrap;">刷新环境</button>
+                </div>
                 <div class="card converter-form">
                     <div class="field">
                         <label>转换目标</label>
@@ -547,11 +550,12 @@
                         <label><input type="checkbox" id="conv-quantize"> 启用 INT8 动态量化</label>
                         <label><input type="checkbox" id="conv-clean" checked> 清理中间文件</label>
                     </div>
-                    <div style="display:flex;gap:0.75rem;margin-top:1rem;align-items:center;">
+                    <div style="display:flex;gap:0.75rem;margin-top:1rem;align-items:center;flex-wrap:wrap;">
                         <button type="button" class="primary-btn" id="conv-start-btn">
                             <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
                             <span>开始转换</span>
                         </button>
+                        <button type="button" class="secondary-btn" id="conv-cancel-btn" style="display: none;">取消转换</button>
                         <div id="converter-post-actions" style="display: none; gap: 0.75rem;">
                             <button type="button" class="btn btn-secondary" id="conv-open-output-btn">复制输出目录路径</button>
                             <button type="button" class="btn btn-primary" id="conv-import-ref-btn">导入参考音频</button>

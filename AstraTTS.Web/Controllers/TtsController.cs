@@ -900,6 +900,7 @@ namespace AstraTTS.Web.Controllers
             {
                 await _sdk.ReloadConfigAsync();
                 ModelCatalogService.InvalidateSharedCache();
+                ClearConverterDepCache();
                 return Ok(new { success = true, message = "Configuration reloaded successfully." });
             }
             catch (Exception ex)
@@ -1017,6 +1018,7 @@ namespace AstraTTS.Web.Controllers
                 updatedConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ApplyConfigAsync(updatedConfig);
                 ModelCatalogService.InvalidateSharedCache();
+                ClearConverterDepCache();
                 return Ok(new { success = true, message = "Configuration updated and saved successfully." });
             }
             catch (Exception ex)
@@ -1075,6 +1077,7 @@ namespace AstraTTS.Web.Controllers
                 resetConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ReloadConfigAsync();
                 ModelCatalogService.InvalidateSharedCache();
+                ClearConverterDepCache();
 
                 return Ok(new { success = true, message = "Configuration reset to default successfully." });
             }
@@ -1495,6 +1498,7 @@ namespace AstraTTS.Web.Controllers
                 updatedConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ApplyConfigAsync(updatedConfig);
                 ModelCatalogService.InvalidateSharedCache();
+                ClearConverterDepCache();
                 return Ok(new { success = true, message = "Changes saved and reloaded." });
             }
             catch (Exception ex)
@@ -1689,18 +1693,46 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<string, bool>>
-            _converterDepCache = new();
+        private sealed record ConverterDepCacheEntry(Dictionary<string, bool> Modules, DateTimeOffset ExpiresAt);
+
+        private static readonly TimeSpan ConverterDepCacheTtl = TimeSpan.FromSeconds(60);
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ConverterDepCacheEntry>
+            _converterDepCache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        internal static void ClearConverterDepCache() => _converterDepCache.Clear();
+
+        internal static bool TrySetConverterDepCacheExpiresAtForTest(string pythonPath, DateTimeOffset expiresAt)
+        {
+            if (!_converterDepCache.TryGetValue(pythonPath, out var entry))
+                return false;
+            _converterDepCache[pythonPath] = entry with { ExpiresAt = expiresAt };
+            return true;
+        }
+
+        private static void TryKillProcessTree(Process? process)
+        {
+            if (process == null) return;
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (ObjectDisposedException) { /* process already disposed */ }
+            catch (InvalidOperationException) { /* process already exited */ }
+            catch (System.ComponentModel.Win32Exception) { /* access denied or terminating */ }
+            catch { /* best effort cleanup */ }
+        }
 
         /// <summary>
-        /// 探测转换器 Python 环境的依赖（按解释器路径缓存：torch 等导入很慢）。
+        /// 探测转换器 Python 环境的依赖（按解释器路径缓存，带 TTL：torch 等导入很慢）。
         /// v5 导出需要上游 GPT-SoVITS 的完整依赖链（transformers / librosa / x_transformers ...），
         /// 打包内置的 Python runtime 并不包含，所以允许调用方指定另一个解释器。
         /// </summary>
         [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("converter/probe")]
-        public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null)
+        public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null, [FromQuery] bool refresh = false)
         {
             var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
             var configuredPython = _sdk.Config.ConverterPython;
@@ -1712,8 +1744,8 @@ namespace AstraTTS.Web.Controllers
                 pythonPath = resolvedPython;
             }
 
-            if (_converterDepCache.TryGetValue(pythonPath, out var cached))
-                return Ok(new { pythonPath, modules = cached });
+            if (!refresh && _converterDepCache.TryGetValue(pythonPath, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow)
+                return Ok(new { pythonPath, modules = cached.Modules });
 
             const string code =
                 "import importlib.util as u, json;" +
@@ -1741,11 +1773,25 @@ namespace AstraTTS.Web.Controllers
                 if (process == null)
                     return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "无法启动 Python" });
 
-                var stdoutTask = process.StandardOutput.ReadToEndAsync();
-                var stderrTask = process.StandardError.ReadToEndAsync();
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                try { await process.WaitForExitAsync(cts.Token); }
-                catch (OperationCanceledException) { try { process.Kill(true); } catch { /* ignore */ } }
+                var requestAborted = HttpContext?.RequestAborted ?? CancellationToken.None;
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+                cts.CancelAfter(TimeSpan.FromSeconds(60));
+                using var killReg = cts.Token.Register(() => TryKillProcessTree(process));
+
+                var stdoutTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+                var stderrTask = process.StandardError.ReadToEndAsync(cts.Token);
+                try
+                {
+                    await process.WaitForExitAsync(cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    TryKillProcessTree(process);
+                    if (requestAborted.IsCancellationRequested)
+                        return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "依赖探测已取消" });
+                    return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "依赖探测超时" });
+                }
+
                 var stdout = await stdoutTask;
                 _ = await stderrTask;
 
@@ -1756,8 +1802,12 @@ namespace AstraTTS.Web.Controllers
 
                 var modules = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, bool>>(json[start..])!
                               ?? new Dictionary<string, bool>();
-                _converterDepCache[pythonPath] = modules;
+                _converterDepCache[pythonPath] = new ConverterDepCacheEntry(modules, DateTimeOffset.UtcNow.Add(ConverterDepCacheTtl));
                 return Ok(new { pythonPath, modules });
+            }
+            catch (OperationCanceledException)
+            {
+                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = "依赖探测已取消" });
             }
             catch (Exception ex)
             {
@@ -1883,29 +1933,31 @@ namespace AstraTTS.Web.Controllers
 
             using var sseWriteLock = new SemaphoreSlim(1, 1);
 
-            async Task SendEvent(string type, string data)
+            async Task SendEvent(string type, string data, string? status = null, CancellationToken cancellationToken = default)
             {
-                if (requestAborted.IsCancellationRequested)
+                var ct = cancellationToken == default ? requestAborted : cancellationToken;
+                if (ct.IsCancellationRequested)
                     return;
 
                 bool acquired = false;
                 try
                 {
-                    await sseWriteLock.WaitAsync(requestAborted);
+                    await sseWriteLock.WaitAsync(ct);
                     acquired = true;
-                    if (requestAborted.IsCancellationRequested)
+                    if (ct.IsCancellationRequested)
                         return;
 
-                    await Response.WriteAsync(
-                        $"data: {System.Text.Json.JsonSerializer.Serialize(new { type, data })}\n\n",
-                        requestAborted);
-                    await Response.Body.FlushAsync(requestAborted);
+                    var payload = status == null
+                        ? System.Text.Json.JsonSerializer.Serialize(new { type, data })
+                        : System.Text.Json.JsonSerializer.Serialize(new { type, data, status });
+                    await Response.WriteAsync($"data: {payload}\n\n", ct);
+                    await Response.Body.FlushAsync(ct);
                 }
-                catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     // Client disconnected mid-stream; stop writing SSE events.
                 }
-                catch (ObjectDisposedException) when (requestAborted.IsCancellationRequested)
+                catch (ObjectDisposedException) when (ct.IsCancellationRequested)
                 {
                     // Response stream disposed on disconnect.
                 }
@@ -1914,6 +1966,18 @@ namespace AstraTTS.Web.Controllers
                     if (acquired)
                         sseWriteLock.Release();
                 }
+            }
+
+            async Task TrySendTerminalError(string errorMessage)
+            {
+                if (requestAborted.IsCancellationRequested) return;
+                try
+                {
+                    await SendEvent("error", errorMessage);
+                    await SendEvent("done", "Process finished with error.", "error");
+                }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
             }
 
             try
@@ -1932,14 +1996,14 @@ namespace AstraTTS.Web.Controllers
                     if (!ConverterPythonPolicy.TryResolveAllowedPython(python, converterDir, configuredPython, out var resolvedPython, out var pythonError))
                     {
                         await SendEvent("error", pythonError ?? "不允许的 Python 解释器");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
                     pythonPath = resolvedPython;
                     if (Path.IsPathRooted(pythonPath) && !System.IO.File.Exists(pythonPath))
                     {
                         await SendEvent("error", $"指定的 Python 解释器不存在: {python}");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
                     await SendEvent("info", $"使用指定的 Python 解释器: {pythonPath}");
@@ -1953,7 +2017,7 @@ namespace AstraTTS.Web.Controllers
                     await SendEvent("error", isWindows
                         ? "Windows Python runtime not found: " + pythonPath
                         : "Python interpreter not found: " + pythonPath);
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
 
@@ -1961,19 +2025,19 @@ namespace AstraTTS.Web.Controllers
                 if (format != "v1" && format != "v2" && format != "v5")
                 {
                     await SendEvent("error", $"未知的转换目标 '{format}'，仅支持 v1 / v2 / v5");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
                 if (string.IsNullOrWhiteSpace(avatarId))
                 {
                     await SendEvent("error", "请填写目标音色 ID");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
                 if (!WebInputValidation.IsValidResourceId(avatarId))
                 {
                     await SendEvent("error", "音色 ID 只能包含字母、数字、下划线、连字符和点，且不能包含路径分隔符或 '..'");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
 
@@ -1984,13 +2048,13 @@ namespace AstraTTS.Web.Controllers
                     if (WebInputValidation.ContainsNullChar(value))
                     {
                         await SendEvent("error", $"{label} 路径包含非法字符");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return false;
                     }
                     if (!System.IO.File.Exists(value))
                     {
                         await SendEvent("error", $"{label} 文件不存在: {value}");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return false;
                     }
                     return true;
@@ -2004,13 +2068,13 @@ namespace AstraTTS.Web.Controllers
                     if (WebInputValidation.ContainsNullChar(upstream))
                     {
                         await SendEvent("error", "上游目录路径包含非法字符");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
                     if (!System.IO.Directory.Exists(upstream) && !System.IO.File.Exists(upstream))
                     {
                         await SendEvent("error", $"上游目录不存在: {upstream}");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
                 }
@@ -2020,7 +2084,7 @@ namespace AstraTTS.Web.Controllers
                 if (!System.IO.File.Exists(scriptPath))
                 {
                     await SendEvent("error", $"转换脚本不存在: {scriptPath}");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
 
@@ -2031,7 +2095,7 @@ namespace AstraTTS.Web.Controllers
                 if (!WebInputValidation.IsPathWithinRoot(outDir, modelRootDir))
                 {
                     await SendEvent("error", "输出目录必须位于模型资源目录内");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
                 var args = new List<string> { scriptPath };
@@ -2041,7 +2105,7 @@ namespace AstraTTS.Web.Controllers
                     if (string.IsNullOrWhiteSpace(ckpt) || string.IsNullOrWhiteSpace(pth))
                     {
                         await SendEvent("error", "V1 转换需要 GPT 权重 (.ckpt) 与 SoVITS 权重 (.pth)");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
 
@@ -2063,13 +2127,13 @@ namespace AstraTTS.Web.Controllers
                     {
                         await SendEvent("error",
                             $"缺少共享基础模型目录: {templatesDir}。v2/v5 模型需要其中的 bert / ssl / gpt_encoder / gpt_step 等子图。");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
                     if (string.IsNullOrWhiteSpace(pth))
                     {
                         await SendEvent("error", "请选择 SoVITS 权重 (.pth)");
-                        await SendEvent("done", "Process finished with error.");
+                        await SendEvent("done", "Process finished with error.", "error");
                         return;
                     }
 
@@ -2080,7 +2144,7 @@ namespace AstraTTS.Web.Controllers
                         if (string.IsNullOrWhiteSpace(ckpt))
                         {
                             await SendEvent("error", "v2ProPlus 转换需要 GPT 权重 (.ckpt)");
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
                         args.AddRange(new[] { "--gpt", ckpt! });
@@ -2090,7 +2154,7 @@ namespace AstraTTS.Web.Controllers
                         if (string.IsNullOrWhiteSpace(vocoder))
                         {
                             await SendEvent("error", "v5 转换需要 48 kHz 声码器权重 (vocoder.pth)");
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
 
@@ -2098,7 +2162,7 @@ namespace AstraTTS.Web.Controllers
                         if (version != "v5turbo" && version != "v5dev")
                         {
                             await SendEvent("error", $"未知的 v5 版本 '{version}'，仅支持 v5turbo / v5dev");
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
 
@@ -2106,7 +2170,7 @@ namespace AstraTTS.Web.Controllers
                         if (prec != "fp32" && prec != "fp16-weights")
                         {
                             await SendEvent("error", $"未知的导出精度 '{prec}'，仅支持 fp32 / fp16-weights");
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
 
@@ -2149,6 +2213,7 @@ namespace AstraTTS.Web.Controllers
                 if (process == null)
                 {
                     await SendEvent("error", "Failed to start converter process.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
 
@@ -2157,39 +2222,51 @@ namespace AstraTTS.Web.Controllers
                 var processToken = linkedCts.Token;
                 using var killReg = processToken.Register(() => TryKillProcessTree(process));
 
-                // Read stdout and stderr concurrently
-                var stdoutTask = Task.Run(async () =>
-                {
-                    try
-                    {
-                        while (await process.StandardOutput.ReadLineAsync(processToken) is { } line)
-                        {
-                            await SendEvent("log", line);
-                        }
-                    }
-                    catch (OperationCanceledException) when (processToken.IsCancellationRequested)
-                    {
-                        // Cancellation/timeout handled after tasks drain.
-                    }
-                });
-
-                var stderrTask = Task.Run(async () =>
-                {
-                    try
-                    {
-                        while (await process.StandardError.ReadLineAsync(processToken) is { } line)
-                        {
-                            await SendEvent("warn", line);
-                        }
-                    }
-                    catch (OperationCanceledException) when (processToken.IsCancellationRequested)
-                    {
-                        // Cancellation/timeout handled after tasks drain.
-                    }
-                });
-
+                Task? stdoutTask = null;
+                Task? stderrTask = null;
                 try
                 {
+                    // Read stdout and stderr concurrently; SSE writes are serialized via sseWriteLock
+                    stdoutTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            while (await process.StandardOutput.ReadLineAsync(processToken) is { } line)
+                            {
+                                await SendEvent("log", line);
+                            }
+                        }
+                        catch (OperationCanceledException) when (processToken.IsCancellationRequested)
+                        {
+                            // Cancellation/timeout handled after tasks drain.
+                        }
+                        catch
+                        {
+                            try { linkedCts.Cancel(); } catch { /* ignore */ }
+                            throw;
+                        }
+                    }, CancellationToken.None);
+
+                    stderrTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            while (await process.StandardError.ReadLineAsync(processToken) is { } line)
+                            {
+                                await SendEvent("warn", line);
+                            }
+                        }
+                        catch (OperationCanceledException) when (processToken.IsCancellationRequested)
+                        {
+                            // Cancellation/timeout handled after tasks drain.
+                        }
+                        catch
+                        {
+                            try { linkedCts.Cancel(); } catch { /* ignore */ }
+                            throw;
+                        }
+                    }, CancellationToken.None);
+
                     await Task.WhenAll(stdoutTask, stderrTask);
                     await process.WaitForExitAsync(processToken);
                     processToken.ThrowIfCancellationRequested();
@@ -2198,7 +2275,7 @@ namespace AstraTTS.Web.Controllers
                 {
                     TryKillProcessTree(process);
                     await SendEvent("error", $"Conversion timed out after {ConverterTimeout.TotalSeconds:F0}s.");
-                    await SendEvent("done", "Process finished with error.");
+                    await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
                 catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
@@ -2206,19 +2283,31 @@ namespace AstraTTS.Web.Controllers
                     TryKillProcessTree(process);
                     return;
                 }
+                finally
+                {
+                    TryKillProcessTree(process);
+                    if (stdoutTask != null || stderrTask != null)
+                    {
+                        try
+                        {
+                            var pending = new List<Task>(2);
+                            if (stdoutTask != null) pending.Add(stdoutTask);
+                            if (stderrTask != null) pending.Add(stderrTask);
+                            await Task.WhenAll(pending);
+                        }
+                        catch
+                        {
+                            // Already propagated by outer block or expected on cancellation
+                        }
+                    }
+                }
 
                 if (process.ExitCode == 0)
                 {
-                    // Auto-create references directory
-                    var refsDir = Path.Combine(_sdk.Config.AvatarsDir, avatarId, "references");
-                    Directory.CreateDirectory(refsDir);
-
-                    await SendEvent("success", $"Conversion completed successfully! Exit code: {process.ExitCode}");
-                    await SendEvent("refs_dir", refsDir);
                     if (format != "v1")
                     {
-                        // 转换器默认会继续调用 native_safetensors.py；这里再校验一次，
-                        // 避免只拿到 ONNX 的目录在 no-ORT V2 引擎里加载失败。
+                        // 转换器默认会继续调用 native_safetensors.py；先校验完整产物，
+                        // 再创建参考目录、刷新目录缓存并发出 success/refs_dir。
                         var required = format == "v2"
                             ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
                             : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
@@ -2226,58 +2315,48 @@ namespace AstraTTS.Web.Controllers
                         if (missing.Count > 0)
                         {
                             await SendEvent("error", "native safetensors 输出不完整，缺少: " + string.Join(", ", missing));
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
                         if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
                         {
                             await SendEvent("error", "缺少 sv_emb.npy；请确认共享模板目录包含该文件");
-                            await SendEvent("done", "Process finished with error.");
+                            await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
                         await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
                     }
+
+                    // Auto-create references directory and invalidate shared model catalog cache only after verification succeeds
+                    var refsDir = Path.Combine(_sdk.Config.AvatarsDir, avatarId, "references");
+                    Directory.CreateDirectory(refsDir);
+                    ModelCatalogService.InvalidateSharedCache();
+
+                    await SendEvent("success", $"Conversion completed successfully! Exit code: {process.ExitCode}");
+                    await SendEvent("refs_dir", refsDir);
+                    await SendEvent("done", "Process finished.", "success");
                 }
                 else
                 {
                     await SendEvent("error", $"Conversion failed with exit code: {process.ExitCode}");
+                    await SendEvent("done", "Process finished with error.", "error");
                 }
-
-                await SendEvent("done", "Process finished.");
             }
             catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
             {
-                // Client disconnected mid-stream; stop writing SSE events.
+                // Client disconnected or cancelled request; process tree has been terminated in finally.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Response stream disposed during client disconnect.
             }
             catch (Exception ex)
             {
-                await SendEvent("error", $"Exception: {ex.Message}");
-                await SendEvent("done", "Process finished with error.");
+                await TrySendTerminalError($"Exception: {ex.Message}");
             }
             finally
             {
                 ConverterRunLock.Release();
-            }
-        }
-
-        private static void TryKillProcessTree(Process process)
-        {
-            try
-            {
-                if (!process.HasExited)
-                    process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // Process already exited.
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                // Process exit race or access denied on exited process.
-            }
-            catch
-            {
-                // Best effort cleanup.
             }
         }
     }
