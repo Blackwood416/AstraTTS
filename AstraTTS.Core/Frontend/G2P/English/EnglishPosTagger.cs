@@ -96,14 +96,50 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return tags;
         }
 
+        private static readonly HashSet<string> StandalonePastMarkers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "yesterday", "ago", "previously", "before"
+        };
+
+        private static readonly HashSet<string> LastTimeNouns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "night", "week", "month", "year", "decade", "century",
+            "evening", "morning", "afternoon", "weekend", "time",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+            "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november", "december",
+            "spring", "summer", "autumn", "fall", "winter"
+        };
+
+        private static readonly HashSet<string> BareInfinitiveTriggers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "to",
+            "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+            "can't", "couldn't", "won't", "wouldn't", "shan't", "shouldn't", "mightn't", "mustn't",
+            "do", "does", "did", "don't", "doesn't", "didn't"
+        };
+
         /// <summary>
         /// 对标注结果进行启发式微调，修正模型权重导致的常见错误 (如 read + yesterday)。
         /// </summary>
         private void RefineTags(string[] tokens, string[] tags)
         {
-            // 简单启发式：如果在句子中发现了过去式时间状语，则将标注为 VBP (或 VB) 的 "read" 修正为 VBD
-            string[] pastMarkers = { "yesterday", "ago", "last", "previously", "before" };
-            bool hasPastMarker = tokens.Any(t => pastMarkers.Any(pm => string.Equals(t, pm, StringComparison.OrdinalIgnoreCase)));
+            bool hasPastMarker = false;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (StandalonePastMarkers.Contains(tokens[i]))
+                {
+                    hasPastMarker = true;
+                    break;
+                }
+                if (string.Equals(tokens[i], "last", StringComparison.OrdinalIgnoreCase) &&
+                    i + 1 < tokens.Length &&
+                    LastTimeNouns.Contains(tokens[i + 1]))
+                {
+                    hasPastMarker = true;
+                    break;
+                }
+            }
 
             if (hasPastMarker)
             {
@@ -111,6 +147,11 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 {
                     if (string.Equals(tokens[i], "read", StringComparison.OrdinalIgnoreCase))
                     {
+                        if (IsInfinitiveOrModalComplement(tokens, tags, i))
+                        {
+                            continue;
+                        }
+
                         // 如果模型将其标为 VBP (一般由于主语是 I/You/We/They 导致权重偏见)，
                         // 但由于有过去式状语，强制修正为 VBD
                         if (tags[i] == "VBP" || tags[i] == "VB")
@@ -120,6 +161,33 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     }
                 }
             }
+        }
+
+        private static bool IsInfinitiveOrModalComplement(string[] tokens, string[] tags, int index)
+        {
+            if (index <= 0) return false;
+
+            string prevToken = tokens[index - 1];
+            string prevTag = tags[index - 1];
+            if (prevTag == "TO" || prevTag == "MD" || BareInfinitiveTriggers.Contains(prevToken))
+            {
+                return true;
+            }
+
+            // Allow an intervening negation/adverb such as "did not read", "could never read", or "to quickly read".
+            if (index >= 2 && (string.Equals(prevToken, "not", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(prevToken, "never", StringComparison.OrdinalIgnoreCase) ||
+                               prevTag == "RB"))
+            {
+                string prev2Token = tokens[index - 2];
+                string prev2Tag = tags[index - 2];
+                if (prev2Tag == "TO" || prev2Tag == "MD" || BareInfinitiveTriggers.Contains(prev2Token))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private string Normalize(string word)
