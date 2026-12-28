@@ -711,6 +711,7 @@ namespace AstraTTS.Tests
             lease.Dispose();
             now = now.AddSeconds(61);
             Assert.Equal(1, router.EvictIdlePools(now));
+            await router.DrainBackgroundDisposalsAsync();
             Assert.Equal(1, router.PoolCount);
             Assert.True(router.IsInitialized);
             Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
@@ -757,6 +758,7 @@ namespace AstraTTS.Tests
             // Loading model3 at capacity (3) must evict model2, keeping default (pinned) and model1 (MRU).
             now = now.AddSeconds(10);
             using (await router.LeaseAsync("m3")) { }
+            await router.DrainBackgroundDisposalsAsync();
 
             Assert.Equal(3, router.PoolCount);
             Assert.True(router.IsInitialized);
@@ -852,6 +854,7 @@ namespace AstraTTS.Tests
             // 61 seconds after lease return (T=151): now idle past timeout, must be evicted while default stays.
             now = now.AddSeconds(31);
             Assert.Equal(1, router.EvictIdlePools(now));
+            await router.DrainBackgroundDisposalsAsync();
             Assert.Equal(1, router.PoolCount);
             Assert.True(router.IsInitialized);
             Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);

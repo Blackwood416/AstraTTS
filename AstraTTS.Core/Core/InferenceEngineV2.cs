@@ -75,6 +75,8 @@ namespace AstraTTS.Core.Core
         private IVqEncoder? _vqEncoderBackend;       // VQ encoder
         private IV5CfmCondition? _cfmCondBackend;     // V5 cfm_cond
         private VulkanRuntime? _vulkanRuntime;       // shared Vulkan runtime (M2+ accelerator)
+        private SharedVulkanRuntimeRegistry.VulkanRuntimeLease? _vulkanRuntimeLease;
+        private bool _ownsBertBackend = true;
         private IV5Encp? _v5EncpBackend;             // V5 decode_encp
         private KvCacheBufferPool? _kvCachePool;     // bounded pool of exact-size [24,1,1024,512] KV cache arrays
 
@@ -102,6 +104,7 @@ namespace AstraTTS.Core.Core
         }
 
         internal ModelLoaderSeams? TestSeams { get; set; }
+        internal IBertEncoder? BertBackend => _bertBackend;
         internal IGptEncoder? GptEncoderBackend => _gptEncoderBackend;
         internal ISovits? SovitsBackend => _sovitsBackend;
         internal IV5CfmStep? V5CfmStepBackend => _v5CfmStepBackend;
@@ -229,8 +232,19 @@ namespace AstraTTS.Core.Core
         }
 
         public void LoadModels(string modelDir, AstraTTS.Core.Config.TTSConfig config, IBertEncoder? sharedBertBackend = null)
+            => LoadModels(modelDir, config, sharedBertBackend, ownsBertBackend: true, vulkanRegistry: null, cancellationToken: default);
+
+        internal void LoadModels(
+            string modelDir,
+            AstraTTS.Core.Config.TTSConfig config,
+            IBertEncoder? sharedBertBackend,
+            bool ownsBertBackend,
+            SharedVulkanRuntimeRegistry? vulkanRegistry,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
+            _ownsBertBackend = ownsBertBackend;
             this.DebugMode = config.DebugMode;
             var sw = Stopwatch.StartNew();
             Console.WriteLine($"[V2] 加载模型目录: {modelDir}");
@@ -302,21 +316,33 @@ namespace AstraTTS.Core.Core
                 }
             }
             var seams = TestSeams;
+            cancellationToken.ThrowIfCancellationRequested();
             if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder || vkSovits)
             {
                 try
                 {
                     bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-                    _vulkanRuntime = seams?.CreateVulkanRuntime != null
-                        ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
-                        : VulkanRuntimeFactory != null
-                            ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
-                            : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
-                    Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    if (vulkanRegistry != null && seams?.CreateVulkanRuntime == null && VulkanRuntimeFactory == null)
+                    {
+                        _vulkanRuntimeLease = vulkanRegistry.Acquire(config.VulkanDeviceIndex, validation);
+                        _vulkanRuntime = _vulkanRuntimeLease.Runtime;
+                        Console.WriteLine($"[V2] 复用共享 Vulkan 运行时：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    }
+                    else
+                    {
+                        _vulkanRuntime = seams?.CreateVulkanRuntime != null
+                            ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
+                            : VulkanRuntimeFactory != null
+                                ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
+                                : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
+                        Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    }
                 }
                 catch (Exception ex) when (config.VulkanFallbackToCpu)
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
+                    try { _vulkanRuntimeLease?.Dispose(); } catch { /* best effort */ }
+                    _vulkanRuntimeLease = null;
                     _vulkanRuntime = null;
                     vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
                 }
@@ -609,7 +635,9 @@ namespace AstraTTS.Core.Core
 
             try
             {
-                Parallel.Invoke(tasks.ToArray());
+                cancellationToken.ThrowIfCancellationRequested();
+                Parallel.Invoke(new ParallelOptions { CancellationToken = cancellationToken }, tasks.ToArray());
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (_sovitsBackend != null)
                     Console.WriteLine("[V2] SoVITS 模型已加载");
@@ -653,7 +681,7 @@ namespace AstraTTS.Core.Core
 
                 _sharedResources = new SharedModelResources(
                     _sslBackend as IDisposable,
-                    _bertBackend as IDisposable,
+                    _ownsBertBackend ? _bertBackend as IDisposable : null,
                     _vqEncoderBackend as IDisposable,
                     _gptEncoderBackend as IDisposable,
                     _gptStepBackend as IDisposable,
@@ -663,7 +691,7 @@ namespace AstraTTS.Core.Core
                     _v5FrontendBackend as IDisposable,
                     _cfmCondBackend as IDisposable,
                     _v5EncpBackend as IDisposable,
-                    _vulkanRuntime,
+                    (IDisposable?)_vulkanRuntimeLease ?? _vulkanRuntime,
                     _kvCachePool);
             }
             catch
@@ -683,7 +711,8 @@ namespace AstraTTS.Core.Core
             }
 
             DisposeOne(_sslBackend);
-            DisposeOne(_bertBackend);
+            if (_ownsBertBackend)
+                DisposeOne(_bertBackend);
             DisposeOne(_vqEncoderBackend);
             DisposeOne(_gptEncoderBackend);
             DisposeOne(_gptStepBackend);
@@ -693,13 +722,23 @@ namespace AstraTTS.Core.Core
             DisposeOne(_v5FrontendBackend);
             DisposeOne(_cfmCondBackend);
             DisposeOne(_v5EncpBackend);
-            try { _vulkanRuntime?.Dispose(); }
-            catch { /* best effort */ }
+            if (_vulkanRuntimeLease != null)
+            {
+                try { _vulkanRuntimeLease.Dispose(); }
+                catch { /* best effort */ }
+                _vulkanRuntimeLease = null;
+            }
+            else
+            {
+                try { _vulkanRuntime?.Dispose(); }
+                catch { /* best effort */ }
+            }
             try { _kvCachePool?.Dispose(); }
             catch { /* best effort */ }
 
             _sslBackend = null;
             _bertBackend = null;
+            _ownsBertBackend = true;
             _vqEncoderBackend = null;
             _gptEncoderBackend = null;
             _gptStepBackend = null;
@@ -1878,8 +1917,17 @@ namespace AstraTTS.Core.Core
         {
             if (_vulkanRuntime != null && !HasActiveVulkanBackend)
             {
-                try { _vulkanRuntime.Dispose(); }
-                catch { /* best effort */ }
+                if (_vulkanRuntimeLease != null)
+                {
+                    try { _vulkanRuntimeLease.Dispose(); }
+                    catch { /* best effort */ }
+                    _vulkanRuntimeLease = null;
+                }
+                else
+                {
+                    try { _vulkanRuntime.Dispose(); }
+                    catch { /* best effort */ }
+                }
                 _vulkanRuntime = null;
             }
         }

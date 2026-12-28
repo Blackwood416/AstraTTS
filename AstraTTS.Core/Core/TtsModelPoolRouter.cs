@@ -47,9 +47,15 @@ namespace AstraTTS.Core.Core
         private readonly TTSConfig _config;
         private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
         private readonly Func<DateTime> _utcNow;
+        private readonly SharedVulkanRuntimeRegistry _vulkanRegistry;
+        private readonly SharedBertRegistry _bertRegistry;
+        private readonly AsyncDisposalQueue _disposalQueue;
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
         private bool _disposed;
+
+        internal SharedVulkanRuntimeRegistry VulkanRegistry => _vulkanRegistry;
+        internal SharedBertRegistry BertRegistry => _bertRegistry;
 
         private sealed class PoolSlot
         {
@@ -193,12 +199,30 @@ namespace AstraTTS.Core.Core
         {
         }
 
-        internal TtsModelPoolRouter(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory, Func<DateTime>? utcNow)
+        internal TtsModelPoolRouter(
+            TTSConfig config,
+            Func<TTSConfig, ITtsEngine>? engineFactory,
+            Func<DateTime>? utcNow,
+            SharedVulkanRuntimeRegistry? vulkanRegistry = null,
+            SharedBertRegistry? bertRegistry = null,
+            int disposalQueueCapacity = AsyncDisposalQueue.DefaultCapacity,
+            Action<Exception>? disposalErrorLogger = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _engineFactory = engineFactory;
             _utcNow = utcNow ?? (() => DateTime.UtcNow);
+            _vulkanRegistry = vulkanRegistry ?? new SharedVulkanRuntimeRegistry();
+            _bertRegistry = bertRegistry ?? new SharedBertRegistry();
+            _disposalQueue = new AsyncDisposalQueue(disposalQueueCapacity, disposalErrorLogger);
         }
+
+        internal Task DrainBackgroundDisposalsAsync(CancellationToken cancellationToken = default)
+            => _disposalQueue.WaitForIdleAsync(cancellationToken);
+
+        private ITtsEngine CreateDefaultEngine(TTSConfig config)
+            => config.UseEngineV2
+                ? new TtsEngineV2(_vulkanRegistry, _bertRegistry)
+                : new TtsEngineV1();
 
         /// <summary>
         /// 初始化默认音色对应的模型池（保持启动预热语义）。
@@ -337,7 +361,7 @@ namespace AstraTTS.Core.Core
             }
 
             foreach (var pool in toDispose)
-                pool.Dispose();
+                _disposalQueue.Enqueue(pool);
             return toDispose.Count;
         }
 
@@ -430,7 +454,8 @@ namespace AstraTTS.Core.Core
 
                     var poolConfig = CreatePoolConfig(_config, route.ModelId, route.UseEngineV2);
                     PoolSlot? createdSlot = null;
-                    var pool = new TtsEnginePool(poolConfig, _engineFactory, () =>
+                    var effectiveFactory = _engineFactory ?? CreateDefaultEngine;
+                    var pool = new TtsEnginePool(poolConfig, effectiveFactory, () =>
                     {
                         var s = Volatile.Read(ref createdSlot);
                         if (s != null) TouchSlot(s);
@@ -447,7 +472,7 @@ namespace AstraTTS.Core.Core
             if (toDispose != null)
             {
                 foreach (var pool in toDispose)
-                    pool.Dispose();
+                    _disposalQueue.Enqueue(pool);
             }
 
             return slot;
@@ -487,12 +512,12 @@ namespace AstraTTS.Core.Core
 
                 try
                 {
-                    await slot.Pool.InitializeAsync().ConfigureAwait(false);
+                    await slot.Pool.InitializeAsync(cancellationToken).ConfigureAwait(false);
                     slot.Initialized = true;
                 }
                 catch (Exception ex)
                 {
-                    // 初始化失败：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
+                    // 初始化失败或被取消：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
                     slot.InitError = ex;
                     RemoveSlot(slot);
                     slot.Pool.Dispose();
@@ -509,6 +534,7 @@ namespace AstraTTS.Core.Core
         {
             lock (_gate)
             {
+                slot.Evicted = true;
                 if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
                     _pools.Remove(slot.Key);
             }
@@ -547,6 +573,11 @@ namespace AstraTTS.Core.Core
                 // 池自身会延迟销毁仍有在途租约的引擎。
                 pool.Dispose();
             }
+
+            // 等待所有已入队的后台淘汰池释放完毕，再确定性释放共享 BERT / Vulkan 注册表。
+            _disposalQueue.Dispose();
+            _bertRegistry.Dispose();
+            _vulkanRegistry.Dispose();
         }
 
         /// <summary>
