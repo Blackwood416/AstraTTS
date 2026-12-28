@@ -434,7 +434,17 @@ namespace AstraTTS.Core.Core
             ',', ';', ':', '、', '，', '；', '：', '—', '…'
         };
 
+        private static readonly char[] InnerTagSentencePunctuation =
+        {
+            '。', '！', '？', '!', '?'
+        };
+
         internal static bool TrySplitOversizedChunk(string text, out string left, out string right)
+        {
+            return TrySplitOversizedChunkCore(text, allowSentencePunctuation: false, out left, out right);
+        }
+
+        private static bool TrySplitOversizedChunkCore(string text, bool allowSentencePunctuation, out string left, out string right)
         {
             left = "";
             right = "";
@@ -449,7 +459,8 @@ namespace AstraTTS.Core.Core
 
             // 1. 优先在距离中点最近的次级标点后切分（保留标点在左半段，且不拆开 {...} 标签）
             int bestPuncIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: true,
-                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0);
+                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0 ||
+                     (allowSentencePunctuation && Array.IndexOf(InnerTagSentencePunctuation, c) >= 0));
             if (bestPuncIdx >= 0)
             {
                 left = trimmed[..(bestPuncIdx + 1)].Trim();
@@ -500,7 +511,65 @@ namespace AstraTTS.Core.Core
                     return true;
             }
 
+            // 4. 单个超长 {lang ...} 标签回退：拆分内部文本并为两侧重新包裹相同的 {lang ...} 标签
+            if (TryExtractSingleLanguageTag(trimmed, out string lang, out string innerContent) &&
+                TrySplitOversizedChunkCore(innerContent, allowSentencePunctuation: true, out string innerLeft, out string innerRight))
+            {
+                left = $"{{{lang} {innerLeft}}}";
+                right = $"{{{lang} {innerRight}}}";
+                return true;
+            }
+
             return false;
+        }
+
+        private static bool TryExtractSingleLanguageTag(string trimmed, out string lang, out string content)
+        {
+            lang = "";
+            content = "";
+            if (trimmed.Length < 6 || trimmed[0] != '{' || trimmed[^1] != '}')
+                return false;
+
+            // 确保整个字符串仅由这一对最外层花括号包裹
+            int depth = 0;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (trimmed[i] == '{') depth++;
+                else if (trimmed[i] == '}')
+                {
+                    depth--;
+                    if (depth == 0 && i < trimmed.Length - 1)
+                        return false;
+                    if (depth < 0)
+                        return false;
+                }
+            }
+            if (depth != 0)
+                return false;
+
+            // 解析 2-3 位 ASCII 语言代码 + 空白 + 非空内容（与 TaggedTextParser.UnifiedTagRegex 一致）
+            int langEnd = 1;
+            while (langEnd < trimmed.Length - 1 && char.IsAsciiLetter(trimmed[langEnd]))
+                langEnd++;
+
+            int langLen = langEnd - 1;
+            if (langLen < 2 || langLen > 3)
+                return false;
+
+            if (langEnd >= trimmed.Length - 1 || !char.IsWhiteSpace(trimmed[langEnd]))
+                return false;
+
+            int contentStart = langEnd;
+            while (contentStart < trimmed.Length - 1 && char.IsWhiteSpace(trimmed[contentStart]))
+                contentStart++;
+
+            string extracted = trimmed[contentStart..^1].Trim();
+            if (extracted.Length < 2)
+                return false;
+
+            lang = trimmed[1..langEnd];
+            content = extracted;
+            return true;
         }
 
         private static int FindBestSplitIndex(string text, int targetMid, bool includeDelimiterInLeft, Func<char, bool> isDelimiter)
@@ -928,6 +997,10 @@ private int ResolveBertMaxThreads()
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (res, phoneIds, prepared, lockElapsedMs, timing) = PrepareFrontendUnencoded(text, options, explicitLanguage, cancellationToken);
+                if (!HasSpeechPhonemes(res))
+                {
+                    return;
+                }
                 if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(text, out string left, out string right))
                 {
                     CollectBudgetedChunks(left, options, explicitLanguage, maxTargetPhones, output, cancellationToken);

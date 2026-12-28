@@ -483,6 +483,90 @@ namespace AstraTTS.Tests
             Assert.True(TtsEngineV2.TrySplitOversizedChunk("你好{zh 5.3}世界", out var l4, out var r4));
             Assert.DoesNotContain("{", l4.Replace("{zh 5.3}", ""));
             Assert.DoesNotContain("}", r4.Replace("{zh 5.3}", ""));
+
+            // 5. 单个超长 {ja ...} 标签按次级标点切分并保留标签
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{ja こんにちは、世界、テストです}", out var l5, out var r5));
+            Assert.StartsWith("{ja ", l5);
+            Assert.EndsWith("}", l5);
+            Assert.StartsWith("{ja ", r5);
+            Assert.EndsWith("}", r5);
+            Assert.Equal("{ja こんにちは、}", l5);
+            Assert.Equal("{ja 世界、テストです}", r5);
+
+            // 6. 单个超长无标点 {zh ...} 标签按中点切分并保留标签
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 你好世界测试中文}", out var l6, out var r6));
+            Assert.Equal("{zh 你好世界}", l6);
+            Assert.Equal("{zh 测试中文}", r6);
+
+            // 7. 单个超长 {en ...} 标签按空白切分并保留标签
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en alpha beta gamma delta}", out var l7, out var r7));
+            Assert.Equal("{en alpha beta}", l7);
+            Assert.Equal("{en gamma delta}", r7);
+        }
+
+        [Fact]
+        public async Task PredictAsync_PunctuationOnlyAndQuotedInputs_DropPunctuationOnlyChunks()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_punc_drop_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, gptEnc, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 8);
+                using (tts)
+                {
+                    // 纯标点输入应被 CollectBudgetedChunks 跳过，不触发任何推理调用
+                    var puncResult = await tts.PredictAsync("...！？「」", new TtsOptions { Speed = 1.0f });
+                    Assert.Empty(puncResult.Audio);
+                    Assert.Equal(0, puncResult.TokenCount);
+                    Assert.Empty(gptEnc.RecordedTextLengths);
+                    Assert.Equal(0, sovits.CallCount);
+
+                    // 带引号对话不应产生额外的纯标点静音块
+                    var dialogueResult = await tts.PredictAsync("他说：“你好！”", new TtsOptions { Speed = 1.0f });
+                    Assert.Single(gptEnc.RecordedTextLengths);
+                    Assert.Equal(1, sovits.CallCount);
+                    Assert.NotEmpty(dialogueResult.Audio);
+
+                    // 流式路径同样跳过纯标点输入
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync("...！？", new TtsOptions { Speed = 1.0f }))
+                        streamChunks.Add(c);
+                    Assert.Empty(streamChunks);
+                    Assert.Single(gptEnc.RecordedTextLengths);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictAsync_OversizedSingleLanguageTag_SplitsCleanlyWithinBudget()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_tag_split_{Guid.NewGuid():N}");
+            try
+            {
+                // maxTargetPhones = (1024 - 10 - 850 - 8) / 5 = 31
+                var (tts, gptEnc, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 850, tokensPerChunk: 8);
+                using (tts)
+                {
+                    string longTagged = "{zh " + string.Join("，", Enumerable.Repeat("你好世界测试中文", 6)) + "}";
+                    var result = await tts.PredictAsync(longTagged, new TtsOptions { Speed = 1.0f });
+
+                    Assert.True(gptEnc.RecordedTextLengths.Count > 1, "超长单标签块应被拆分为多个带标签子块");
+                    Assert.All(gptEnc.RecordedTextLengths, totalTextLen =>
+                    {
+                        int chunkPhoneLen = totalTextLen - 10;
+                        Assert.True(chunkPhoneLen <= 31, $"拆分后的标签子块音素数 {chunkPhoneLen} 超过预算 31");
+                    });
+                    Assert.Equal(gptEnc.RecordedTextLengths.Count, sovits.CallCount);
+                    Assert.NotEmpty(result.Audio);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
         }
 
         [Fact]
