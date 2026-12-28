@@ -1,0 +1,360 @@
+{"id": "hc_001_polyphone", "category": "polyphone", "text": "这家银行的营业时间很长。", "expectedPhonesContains": ["y", "in2", "h", "ang2"]}
+{"id": "hc_002_polyphone", "category": "polyphone", "text": "行人请走人行横道。", "expectedPhonesContains": ["x", "ing2"]}
+{"id": "hc_003_polyphone", "category": "polyphone", "text": "这个问题非常重要，不要重复犯错。", "expectedPhonesContains": ["zh", "ong4", "y", "ao4"]}
+{"id": "hc_004_polyphone", "category": "polyphone", "text": "请重新检查一遍重量。"}
+{"id": "hc_005_polyphone", "category": "polyphone", "text": "湖泊的水面非常平静。", "expectedPhonesContains": ["h", "u2", "p", "o1"]}
+{"id": "hc_006_polyphone", "category": "polyphone", "text": "船只停泊在港口旁边。"}
+{"id": "hc_007_polyphone", "category": "polyphone", "text": "孩子长大了，头发也长长了。"}
+{"id": "hc_008_polyphone", "category": "polyphone", "text": "他是一位乐观的音乐家。", "expectedPhonesContains": ["y", "in1", "y", "ve4"]}
+{"id": "hc_009_polyphone", "category": "polyphone", "text": "大家都很开心，乐在其中。"}
+{"id": "hc_010_polyphone", "category": "polyphone", "text": "天色渐暗，灯火渐渐亮着。"}
+{"id": "hc_011_polyphone", "category": "polyphone", "text": "不要着急，慢慢来就行。"}
+{"id": "hc_012_polyphone", "category": "polyphone", "text": "我们必须得按时完成任务。"}
+{"id": "hc_013_polyphone", "category": "polyphone", "text": "他获得了年度最佳员工称号。", "expectedPhonesContains": ["h", "uo4", "d", "e2"]}
+{"id": "hc_014_polyphone", "category": "polyphone", "text": "请把空调温度调高两度。"}
+{"id": "hc_015_polyphone", "category": "polyphone", "text": "调查报告已经整理完毕。"}
+{"id": "hc_016_polyphone", "category": "polyphone", "text": "她的头发乌黑发亮。"}
+{"id": "hc_017_polyphone", "category": "polyphone", "text": "科技发展改变了人们的生活。"}
+{"id": "hc_018_polyphone", "category": "polyphone", "text": "他是个很好学、很好相处的人。"}
+{"id": "hc_019_polyphone", "category": "polyphone", "text": "为了梦想，他一直在努力。"}
+{"id": "hc_020_polyphone", "category": "polyphone", "text": "这件事究竟是为什么呢？"}
+{"id": "hc_021_polyphone", "category": "polyphone", "text": "和平与发展是时代的主题。"}
+{"id": "hc_022_polyphone", "category": "polyphone", "text": "天气暖和起来了，大家去公园吧。"}
+{"id": "hc_023_polyphone", "category": "polyphone", "text": "借来的书一定要按时归还。"}
+{"id": "hc_024_polyphone", "category": "polyphone", "text": "他还没有回到家里。"}
+{"id": "hc_025_polyphone", "category": "polyphone", "text": "请数一数这里有多少个苹果。"}
+{"id": "hc_026_polyphone", "category": "polyphone", "text": "数学是一门非常有趣的基础学科。"}
+{"id": "hc_027_polyphone", "category": "polyphone", "text": "清晨的朝阳照亮了整个山谷。"}
+{"id": "hc_028_polyphone", "category": "polyphone", "text": "请朝着正前方一直走。"}
+{"id": "hc_029_polyphone", "category": "polyphone", "text": "飞机正在缓慢降落到跑道上。"}
+{"id": "hc_030_polyphone", "category": "polyphone", "text": "敌军最终选择了投降。"}
+{"id": "hc_031_polyphone", "category": "polyphone", "text": "这个角色由著名演员来扮演。"}
+{"id": "hc_032_polyphone", "category": "polyphone", "text": "三角形的内角和是一百八十度。"}
+{"id": "hc_033_polyphone", "category": "polyphone", "text": "我觉得今天睡觉很踏实。"}
+{"id": "hc_034_polyphone", "category": "polyphone", "text": "经过深入讨论，问题终于解决了。"}
+{"id": "hc_035_polyphone", "category": "polyphone", "text": "他处理突发事件非常冷静。"}
+{"id": "hc_036_polyphone", "category": "polyphone", "text": "到处都是盛开的鲜花。"}
+{"id": "hc_037_polyphone", "category": "polyphone", "text": "这座古建筑流传着动人的传说。"}
+{"id": "hc_038_polyphone", "category": "polyphone", "text": "这部人物传记写得非常精彩。"}
+{"id": "hc_039_polyphone", "category": "polyphone", "text": "两者的差距其实并不明显。"}
+{"id": "hc_040_polyphone", "category": "polyphone", "text": "他明天要出差去南方考察。"}
+{"id": "hc_041_polyphone", "category": "polyphone", "text": "称重结果显示货物完全达标。"}
+{"id": "hc_042_polyphone", "category": "polyphone", "text": "这套衣服穿在他身上很称心。"}
+{"id": "hc_043_polyphone", "category": "polyphone", "text": "请乘坐地铁三号线前往机场。"}
+{"id": "hc_044_polyphone", "category": "polyphone", "text": "钢琴家弹奏了一首优美的曲子。"}
+{"id": "hc_045_polyphone", "category": "polyphone", "text": "子弹穿过靶心留下了清晰的痕迹。"}
+{"id": "hc_046_polyphone", "category": "polyphone", "text": "当时大家都觉得这个决定很正确。"}
+{"id": "hc_047_polyphone", "category": "polyphone", "text": "不要轻信谣言，以免上当受骗。"}
+{"id": "hc_048_polyphone", "category": "polyphone", "text": "大风把路边的小树吹倒了。"}
+{"id": "hc_049_polyphone", "category": "polyphone", "text": "请把杯子里的冷水倒掉。"}
+{"id": "hc_050_polyphone", "category": "polyphone", "text": "首都的交通网络四通八达。"}
+{"id": "hc_051_polyphone", "category": "polyphone", "text": "大家都非常喜欢这部新电影。"}
+{"id": "hc_052_polyphone", "category": "polyphone", "text": "他反复揣度对方的真实意图。"}
+{"id": "hc_053_polyphone", "category": "polyphone", "text": "今年夏天的气温比往年高了几度。"}
+{"id": "hc_054_polyphone", "category": "polyphone", "text": "请把这份材料分成三份保存。"}
+{"id": "hc_055_polyphone", "category": "polyphone", "text": "这是每个公民应尽的本分。"}
+{"id": "hc_056_polyphone", "category": "polyphone", "text": "路面非常干燥，注意防火安全。"}
+{"id": "hc_057_polyphone", "category": "polyphone", "text": "骨干力量正在加班加点推进项目。"}
+{"id": "hc_058_polyphone", "category": "polyphone", "text": "我们需要更换一台性能更强的服务器。"}
+{"id": "hc_059_polyphone", "category": "polyphone", "text": "超市里的蔬菜水果供应充足。"}
+{"id": "hc_060_polyphone", "category": "polyphone", "text": "冠军奖杯在灯光下熠熠生辉。"}
+{"id": "hc_061_polyphone", "category": "polyphone", "text": "请不要在图书馆里大声喝彩。"}
+{"id": "hc_062_polyphone", "category": "polyphone", "text": "口渴的时候喝一杯温水最舒服。"}
+{"id": "hc_063_polyphone", "category": "polyphone", "text": "放假期间景区游客数量大幅增加。"}
+{"id": "hc_064_polyphone", "category": "polyphone", "text": "这篇文章的真假还需要核实。"}
+{"id": "hc_065_polyphone", "category": "polyphone", "text": "会议将在十分钟后正式开始。"}
+{"id": "hc_066_polyphone", "category": "polyphone", "text": "将军率领部队取得了最终胜利。"}
+{"id": "hc_067_polyphone", "category": "polyphone", "text": "老师耐心地教导每一位学生。"}
+{"id": "hc_068_polyphone", "category": "polyphone", "text": "结果证明我们的判断完全准确。"}
+{"id": "hc_069_polyphone", "category": "polyphone", "text": "这棵苹果树今年结了不少果实。"}
+{"id": "hc_070_polyphone", "category": "polyphone", "text": "请把卷宗整理好放进档案柜。"}
+{"id": "hc_071_place_name", "category": "place_name", "text": "明天我将乘坐高铁从北京前往上海。"}
+{"id": "hc_072_place_name", "category": "place_name", "text": "重庆的夜景和火锅闻名全国。"}
+{"id": "hc_073_place_name", "category": "place_name", "text": "成都的大熊猫繁育研究基地非常受欢迎。"}
+{"id": "hc_074_place_name", "category": "place_name", "text": "西安拥有兵马俑和大雁塔等历史遗迹。"}
+{"id": "hc_075_place_name", "category": "place_name", "text": "哈尔滨的冰雪大世界每年冬天都吸引无数游客。"}
+{"id": "hc_076_place_name", "category": "place_name", "text": "厦门鼓浪屿的风景如诗如画。"}
+{"id": "hc_077_place_name", "category": "place_name", "text": "乌鲁木齐是新疆维吾尔自治区的首府。"}
+{"id": "hc_078_place_name", "category": "place_name", "text": "拉萨的布达拉宫矗立在红山之巅。"}
+{"id": "hc_079_place_name", "category": "place_name", "text": "呼和浩特周边是一望无际的草原。"}
+{"id": "hc_080_place_name", "category": "place_name", "text": "合肥近年来在科技创新领域发展迅速。"}
+{"id": "hc_081_place_name", "category": "place_name", "text": "安徽省的蚌埠和亳州都有悠久的历史。"}
+{"id": "hc_082_place_name", "category": "place_name", "text": "六安的茶叶品质非常优良。"}
+{"id": "hc_083_place_name", "category": "place_name", "text": "广州番禺的美食种类丰富多样。"}
+{"id": "hc_084_place_name", "category": "place_name", "text": "东莞和佛山都是制造业重镇。"}
+{"id": "hc_085_place_name", "category": "place_name", "text": "珠海情侣路沿着海岸线蜿蜒延伸。"}
+{"id": "hc_086_place_name", "category": "place_name", "text": "深圳的科技园区聚集了众多创新企业。"}
+{"id": "hc_087_place_name", "category": "place_name", "text": "苏州园林以其精巧的设计闻名于世。"}
+{"id": "hc_088_place_name", "category": "place_name", "text": "杭州西湖在春雨中显得格外迷人。"}
+{"id": "hc_089_place_name", "category": "place_name", "text": "南京夫子庙和玄武湖是热门景点。"}
+{"id": "hc_090_place_name", "category": "place_name", "text": "武汉长江大桥连接了武昌和汉阳。"}
+{"id": "hc_091_place_name", "category": "place_name", "text": "长沙橘子洲头是欣赏湘江的好地方。"}
+{"id": "hc_092_place_name", "category": "place_name", "text": "郑州是中原地区重要的铁路枢纽。"}
+{"id": "hc_093_place_name", "category": "place_name", "text": "济南素有泉城的美誉，趵突泉清澈见底。"}
+{"id": "hc_094_place_name", "category": "place_name", "text": "青岛的海风和红瓦绿树令人流连忘返。"}
+{"id": "hc_095_place_name", "category": "place_name", "text": "大连的滨海路非常适合徒步旅行。"}
+{"id": "hc_096_place_name", "category": "place_name", "text": "沈阳故宫见证了清初的历史变迁。"}
+{"id": "hc_097_place_name", "category": "place_name", "text": "长春的汽车工业基础十分雄厚。"}
+{"id": "hc_098_place_name", "category": "place_name", "text": "昆明四季如春，滇池风光旖旎。"}
+{"id": "hc_099_place_name", "category": "place_name", "text": "贵阳夏季气候凉爽，非常适合避暑。"}
+{"id": "hc_100_place_name", "category": "place_name", "text": "南宁的绿城美名远扬海外。"}
+{"id": "hc_101_place_name", "category": "place_name", "text": "海口和三亚是海南岛著名的旅游城市。"}
+{"id": "hc_102_place_name", "category": "place_name", "text": "太原的晋祠保留了大量宋代彩塑。"}
+{"id": "hc_103_place_name", "category": "place_name", "text": "石家庄周边有许多著名的历史文化名城。"}
+{"id": "hc_104_place_name", "category": "place_name", "text": "兰州的黄河铁桥横跨母亲河两岸。"}
+{"id": "hc_105_place_name", "category": "place_name", "text": "银川享有塞上江南的美称。"}
+{"id": "hc_106_place_name", "category": "place_name", "text": "西宁是通往青海湖的必经之地。"}
+{"id": "hc_107_place_name", "category": "place_name", "text": "台北的夜市小吃琳琅满目。"}
+{"id": "hc_108_place_name", "category": "place_name", "text": "香港维多利亚港的灯光秀璀璨夺目。"}
+{"id": "hc_109_place_name", "category": "place_name", "text": "澳门的历史城区被列入世界文化遗产。"}
+{"id": "hc_110_place_name", "category": "place_name", "text": "九寨沟的五花海色彩斑斓，宛如仙境。"}
+{"id": "hc_111_place_name", "category": "place_name", "text": "张家界的奇峰异石令人叹为观止。"}
+{"id": "hc_112_place_name", "category": "place_name", "text": "黄山迎客松是安徽旅游的标志性景观。"}
+{"id": "hc_113_place_name", "category": "place_name", "text": "登泰山观日出是许多人的心愿。"}
+{"id": "hc_114_place_name", "category": "place_name", "text": "峨眉山金顶云海翻腾，气势磅礴。"}
+{"id": "hc_115_place_name", "category": "place_name", "text": "我们计划秋天去京都和北海道欣赏红叶。"}
+{"id": "hc_116_number", "category": "number", "text": "一二三四五六七八九十。"}
+{"id": "hc_117_number", "category": "number", "text": "房间号是10001。", "expectedNormalizedContains": ["一万零一"]}
+{"id": "hc_118_number", "category": "number", "text": "今年一共卖出12万台设备。", "expectedNormalizedContains": ["十二万"]}
+{"id": "hc_119_number", "category": "number", "text": "这里有2个苹果和2本书。", "expectedNormalizedContains": ["两个", "两本"]}
+{"id": "hc_120_number", "category": "number", "text": "他在第2个路口左转，获得了第2名。", "expectedNormalizedContains": ["第二个", "第二名"]}
+{"id": "hc_121_number", "category": "number", "text": "这次活动共有200名志愿者参加。", "expectedNormalizedContains": ["两百"]}
+{"id": "hc_122_number", "category": "number", "text": "请记住2月14日这个特别的日子。", "expectedNormalizedContains": ["二月"]}
+{"id": "hc_123_number", "category": "number", "text": "我们合作了2年时间。", "expectedNormalizedContains": ["两年"]}
+{"id": "hc_124_number", "category": "number", "text": "圆周率大约等于3.1415926。", "expectedNormalizedContains": ["三点一四一五九二六"]}
+{"id": "hc_125_number", "category": "number", "text": "计算结果是1/2 + 3.14 = 3.64。", "expectedNormalizedContains": ["二分之一", "三点一四", "三点六四"]}
+{"id": "hc_126_number", "category": "number", "text": "简单减法5 - 3 = 2很容易理解。", "expectedNormalizedContains": ["五", "减", "三", "等于", "二"]}
+{"id": "hc_127_number", "category": "number", "text": "负分数-1/2在数轴的左侧。", "expectedNormalizedContains": ["负二分之一"]}
+{"id": "hc_128_number", "category": "number", "text": "总预算达到了￥1000000。", "expectedNormalizedContains": ["一百万元"]}
+{"id": "hc_129_number", "category": "number", "text": "精准测量值为123456.78。", "expectedNormalizedContains": ["十二万三千四百五十六点七八"]}
+{"id": "hc_130_number", "category": "number", "text": "人口普查数据为100,010,000人。"}
+{"id": "hc_131_number", "category": "number", "text": "联系电话是13800138000。", "expectedNormalizedContains": ["一三八零零一三八零零零"]}
+{"id": "hc_132_number", "category": "number", "text": "客服热线400-800-1234全天候为您服务。", "expectedNormalizedContains": ["四零零", "八零零", "一二三四"]}
+{"id": "hc_133_number", "category": "number", "text": "软件已经升级到v2.1.0版本。", "expectedNormalizedContains": ["二点一点零"]}
+{"id": "hc_134_number", "category": "number", "text": "局域网网关地址为192.168.1.1。", "expectedNormalizedContains": ["一百九十二点一百六十八点一点一"]}
+{"id": "hc_135_number", "category": "number", "text": "仓库里还有110箱货物待发。", "expectedNormalizedContains": ["一百一十"]}
+{"id": "hc_136_number", "category": "number", "text": "新城区规划面积为11000平方米。", "expectedNormalizedContains": ["一万一千"]}
+{"id": "hc_137_number", "category": "number", "text": "库存编码10100已经入库完毕。", "expectedNormalizedContains": ["一万零一百"]}
+{"id": "hc_138_number", "category": "number", "text": "本次测试包含10010条样本数据。", "expectedNormalizedContains": ["一万零一十"]}
+{"id": "hc_139_number", "category": "number", "text": "年度目标产量是120000件。", "expectedNormalizedContains": ["十二万"]}
+{"id": "hc_140_number", "category": "number", "text": "编号123456已经审核通过。", "expectedNormalizedContains": ["十二万三千四百五十六"]}
+{"id": "hc_141_number", "category": "number", "text": "序列号12345678请妥善保管。", "expectedNormalizedContains": ["一二三四五六七八"]}
+{"id": "hc_142_number", "category": "number", "text": "请按照步骤-1的要求完成初始化。", "expectedNormalizedContains": ["步骤"]}
+{"id": "hc_143_number", "category": "number", "text": "列表包含1,2,3三个数字选项。", "expectedNormalizedContains": ["一", "二", "三"]}
+{"id": "hc_144_number", "category": "number", "text": "零点五加上零点二五等于零点七五。"}
+{"id": "hc_145_number", "category": "number", "text": "0.05是一个很小的显著性阈值。", "expectedNormalizedContains": ["零点零五"]}
+{"id": "hc_146_number", "category": "number", "text": "海拔高度为8848.86米。", "expectedNormalizedContains": ["八千八百四十八点八六"]}
+{"id": "hc_147_number", "category": "number", "text": "他跑完了42.195公里全程马拉松。", "expectedNormalizedContains": ["四十二点一九五"]}
+{"id": "hc_148_number", "category": "number", "text": "订单数量从50增加到了500。", "expectedNormalizedContains": ["五十", "五百"]}
+{"id": "hc_149_number", "category": "number", "text": "第100次实验终于取得了成功。", "expectedNormalizedContains": ["一百"]}
+{"id": "hc_150_number", "category": "number", "text": "第1名和第3名之间只差0.1秒。", "expectedNormalizedContains": ["一", "三", "零点一"]}
+{"id": "hc_151_number", "category": "number", "text": "比例尺为1:50000的地形图很清晰。"}
+{"id": "hc_152_number", "category": "number", "text": "比分定格在3:2，主队惊险获胜。"}
+{"id": "hc_153_number", "category": "number", "text": "大楼共有38层，我们在18楼办公。", "expectedNormalizedContains": ["三十八", "十八"]}
+{"id": "hc_154_number", "category": "number", "text": "请打开课本第25页第4自然段。", "expectedNormalizedContains": ["二十五", "四"]}
+{"id": "hc_155_number", "category": "number", "text": "这辆公交车是302路快车。", "expectedNormalizedContains": ["三百零二"]}
+{"id": "hc_156_number", "category": "number", "text": "航班号是9876，请在12号登机口候机。", "expectedNormalizedContains": ["九千八百七十六", "十二"]}
+{"id": "hc_157_number", "category": "number", "text": "考试满分150分，他考了142.5分。", "expectedNormalizedContains": ["一百五十", "一百四十二点五"]}
+{"id": "hc_158_number", "category": "number", "text": "去年同期增长了3000台。", "expectedNormalizedContains": ["三千"]}
+{"id": "hc_159_number", "category": "number", "text": "公司成立于1998年，已有28年历史。", "expectedNormalizedContains": ["一九九八年", "二十八"]}
+{"id": "hc_160_number", "category": "number", "text": "我们买了20000块砖用来修缮围墙。", "expectedNormalizedContains": ["两万"]}
+{"id": "hc_161_number", "category": "number", "text": "一共有2000名观众观看了演出。", "expectedNormalizedContains": ["两千"]}
+{"id": "hc_162_number", "category": "number", "text": "零下温度-5℃表示低于冰点。", "expectedNormalizedContains": ["负五摄氏度"]}
+{"id": "hc_163_number", "category": "number", "text": "区间3/4大于2/3。", "expectedNormalizedContains": ["四分之三", "三分之二"]}
+{"id": "hc_164_number", "category": "number", "text": "请核对验证码608921是否有效。"}
+{"id": "hc_165_number", "category": "number", "text": "服务器端口8080和443均已开放。", "expectedNormalizedContains": ["八千零八十", "四百四十三"]}
+{"id": "hc_166_number", "category": "number", "text": "今天走了10500步，完成了运动目标。", "expectedNormalizedContains": ["一万零五百"]}
+{"id": "hc_167_number", "category": "number", "text": "一共需要准备1000份宣传册。", "expectedNormalizedContains": ["一千"]}
+{"id": "hc_168_number", "category": "number", "text": "第999位顾客获得了幸运大奖。", "expectedNormalizedContains": ["九百九十九"]}
+{"id": "hc_169_number", "category": "number", "text": "模型参数量达到了7000000000。"}
+{"id": "hc_170_number", "category": "number", "text": "请把0和1两种状态分别记录下来。", "expectedNormalizedContains": ["零", "一"]}
+{"id": "hc_171_date_time", "category": "date_time", "text": "请于2024-10-01 10:30到A座3楼。", "expectedNormalizedContains": ["二零二四年十月一日", "十点三十分"], "forbiddenPhones": [":", "-"]}
+{"id": "hc_172_date_time", "category": "date_time", "text": "项目启动日期定在2023年5月20日。", "expectedNormalizedContains": ["二零二三年五月二十日"]}
+{"id": "hc_173_date_time", "category": "date_time", "text": "财务报表截止到2024-10。", "expectedNormalizedContains": ["二零二四年十月"]}
+{"id": "hc_174_date_time", "category": "date_time", "text": "会议将于2025/03/15上午召开。", "expectedNormalizedContains": ["二零二五年三月十五日"]}
+{"id": "hc_175_date_time", "category": "date_time", "text": "闹钟设定在10:00:00准时响起。", "expectedNormalizedContains": ["十点"], "forbiddenPhones": [":"]}
+{"id": "hc_176_date_time", "category": "date_time", "text": "计时器停在10:00:05。", "expectedNormalizedContains": ["十点零五秒"], "forbiddenPhones": [":"]}
+{"id": "hc_177_date_time", "category": "date_time", "text": "发射倒计时结束于10:30:05。", "expectedNormalizedContains": ["十点三十分零五秒"], "forbiddenPhones": [":"]}
+{"id": "hc_178_date_time", "category": "date_time", "text": "早班火车06:15发车，08:45到达。", "expectedNormalizedContains": ["六点十五分", "八点四十五分"], "forbiddenPhones": [":"]}
+{"id": "hc_179_date_time", "category": "date_time", "text": "午休时间从12:00开始到13:30结束。", "expectedNormalizedContains": ["十二点", "十三点三十分"], "forbiddenPhones": [":"]}
+{"id": "hc_180_date_time", "category": "date_time", "text": "晚间新闻在19:00准时播出。", "expectedNormalizedContains": ["十九点"], "forbiddenPhones": [":"]}
+{"id": "hc_181_date_time", "category": "date_time", "text": "系统维护窗口为23:55至次日02:05。", "expectedNormalizedContains": ["二十三点五十五分", "两点零五分"], "forbiddenPhones": [":"]}
+{"id": "hc_182_date_time", "category": "date_time", "text": "这份档案记录于1949-10-01。", "expectedNormalizedContains": ["一九四九年十月一日"], "forbiddenPhones": ["-"]}
+{"id": "hc_183_date_time", "category": "date_time", "text": "合同有效期至2030-12-31。", "expectedNormalizedContains": ["二零三零年十二月三十一日"], "forbiddenPhones": ["-"]}
+{"id": "hc_184_date_time", "category": "date_time", "text": "新版本发布于2026-01-09。", "expectedNormalizedContains": ["二零二六年一月九日"], "forbiddenPhones": ["-"]}
+{"id": "hc_185_date_time", "category": "date_time", "text": "请检查2024/02/29闰年日期处理。", "expectedNormalizedContains": ["二零二四年二月二十九日"]}
+{"id": "hc_186_date_time", "category": "date_time", "text": "学校将于9月1日正式开学。", "expectedNormalizedContains": ["九月一日"]}
+{"id": "hc_187_date_time", "category": "date_time", "text": "端午节在农历五月初五。"}
+{"id": "hc_188_date_time", "category": "date_time", "text": "中秋节是农历八月十五，家人团聚赏月。"}
+{"id": "hc_189_date_time", "category": "date_time", "text": "今天是星期三，明天是星期四。"}
+{"id": "hc_190_date_time", "category": "date_time", "text": "每周一、周三、周五上午九点半开例会。"}
+{"id": "hc_191_date_time", "category": "date_time", "text": "航班起飞时间调整为14:20。", "expectedNormalizedContains": ["十四点二十分"], "forbiddenPhones": [":"]}
+{"id": "hc_192_date_time", "category": "date_time", "text": "比赛开始时间是20:45。", "expectedNormalizedContains": ["二十点四十五分"], "forbiddenPhones": [":"]}
+{"id": "hc_193_date_time", "category": "date_time", "text": "系统日志时间戳为00:01:30。", "forbiddenPhones": [":"]}
+{"id": "hc_194_date_time", "category": "date_time", "text": "他在07:30出门，18:15回到家。", "expectedNormalizedContains": ["七点三十分", "十八点十五分"], "forbiddenPhones": [":"]}
+{"id": "hc_195_date_time", "category": "date_time", "text": "报名截止日期为2026年6月30日下午5点。", "expectedNormalizedContains": ["二零二六年六月三十日", "五点"]}
+{"id": "hc_196_date_time", "category": "date_time", "text": "2020-01-01是一个崭新的开始。", "expectedNormalizedContains": ["二零二零年一月一日"]}
+{"id": "hc_197_date_time", "category": "date_time", "text": "2008年8月8日北京奥运会盛大开幕。", "expectedNormalizedContains": ["二零零八年八月八日"]}
+{"id": "hc_198_date_time", "category": "date_time", "text": "1999年12月20日澳门回归祖国。", "expectedNormalizedContains": ["一九九九年十二月二十日"]}
+{"id": "hc_199_date_time", "category": "date_time", "text": "我们在2024-07-04进行了全面演练。", "expectedNormalizedContains": ["二零二四年七月四日"]}
+{"id": "hc_200_date_time", "category": "date_time", "text": "请预约15:40的门诊号。", "expectedNormalizedContains": ["十五点四十分"], "forbiddenPhones": [":"]}
+{"id": "hc_201_date_time", "category": "date_time", "text": "快递预计今天16:00前送达。", "expectedNormalizedContains": ["十六点"], "forbiddenPhones": [":"]}
+{"id": "hc_202_date_time", "category": "date_time", "text": "音乐会持续了2小时30分钟。", "expectedNormalizedContains": ["两小时", "三十分钟"]}
+{"id": "hc_203_date_time", "category": "date_time", "text": "距离截止时间只剩下45分钟了。", "expectedNormalizedContains": ["四十五分钟"]}
+{"id": "hc_204_date_time", "category": "date_time", "text": "去年第4季度营收创下新高。", "expectedNormalizedContains": ["四季度"]}
+{"id": "hc_205_date_time", "category": "date_time", "text": "上半年和下半年各安排一次大考。"}
+{"id": "hc_206_date_time", "category": "date_time", "text": "The conference starts on 10/1/2023.", "expectedNormalizedContains": ["october first"]}
+{"id": "hc_207_date_time", "category": "date_time", "text": "The release is scheduled for May 5, 2024."}
+{"id": "hc_208_date_time", "category": "date_time", "text": "Please submit the report by 12/31/2025."}
+{"id": "hc_209_date_time", "category": "date_time", "text": "We have a meeting at 9:30 AM tomorrow."}
+{"id": "hc_210_date_time", "category": "date_time", "text": "The flight departs at 6:45 PM sharp."}
+{"id": "hc_211_date_time", "category": "date_time", "text": "The deadline is January 15th at noon."}
+{"id": "hc_212_date_time", "category": "date_time", "text": "On July 4th, fireworks lit up the night sky."}
+{"id": "hc_213_date_time", "category": "date_time", "text": "本日は2024年10月1日です。"}
+{"id": "hc_214_date_time", "category": "date_time", "text": "会議は午後3時30分から始まります。"}
+{"id": "hc_215_date_time", "category": "date_time", "text": "明日の朝8時に駅で会いましょう。"}
+{"id": "hc_216_unit_currency", "category": "unit_currency", "text": "这件商品便宜了20%。", "expectedNormalizedContains": ["百分之二十"], "forbiddenPhones": ["P", "ER0"]}
+{"id": "hc_217_unit_currency", "category": "unit_currency", "text": "今年利率下调了3.5%。", "expectedNormalizedContains": ["百分之三点五"]}
+{"id": "hc_218_unit_currency", "category": "unit_currency", "text": "同比下降了-5%。", "expectedNormalizedContains": ["负百分之五"]}
+{"id": "hc_219_unit_currency", "category": "unit_currency", "text": "季度环比变化为-3.5%。", "expectedNormalizedContains": ["负百分之三点五"]}
+{"id": "hc_220_unit_currency", "category": "unit_currency", "text": "溶液浓度达到了5‰。", "expectedNormalizedContains": ["千分之五"]}
+{"id": "hc_221_unit_currency", "category": "unit_currency", "text": "误差率控制在-5‰以内。", "expectedNormalizedContains": ["负千分之五"]}
+{"id": "hc_222_unit_currency", "category": "unit_currency", "text": "增长幅度高达1000000%。", "expectedNormalizedContains": ["百分之一百万"]}
+{"id": "hc_223_unit_currency", "category": "unit_currency", "text": "折扣幅度在10-20%之间。", "expectedNormalizedContains": ["百分之十到百分之二十"]}
+{"id": "hc_224_unit_currency", "category": "unit_currency", "text": "这台笔记本售价￥8999。", "expectedNormalizedContains": ["八千九百九十九元"]}
+{"id": "hc_225_unit_currency", "category": "unit_currency", "text": "全套设备报价￥12800。", "expectedNormalizedContains": ["一万两千八百元"]}
+{"id": "hc_226_unit_currency", "category": "unit_currency", "text": "项目总投资￥1000000。", "expectedNormalizedContains": ["一百万元"]}
+{"id": "hc_227_unit_currency", "category": "unit_currency", "text": "账单调整金额为-￥100。", "expectedNormalizedContains": ["负一百元"]}
+{"id": "hc_228_unit_currency", "category": "unit_currency", "text": "他买了3kg苹果和500g葡萄。", "expectedNormalizedContains": ["三公斤"]}
+{"id": "hc_229_unit_currency", "category": "unit_currency", "text": "高速公路限速100km/h。", "expectedNormalizedContains": ["一百公里每小时"]}
+{"id": "hc_230_unit_currency", "category": "unit_currency", "text": "建议车速保持在100-200km/h的测试跑道区间。", "expectedNormalizedContains": ["一百到两百公里每小时"]}
+{"id": "hc_231_unit_currency", "category": "unit_currency", "text": "包裹重量大约在3-5kg左右。", "expectedNormalizedContains": ["三到五公斤"]}
+{"id": "hc_232_unit_currency", "category": "unit_currency", "text": "室外温度骤降到-5℃。", "expectedNormalizedContains": ["负五摄氏度"]}
+{"id": "hc_233_unit_currency", "category": "unit_currency", "text": "明天白天气温在10~20℃之间。", "expectedNormalizedContains": ["十到二十摄氏度"]}
+{"id": "hc_234_unit_currency", "category": "unit_currency", "text": "今天25°C，明天77°F，后天25℃。", "expectedNormalizedContains": ["二十五摄氏度", "七十七华氏度"]}
+{"id": "hc_235_unit_currency", "category": "unit_currency", "text": "处理器主频2.4GHz，带宽100MHz。"}
+{"id": "hc_236_unit_currency", "category": "unit_currency", "text": "显示器刷新率60Hz，采样率1000000Hz。", "expectedNormalizedContains": ["一百万赫兹"]}
+{"id": "hc_237_unit_currency", "category": "unit_currency", "text": "充电桩输出功率为5kW。"}
+{"id": "hc_238_unit_currency", "category": "unit_currency", "text": "这间公寓的建筑面积是120㎡。"}
+{"id": "hc_239_unit_currency", "category": "unit_currency", "text": "跑道全长400m，操场宽150m。"}
+{"id": "hc_240_unit_currency", "category": "unit_currency", "text": "这瓶矿泉水容量为550ml。"}
+{"id": "hc_241_unit_currency", "category": "unit_currency", "text": "汽车油箱容积为60L。"}
+{"id": "hc_242_unit_currency", "category": "unit_currency", "text": "这张照片尺寸是15cm乘以10cm。"}
+{"id": "hc_243_unit_currency", "category": "unit_currency", "text": "零件公差必须小于0.5mm。"}
+{"id": "hc_244_unit_currency", "category": "unit_currency", "text": "两座城市相距350km。"}
+{"id": "hc_245_unit_currency", "category": "unit_currency", "text": "这件外套标价$5.20。", "expectedNormalizedContains": ["five dollars and twenty cents"]}
+{"id": "hc_246_unit_currency", "category": "unit_currency", "text": "价格为$5.20，折合人民币很划算。", "expectedNormalizedContains": ["价格为", "five dollars and twenty cents"]}
+{"id": "hc_247_unit_currency", "category": "unit_currency", "text": "The ticket costs $120.50 per person."}
+{"id": "hc_248_unit_currency", "category": "unit_currency", "text": "We saved $500 during the winter sale."}
+{"id": "hc_249_unit_currency", "category": "unit_currency", "text": "It is 25℃ today in the afternoon."}
+{"id": "hc_250_unit_currency", "category": "unit_currency", "text": "The temperature dropped to -10℃ overnight."}
+{"id": "hc_251_unit_currency", "category": "unit_currency", "text": "The battery lasts for 12 hours at 50% brightness."}
+{"id": "hc_252_unit_currency", "category": "unit_currency", "text": "Inflation rose by 2.5% last quarter."}
+{"id": "hc_253_unit_currency", "category": "unit_currency", "text": "価格は¥1000です。"}
+{"id": "hc_254_unit_currency", "category": "unit_currency", "text": "税込みで¥2500になります。"}
+{"id": "hc_255_unit_currency", "category": "unit_currency", "text": "割引率は20%オフです。"}
+{"id": "hc_256_unit_currency", "category": "unit_currency", "text": "气温上升到了38.5℃，请注意防暑降温。", "expectedNormalizedContains": ["三十八点五摄氏度"]}
+{"id": "hc_257_unit_currency", "category": "unit_currency", "text": "本次货运总重量为2500kg。", "expectedNormalizedContains": ["两千五百公斤"]}
+{"id": "hc_258_unit_currency", "category": "unit_currency", "text": "列车运行速度达到了350km/h。", "expectedNormalizedContains": ["三百五十公里每小时"]}
+{"id": "hc_259_unit_currency", "category": "unit_currency", "text": "水深12.5m，能见度良好。"}
+{"id": "hc_260_unit_currency", "category": "unit_currency", "text": "请倒入200ml温牛奶搅拌均匀。"}
+{"id": "hc_261_unit_currency", "category": "unit_currency", "text": "每平方米单价￥15000。", "expectedNormalizedContains": ["一万五千元"]}
+{"id": "hc_262_unit_currency", "category": "unit_currency", "text": "年化收益率稳定在4.2%左右。", "expectedNormalizedContains": ["百分之四点二"]}
+{"id": "hc_263_unit_currency", "category": "unit_currency", "text": "合格率提升到了99.8%。", "expectedNormalizedContains": ["百分之九十九点八"]}
+{"id": "hc_264_unit_currency", "category": "unit_currency", "text": "空气湿度维持在45%到60%之间。", "expectedNormalizedContains": ["百分之四十五", "百分之六十"]}
+{"id": "hc_265_unit_currency", "category": "unit_currency", "text": "电费账单显示本月用电320度。", "expectedNormalizedContains": ["三百二十"]}
+{"id": "hc_266_mixed_language", "category": "mixed_language", "text": "建议您更换四Ｇ网络。", "expectedNormalizedContains": ["四G网络"], "expectedPhonesContains": ["JH", "IY1"]}
+{"id": "hc_267_mixed_language", "category": "mixed_language", "text": "请前往A座三楼办理登记。", "expectedNormalizedContains": ["A座"], "expectedPhonesContains": ["EY1"]}
+{"id": "hc_268_mixed_language", "category": "mixed_language", "text": "每天补充适量维生素C有益健康。"}
+{"id": "hc_269_mixed_language", "category": "mixed_language", "text": "GPT 5.3 Codex 刚刚发布。", "expectedNormalizedContains": ["五点三"]}
+{"id": "hc_270_mixed_language", "category": "mixed_language", "text": "GPT 5.3 Codex just released.", "expectedNormalizedContains": ["five point three"]}
+{"id": "hc_271_mixed_language", "category": "mixed_language", "text": "GPT{zh 5.3}-Codex支持多语言处理。", "expectedNormalizedContains": ["五点三"]}
+{"id": "hc_272_mixed_language", "category": "mixed_language", "text": "OpenAI发布了最新的多模态模型。"}
+{"id": "hc_273_mixed_language", "category": "mixed_language", "text": "AI is helpful for daily productivity."}
+{"id": "hc_274_mixed_language", "category": "mixed_language", "text": "GPT4的表现令人印象深刻。"}
+{"id": "hc_275_mixed_language", "category": "mixed_language", "text": "请用Python脚本处理这份JSON文件。"}
+{"id": "hc_276_mixed_language", "category": "mixed_language", "text": "后端接口通过HTTP协议返回数据。"}
+{"id": "hc_277_mixed_language", "category": "mixed_language", "text": "这台电脑配备了高性能CPU和GPU。"}
+{"id": "hc_278_mixed_language", "category": "mixed_language", "text": "我们在Docker容器中部署了新服务。"}
+{"id": "hc_279_mixed_language", "category": "mixed_language", "text": "请检查GitHub上的Pull Request状态。"}
+{"id": "hc_280_mixed_language", "category": "mixed_language", "text": "这款iPhone的屏幕显示效果非常出色。"}
+{"id": "hc_281_mixed_language", "category": "mixed_language", "text": "请把PDF报告发到我的Email里。"}
+{"id": "hc_282_mixed_language", "category": "mixed_language", "text": "前端页面使用HTML和CSS构建。"}
+{"id": "hc_283_mixed_language", "category": "mixed_language", "text": "数据库查询需要优化SQL语句。"}
+{"id": "hc_284_mixed_language", "category": "mixed_language", "text": "你好123，欢迎使用语音合成系统。", "expectedNormalizedContains": ["一百二十三"]}
+{"id": "hc_285_mixed_language", "category": "mixed_language", "text": "Apple 123 is a sample product code.", "expectedNormalizedContains": ["one hundred twenty three"]}
+{"id": "hc_286_mixed_language", "category": "mixed_language", "text": "今天天气真好，我们去吃ラーメン吧。"}
+{"id": "hc_287_mixed_language", "category": "mixed_language", "text": "我刚才在听《さくら》，旋律非常优美。"}
+{"id": "hc_288_mixed_language", "category": "mixed_language", "text": "東京タワーの夜景はとても綺麗です。"}
+{"id": "hc_289_mixed_language", "category": "mixed_language", "text": "明日は京都の図書館で本を読みます。"}
+{"id": "hc_290_mixed_language", "category": "mixed_language", "text": "コーヒーとケーキを注文しました。"}
+{"id": "hc_291_mixed_language", "category": "mixed_language", "text": "新幹線に乗って大阪へ出張します。"}
+{"id": "hc_292_mixed_language", "category": "mixed_language", "text": "新しいスマートフォンを買いました。"}
+{"id": "hc_293_mixed_language", "category": "mixed_language", "text": "日本の桜は四月に満開になります。"}
+{"id": "hc_294_mixed_language", "category": "mixed_language", "text": "駅前のレストランで夕食を食べました。"}
+{"id": "hc_295_mixed_language", "category": "mixed_language", "text": "このシステムは高速に動作します。"}
+{"id": "hc_296_mixed_language", "category": "mixed_language", "text": "Hello World, welcome to AstraTTS.", "expectedPhonesContains": ["HH", "W"]}
+{"id": "hc_297_mixed_language", "category": "mixed_language", "text": "I will read it carefully tonight.", "expectedPhonesContains": ["IY1"]}
+{"id": "hc_298_mixed_language", "category": "mixed_language", "text": "I read it yesterday morning.", "expectedPhonesContains": ["EH1"]}
+{"id": "hc_299_mixed_language", "category": "mixed_language", "text": "I have read this book twice."}
+{"id": "hc_300_mixed_language", "category": "mixed_language", "text": "The plumber replaced the old lead pipe.", "expectedPhonesContains": ["EH1"]}
+{"id": "hc_301_mixed_language", "category": "mixed_language", "text": "They lead the way through the forest.", "expectedPhonesContains": ["IY1"]}
+{"id": "hc_302_mixed_language", "category": "mixed_language", "text": "They present the award every autumn."}
+{"id": "hc_303_mixed_language", "category": "mixed_language", "text": "She bought a birthday present for him."}
+{"id": "hc_304_mixed_language", "category": "mixed_language", "text": "They live here near the river.", "expectedPhonesContains": ["IH1"]}
+{"id": "hc_305_mixed_language", "category": "mixed_language", "text": "We watched a live show downtown.", "expectedPhonesContains": ["AY1"]}
+{"id": "hc_306_mixed_language", "category": "mixed_language", "text": "I record a song in the studio."}
+{"id": "hc_307_mixed_language", "category": "mixed_language", "text": "She set a new record in swimming."}
+{"id": "hc_308_mixed_language", "category": "mixed_language", "text": "I object to that unfair proposal."}
+{"id": "hc_309_mixed_language", "category": "mixed_language", "text": "A bright flying object crossed the sky."}
+{"id": "hc_310_mixed_language", "category": "mixed_language", "text": "Please do not desert me in the storm."}
+{"id": "hc_311_mixed_language", "category": "mixed_language", "text": "Camels can survive in a hot desert."}
+{"id": "hc_312_mixed_language", "category": "mixed_language", "text": "Apple's price increased after the announcement."}
+{"id": "hc_313_mixed_language", "category": "mixed_language", "text": "A well-known researcher published a state-of-the-art paper."}
+{"id": "hc_314_mixed_language", "category": "mixed_language", "text": "The waterfall caused a sudden overload in the turbine."}
+{"id": "hc_315_mixed_language", "category": "mixed_language", "text": "It may rain tomorrow, so bring an umbrella."}
+{"id": "hc_316_punctuation", "category": "punctuation", "text": "“你好，”他说，“今天天气不错。”", "forbiddenPhones": ["“", "”"]}
+{"id": "hc_317_punctuation", "category": "punctuation", "text": "她笑着问：‘你准备好了吗？’", "forbiddenPhones": ["‘", "’"]}
+{"id": "hc_318_punctuation", "category": "punctuation", "text": "《红楼梦》是中国古典文学的巅峰之作。"}
+{"id": "hc_319_punctuation", "category": "punctuation", "text": "（注意：请务必提前十五分钟到场）"}
+{"id": "hc_320_punctuation", "category": "punctuation", "text": "【重要通知】本周五下午两点召开全体会议。"}
+{"id": "hc_321_punctuation", "category": "punctuation", "text": "苹果、香蕉、橙子、葡萄都是我喜欢的水果。"}
+{"id": "hc_322_punctuation", "category": "punctuation", "text": "他停顿了一下——然后坚定地点了点头。"}
+{"id": "hc_323_punctuation", "category": "punctuation", "text": "远方的山峦若隐若现……真是太美了！"}
+{"id": "hc_324_punctuation", "category": "punctuation", "text": "什么？你居然这么快就完成了！"}
+{"id": "hc_325_punctuation", "category": "punctuation", "text": "嗯，我知道了，马上就去处理。", "expectedPhonesContains": ["En2"], "forbiddenPhones": ["n2"]}
+{"id": "hc_326_punctuation", "category": "punctuation", "text": "嗯嗯，这个方案听起来很不错。", "expectedPhonesContains": ["En2"], "forbiddenPhones": ["n2"]}
+{"id": "hc_327_punctuation", "category": "punctuation", "text": "小院儿里种满了五颜六色的花儿。"}
+{"id": "hc_328_punctuation", "category": "punctuation", "text": "门儿开着，屋里一点儿也不冷。"}
+{"id": "hc_329_punctuation", "category": "punctuation", "text": "咱们一块儿去公园遛弯儿吧。"}
+{"id": "hc_330_punctuation", "category": "punctuation", "text": "你好，我很好，谢谢你的关心！"}
+{"id": "hc_331_punctuation", "category": "punctuation", "text": "一二三，木头人，不许说话不许动。"}
+{"id": "hc_332_punctuation", "category": "punctuation", "text": "一百个人里有一万种不同的想法。"}
+{"id": "hc_333_punctuation", "category": "punctuation", "text": "你不去没关系，反正也不重要。"}
+{"id": "hc_334_punctuation", "category": "punctuation", "text": "三个和尚没水喝的故事家喻户晓。"}
+{"id": "hc_335_punctuation", "category": "punctuation", "text": "土地肥沃，粮食获得了大丰收。"}
+{"id": "hc_336_punctuation", "category": "punctuation", "text": "网吧里传来一阵阵哈哈大笑声。"}
+{"id": "hc_337_punctuation", "category": "punctuation", "text": "飞机平稳落地，乘客们松了一口气。"}
+{"id": "hc_338_punctuation", "category": "punctuation", "text": "总金额已经核对无误，可以入账了。"}
+{"id": "hc_339_punctuation", "category": "punctuation", "text": "请看第一条；再看第二条；最后看第三条。"}
+{"id": "hc_340_punctuation", "category": "punctuation", "text": "她说：“成功需要坚持、耐心与智慧。”", "forbiddenPhones": ["“", "”"]}
+{"id": "hc_341_punctuation", "category": "punctuation", "text": "「おはようございます」と元気よく挨拶した。"}
+{"id": "hc_342_punctuation", "category": "punctuation", "text": "『銀河鉄道の夜』は宮沢賢治の代表作です。"}
+{"id": "hc_343_punctuation", "category": "punctuation", "text": "Please check [Section 2] and (Appendix A) before signing."}
+{"id": "hc_344_punctuation", "category": "punctuation", "text": "Wait... did you really say \"yes\" to the offer?"}
+{"id": "hc_345_punctuation", "category": "punctuation", "text": "Don't worry; everything will be fine, won't it?"}
+{"id": "hc_346_punctuation", "category": "punctuation", "text": "四是四，十是十，十四是十四，四十是四十。"}
+{"id": "hc_347_punctuation", "category": "punctuation", "text": "吃葡萄不吐葡萄皮，不吃葡萄倒吐葡萄皮。"}
+{"id": "hc_348_punctuation", "category": "punctuation", "text": "黑化肥发灰，灰化肥发黑。"}
+{"id": "hc_349_punctuation", "category": "punctuation", "text": "八百标兵奔北坡，炮兵并排北边跑。"}
+{"id": "hc_350_punctuation", "category": "punctuation", "text": "粉红墙上画凤凰，凤凰画在粉红墙。"}
+{"id": "hc_351_punctuation", "category": "punctuation", "text": "春风拂面，柳絮纷飞，湖畔的亭台楼阁在晨雾中宛如一幅淡雅的水墨画。"}
+{"id": "hc_352_punctuation", "category": "punctuation", "text": "经过长达半年的调研、设计、开发与测试，新系统终于在今天顺利上线运行。"}
+{"id": "hc_353_punctuation", "category": "punctuation", "text": "无论是清晨的第一缕阳光，还是夜晚璀璨的星空，都值得我们停下脚步细细欣赏。"}
+{"id": "hc_354_punctuation", "category": "punctuation", "text": "在人工智能快速发展的时代，高质量的数据、严谨的评测和可靠的工程实践缺一不可。"}
+{"id": "hc_355_punctuation", "category": "punctuation", "text": "你好！请问去火车站怎么走？前面路口右转直走两百米就到了。"}
+{"id": "hc_356_punctuation", "category": "punctuation", "text": "这个盒子既轻便、又结实，而且防水、防尘、耐摔。"}
+{"id": "hc_357_punctuation", "category": "punctuation", "text": "今天的工作清单：第一，回复邮件；第二，整理文档；第三，提交代码。"}
+{"id": "hc_358_punctuation", "category": "punctuation", "text": "“真的吗？”他惊讶地睁大了眼睛，“太不可思议了！”", "forbiddenPhones": ["“", "”"]}
+{"id": "hc_359_punctuation", "category": "punctuation", "text": "（一）加强基础设施建设；（二）提升公共服务水平。"}
+{"id": "hc_360_punctuation", "category": "punctuation", "text": "最后，祝大家身体健康、工作顺利、万事如意！"}

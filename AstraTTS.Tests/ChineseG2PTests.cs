@@ -13,25 +13,29 @@ namespace AstraTTS.Tests
     {
         private readonly ChineseG2P? _g2p;
         private ChineseG2P G2P => _g2p ?? throw new InvalidOperationException("Chinese G2P resources unavailable");
-        private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
-        private static readonly string ProjectDir = Path.GetFullPath(Path.Combine(BaseDir, "..", "..", "..", ".."));
-        private static readonly string DictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "chinese");
 
         public ChineseG2PTests()
         {
-            string vocab = Path.Combine(DictDir, "opencpop-strict.txt");
-            string dict = Path.Combine(DictDir, "mandarin_pinyin.dict");
-            string poly = Path.Combine(DictDir, "polyphonic.json");
-            string jieba = Path.Combine(DictDir, "jieba");
+            string sharedDir = G2PTestResources.ResolveSharedDir();
+            string dictDir = Path.Combine(sharedDir, "g2p", "dicts", "chinese");
+            string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
+            string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
+            string poly = Path.Combine(dictDir, "polyphonic.json");
+            string jieba = Path.Combine(dictDir, "jieba");
             if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba))
                 return;
             _g2p = new ChineseG2P(vocab, dict, "", poly, jieba);
         }
 
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+        }
+
         [SkippableFact]
         public void TestBasicG2P()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = G2P.Process("你好");
             Assert.NotEmpty(res.Phones);
             // "你好" 触发三声变调: ni3 -> ni2
@@ -44,7 +48,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestToneSandhiIntegrate()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "一二三" 是数字序列，"一" 保持一声 (yi1)
             var digits = G2P.Process("一二三");
             Assert.Equal("i1", digits.Phones[1]); // Opencpop 'yi' -> 'i'
@@ -344,7 +348,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestPolyphonicCorrect()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "湖泊" -> "hu2 po1" (In dictionary)
             var res = G2P.Process("湖泊");
             Assert.Equal("hu2", GetPinyin(res, 0));
@@ -354,7 +358,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestErhuaIntegrate()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "小院儿" -> "xiao3 yuan4 er5" -> merged: "xiao3 yanr4" or something
             // In ErhuaProcessor: "er2"/"er5" merged with previous final.
             var res = G2P.Process("小院儿");
@@ -365,7 +369,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestNativeMode()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Input: {ni3}{hao3}
             var res = G2P.Process("{ni3}{hao3}");
             Assert.Equal(4, res.Phones.Count);

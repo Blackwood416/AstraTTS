@@ -109,6 +109,8 @@ jobs:
         run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
       - name: Test CLI
+        env:
+          ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
         run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=cli.trx" --results-directory TestResults
 
       - name: Smoke-test CLI
@@ -124,6 +126,25 @@ jobs:
             echo "expected non-zero exit code for invalid CLI flag"
             exit 1
           fi
+          if "$cli" --g2p-dump </dev/null >/dev/null 2>&1; then
+            echo "expected non-zero exit code for --g2p-dump without input text"
+            exit 1
+          fi
+          PYTHON_BIN=$(command -v python3 || command -v python)
+          dump_json="$("$cli" --g2p-dump --json "请于2024-10-01 10:30到A座3楼。")"
+          "$PYTHON_BIN" - "$dump_json" <<'PY'
+          import json, sys
+          payload = json.loads(sys.argv[1])
+          required = ("input", "normalizedText", "phones", "phoneIds", "word2Ph", "languageTags", "segments")
+          for key in required:
+              assert key in payload, f"missing key: {key}"
+          assert payload["phones"], "phones must not be empty"
+          assert len(payload["phones"]) == len(payload["phoneIds"]), "phones/phoneIds length mismatch"
+          assert len(payload["phones"]) == len(payload["languageTags"]), "phones/languageTags length mismatch"
+          assert sum(payload["word2Ph"]) == len(payload["phones"]), "word2Ph sum mismatch"
+          assert "UNK" not in payload["phones"], "UNK phone found in --g2p-dump output"
+          assert "二零二四年十月一日" in payload["normalizedText"], f"unexpected normalizedText: {payload['normalizedText']}"
+          PY
 
       # Simulate ARM64/non-AVX2 CPU fallback on x64 runners by disabling hardware intrinsics.
       # macOS ARM64 runners already exercise the portable Vector<float> / NEON path natively.
@@ -260,6 +281,9 @@ jobs:
 
       - name: Run full converter unit test suite
         run: python3 -m unittest discover -s tools/converter -p "test_*.py" -v
+
+      - name: Run eval script unit tests
+        run: python3 -m unittest tools/test_eval_seed_tts.py tools/test_verify_asr.py -v
 
   docker:
     name: docker-slim
