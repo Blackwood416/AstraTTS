@@ -463,6 +463,7 @@ namespace AstraTTS.Core.Core
         }
 
         public int SamplingRate => _templateEngine?.SamplingRate ?? 32000;
+        public bool IsVulkanActive => _templateEngine?.IsVulkanActive ?? false;
     }
 
     /// <summary>

@@ -125,6 +125,65 @@ namespace AstraTTS.Core.Core
               _v5FrontendBackend != null && _cfmCondBackend != null
             : _sovitsBackend != null);
 
+        /// <summary>当前是否至少有一个 Vulkan 后端处于活跃状态。</summary>
+        public bool HasActiveVulkanBackend =>
+            IsVulkanBackend(_gptEncoderBackend) ||
+            IsVulkanBackend(_sovitsBackend) ||
+            IsVulkanBackend(_v5CfmStepBackend) ||
+            IsVulkanBackend(_cfmCondBackend) ||
+            IsVulkanBackend(_v5EncpBackend) ||
+            IsVulkanBackend(_v5VocoderBackend);
+
+        /// <summary>当前实际生效的执行设备（至少有一个 Vulkan 后端活跃时为 "Vulkan/CPU"，否则为 "CPU"）。</summary>
+        public string ActiveDevice => HasActiveVulkanBackend ? "Vulkan/CPU" : "CPU";
+
+        /// <summary>仅供单元测试注入 VulkanRuntime 创建逻辑。</summary>
+        internal Func<int, bool, VulkanRuntime>? VulkanRuntimeFactory { get; set; }
+
+        internal sealed class WarmupFallbackLoaders
+        {
+            public Func<IGptEncoder>? LoadCpuGptEncoder { get; init; }
+            public Func<ISovits>? LoadCpuSovits { get; init; }
+            public Func<IV5CfmCondition>? LoadCpuCfmCond { get; init; }
+            public Func<IV5CfmStep>? LoadCpuCfmStep { get; init; }
+            public Func<IV5Encp>? LoadCpuEncp { get; init; }
+            public Func<IV5Vocoder>? LoadCpuVocoder { get; init; }
+        }
+
+        private static bool IsVulkanBackend(object? backend)
+        {
+            if (backend == null) return false;
+            return backend switch
+            {
+                VulkanGptEncoder or VulkanSovits or VulkanV5CfmCondition or VulkanV5CfmStep or VulkanV5Encp or VulkanV5Vocoder => true,
+                IGptEncoder g => g.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                ISovits s => s.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                IV5CfmCondition c => c.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                IV5CfmStep st => st.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                IV5Encp e => e.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                IV5Vocoder v => v.ComputeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase),
+                _ => false,
+            };
+        }
+
+        internal void SetBackendsForTest(
+            bool isV5,
+            IGptEncoder? gptEncoder = null,
+            ISovits? sovits = null,
+            IV5CfmCondition? cfmCond = null,
+            IV5CfmStep? cfmStep = null,
+            IV5Encp? encp = null,
+            IV5Vocoder? vocoder = null)
+        {
+            _isV5 = isV5;
+            _gptEncoderBackend = gptEncoder;
+            _sovitsBackend = sovits;
+            _cfmCondBackend = cfmCond;
+            _v5CfmStepBackend = cfmStep;
+            _v5EncpBackend = encp;
+            _v5VocoderBackend = vocoder;
+        }
+
         // ============================================================
         // 模型加载
         // ============================================================
@@ -215,7 +274,9 @@ namespace AstraTTS.Core.Core
                 try
                 {
                     bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-                    _vulkanRuntime = VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
+                    _vulkanRuntime = VulkanRuntimeFactory != null
+                        ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
+                        : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
                     Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
                 }
                 catch (Exception ex) when (config.VulkanFallbackToCpu)
@@ -299,10 +360,18 @@ namespace AstraTTS.Core.Core
                 Console.WriteLine($"[V2] safetensors VQ 编码器已加载（{_vqEncoderBackend.ComputeBackend}）");
             });
 
+            string? sovitsPath = null;
+            int sovitsThreads = 0;
+            string? cfmStepPath = null;
+            string? vocoderPath = null;
+            int blasThreads = 0;
+            string? encpPath = null;
+            string? condPath = null;
+
             if (!_isV5)
             {
-                string sovitsPath = RequireFile(Path.Combine(modelDir, "sovits.safetensors"), "SoVITS");
-                int sovitsThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
+                sovitsPath = RequireFile(Path.Combine(modelDir, "sovits.safetensors"), "SoVITS");
+                sovitsThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
                 tasks.Add(() =>
                 {
                     if (vkSovits && _vulkanRuntime != null)
@@ -328,7 +397,7 @@ namespace AstraTTS.Core.Core
             }
             else
             {
-                string cfmStepPath = RequireFile(Path.Combine(modelDir, "cfm_step.safetensors"), "CFM DiT");
+                cfmStepPath = RequireFile(Path.Combine(modelDir, "cfm_step.safetensors"), "CFM DiT");
                 tasks.Add(() =>
                 {
                     if (vkCfm && _vulkanRuntime != null)
@@ -372,8 +441,8 @@ namespace AstraTTS.Core.Core
                     }
                 });
 
-                string vocoderPath = RequireFile(Path.Combine(modelDir, "vocoder.safetensors"), "V5 Vocoder");
-                int blasThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
+                vocoderPath = RequireFile(Path.Combine(modelDir, "vocoder.safetensors"), "V5 Vocoder");
+                blasThreads = config.IntraOpNumThreads > 0 ? config.IntraOpNumThreads : Environment.ProcessorCount;
                 tasks.Add(() =>
                 {
                     if (vkVocoder && _vulkanRuntime != null)
@@ -404,7 +473,7 @@ namespace AstraTTS.Core.Core
                     Console.WriteLine($"[V5] safetensors 参考音频前端已加载（{_v5FrontendBackend.ComputeBackend}）");
                 });
 
-                string encpPath = RequireFile(Path.Combine(modelDir, "v5_encp.safetensors"), "V5 Encoder (encp)");
+                encpPath = RequireFile(Path.Combine(modelDir, "v5_encp.safetensors"), "V5 Encoder (encp)");
                 tasks.Add(() =>
                 {
                     if (vkEncp && _vulkanRuntime != null)
@@ -428,7 +497,7 @@ namespace AstraTTS.Core.Core
                     }
                 });
 
-                string condPath = RequireFile(Path.Combine(modelDir, "cfm_cond.safetensors"), "CFM Condition");
+                condPath = RequireFile(Path.Combine(modelDir, "cfm_cond.safetensors"), "CFM Condition");
                 tasks.Add(() =>
                 {
                     if (vkCfmCond && _vulkanRuntime != null)
@@ -467,13 +536,27 @@ namespace AstraTTS.Core.Core
                         Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
                 }
 
+                var fallbackLoaders = new WarmupFallbackLoaders
+                {
+                    LoadCpuGptEncoder = () => SafetensorsGptEncoder.Load(gptEncoderPath),
+                    LoadCpuSovits = sovitsPath != null ? () => SafetensorsSovits.Load(sovitsPath, sovitsThreads) : null,
+                    LoadCpuCfmCond = condPath != null ? () => SafetensorsV5CfmCondition.Load(condPath) : null,
+                    LoadCpuCfmStep = cfmStepPath != null ? () => SafetensorsV5CfmStep.Load(cfmStepPath) : null,
+                    LoadCpuEncp = encpPath != null ? () => SafetensorsV5Encp.Load(encpPath) : null,
+                    LoadCpuVocoder = vocoderPath != null ? () => SafetensorsV5Vocoder.Load(vocoderPath, blasThreads) : null,
+                };
+
                 bool nativeWarmup = !string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_NATIVE_WARMUP"), "0", StringComparison.OrdinalIgnoreCase);
                 if (nativeWarmup)
                 {
                     if (_isV5)
-                        WarmUpNativeV5(sharedBertBackend != null);
+                        WarmUpNativeV5(sharedBertBackend != null, config.VulkanFallbackToCpu, fallbackLoaders);
                     else
-                        WarmUpNativeV2(sharedBertBackend != null);
+                        WarmUpNativeV2(sharedBertBackend != null, config.VulkanFallbackToCpu, fallbackLoaders);
+                }
+                else
+                {
+                    ReleaseUnusedVulkanRuntime();
                 }
 
                 sw.Stop();
@@ -1705,7 +1788,57 @@ namespace AstraTTS.Core.Core
             return audio;
         }
 
-        private void WarmUpNativeV2(bool sharedBert)
+        private void ReleaseUnusedVulkanRuntime()
+        {
+            if (_vulkanRuntime != null && !HasActiveVulkanBackend)
+            {
+                try { _vulkanRuntime.Dispose(); }
+                catch { /* best effort */ }
+                _vulkanRuntime = null;
+            }
+        }
+
+        private static void WarmVulkanBackendWithFallback<TBackend>(
+            string prefix,
+            string moduleName,
+            TBackend currentBackend,
+            Action vulkanWarmAction,
+            Func<TBackend>? loadCpuFallback,
+            Action<TBackend> assignBackend,
+            Action<TBackend> cpuWarmAction,
+            bool fallbackToCpu,
+            Action<string, Action> tryWarmCpu) where TBackend : class
+        {
+            try
+            {
+                vulkanWarmAction();
+            }
+            catch (Exception ex)
+            {
+                if (!fallbackToCpu)
+                {
+                    throw new InvalidOperationException(
+                        $"Vulkan {moduleName} warmup failed and VulkanFallbackToCpu is disabled: {ex.Message}", ex);
+                }
+
+                Console.WriteLine($"[{prefix}] ⚠️ Vulkan 预热 {moduleName} 失败，回退 CPU: {ex.Message.Trim().Split('\n')[0]}");
+                try { (currentBackend as IDisposable)?.Dispose(); }
+                catch { /* best effort */ }
+
+                if (loadCpuFallback == null)
+                {
+                    throw new InvalidOperationException(
+                        $"Vulkan {moduleName} warmup failed and no CPU fallback loader is available: {ex.Message}", ex);
+                }
+
+                var cpuBackend = loadCpuFallback();
+                assignBackend(cpuBackend);
+                Console.WriteLine($"[{prefix}] safetensors {moduleName} 已回退加载");
+                tryWarmCpu(moduleName, () => cpuWarmAction(cpuBackend));
+            }
+        }
+
+        internal void WarmUpNativeV2(bool sharedBert, bool vulkanFallbackToCpu = true, WarmupFallbackLoaders? fallbackLoaders = null)
         {
             var wsw = Stopwatch.StartNew();
             void TryWarm(string name, Action action)
@@ -1717,17 +1850,68 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+            if (_gptEncoderBackend != null && IsVulkanBackend(_gptEncoderBackend))
+            {
+                var vkGptEnc = _gptEncoderBackend;
+                WarmVulkanBackendWithFallback(
+                    "V2",
+                    "gpt_encoder",
+                    vkGptEnc,
+                    () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]),
+                    fallbackLoaders?.LoadCpuGptEncoder,
+                    cpu => _gptEncoderBackend = cpu,
+                    cpu => cpu.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]),
+                    vulkanFallbackToCpu,
+                    TryWarm);
+            }
+            else if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+            {
                 TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
-            else if (_gptEncoderBackend is VulkanGptEncoder vkGptEnc)
-                TryWarm("gpt_encoder", () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
+            }
+
             if (_gptStepBackend != null)
             {
                 var kCache = new float[24 * 1024 * 512];
                 var vCache = new float[24 * 1024 * 512];
                 TryWarm("gpt_step", () => _gptStepBackend.Step(0, kCache, vCache, 1, 1, 0));
             }
-            if (_sovitsBackend is SafetensorsSovits sovits)
+
+            if (_sovitsBackend != null && IsVulkanBackend(_sovitsBackend))
+            {
+                var vkSovits = _sovitsBackend;
+                WarmVulkanBackendWithFallback(
+                    "V2",
+                    "sovits",
+                    vkSovits,
+                    () =>
+                    {
+                        if (vkSovits is VulkanSovits concreteVkSovits)
+                            concreteVkSovits.Warmup();
+                        else
+                        {
+                            var codes = new long[] { 0, 0, 0, 0 };
+                            var phones = new long[] { 0, 0, 0, 0 };
+                            var referSpec = new float[1025 * 4];
+                            Array.Fill(referSpec, 1f);
+                            var sv = new float[20480];
+                            vkSovits.Synthesize(codes, phones, referSpec, 4, sv, 0f);
+                        }
+                    },
+                    fallbackLoaders?.LoadCpuSovits,
+                    cpu => _sovitsBackend = cpu,
+                    cpu =>
+                    {
+                        var codes = new long[] { 0, 0, 0, 0 };
+                        var phones = new long[] { 0, 0, 0, 0 };
+                        var referSpec = new float[1025 * 4];
+                        Array.Fill(referSpec, 1f);
+                        var sv = new float[20480];
+                        cpu.Synthesize(codes, phones, referSpec, 4, sv, 0f);
+                    },
+                    vulkanFallbackToCpu,
+                    TryWarm);
+            }
+            else if (_sovitsBackend is SafetensorsSovits sovits)
             {
                 var codes = new long[] { 0, 0, 0, 0 };
                 var phones = new long[] { 0, 0, 0, 0 };
@@ -1736,10 +1920,7 @@ namespace AstraTTS.Core.Core
                 var sv = new float[20480];
                 TryWarm("sovits", () => sovits.Synthesize(codes, phones, referSpec, 4, sv, 0f));
             }
-            else if (_sovitsBackend is VulkanSovits vkSovits)
-            {
-                TryWarm("sovits", () => vkSovits.Warmup());
-            }
+
             if (_sslBackend is SafetensorsSslEncoder ssl)
                 TryWarm("ssl", () => ssl.Extract(new float[16000]));
             if (_vqEncoderBackend is SafetensorsVqEncoder vq)
@@ -1747,10 +1928,11 @@ namespace AstraTTS.Core.Core
             if (!sharedBert && _bertBackend is SafetensorsBertEncoder bert)
                 TryWarm("bert", () => bert.Encode(new long[] { 101, 100, 100, 102 }, new long[] { 1, 1, 1, 1 }, new long[] { 0, 0, 0, 0 }));
 
+            ReleaseUnusedVulkanRuntime();
             Console.WriteLine($"[V2] native 预热完成（{wsw.ElapsedMilliseconds}ms）");
         }
 
-        private void WarmUpNativeV5(bool sharedBert)
+        internal void WarmUpNativeV5(bool sharedBert, bool vulkanFallbackToCpu = true, WarmupFallbackLoaders? fallbackLoaders = null)
         {
             var wsw = Stopwatch.StartNew();
             void TryWarm(string name, Action action)
@@ -1762,58 +1944,151 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+            if (_gptEncoderBackend != null && IsVulkanBackend(_gptEncoderBackend))
+            {
+                var vkGptEnc = _gptEncoderBackend;
+                WarmVulkanBackendWithFallback(
+                    "V5",
+                    "gpt_encoder",
+                    vkGptEnc,
+                    () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]),
+                    fallbackLoaders?.LoadCpuGptEncoder,
+                    cpu => _gptEncoderBackend = cpu,
+                    cpu => cpu.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]),
+                    vulkanFallbackToCpu,
+                    TryWarm);
+            }
+            else if (_gptEncoderBackend is SafetensorsGptEncoder gptEnc)
+            {
                 TryWarm("gpt_encoder", () => gptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
-            else if (_gptEncoderBackend is VulkanGptEncoder vkGptEnc)
-                TryWarm("gpt_encoder", () => vkGptEnc.Encode(new long[] { 1, 2, 3, 4 }, new long[] { 1, 2, 3, 4 }, new float[1024 * 4]));
-            if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
+            }
+
+            if (_cfmCondBackend != null && IsVulkanBackend(_cfmCondBackend))
+            {
+                var vkCond = _cfmCondBackend;
+                WarmVulkanBackendWithFallback(
+                    "V5",
+                    "cfm_cond",
+                    vkCond,
+                    () =>
+                    {
+                        if (vkCond is VulkanV5CfmCondition concreteVkCond)
+                            concreteVkCond.Warmup(1000);
+                        vkCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]);
+                    },
+                    fallbackLoaders?.LoadCpuCfmCond,
+                    cpu => _cfmCondBackend = cpu,
+                    cpu =>
+                    {
+                        if (cpu is SafetensorsV5CfmCondition cpuCond)
+                            cpuCond.Warmup(1000);
+                        cpu.Compute(new float[100 * 1000], 1000, new float[512 * 1000]);
+                    },
+                    vulkanFallbackToCpu,
+                    TryWarm);
+            }
+            else if (_cfmCondBackend is SafetensorsV5CfmCondition cfmCond)
             {
                 TryWarm("cfm_cond_prepare", () => cfmCond.Warmup(1000));
                 TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
             }
-            else if (_cfmCondBackend is VulkanV5CfmCondition vkCond)
+
+            if (_v5CfmStepBackend != null && IsVulkanBackend(_v5CfmStepBackend))
             {
-                TryWarm("cfm_cond_prepare", () => vkCond.Warmup(1000));
-                TryWarm("cfm_cond", () => vkCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
+                var vkStep = _v5CfmStepBackend;
+                WarmVulkanBackendWithFallback(
+                    "V5",
+                    "cfm_step",
+                    vkStep,
+                    () =>
+                    {
+                        if (vkStep is VulkanV5CfmStep concreteVkStep)
+                            concreteVkStep.Warmup(1000);
+                        vkStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]);
+                    },
+                    fallbackLoaders?.LoadCpuCfmStep,
+                    cpu => _v5CfmStepBackend = cpu,
+                    cpu =>
+                    {
+                        if (cpu is SafetensorsV5CfmStep cpuStep)
+                            cpuStep.Warmup(1000);
+                        cpu.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]);
+                    },
+                    vulkanFallbackToCpu,
+                    TryWarm);
             }
-            if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
+            else if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
                 TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000));
                 TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
             }
-            else if (_v5CfmStepBackend is VulkanV5CfmStep vkStep)
+
+            if (_v5EncpBackend != null && IsVulkanBackend(_v5EncpBackend))
             {
-                TryWarm("cfm_step_prepare", () => vkStep.Warmup(1000));
-                TryWarm("cfm_step", () => vkStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
+                var vkEncp = _v5EncpBackend;
+                WarmVulkanBackendWithFallback(
+                    "V5",
+                    "encp",
+                    vkEncp,
+                    () =>
+                    {
+                        var warmTokens = new long[105];
+                        Array.Fill(warmTokens, 1L);
+                        vkEncp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500);
+                    },
+                    fallbackLoaders?.LoadCpuEncp,
+                    cpu => _v5EncpBackend = cpu,
+                    cpu =>
+                    {
+                        var warmTokens = new long[105];
+                        Array.Fill(warmTokens, 1L);
+                        cpu.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500);
+                    },
+                    vulkanFallbackToCpu,
+                    TryWarm);
             }
-            if (_v5EncpBackend is SafetensorsV5Encp encp)
+            else if (_v5EncpBackend is SafetensorsV5Encp encp)
             {
                 var warmTokens = new long[105];
                 Array.Fill(warmTokens, 1L);
                 TryWarm("encp", () => encp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500));
             }
-            else if (_v5EncpBackend is VulkanV5Encp vkEncp)
-            {
-                var warmTokens = new long[105];
-                Array.Fill(warmTokens, 1L);
-                TryWarm("encp", () => vkEncp.Compute(warmTokens, warmTokens, warmTokens, warmTokens, new float[1025 * 500], 500));
-            }
+
             if (_sslBackend is SafetensorsSslEncoder ssl)
                 TryWarm("ssl", () => ssl.Extract(new float[16000]));
             if (_vqEncoderBackend is SafetensorsVqEncoder vq)
                 TryWarm("vq_encoder", () => vq.Encode(new float[768 * 220]));
             if (_v5FrontendBackend is SafetensorsV5Frontend frontend)
                 TryWarm("v5_frontend", () => frontend.Run(new float[32000]));
-            if (_v5VocoderBackend is SafetensorsV5Vocoder vocoder)
-                TryWarm("vocoder", () => vocoder.Synthesize(new float[100 * 16], 16));
-            else if (_v5VocoderBackend is VulkanV5Vocoder vkVocoder)
+
+            if (_v5VocoderBackend != null && IsVulkanBackend(_v5VocoderBackend))
             {
-                TryWarm("vocoder_prepare", () => vkVocoder.Warmup(1000));
-                TryWarm("vocoder", () => vkVocoder.Synthesize(new float[100 * 16], 16));
+                var vkVocoder = _v5VocoderBackend;
+                WarmVulkanBackendWithFallback(
+                    "V5",
+                    "vocoder",
+                    vkVocoder,
+                    () =>
+                    {
+                        if (vkVocoder is VulkanV5Vocoder concreteVkVocoder)
+                            concreteVkVocoder.Warmup(1000);
+                        vkVocoder.Synthesize(new float[100 * 16], 16);
+                    },
+                    fallbackLoaders?.LoadCpuVocoder,
+                    cpu => _v5VocoderBackend = cpu,
+                    cpu => cpu.Synthesize(new float[100 * 16], 16),
+                    vulkanFallbackToCpu,
+                    TryWarm);
             }
+            else if (_v5VocoderBackend is SafetensorsV5Vocoder vocoder)
+            {
+                TryWarm("vocoder", () => vocoder.Synthesize(new float[100 * 16], 16));
+            }
+
             if (!sharedBert && _bertBackend is SafetensorsBertEncoder bert)
                 TryWarm("bert", () => bert.Encode(new long[] { 101, 100, 100, 102 }, new long[] { 1, 1, 1, 1 }, new long[] { 0, 0, 0, 0 }));
 
+            ReleaseUnusedVulkanRuntime();
             Console.WriteLine($"[V5] native 预热完成（{wsw.ElapsedMilliseconds}ms）");
         }
 

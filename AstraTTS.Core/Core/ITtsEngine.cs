@@ -15,6 +15,16 @@ namespace AstraTTS.Core.Core
         int SamplingRate { get; }
 
         /// <summary>
+        /// 当前是否至少有一个 Vulkan 后端处于活跃状态。
+        /// </summary>
+        bool IsVulkanActive => false;
+
+        /// <summary>
+        /// 当前实际生效的执行设备名称（如 "Vulkan/CPU"、"CPU"、"ONNX Runtime"）。
+        /// </summary>
+        string ActiveDevice => "CPU";
+
+        /// <summary>
         /// 异步加载引擎所需的模型和资源。
         /// </summary>
         /// <param name="config">TTS 全局配置对象。</param>

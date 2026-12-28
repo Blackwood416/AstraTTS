@@ -916,13 +916,11 @@ namespace AstraTTS.Web.Controllers
         public IActionResult GetInfo()
         {
             var cfg = _sdk.Config;
-            bool vulkanRequested = string.Equals(cfg.V2Accelerator, "vulkan", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cfg.V2Accelerator, "auto", StringComparison.OrdinalIgnoreCase);
             return Ok(new
             {
                 Engine = cfg.UseEngineV2 ? "V2 (GPT-SoVITS-based)" : "V1 (Genie-TTS)",
                 SamplingRate = _sdk.SamplingRate,
-                Device = cfg.UseEngineV2 ? (vulkanRequested ? "Vulkan/CPU" : "CPU") : "ONNX Runtime",
+                Device = _sdk.ActiveDevice,
                 Accelerator = cfg.UseEngineV2 ? cfg.V2Accelerator : "onnx",
                 VulkanModules = cfg.UseEngineV2 ? cfg.VulkanModules : null,
                 VulkanPrecision = cfg.UseEngineV2 ? cfg.VulkanPrecision : null,

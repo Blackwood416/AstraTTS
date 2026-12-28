@@ -22,10 +22,12 @@ public sealed class VulkanRuntime : IDisposable
 
     public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false)
     {
-        var ctx = VulkanContext.Create(deviceIndex, validation);
+        var ctx = VulkanContext.Create(deviceIndex, validation, requirePushDescriptors: true);
         VulkanPipelineCache? cache = null;
         try
         {
+            if (!ctx.SupportsPushDescriptors)
+                VulkanContext.EnsurePushDescriptorsSupported(ctx.DeviceInfo);
             cache = new VulkanPipelineCache(ctx);
             var ops = new VulkanOperatorLibrary(ctx, cache);
             return new VulkanRuntime(ctx, cache, ops);

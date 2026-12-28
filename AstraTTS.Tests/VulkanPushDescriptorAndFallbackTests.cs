@@ -1,0 +1,553 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Inference;
+using AstraTTS.Vulkan;
+using Vortice.Vulkan;
+using Xunit;
+
+namespace AstraTTS.Tests
+{
+    public class VulkanPushDescriptorAndFallbackTests
+    {
+        private static VulkanDeviceInfo MakeDevice(
+            int index,
+            string name,
+            VkPhysicalDeviceType type,
+            bool hasCompute,
+            bool hasPushDescriptors,
+            ulong vramGb = 8,
+            bool hasCoopMat = false,
+            bool hasBf16CoopMat = false)
+        {
+            var info = new VulkanDeviceInfo
+            {
+                DeviceIndex = index,
+                Name = name,
+                DeviceType = type,
+                HasCooperativeMatrix = hasCoopMat,
+                HasBfloat16CoopMat = hasBf16CoopMat,
+            };
+            if (hasCompute)
+            {
+                info.QueueFamilies.Add(new VulkanQueueFamilyInfo
+                {
+                    Index = 0,
+                    Flags = VkQueueFlags.Compute | VkQueueFlags.Graphics,
+                    QueueCount = 1,
+                });
+            }
+            if (vramGb > 0)
+            {
+                info.MemoryHeaps.Add(new VulkanMemoryHeapInfo
+                {
+                    Index = 0,
+                    Size = vramGb * 1024UL * 1024UL * 1024UL,
+                    Flags = VkMemoryHeapFlags.DeviceLocal,
+                });
+            }
+            if (hasPushDescriptors)
+                info.Extensions.Add(VulkanContext.PushDescriptorExtension);
+            return info;
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_PrefersDeviceWithPushDescriptorsOverHigherScoringIncompatibleGpu()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "Discrete-NoPush", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false, vramGb: 24, hasCoopMat: true, hasBf16CoopMat: true),
+                MakeDevice(1, "Integrated-WithPush", VkPhysicalDeviceType.IntegratedGpu, hasCompute: true, hasPushDescriptors: true, vramGb: 4),
+            };
+
+            int chosen = VulkanContext.SelectDeviceIndex(devices, requested: -1);
+            Assert.Equal(1, chosen);
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_PicksHighestScoringAmongPushDescriptorDevices()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "Integrated-WithPush", VkPhysicalDeviceType.IntegratedGpu, hasCompute: true, hasPushDescriptors: true, vramGb: 4),
+                MakeDevice(1, "Discrete-WithPush", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: true, vramGb: 16, hasCoopMat: true),
+                MakeDevice(2, "Discrete-NoPush", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false, vramGb: 24, hasCoopMat: true, hasBf16CoopMat: true),
+            };
+
+            int chosen = VulkanContext.SelectDeviceIndex(devices, requested: -1);
+            Assert.Equal(1, chosen);
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_RespectsExplicitRequestedDeviceIndex()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "Discrete-NoPush", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false),
+                MakeDevice(1, "Discrete-WithPush", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: true),
+            };
+
+            Assert.Equal(0, VulkanContext.SelectDeviceIndex(devices, requested: 0));
+            Assert.Equal(1, VulkanContext.SelectDeviceIndex(devices, requested: 1));
+            Assert.Throws<VulkanException>(() => VulkanContext.SelectDeviceIndex(devices, requested: 2));
+        }
+
+        [Fact]
+        public void EnsurePushDescriptorsSupported_ThrowsVulkanExceptionNamingExtension_WhenMissing()
+        {
+            var device = MakeDevice(0, "OldGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false);
+            var ex = Assert.Throws<VulkanException>(() => VulkanContext.EnsurePushDescriptorsSupported(device));
+            Assert.Contains(VulkanContext.PushDescriptorExtension, ex.Message);
+            Assert.Contains("OldGpu", ex.Message);
+        }
+
+        [Fact]
+        public void EnsurePushDescriptorsSupported_Succeeds_WhenPresent()
+        {
+            var device = MakeDevice(0, "ModernGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: true);
+            VulkanContext.EnsurePushDescriptorsSupported(device);
+        }
+
+        [Fact]
+        public void VulkanGraphRecorder_ClearsRecordingState_WhenDispatchThrowsNotSupported()
+        {
+            int beginCount = 0;
+            var recorder = new VulkanGraphRecorder(
+                supportsPushDescriptors: () => false,
+                onBegin: () => beginCount++,
+                onDispatch: (_, _, _, _, _, _, _, _, _) => { },
+                onEndAndWait: () => { });
+
+            recorder.Begin();
+            Assert.True(recorder.IsRecording);
+            recorder.Dispatch("shader_a", 4, 1, Array.Empty<VulkanBufferSlice>(), new byte[4], 1);
+            Assert.Equal(1, recorder.DispatchCount);
+
+            Assert.Throws<NotSupportedException>(() =>
+                recorder.Dispatch("shader_b", 4, 1, Array.Empty<VulkanBufferSlice>(), new byte[4], 1));
+            Assert.False(recorder.IsRecording);
+
+            // Subsequent Begin must succeed instead of throwing InvalidOperationException("Graph already recording").
+            recorder.Begin();
+            Assert.True(recorder.IsRecording);
+            Assert.Equal(0, recorder.DispatchCount);
+            Assert.Equal(2, beginCount);
+            recorder.EndAndWait();
+            Assert.False(recorder.IsRecording);
+        }
+
+        [Fact]
+        public void VulkanGraphRecorder_ClearsRecordingState_WhenDispatchThrowsDuringRecording()
+        {
+            bool failNext = true;
+            var recorder = new VulkanGraphRecorder(
+                supportsPushDescriptors: () => true,
+                onBegin: () => { },
+                onDispatch: (_, _, _, _, _, _, _, _, _) =>
+                {
+                    if (failNext)
+                    {
+                        failNext = false;
+                        throw new VulkanException("simulated driver dispatch failure");
+                    }
+                },
+                onEndAndWait: () => { });
+
+            recorder.Begin();
+            Assert.Throws<VulkanException>(() =>
+                recorder.Dispatch("shader_a", 4, 1, Array.Empty<VulkanBufferSlice>(), new byte[4], 1));
+            Assert.False(recorder.IsRecording);
+
+            recorder.Begin();
+            recorder.Dispatch("shader_a", 4, 1, Array.Empty<VulkanBufferSlice>(), new byte[4], 1);
+            recorder.EndAndWait();
+            Assert.False(recorder.IsRecording);
+            Assert.Equal(1, recorder.DispatchCount);
+        }
+
+        [Fact]
+        public void VulkanGraphRecorder_ClearsRecordingState_WhenEndAndWaitThrows()
+        {
+            bool failSubmit = true;
+            var recorder = new VulkanGraphRecorder(
+                supportsPushDescriptors: () => true,
+                onBegin: () => { },
+                onDispatch: (_, _, _, _, _, _, _, _, _) => { },
+                onEndAndWait: () =>
+                {
+                    if (failSubmit)
+                    {
+                        failSubmit = false;
+                        throw new VulkanException("vkQueueSubmit failed: ErrorDeviceLost");
+                    }
+                });
+
+            recorder.Begin();
+            recorder.Dispatch("shader_a", 4, 1, Array.Empty<VulkanBufferSlice>(), new byte[4], 1);
+            Assert.Throws<VulkanException>(() => recorder.EndAndWait());
+            Assert.False(recorder.IsRecording);
+
+            recorder.Begin();
+            recorder.EndAndWait();
+            Assert.False(recorder.IsRecording);
+        }
+
+        [Fact]
+        public void InferenceEngineV2_LoadModels_FailsImmediatelyWithPushDescriptorMessage_WhenFallbackDisabled()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_gate_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                File.WriteAllText(Path.Combine(tempDir, "config.json"),
+                    """{"model":{"version":"v2ProPlus"},"data":{"sampling_rate":32000}}""");
+
+                using var engine = new InferenceEngineV2
+                {
+                    VulkanRuntimeFactory = (_, _) =>
+                    {
+                        var incompatible = MakeDevice(0, "NoPushGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false);
+                        VulkanContext.EnsurePushDescriptorsSupported(incompatible);
+                        throw new InvalidOperationException("Unreachable");
+                    }
+                };
+
+                var cfg = new TTSConfig
+                {
+                    UseEngineV2 = true,
+                    V2Accelerator = "vulkan",
+                    VulkanFallbackToCpu = false,
+                };
+
+                var ex = Assert.Throws<VulkanException>(() => engine.LoadModels(tempDir, cfg));
+                Assert.Contains(VulkanContext.PushDescriptorExtension, ex.Message);
+                Assert.False(engine.HasActiveVulkanBackend);
+                Assert.Equal("CPU", engine.ActiveDevice);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void InferenceEngineV2_LoadModels_FallsBackPastMissingPushDescriptor_WhenFallbackEnabled()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_fb_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                File.WriteAllText(Path.Combine(tempDir, "config.json"),
+                    """{"model":{"version":"v2ProPlus"},"data":{"sampling_rate":32000}}""");
+
+                bool factoryCalled = false;
+                using var engine = new InferenceEngineV2
+                {
+                    VulkanRuntimeFactory = (_, _) =>
+                    {
+                        factoryCalled = true;
+                        var incompatible = MakeDevice(0, "NoPushGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: false);
+                        VulkanContext.EnsurePushDescriptorsSupported(incompatible);
+                        throw new InvalidOperationException("Unreachable");
+                    }
+                };
+
+                var cfg = new TTSConfig
+                {
+                    UseEngineV2 = true,
+                    V2Accelerator = "vulkan",
+                    VulkanFallbackToCpu = true,
+                };
+
+                // VulkanRuntimeFactory throws VulkanException, which is caught by VulkanFallbackToCpu=true;
+                // execution proceeds to CPU safetensors weight loading (which throws FileNotFoundException on empty tempDir).
+                Assert.Throws<FileNotFoundException>(() => engine.LoadModels(tempDir, cfg));
+                Assert.True(factoryCalled);
+                Assert.False(engine.HasActiveVulkanBackend);
+                Assert.Equal("CPU", engine.ActiveDevice);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void WarmUpNativeV2_DisposesFailedVulkanBackendsAndLoadsCpuReplacement_WhenFallbackEnabled()
+        {
+            var vkGpt = new FakeGptEncoder("Vulkan F32", throwOnEncode: true);
+            var vkSovits = new FakeSovits("Vulkan F32", throwOnSynthesize: true);
+            var cpuGpt = new FakeGptEncoder("CPU AVX2", throwOnEncode: false);
+            var cpuSovits = new FakeSovits("CPU AVX2", throwOnSynthesize: false);
+
+            using var engine = new InferenceEngineV2();
+            engine.SetBackendsForTest(isV5: false, gptEncoder: vkGpt, sovits: vkSovits);
+            Assert.True(engine.HasActiveVulkanBackend);
+            Assert.Equal("Vulkan/CPU", engine.ActiveDevice);
+
+            var loaders = new InferenceEngineV2.WarmupFallbackLoaders
+            {
+                LoadCpuGptEncoder = () => cpuGpt,
+                LoadCpuSovits = () => cpuSovits,
+            };
+
+            engine.WarmUpNativeV2(sharedBert: true, vulkanFallbackToCpu: true, fallbackLoaders: loaders);
+
+            Assert.True(vkGpt.Disposed);
+            Assert.True(vkSovits.Disposed);
+            Assert.True(cpuGpt.EncodeCalled);
+            Assert.True(cpuSovits.SynthesizeCalled);
+            Assert.False(engine.HasActiveVulkanBackend);
+            Assert.Equal("CPU", engine.ActiveDevice);
+        }
+
+        [Fact]
+        public void WarmUpNativeV2_ThrowsActionableError_WhenFallbackDisabled()
+        {
+            var vkSovits = new FakeSovits("Vulkan F32", throwOnSynthesize: true);
+            using var engine = new InferenceEngineV2();
+            engine.SetBackendsForTest(isV5: false, sovits: vkSovits);
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                engine.WarmUpNativeV2(sharedBert: true, vulkanFallbackToCpu: false));
+
+            Assert.Contains("sovits", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("VulkanFallbackToCpu", ex.Message);
+            Assert.IsType<NotSupportedException>(ex.InnerException);
+        }
+
+        [Fact]
+        public void WarmUpNativeV5_ReplacesOnlyFailedVulkanModule_AndKeepsActiveVulkanStatus()
+        {
+            var vkCond = new FakeCfmCondition("Vulkan F32", throwOnCompute: false);
+            var vkStep = new FakeCfmStep("Vulkan FP16-mixed", throwOnStep: true);
+            var vkEncp = new FakeEncp("Vulkan F32", throwOnCompute: false);
+            var vkVocoder = new FakeVocoder("Vulkan F32", throwOnSynthesize: true);
+            var cpuStep = new FakeCfmStep("CPU AVX2", throwOnStep: false);
+            var cpuVocoder = new FakeVocoder("CPU AVX2", throwOnSynthesize: false);
+
+            using var engine = new InferenceEngineV2();
+            engine.SetBackendsForTest(isV5: true, cfmCond: vkCond, cfmStep: vkStep, encp: vkEncp, vocoder: vkVocoder);
+
+            var loaders = new InferenceEngineV2.WarmupFallbackLoaders
+            {
+                LoadCpuCfmStep = () => cpuStep,
+                LoadCpuVocoder = () => cpuVocoder,
+            };
+
+            engine.WarmUpNativeV5(sharedBert: true, vulkanFallbackToCpu: true, fallbackLoaders: loaders);
+
+            Assert.False(vkCond.Disposed);
+            Assert.False(vkEncp.Disposed);
+            Assert.True(vkStep.Disposed);
+            Assert.True(vkVocoder.Disposed);
+            Assert.True(cpuStep.StepCalled);
+            Assert.True(cpuVocoder.SynthesizeCalled);
+            // cfm_cond and encp are still active on Vulkan.
+            Assert.True(engine.HasActiveVulkanBackend);
+            Assert.Equal("Vulkan/CPU", engine.ActiveDevice);
+        }
+
+        [Fact]
+        public void WarmUpNativeV5_AllVulkanModulesFail_FallsBackFullyToCpu()
+        {
+            var vkGpt = new FakeGptEncoder("Vulkan F32", throwOnEncode: true);
+            var vkCond = new FakeCfmCondition("Vulkan F32", throwOnCompute: true);
+            var vkStep = new FakeCfmStep("Vulkan F32", throwOnStep: true);
+            var vkEncp = new FakeEncp("Vulkan F32", throwOnCompute: true);
+            var vkVocoder = new FakeVocoder("Vulkan F32", throwOnSynthesize: true);
+
+            using var engine = new InferenceEngineV2();
+            engine.SetBackendsForTest(isV5: true, gptEncoder: vkGpt, cfmCond: vkCond, cfmStep: vkStep, encp: vkEncp, vocoder: vkVocoder);
+
+            var loaders = new InferenceEngineV2.WarmupFallbackLoaders
+            {
+                LoadCpuGptEncoder = () => new FakeGptEncoder("CPU", throwOnEncode: false),
+                LoadCpuCfmCond = () => new FakeCfmCondition("CPU", throwOnCompute: false),
+                LoadCpuCfmStep = () => new FakeCfmStep("CPU", throwOnStep: false),
+                LoadCpuEncp = () => new FakeEncp("CPU", throwOnCompute: false),
+                LoadCpuVocoder = () => new FakeVocoder("CPU", throwOnSynthesize: false),
+            };
+
+            engine.WarmUpNativeV5(sharedBert: true, vulkanFallbackToCpu: true, fallbackLoaders: loaders);
+
+            Assert.True(vkGpt.Disposed);
+            Assert.True(vkCond.Disposed);
+            Assert.True(vkStep.Disposed);
+            Assert.True(vkEncp.Disposed);
+            Assert.True(vkVocoder.Disposed);
+            Assert.False(engine.HasActiveVulkanBackend);
+            Assert.Equal("CPU", engine.ActiveDevice);
+        }
+
+        [Fact]
+        public void WarmUpNativeV5_ThrowsActionableError_WhenFallbackDisabled()
+        {
+            var vkVocoder = new FakeVocoder("Vulkan F32", throwOnSynthesize: true);
+            using var engine = new InferenceEngineV2();
+            engine.SetBackendsForTest(isV5: true, vocoder: vkVocoder);
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                engine.WarmUpNativeV5(sharedBert: true, vulkanFallbackToCpu: false));
+
+            Assert.Contains("vocoder", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("VulkanFallbackToCpu", ex.Message);
+        }
+
+        private sealed class FakeGptEncoder : IGptEncoder, IDisposable
+        {
+            private readonly bool _throwOnEncode;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+            public bool EncodeCalled { get; private set; }
+
+            public FakeGptEncoder(string backend, bool throwOnEncode)
+            {
+                ComputeBackend = backend;
+                _throwOnEncode = throwOnEncode;
+            }
+
+            public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+            {
+                EncodeCalled = true;
+                if (_throwOnEncode)
+                    throw new NotSupportedException("Multi-dispatch graph requires VK_KHR_push_descriptor");
+                return new GptEncoderOutput
+                {
+                    TopkValues = new float[50],
+                    TopkIndices = new long[50],
+                    KCache = Array.Empty<float>(),
+                    VCache = Array.Empty<float>(),
+                    XLen = new long[] { phonemeIds.Length },
+                    YLen = new long[] { prompts.Length },
+                };
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class FakeSovits : ISovits, IDisposable
+        {
+            private readonly bool _throwOnSynthesize;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+            public bool SynthesizeCalled { get; private set; }
+
+            public FakeSovits(string backend, bool throwOnSynthesize)
+            {
+                ComputeBackend = backend;
+                _throwOnSynthesize = throwOnSynthesize;
+            }
+
+            public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen, float[]? svEmb, float noiseScale)
+            {
+                SynthesizeCalled = true;
+                if (_throwOnSynthesize)
+                    throw new NotSupportedException("Multi-dispatch graph requires VK_KHR_push_descriptor");
+                return Array.Empty<float>();
+            }
+
+            public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen, float[]? svEmb, float noiseScale)
+                => throw new NotImplementedException();
+
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class FakeCfmCondition : IV5CfmCondition, IDisposable
+        {
+            private readonly bool _throwOnCompute;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+
+            public FakeCfmCondition(string backend, bool throwOnCompute)
+            {
+                ComputeBackend = backend;
+                _throwOnCompute = throwOnCompute;
+            }
+
+            public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+            {
+                if (_throwOnCompute)
+                    throw new VulkanException("simulated cfm_cond failure");
+                return (Array.Empty<float>(), Array.Empty<float>());
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class FakeCfmStep : IV5CfmStep, IDisposable
+        {
+            private readonly bool _throwOnStep;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+            public bool StepCalled { get; private set; }
+
+            public FakeCfmStep(string backend, bool throwOnStep)
+            {
+                ComputeBackend = backend;
+                _throwOnStep = throwOnStep;
+            }
+
+            public float[] Step(float[] x, int frames, float t, float[] staticCond)
+            {
+                StepCalled = true;
+                if (_throwOnStep)
+                    throw new VulkanException("simulated cfm_step failure");
+                return Array.Empty<float>();
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class FakeEncp : IV5Encp, IDisposable
+        {
+            private readonly bool _throwOnCompute;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+
+            public FakeEncp(string backend, bool throwOnCompute)
+            {
+                ComputeBackend = backend;
+                _throwOnCompute = throwOnCompute;
+            }
+
+            public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen)
+            {
+                if (_throwOnCompute)
+                    throw new VulkanException("simulated encp failure");
+                return (Array.Empty<float>(), 0, Array.Empty<float>(), 0, Array.Empty<float>());
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class FakeVocoder : IV5Vocoder, IDisposable
+        {
+            private readonly bool _throwOnSynthesize;
+            public string ComputeBackend { get; }
+            public bool Disposed { get; private set; }
+            public bool SynthesizeCalled { get; private set; }
+
+            public FakeVocoder(string backend, bool throwOnSynthesize)
+            {
+                ComputeBackend = backend;
+                _throwOnSynthesize = throwOnSynthesize;
+            }
+
+            public float[] Synthesize(float[] deNormalizedMel, int frames)
+            {
+                SynthesizeCalled = true;
+                if (_throwOnSynthesize)
+                    throw new VulkanException("simulated vocoder failure");
+                return Array.Empty<float>();
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+    }
+}

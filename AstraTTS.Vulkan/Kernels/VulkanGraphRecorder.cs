@@ -10,7 +10,13 @@ public sealed class VulkanGraphRecorder
     public VulkanContext Context { get; }
     public VulkanOperatorLibrary Ops { get; }
     public int DispatchCount { get; private set; }
+    public bool IsRecording => _recording;
     private bool _recording;
+
+    private readonly Func<bool>? _supportsPushDescriptors;
+    private readonly Action? _onBegin;
+    private readonly Action<string, uint, int, VulkanBufferSlice[], byte[], uint, uint, uint, bool>? _onDispatch;
+    private readonly Action? _onEndAndWait;
 
     public VulkanGraphRecorder(VulkanContext context, VulkanOperatorLibrary ops)
     {
@@ -18,12 +24,33 @@ public sealed class VulkanGraphRecorder
         Ops = ops;
     }
 
+    internal VulkanGraphRecorder(
+        Func<bool> supportsPushDescriptors,
+        Action? onBegin = null,
+        Action<string, uint, int, VulkanBufferSlice[], byte[], uint, uint, uint, bool>? onDispatch = null,
+        Action? onEndAndWait = null)
+    {
+        Context = null!;
+        Ops = null!;
+        _supportsPushDescriptors = supportsPushDescriptors;
+        _onBegin = onBegin;
+        _onDispatch = onDispatch;
+        _onEndAndWait = onEndAndWait;
+    }
+
     public void Begin()
     {
         if (_recording) throw new InvalidOperationException("Graph already recording");
         DispatchCount = 0;
-        Context.ResetCommandBuffer();
-        Context.BeginCommandBuffer();
+        if (_onBegin != null)
+        {
+            _onBegin();
+        }
+        else if (Context != null)
+        {
+            Context.ResetCommandBuffer();
+            Context.BeginCommandBuffer();
+        }
         _recording = true;
     }
 
@@ -31,22 +58,53 @@ public sealed class VulkanGraphRecorder
         VulkanBufferSlice[] slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1, bool barrierAfter = true)
     {
         if (!_recording) throw new InvalidOperationException("Call Begin first");
-        if (!Context.SupportsPushDescriptors && DispatchCount > 0)
-            throw new NotSupportedException("Multi-dispatch graph requires VK_KHR_push_descriptor");
-        if (pushConstants.Length != pushConstantSize)
-            throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
-        var pipe = Ops.GetPipeline(shader, pushConstantSize, bindingCount);
-        var pc = pushConstants.ToArray();
-        pipe.RecordWithSlices(Context.CommandBuffer, slices, pc, gx, gy, gz);
-        DispatchCount++;
-        if (barrierAfter) Context.ComputeBarrier();
+        try
+        {
+            bool supportsPush = _supportsPushDescriptors != null
+                ? _supportsPushDescriptors()
+                : Context.SupportsPushDescriptors;
+            if (!supportsPush && DispatchCount > 0)
+                throw new NotSupportedException($"Multi-dispatch graph requires {VulkanContext.PushDescriptorExtension}");
+            if (pushConstants.Length != pushConstantSize)
+                throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
+            var pc = pushConstants.ToArray();
+            if (_onDispatch != null)
+            {
+                _onDispatch(shader, pushConstantSize, bindingCount, slices, pc, gx, gy, gz, barrierAfter);
+            }
+            else
+            {
+                var pipe = Ops.GetPipeline(shader, pushConstantSize, bindingCount);
+                pipe.RecordWithSlices(Context.CommandBuffer, slices, pc, gx, gy, gz);
+            }
+            DispatchCount++;
+            if (barrierAfter && _onDispatch == null) Context.ComputeBarrier();
+        }
+        catch
+        {
+            _recording = false;
+            throw;
+        }
     }
 
     public void EndAndWait()
     {
         if (!_recording) throw new InvalidOperationException("Not recording");
-        _recording = false;
-        Context.EndCommandBuffer();
-        Context.SubmitAndWait();
+        try
+        {
+            if (_onEndAndWait != null)
+            {
+                _onEndAndWait();
+            }
+            else
+            {
+                Context.EndCommandBuffer();
+                Context.SubmitAndWait();
+            }
+        }
+        finally
+        {
+            _recording = false;
+        }
     }
 }
