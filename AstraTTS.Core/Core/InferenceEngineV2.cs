@@ -1243,12 +1243,12 @@ namespace AstraTTS.Core.Core
                                     if (streamPipeline)
                                     {
                                         // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads);
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
                                     {
-                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS);
+                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
                                         foreach (var block in blocks)
                                         {
                                             if (block.Length > 0) yield return block;
@@ -1296,7 +1296,7 @@ namespace AstraTTS.Core.Core
                                                 if (sovitsStream is IThreadedVitsStream tsFirst)
                                                     tsFirst.MaxThreads = 0;
                                                 long st = Stopwatch.GetTimestamp();
-                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow);
+                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken);
                                                 Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                                 Stats.SovitsCalls++;
                                                 sovitsLocalCalls++;
@@ -1316,9 +1316,9 @@ namespace AstraTTS.Core.Core
                                                 pendingSovits = Task.Run(() =>
                                                 {
                                                     long st = Stopwatch.GetTimestamp();
-                                                    var audio = streamRef.Push(deltaTokens, finalNow);
+                                                    var audio = streamRef.Push(deltaTokens, finalNow, cancellationToken);
                                                     return (audio, Stopwatch.GetElapsedTime(st).TotalMilliseconds);
-                                                });
+                                                }, cancellationToken);
                                                 Stats.StreamOverlapWindows++;
                                                 sovitsLocalCalls++;
                                                 sovitsEmittedTokens = validCount;
@@ -1345,7 +1345,7 @@ namespace AstraTTS.Core.Core
                                             deltaTokens = Array.Empty<long>();
                                         }
                                         long st = Stopwatch.GetTimestamp();
-                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
+                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken);
                                         Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                         Stats.SovitsCalls++;
                                         sovitsEmittedTokens = validCount;
@@ -1423,7 +1423,7 @@ namespace AstraTTS.Core.Core
                                 delta = Array.Empty<long>();
                             }
                             long st = Stopwatch.GetTimestamp();
-                            var tailAudio = sovitsStream.Push(delta, true);
+                            var tailAudio = sovitsStream.Push(delta, true, cancellationToken);
                             Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                             Stats.SovitsCalls++;
                             if (tailAudio.Length > 0) yield return tailAudio;
@@ -1455,7 +1455,7 @@ namespace AstraTTS.Core.Core
                         if (validTokens.Count > 0)
                         {
                             var tailTokens = validTokens.ToArray();
-                            foreach (var block in v5Stream.Push(tailTokens, true))
+                            foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
                             {
                                 if (block.Length > 0) yield return block;
                             }
@@ -1488,13 +1488,13 @@ namespace AstraTTS.Core.Core
                 {
                     if (pendingSovits != null)
                     {
-                        try { pendingSovits.GetAwaiter().GetResult(); } catch { }
+                        try { await pendingSovits.ConfigureAwait(false); } catch { }
                         pendingSovits = null;
                     }
                     if (pendingBlocks != null)
                     {
                         // 后台声学窗口必须在本租约归还前结束，避免池引擎被下一请求复用时踩到旧状态。
-                        try { pendingBlocks.GetAwaiter().GetResult(); } catch { }
+                        try { await pendingBlocks.ConfigureAwait(false); } catch { }
                         pendingBlocks = null;
                     }
                     sovitsStream?.Dispose();
@@ -2192,34 +2192,39 @@ namespace AstraTTS.Core.Core
         /// 条件外提（cfm_cond）在真实长度上把 text_embed(ConvNeXtV2)+proj 算一次，steps 内共用。
         /// </summary>
         internal float[] RunV5CfmInference(float[] condition, int frames, float[] prompt, int promptLen,
-                                          int steps, float cfg, int padToFrames = 0)
+                                          int steps, float cfg, int padToFrames = 0, CancellationToken cancellationToken = default)
         {
             int melCh = _v5Config.MelChannels;
             float stepSize = 1.0f / steps;
             if (_cfmCondBackend == null)
                 throw new InvalidOperationException("cfm_cond 后端未加载");
 
+            cancellationToken.ThrowIfCancellationRequested();
+
             // cfm_cond 需要完整长度 [1, melCh, frames] 的 prompt_x（promptLen 之后补 0）。
             var promptFull = new float[melCh * frames];
             for (int c = 0; c < melCh; c++)
                 Array.Copy(prompt, c * promptLen, promptFull, c * frames, promptLen);
 
+            cancellationToken.ThrowIfCancellationRequested();
             long c0 = Stopwatch.GetTimestamp();
             var (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition);
             Stats.CfmCondCalls++;
             Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
-            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
+            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, cancellationToken);
         }
 
         internal float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
-                                                int melCh, float stepSize)
+                                                int melCh, float stepSize, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
             for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
 
             for (int index = 0; index < steps; index++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 float t = index * stepSize;
                 float[] velocity;
                 if (cfg > 1e-5f)

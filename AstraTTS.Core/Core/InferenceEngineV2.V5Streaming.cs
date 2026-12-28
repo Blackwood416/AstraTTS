@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AstraTTS.Core.Core
@@ -183,21 +184,23 @@ namespace AstraTTS.Core.Core
         /// 窗口之间共享 <c>_cursor/_historyMel/_pending</c> 状态，所以两次 Push <b>不能并发</b>：
         /// 调用方必须等上一个任务完成后才能发起下一个（管线里同一时刻只有一个在途任务）。
         /// </remarks>
-        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished, int maxThreads = 0)
+        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished, int maxThreads = 0, CancellationToken cancellationToken = default)
             => Task.Run(() =>
             {
                 using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
-                return Push(tokensSoFar, finished);
-            });
+                return Push(tokensSoFar, finished, cancellationToken);
+            }, cancellationToken);
 
         /// <summary>
         /// 推入「截至目前」的语义 token 序列（上游语义流只增不减）。
         /// </summary>
         /// <param name="tokensSoFar">从头开始的全部语义 token。</param>
         /// <param name="finished">语义流是否已结束（EOS）。</param>
+        /// <param name="cancellationToken">取消令牌。</param>
         /// <returns>本次新产出的音频块（48 kHz 单声道 float，可能为空）。</returns>
-        public IReadOnlyList<float[]> Push(IReadOnlyList<long> tokensSoFar, bool finished)
+        public IReadOnlyList<float[]> Push(IReadOnlyList<long> tokensSoFar, bool finished, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var emitted = new List<float[]>();
             int n = tokensSoFar.Count;
             if (n < _previousTokens)
@@ -226,6 +229,7 @@ namespace AstraTTS.Core.Core
             var targetTokens = new long[n];
             for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
 
+            cancellationToken.ThrowIfCancellationRequested();
             var (_, _, feaTodo, feaTodoFrames, _) = _engine.RunV5Encp(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 targetTokens, _targetPhones,
@@ -236,6 +240,7 @@ namespace AstraTTS.Core.Core
 
             while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= safeEnd))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int core = CoreFramesForNextWindow;
                 int end = Math.Min(_cursor + core, total);
                 // 已结束且剩余帧不超过本窗已计算的前视范围时，直接吸收尾部，
@@ -274,8 +279,10 @@ namespace AstraTTS.Core.Core
                 double cfmBefore = _engine.Stats.CfmStepMs;
                 double vocBefore = _engine.Stats.VocoderMs;
 
+                cancellationToken.ThrowIfCancellationRequested();
                 var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg,
-                                                              _cursor == 0 ? _cfmFixedFrames : _cfmFixedFramesMax);
+                                                              _cursor == 0 ? _cfmFixedFrames : _cfmFixedFramesMax,
+                                                              cancellationToken);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = InferenceEngineV2.TakeFrames(generatedFull, muFrames, _refCount, segFrames);
 
@@ -284,6 +291,7 @@ namespace AstraTTS.Core.Core
                 var left = InferenceEngineV2.TakeFrames(_historyMel, _historyFrames,
                     _historyFrames - leftLen, leftLen);
                 var vocMel = InferenceEngineV2.ConcatFrames(left, leftLen, generated, segFrames);
+                cancellationToken.ThrowIfCancellationRequested();
                 var audio = RunVocoder(vocMel, leftLen + segFrames);
 
                 int offset = leftLen * _vocoderUpsample;

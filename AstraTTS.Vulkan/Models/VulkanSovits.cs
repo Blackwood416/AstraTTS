@@ -827,8 +827,10 @@ public sealed class VulkanSovits : ISovits, IDisposable
         VulkanBufferSlice? persistentGe1024,
         float[]? uploadText,
         float[]? uploadGe512,
-        float[]? uploadGe1024)
+        float[]? uploadGe1024,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         int codeFrames = codes.Length;
         int frames = checked(codeFrames * 2);
         int p = phoneFrames;
@@ -926,6 +928,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 },
             };
 
+            cancellationToken.ThrowIfCancellationRequested();
             var ctx = _runtime.Context;
             lock (_runtime.ExecutionLock)
             lock (ctx.SyncRoot)
@@ -1209,9 +1212,12 @@ public sealed class VulkanSovits : ISovits, IDisposable
             return int.TryParse(s, out int v) ? Math.Clamp(v, min, max) : def;
         }
 
-        public float[] Push(long[] newCodes, bool isFinal)
+        public float[] Push(long[] newCodes, bool isFinal) => Push(newCodes, isFinal, CancellationToken.None);
+
+        public float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
+            cancellationToken.ThrowIfCancellationRequested();
             int newLen = newCodes?.Length ?? 0;
             if (newLen > 0)
             {
@@ -1232,6 +1238,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 _held = Array.Empty<float>();
                 return flush;
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             int winStart = Math.Max(0, S - _contextCodes);
             int winEnd = Math.Min(total, E + _lookaheadCodes);
@@ -1258,7 +1266,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
                     _ge1024Slice,
                     _condUploaded ? null : _pendingTextEnc,
                     _condUploaded ? null : _pendingGe512,
-                    _condUploaded ? null : _pendingGe);
+                    _condUploaded ? null : _pendingGe,
+                    cancellationToken);
                 if (!_condUploaded)
                 {
                     _condUploaded = true;
