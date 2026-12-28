@@ -28,24 +28,27 @@ env:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.real_models == true && 'real-models' || 'standard' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: ${{ matrix.name }}
     if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x64
             os: ubuntu-latest
+            timeout: 30
           - name: windows-x64
             os: windows-latest
+            timeout: 30
           - name: macos-arm64
             os: macos-latest
+            timeout: 45
 
     steps:
       - name: Checkout
@@ -255,12 +258,15 @@ jobs:
             exit 1
           fi
 
-      - name: Publish and verify Windows (x64)
+      - name: Publish and verify Windows (x64 + arm64)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           ./publish.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) {
+            throw "publish.ps1 -Arch x64 failed with exit code $LASTEXITCODE"
+          }
           foreach ($f in @('publish-win-x64/astra-server.exe', 'publish-win-x64/astra-cli.exe', 'publish-win-x64/config.yaml')) {
             if (-not (Test-Path $f -PathType Leaf)) {
               throw "missing published file: $f"
@@ -275,6 +281,52 @@ jobs:
           & './publish-win-x64/astra-cli.exe' --help
           if ($LASTEXITCODE -ne 0) {
             throw "astra-cli.exe --help failed with exit code $LASTEXITCODE"
+          }
+
+          ./pack-release.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "pack-release.ps1 failed with exit code $LASTEXITCODE"
+          }
+          $zips = @(Get-ChildItem -Path 'releases' -Filter 'AstraTTS-*-win-x64.zip' -File)
+          if ($zips.Count -ne 1) {
+            throw "expected 1 releases/AstraTTS-*-win-x64.zip archive, found $($zips.Count)"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
+          try {
+            $entries = @($zipArchive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+          } finally {
+            $zipArchive.Dispose()
+          }
+          foreach ($expected in @('astra-server.exe', 'astra-cli.exe', 'config.yaml')) {
+            if (-not ($entries | Where-Object { $_ -match "(^|/)$([regex]::Escape($expected))$" })) {
+              throw "missing $expected in $($zips[0].Name)"
+            }
+          }
+
+          # Verify win-arm64 fails without -AllowMissingOpenJTalk
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $arm64FailOut = & pwsh -NoProfile -File ./publish.ps1 -Arch arm64 2>&1 | Out-String
+          $arm64FailCode = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          Write-Host $arm64FailOut
+          if ($arm64FailCode -eq 0) {
+            throw "expected publish.ps1 -Arch arm64 without -AllowMissingOpenJTalk to fail, but it exited 0"
+          }
+          if ($arm64FailOut -notmatch 'AllowMissingOpenJTalk') {
+            throw "publish.ps1 -Arch arm64 failed without expected AllowMissingOpenJTalk guard message"
+          }
+
+          # Verify win-arm64 succeeds with -AllowMissingOpenJTalk
+          ./publish.ps1 -Arch arm64 -AllowMissingOpenJTalk
+          if ($LASTEXITCODE -ne 0) {
+            throw "publish.ps1 -Arch arm64 -AllowMissingOpenJTalk failed with exit code $LASTEXITCODE"
+          }
+          foreach ($f in @('publish-win-arm64/astra-server.exe', 'publish-win-arm64/astra-cli.exe', 'publish-win-arm64/config.yaml')) {
+            if (-not (Test-Path $f -PathType Leaf)) {
+              throw "missing published file: $f"
+            }
           }
 
       - name: Publish and verify macOS (arm64 + x64)
@@ -314,6 +366,43 @@ jobs:
             echo "$info" | grep -Eq 'Mach-O 64-bit.*x86_64'
           done
 
+          ./pack-release.sh
+          for arch in arm64 x64; do
+            archive=$(ls releases/AstraTTS-*-macOS-"$arch".tar.gz)
+            test -s "$archive"
+            listing=$(tar -tzf "$archive")
+            for expected in astra-server astra-cli config.yaml init-env-mac.sh; do
+              echo "$listing" | grep -Eq "(^|/)$expected$"
+            done
+            dmg=$(ls releases/AstraTTS-*-macOS-"$arch".dmg)
+            test -s "$dmg"
+          done
+
+          arm64_dmg=$(ls releases/AstraTTS-*-macOS-arm64.dmg)
+          mount_dir=$(mktemp -d /tmp/astratts-dmg-mount.XXXXXX)
+          mount_dir=$(cd "$mount_dir" && pwd -P)
+          dmg_mounted=0
+          cleanup_dmg() {
+            if [ "${dmg_mounted:-0}" -eq 1 ]; then
+              hdiutil detach "$mount_dir" -quiet || hdiutil detach "$mount_dir" -force -quiet || true
+            fi
+            rm -rf "${mount_dir:-}"
+          }
+          trap cleanup_dmg EXIT
+
+          hdiutil attach "$arm64_dmg" -nobrowse -readonly -mountpoint "$mount_dir"
+          dmg_mounted=1
+
+          app_dir="$mount_dir/AstraTTS.app"
+          test -d "$app_dir"
+          test -L "$mount_dir/Applications"
+          plutil -lint "$app_dir/Contents/Info.plist"
+          test -x "$app_dir/Contents/MacOS/AstraTTS"
+          bash -n "$app_dir/Contents/MacOS/AstraTTS"
+          test -x "$app_dir/Contents/Resources/app/astra-server"
+          test -x "$app_dir/Contents/Resources/app/astra-cli"
+          test -f "$app_dir/Contents/Resources/app/config.yaml"
+
       - name: Upload test results on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -337,23 +426,27 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: tools/converter/requirements-ci.txt
 
-      - name: Install lightweight converter test deps
-        run: python3 -m pip install --quiet --disable-pip-version-check onnx numpy safetensors onnxruntime
+      - name: Install converter CI deps (CPU-only torch + onnxruntime)
+        run: python3 -m pip install --quiet --disable-pip-version-check -r tools/converter/requirements-ci.txt
 
       - name: Run verify_model_dir self-tests
         run: python3 tools/converter/test_verify_model_dir.py
 
-      - name: Run full converter and tools unit test suite
+      - name: Run full converter and tools unit test suite (zero skips allowed)
+        env:
+          ASTRATTS_REQUIRE_ML_DEPS: '1'
         run: |
           python3 - <<'PY'
           import sys
           import unittest
+          import sys
+          import unittest
+          import torch
 
-          ALLOWED_SKIPS = {
-              "test_v5_export.ExportV5IntegrationTests.test_export_v5_preserves_fp32_reference_and_verifies_cfm_masked",
-              "test_v5_export.ExportV5IntegrationTests.test_export_v5_fp16_drift_failure_recommends_fp32_and_fp32_passes",
-          }
+          assert torch.version.cuda is None, f"Expected CPU-only torch wheel, got CUDA {torch.version.cuda}"
 
           loader = unittest.TestLoader()
           suite = unittest.TestSuite([
@@ -361,28 +454,18 @@ jobs:
               loader.discover("tools/converter", pattern="test_*.py", top_level_dir="tools/converter"),
           ])
           result = unittest.TextTestRunner(verbosity=2).run(suite)
-
           if result.testsRun == 0:
               print("ERROR: No unit tests were discovered.", file=sys.stderr)
               sys.exit(1)
-
-          unexpected_skips = [
-              (test.id(), reason)
-              for test, reason in result.skipped
-              if test.id() not in ALLOWED_SKIPS
-          ]
-          if unexpected_skips:
-              print("ERROR: Unexpected skipped tests detected:", file=sys.stderr)
-              for test_id, reason in unexpected_skips:
-                  print(f"  - {test_id}: {reason}", file=sys.stderr)
+          if result.skipped:
+              print(f"ERROR: {len(result.skipped)} unit test(s) were skipped in CI:", file=sys.stderr)
+              for test, reason in result.skipped:
+                  print(f"  - {test}: {reason}", file=sys.stderr)
               sys.exit(1)
-
           if not result.wasSuccessful():
               sys.exit(1)
 
-          print(
-              f"Verified {result.testsRun} tests with {len(result.skipped)} expected torch-only skip(s)."
-          )
+          print(f"Verified {result.testsRun} tests with zero skips.")
           PY
 
       - name: Run eval script unit tests

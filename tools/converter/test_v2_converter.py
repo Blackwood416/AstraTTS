@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -25,8 +26,15 @@ try:
     from onnx import TensorProto, helper, numpy_helper
 
     HAS_ML_DEPS = True
-except ImportError:  # pragma: no cover - stdlib-only environment
+    _ML_DEPS_IMPORT_ERROR: ImportError | None = None
+except ImportError as exc:  # pragma: no cover - stdlib-only environment
     HAS_ML_DEPS = False
+    _ML_DEPS_IMPORT_ERROR = exc
+
+if os.environ.get("ASTRATTS_REQUIRE_ML_DEPS") == "1" and not HAS_ML_DEPS:
+    raise RuntimeError(
+        f"ASTRATTS_REQUIRE_ML_DEPS=1 is set, but required ML dependencies are missing: {_ML_DEPS_IMPORT_ERROR}"
+    ) from _ML_DEPS_IMPORT_ERROR
 
 
 def _save_mock_checkpoint(payload: dict, path: Path) -> None:

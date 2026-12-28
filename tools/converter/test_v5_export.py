@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,17 @@ import verify_v5_streaming as S  # noqa: E402
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 HAS_ONNXRUNTIME = importlib.util.find_spec("onnxruntime") is not None
+
+if os.environ.get("ASTRATTS_REQUIRE_ML_DEPS") == "1":
+    _missing = [
+        pkg
+        for pkg, present in (("torch", HAS_TORCH), ("onnxruntime", HAS_ONNXRUNTIME))
+        if not present
+    ]
+    if _missing:
+        raise RuntimeError(
+            f"ASTRATTS_REQUIRE_ML_DEPS=1 is set, but required ML dependencies are missing: {', '.join(_missing)}"
+        )
 
 
 def _make_test_onnx(path: Path) -> None:
