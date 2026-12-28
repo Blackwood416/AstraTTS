@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using AstraTTS.Inference;
 
 namespace AstraTTS.Core.Core
 {
@@ -185,9 +186,14 @@ namespace AstraTTS.Core.Core
         /// 窗口之间共享 <c>_cursor/_historyMel/_pending</c> 状态，所以两次 Push <b>不能并发</b>：
         /// 调用方必须等上一个任务完成后才能发起下一个（管线里同一时刻只有一个在途任务）。
         /// </remarks>
-        internal Task<IReadOnlyList<float[]>> PushAsync(IReadOnlyList<long> tokensSoFar, bool finished, int maxThreads = 0, CancellationToken cancellationToken = default)
+        internal Task<IReadOnlyList<float[]>> PushAsync(
+            IReadOnlyList<long> tokensSoFar,
+            bool finished,
+            int maxThreads = 0,
+            CancellationToken cancellationToken = default)
             => Task.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
                 return Push(tokensSoFar, finished, cancellationToken);
             }, cancellationToken);
@@ -199,7 +205,10 @@ namespace AstraTTS.Core.Core
         /// <param name="finished">语义流是否已结束（EOS）。</param>
         /// <param name="cancellationToken">取消令牌。</param>
         /// <returns>本次新产出的音频块（48 kHz 单声道 float，可能为空）。</returns>
-        public IReadOnlyList<float[]> Push(IReadOnlyList<long> tokensSoFar, bool finished, CancellationToken cancellationToken = default)
+        public IReadOnlyList<float[]> Push(
+            IReadOnlyList<long> tokensSoFar,
+            bool finished,
+            CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var emitted = new List<float[]>();
@@ -284,7 +293,7 @@ namespace AstraTTS.Core.Core
                 cancellationToken.ThrowIfCancellationRequested();
                 var generatedFull = _engine.RunV5CfmInference(condition, muFrames, prompt, _refCount, _steps, _cfg,
                                                               _cursor == 0 ? _cfmFixedFrames : _cfmFixedFramesMax,
-                                                              cancellationToken);
+                                                              cancellationToken, BatchPriority.High);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = InferenceEngineV2.TakeFrames(generatedFull, muFrames, _refCount, segFrames);
 

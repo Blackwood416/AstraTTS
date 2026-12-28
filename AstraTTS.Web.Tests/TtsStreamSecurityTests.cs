@@ -424,6 +424,7 @@ namespace AstraTTS.Web.Tests
             Assert.Equal("audio/pcm", httpAtLimit.Response.ContentType);
             Assert.True(bodyAtLimit.Length > 0);
             Assert.Equal(1, fixture.Engine.PredictStreamCalls);
+        }
 
         [Fact]
         public async Task GetStream_WhenGetSamplingRateThrowsInvalidOperation_RethrowsAndReleasesSessionAndCts()

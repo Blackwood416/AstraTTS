@@ -11,7 +11,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Tests
 {
-    [Collection(nameof(ConfigStateCollection))]
+    [Collection(nameof(WebSharedStateCollection))]
     public class ConfigHardeningTests
     {
         private static readonly JsonSerializerOptions CamelCaseOptions = new()
