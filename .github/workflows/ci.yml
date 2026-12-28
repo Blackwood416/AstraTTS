@@ -283,35 +283,110 @@ jobs:
           test "${uid}" -ne 0
           docker run --rm --entrypoint ffmpeg astratts-server:slim -version
 
-      - name: Verify /healthz and Docker HEALTHCHECK
+      - name: Verify /healthz, Docker HEALTHCHECK, and config persistence
         shell: bash
         run: |
           set -euo pipefail
+          admin_key="ci-smoke-admin-key"
+
+          wait_healthy() {
+            local name="$1"
+            local port="$2"
+            for i in $(seq 1 30); do
+              status="$(docker inspect --format='{{.State.Health.Status}}' "${name}")"
+              echo "[${name}] Attempt ${i}: health status = ${status}"
+              if [ "${status}" = "healthy" ]; then
+                curl -fsS "http://localhost:${port}/healthz"
+                echo ""
+                return 0
+              fi
+              sleep 2
+            done
+
+            echo "Container ${name} failed to become healthy:"
+            docker inspect --format='{{json .State.Health}}' "${name}" || true
+            docker logs "${name}" || true
+            return 1
+          }
+
+          check_config_save() {
+            local name="$1"
+            local port="$2"
+            local speed="$3"
+            local resp_file="$4"
+
+            local payload http_code body
+            payload="$(curl -fsS -H "X-Admin-Key: ${admin_key}" "http://localhost:${port}/api/tts/config" | jq --argjson s "${speed}" '.speed = $s')"
+            http_code="$(curl -sS -o "${resp_file}" -w '%{http_code}' \
+              -X POST "http://localhost:${port}/api/tts/config" \
+              -H "X-Admin-Key: ${admin_key}" \
+              -H "Content-Type: application/json" \
+              -d "${payload}")"
+            body="$(cat "${resp_file}")"
+            echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
+
+            # In the model-less slim CI container, TTSConfig.Save runs before ApplyConfigAsync reloads models.
+            # Accept HTTP 200 (if models are mounted) or HTTP 500 solely from missing model directories;
+            # fail immediately on any config-write permission or bind-mount EBUSY error.
+            if [ "${http_code}" -ne 200 ]; then
+              if [ "${http_code}" -ne 500 ] || ! grep -Fq "模型目录不存在" "${resp_file}"; then
+                echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
+                exit 1
+              fi
+            fi
+          }
+
+          # 1. Default hardened container (/app owned by root:root, /app/config.yaml owned by UID 1654)
           docker run -d --name astratts-ci \
             -p 5000:5000 \
+            -e "ASTRATTS_ADMIN_API_KEY=${admin_key}" \
             --health-interval=2s \
             --health-start-period=2s \
             astratts-server:slim
 
-          for i in $(seq 1 30); do
-            status="$(docker inspect --format='{{.State.Health.Status}}' astratts-ci)"
-            echo "Attempt ${i}: health status = ${status}"
-            if [ "${status}" = "healthy" ]; then
-              curl -fsS http://localhost:5000/healthz
-              echo ""
-              exit 0
-            fi
-            sleep 2
-          done
+          wait_healthy astratts-ci 5000
 
-          echo "Container failed to become healthy:"
-          docker inspect --format='{{json .State.Health}}' astratts-ci || true
-          docker logs astratts-ci || true
-          exit 1
+          # Confirm /app remains owned by root:root (immutability preserved)
+          app_owner="$(docker exec astratts-ci stat -c '%u:%g' /app)"
+          echo "[astratts-ci] /app owner: ${app_owner}"
+          test "${app_owner}" = "0:0"
+
+          check_config_save astratts-ci 5000 1.25 /tmp/astratts-ci-resp.json
+          docker exec astratts-ci grep -Eq '^[[:space:]]*Speed:[[:space:]]*1\.25([[:space:]]|$)' /app/config.yaml
+          if docker exec astratts-ci grep -Fq "${admin_key}" /app/config.yaml; then
+            echo "Admin API key from environment must not be persisted to /app/config.yaml"
+            exit 1
+          fi
+
+          # 2. Single-file bind-mounted config.yaml owned by UID 1654
+          rm -rf /tmp/astratts-ci-bind
+          mkdir -p /tmp/astratts-ci-bind
+          cp config.template.v1.yaml /tmp/astratts-ci-bind/config.yaml
+          sudo chown 1654:1654 /tmp/astratts-ci-bind/config.yaml
+          sudo chmod 644 /tmp/astratts-ci-bind/config.yaml
+
+          docker run -d --name astratts-ci-bind \
+            -p 5001:5000 \
+            -e "ASTRATTS_ADMIN_API_KEY=${admin_key}" \
+            -v /tmp/astratts-ci-bind/config.yaml:/app/config.yaml \
+            --health-interval=2s \
+            --health-start-period=2s \
+            astratts-server:slim
+
+          wait_healthy astratts-ci-bind 5001
+
+          check_config_save astratts-ci-bind 5001 1.35 /tmp/astratts-ci-bind-resp.json
+          grep -Eq '^[[:space:]]*Speed:[[:space:]]*1\.35([[:space:]]|$)' /tmp/astratts-ci-bind/config.yaml
+          if grep -Fq "${admin_key}" /tmp/astratts-ci-bind/config.yaml; then
+            echo "Admin API key from environment must not be persisted to host-mounted config.yaml"
+            exit 1
+          fi
 
       - name: Cleanup container
         if: always()
-        run: docker rm -f astratts-ci || true
+        run: |
+          docker rm -f astratts-ci astratts-ci-bind || true
+          sudo rm -rf /tmp/astratts-ci-bind /tmp/astratts-ci-resp.json /tmp/astratts-ci-bind-resp.json || true
 
   macos-real-model:
     name: macos-arm64 real models (manual)
