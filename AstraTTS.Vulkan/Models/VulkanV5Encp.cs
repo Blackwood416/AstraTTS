@@ -323,7 +323,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
         VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
-        if (activation == VulkanActivation.None && conv.InC % 16 == 0)
+        if (activation == VulkanActivation.None && conv.InC % 16 == 0 && conv.OutC % 4 == 0)
         {
             float slope = conv.Kernel == 1 ? 1f : leakySlope;
             VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
@@ -370,16 +370,19 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         }
     }
 
-    private float[] RefEncode(float[] referSpec, int frames)
+    private float[] RefEncode(float[] referSpec, int frames, int maxCodes, int maxPhones)
     {
         var specTM = new float[frames * 704];
         for (int t = 0; t < frames; t++)
             for (int c = 0; c < 704; c++)
                 specTM[t * 704 + c] = referSpec[c * frames + t];
+        var feats = new float[frames * 512];
 
         var ctx = _runtime.Context;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            EnsureWorkspace(frames, maxCodes, maxPhones);
             var rec = _recorder;
             rec.Begin();
             _staging.Begin();
@@ -409,22 +412,22 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             _staging.Download(rec, _ws.RFeats, frames * 512 * 4);
             rec.EndAndWait();
 
-            var feats = new float[frames * 512];
             _staging.ReadDownload(MemoryMarshal.AsBytes(feats.AsSpan()));
-            var geSum = new double[512];
-            for (int t = 0; t < frames; t++)
-            {
-                int off = t * 512;
-                for (int c = 0; c < 512; c++) geSum[c] += feats[off + c];
-            }
-            double inv = 1.0 / frames;
-            var ge = new float[512];
-            for (int c = 0; c < 512; c++) ge[c] = (float)(geSum[c] * inv);
-            return ge;
         }
+
+        var geSum = new double[512];
+        for (int t = 0; t < frames; t++)
+        {
+            int off = t * 512;
+            for (int c = 0; c < 512; c++) geSum[c] += feats[off + c];
+        }
+        double inv = 1.0 / frames;
+        var ge = new float[512];
+        for (int c = 0; c < 512; c++) ge[c] = (float)(geSum[c] * inv);
+        return ge;
     }
 
-    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge)
+    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, int refFrames, int maxCodes, int maxPhones)
     {
         int codeFrames = codes.Length;
         int frames2 = checked(codeFrames * 2);
@@ -450,10 +453,13 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
             Array.Copy(_textEmbedding, (int)id * Hidden, textTM, p * Hidden, Hidden);
         }
+        var tm = new float[outFrames * 512];
 
         var ctx = _runtime.Context;
+        lock (_runtime.ExecutionLock)
         lock (ctx.SyncRoot)
         {
+            EnsureWorkspace(refFrames, maxCodes, maxPhones);
             var rec = _recorder;
             rec.Begin();
             ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textTM.Length * 4UL) + Align256((ulong)ge.Length * 4UL);
@@ -512,28 +518,19 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
             rec.EndAndWait();
 
-            var tm = new float[outFrames * 512];
             _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
-            var result = new float[512 * outFrames];
-            for (int t = 0; t < outFrames; t++)
-            {
-                int src = t * 512;
-                for (int c = 0; c < 512; c++) result[c * outFrames + t] = tm[src + c];
-            }
-            return result;
         }
+
+        var result = new float[512 * outFrames];
+        for (int t = 0; t < outFrames; t++)
+        {
+            int src = t * 512;
+            for (int c = 0; c < 512; c++) result[c * outFrames + t] = tm[src + c];
+        }
+        return result;
     }
 
     public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
-        long[] promptSemantic, long[] promptPhones,
-        long[] targetSemantic, long[] targetPhones,
-        float[] referSpec, int referSpecLen)
-    {
-        lock (_runtime.ExecutionLock)
-            return ComputeCore(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
-    }
-
-    private (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) ComputeCore(
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen)
@@ -548,8 +545,6 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
 
         int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
         int maxPhones = Math.Max(promptPhones.Length, targetPhones.Length);
-        lock (_runtime.Context.SyncRoot)
-            EnsureWorkspace(referSpecLen, maxCodes, maxPhones);
 
         float[]? ge = null;
         float[]? feaRef = null;
@@ -570,8 +565,8 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         }
         bool refHit = ge != null;
         bool feaRefHit = feaRef != null;
-        if (ge == null) ge = RefEncode(referSpec, referSpecLen);
-        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge);
+        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
         if (!refHit || !feaRefHit)
         {
             lock (_cacheLock)
@@ -596,7 +591,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
         var feaTodo = targetMatchesPrompt
             ? (float[])feaRef.Clone()
-            : DecodeEncp(targetSemantic, targetPhones, ge);
+            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
