@@ -35,6 +35,7 @@ namespace AstraTTS.Web.Controllers
         private readonly StreamSessionManager _sessionManager;
         private readonly AdminEndpointGuard? _adminGuard;
         private readonly ShutdownCoordinator? _shutdownCoordinator;
+        private readonly ModelCatalogCache? _catalogCache;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
 
@@ -42,12 +43,14 @@ namespace AstraTTS.Web.Controllers
             AstraTtsSdk sdk,
             StreamSessionManager sessionManager,
             AdminEndpointGuard? adminGuard = null,
-            ShutdownCoordinator? shutdownCoordinator = null)
+            ShutdownCoordinator? shutdownCoordinator = null,
+            ModelCatalogCache? catalogCache = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
             _adminGuard = adminGuard;
             _shutdownCoordinator = shutdownCoordinator;
+            _catalogCache = catalogCache;
         }
 
         private bool IsShuttingDown => (_shutdownCoordinator?.IsShuttingDown ?? false) || _sessionManager.IsShuttingDown;
@@ -59,6 +62,13 @@ namespace AstraTTS.Web.Controllers
             return _adminGuard
                 ?? HttpContext?.RequestServices?.GetService<AdminEndpointGuard>()
                 ?? new AdminEndpointGuard(_sdk, NullLogger<AdminEndpointGuard>.Instance);
+        }
+
+        private ModelCatalogCache ResolveCatalogCache()
+        {
+            return _catalogCache
+                ?? HttpContext?.RequestServices?.GetService<ModelCatalogCache>()
+                ?? ModelCatalogService.SharedCache;
         }
 
         private static List<string> ExtractStreamTokens(HttpRequest request)
@@ -956,7 +966,7 @@ namespace AstraTTS.Web.Controllers
             try
             {
                 await _sdk.ReloadConfigAsync();
-                ModelCatalogService.InvalidateSharedCache();
+                ResolveCatalogCache().Clear();
                 ClearConverterDepCache();
                 return Ok(new { success = true, message = "Configuration reloaded successfully." });
             }
@@ -1591,7 +1601,7 @@ namespace AstraTTS.Web.Controllers
                 throw;
             }
 
-            ModelCatalogService.InvalidateSharedCache();
+            ResolveCatalogCache().Clear();
             ClearConverterDepCache();
         }
 
@@ -2496,10 +2506,10 @@ namespace AstraTTS.Web.Controllers
                         await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
                     }
 
-                    // Auto-create references directory and invalidate shared model catalog cache only after verification succeeds
+                    // Auto-create references directory and invalidate model catalog cache only after verification succeeds
                     var refsDir = Path.Combine(_sdk.Config.AvatarsDir, avatarId, "references");
                     Directory.CreateDirectory(refsDir);
-                    ModelCatalogService.InvalidateSharedCache();
+                    ResolveCatalogCache().Clear();
 
                     await SendEvent("success", $"Conversion completed successfully! Exit code: {process.ExitCode}");
                     await SendEvent("refs_dir", refsDir);

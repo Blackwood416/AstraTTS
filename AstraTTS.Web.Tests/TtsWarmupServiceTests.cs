@@ -232,8 +232,8 @@ namespace AstraTTS.Web.Tests
             using var warmup = new TtsWarmupService(sdk, logger);
             await warmup.StartAsync(CancellationToken.None);
 
-            // Wait deterministically for ExecuteAsync to start and enter its try block before calling StopAsync.
-            await warmupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Wait deterministically until the background warmup task has resumed after Task.Yield() and entered ExecuteAsync.
+            await warmup.WarmupStarted.WaitAsync(TimeSpan.FromSeconds(5));
 
             // Shutdown cancels stoppingToken; StopAsync must complete promptly even while holderTask is still blocked.
             await warmup.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
