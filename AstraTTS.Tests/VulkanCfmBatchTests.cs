@@ -344,9 +344,9 @@ namespace AstraTTS.Tests
             var posB = RandomArray(1024 * framesB, 1003); posB[0] = 2.2f;
             var negB = RandomArray(1024 * framesB, 1004); negB[0] = -2.2f;
 
-            var taskA = Task.Run(() =>
+            var taskA = Task.Factory.StartNew(() =>
             {
-                startBarrier.SignalAndWait();
+                Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(10)));
                 for (int step = 0; step < 4; step++)
                 {
                     var x = RandomArray(100 * framesA, 1100 + step);
@@ -357,11 +357,11 @@ namespace AstraTTS.Tests
                     Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesA, t, posA)), gotPos);
                     Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesA, t, negA)), gotNeg);
                 }
-            });
+            }, TaskCreationOptions.LongRunning);
 
-            var taskB = Task.Run(() =>
+            var taskB = Task.Factory.StartNew(() =>
             {
-                startBarrier.SignalAndWait();
+                Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(10)));
                 for (int step = 0; step < 4; step++)
                 {
                     var x = RandomArray(100 * framesB, 1200 + step);
@@ -372,7 +372,7 @@ namespace AstraTTS.Tests
                     Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesB, t, posB)), gotPos);
                     Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesB, t, negB)), gotNeg);
                 }
-            });
+            }, TaskCreationOptions.LongRunning);
 
             await Task.WhenAll(taskA, taskB);
             Assert.Contains(4, batchSizes);
@@ -384,7 +384,7 @@ namespace AstraTTS.Tests
             var batchSizes = new List<int>();
             using var coalescer = new CfmStepBatchCoalescer(
                 maxStepBatchSize: 4,
-                waitMs: 50.0,
+                waitMs: 200.0,
                 debug: false,
                 executeSingle: input =>
                 {
@@ -403,6 +403,13 @@ namespace AstraTTS.Tests
             var pos = RandomArray(1024 * frames, 2001); pos[0] = 0.5f;
             var neg = RandomArray(1024 * frames, 2002); neg[0] = -0.5f;
 
+            // Warm up JIT before measuring elapsed time.
+            var warmupX = RandomArray(100 * frames, 2099);
+            coalescer.StepPair(
+                new V5CfmStepInput(warmupX, frames, 0.0f, pos),
+                new V5CfmStepInput(warmupX, frames, 0.0f, neg));
+            batchSizes.Clear();
+
             var sw = Stopwatch.StartNew();
             for (int step = 0; step < 6; step++)
             {
@@ -418,8 +425,8 @@ namespace AstraTTS.Tests
 
             Assert.Equal(6, batchSizes.Count);
             Assert.All(batchSizes, s => Assert.Equal(2, s));
-            // If any step had waited for waitMs=50ms, 6 steps would take >= 50ms (or >= 250ms).
-            Assert.True(sw.ElapsedMilliseconds < 45, $"Solo StepPair waited unexpectedly: {sw.ElapsedMilliseconds}ms");
+            // If any step had waited for waitMs=200ms, 6 steps would take >= 200ms (or >= 1000ms).
+            Assert.True(sw.ElapsedMilliseconds < 150, $"Solo StepPair waited unexpectedly: {sw.ElapsedMilliseconds}ms");
         }
 
         [Fact]
