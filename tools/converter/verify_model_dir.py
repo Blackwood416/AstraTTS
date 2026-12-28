@@ -1027,17 +1027,25 @@ def _validate_v2_provenance(
     config: Any,
     model_dir: Path,
     report: dict[str, Any],
+    *,
+    strict: bool = False,
 ) -> None:
     """Validate V2ProPlus checkpoint, injected tensor, and sv_emb.npy provenance."""
     if not isinstance(config, dict):
         return
-    prov = config.get("provenance")
-    if not isinstance(prov, dict):
-        _err(
-            report,
-            "config.json",
-            "missing required V2ProPlus 'provenance' block (verified checkpoint hashes, injected tensor counts, and sv_emb provenance)",
+    if "provenance" not in config or config["provenance"] is None:
+        msg = (
+            "missing V2ProPlus 'provenance' block "
+            "(verified checkpoint hashes, injected tensor counts, and sv_emb provenance)"
         )
+        if strict:
+            _err(report, "config.json", msg)
+        else:
+            _warn(report, "config.json", msg)
+        return
+    prov = config["provenance"]
+    if not isinstance(prov, dict):
+        _err(report, "config.json", f"provenance must be an object, got {type(prov).__name__}")
         return
 
     report["provenance"] = {"verified": False}
@@ -1351,7 +1359,7 @@ def verify_model_dir(
         validate_sv_emb(sv_path, report, sv_entry, check_values=check_values)
 
     if resolved_format == "v2":
-        _validate_v2_provenance(config_data, model_path, report)
+        _validate_v2_provenance(config_data, model_path, report, strict=strict)
 
     if check_sources:
         _check_sources_impl(report, model_path, shared_bert_path)
@@ -1429,7 +1437,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="treat missing V5 export_options.numeric_check as an error instead of a warning",
+        help="treat missing V5 export_options.numeric_check or missing V2 provenance metadata as an error instead of a warning",
     )
     parser.add_argument(
         "--shared-bert",

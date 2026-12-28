@@ -619,6 +619,20 @@ class VerifyModelDirTests(unittest.TestCase):
             native_safetensors.convert_model(model_dir, fmt="v2", verify=True)
         self.assertTrue(captured_kwargs.get("check_sources"))
         self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertTrue(captured_kwargs.get("strict"))
+
+        # Legacy V2 directory without provenance should keep non-strict verification mode.
+        legacy_dir = make_model_dir(self.root / "src_hash_legacy", "v2", include_bert=True, include_v2_provenance=False)
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(legacy_dir, fmt="v2", verify=True)
+        self.assertTrue(captured_kwargs.get("check_sources"))
+        self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertFalse(captured_kwargs.get("strict"))
 
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib
@@ -708,11 +722,53 @@ class VerifyModelDirTests(unittest.TestCase):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
 
-    def test_v2_missing_provenance_rejected(self) -> None:
+    def test_v2_missing_provenance_warns_by_default_and_fails_strict(self) -> None:
         model_dir = make_model_dir(self.root / "v2_no_prov", "v2", include_v2_provenance=False)
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+        # Default mode: legacy V2 directory without provenance passes with a warning.
+        default_report = self._verify(model_dir, strict=False)
+        self.assertTrue(default_report["valid"], default_report["errors"])
+        self.assertEqual(default_report["errors"], [])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in w for w in default_report["warnings"]),
+            default_report["warnings"],
+        )
+        self.assertFalse((default_report.get("provenance") or {}).get("verified", False))
+
+        # CLI without --strict exits 0.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_default = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--json"])
+        self.assertEqual(rc_default, 0)
+        cli_default = json.loads(stdout.getvalue())
+        self.assertTrue(cli_default["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in w for w in cli_default["warnings"]))
+
+        # Strict mode: missing V2 provenance is a hard error.
+        strict_report = self._verify(model_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+        self.assertFalse((strict_report.get("provenance") or {}).get("verified", False))
+
+        # CLI with --strict exits 1.
+        stdout_strict = io.StringIO()
+        with contextlib.redirect_stdout(stdout_strict):
+            rc_strict = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--strict", "--json"])
+        self.assertEqual(rc_strict, 1)
+        cli_strict = json.loads(stdout_strict.getvalue())
+        self.assertFalse(cli_strict["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in e for e in cli_strict["errors"]))
+
+        # Malformed (non-object) provenance block must fail even in default mode.
+        bad_cfg = make_v2_config(include_provenance=False)
+        bad_cfg["provenance"] = "not-an-object"
+        bad_prov_dir = make_model_dir(self.root / "v2_malformed_prov", "v2", config=bad_cfg, include_v2_provenance=False)
+        bad_report = self._verify(bad_prov_dir, strict=False)
+        self.assertFalse(bad_report["valid"])
+        self.assertTrue(any("provenance must be an object" in e for e in bad_report["errors"]), bad_report["errors"])
 
     def test_v2_mismatched_sv_emb_sha256_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_sv_sha", "v2")
@@ -721,9 +777,10 @@ class VerifyModelDirTests(unittest.TestCase):
         data = bytearray(sv_path.read_bytes())
         data[-1] ^= 0xFF
         sv_path.write_bytes(bytes(data))
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
 
     def test_v2_mismatched_checkpoint_metadata_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_ckpt_meta", "v2")
@@ -733,12 +790,13 @@ class VerifyModelDirTests(unittest.TestCase):
             "sovits",
             extra_metadata={"checkpoint_sha256": "f" * 64, "injected_tensors": "542"},
         )
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(
-            any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
-            report["errors"],
-        )
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
+                report["errors"],
+            )
 
     def test_native_ensure_sv_emb_blocks_silent_template_fallback(self) -> None:
         import native_safetensors

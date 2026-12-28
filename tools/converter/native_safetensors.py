@@ -263,6 +263,7 @@ def convert_model(
             fmt=resolved,
             check_sources=True,
             check_values=True,
+            strict=provenance_json is not None,
         )
         print(format_report(report), flush=True)
         if not report["valid"]:

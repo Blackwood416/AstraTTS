@@ -404,15 +404,17 @@ jobs:
           done
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
 
-      - name: Verify native V5 model directory
+      - name: Verify native V5 and V2 model directories
         shell: bash
         run: |
           set -euo pipefail
-          # The legacy V2 bundle on ci-models-v1 predates V2 provenance metadata;
-          # V2 conversion/provenance is covered by the converter-python unit suite.
           python3 tools/converter/verify_model_dir.py \
             resources/models_v2/v5opt \
             --format v5 \
+            --shared-bert resources/shared/v1_extra/bert/bert.safetensors
+          python3 tools/converter/verify_model_dir.py \
+            resources/models_v2/default \
+            --format v2 \
             --shared-bert resources/shared/v1_extra/bert/bert.safetensors
 
       - name: Download prebuilt V5 parity fixtures
