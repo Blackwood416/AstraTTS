@@ -150,13 +150,8 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else if (lang == Language.English)
                     {
-                        bool nextIsCjk = si + 1 < subSegments.Count &&
-                            (subSegments[si + 1].lang == Language.Chinese || subSegments[si + 1].lang == Language.Japanese);
-                        bool singleLetter = segment.Length == 1 &&
-                            ((segment[0] >= 'A' && segment[0] <= 'Z') || (segment[0] >= 'a' && segment[0] <= 'z'));
-                        // 中文语境中的单字母（A座、维生素C、U盘）按字母名读，且不额外插入 SP。
-                        bool letterInCjkContext = singleLetter &&
-                            (prevLang == Language.Chinese || prevLang == Language.Japanese || nextIsCjk);
+                        string trimmed = segment.Trim();
+                        bool letterInCjkContext = IsSingleLetterInCjkContext(subSegments, si, prevLang);
                         if (prevLang == Language.Chinese || prevLang == Language.Japanese)
                         {
                             if (!letterInCjkContext)
@@ -167,7 +162,7 @@ namespace AstraTTS.Core.Frontend.G2P
                             }
                         }
                         result = letterInCjkContext
-                            ? _englishG2P.ProcessSingleLetter(segment[0])
+                            ? _englishG2P.ProcessSingleLetter(trimmed[0])
                             : _englishG2P.Process(segment, priorityMode);
                         phoneLang = PhoneLanguage.English;
                         prevLang = Language.English;
@@ -353,14 +348,139 @@ namespace AstraTTS.Core.Frontend.G2P
             '终', '绝', '约', '纪', '纸', '钱', '钟', '铁', '银', '镜'
         };
 
+        private static bool ContainsChineseContextMarker(string text)
+        {
+            foreach (char c in text)
+            {
+                if (ChineseContextMarkers.Contains(c)) return true;
+            }
+            return false;
+        }
+
         private static bool IsLikelyJapaneseKanjiKatakanaCompound(string hanText)
         {
             if (hanText.Length < 1 || hanText.Length > 2) return false;
-            foreach (char c in hanText)
+            return !ContainsChineseContextMarker(hanText);
+        }
+
+        private static bool IsSingleAsciiLetter(string segment)
+        {
+            string trimmed = segment.Trim();
+            return trimmed.Length == 1 && char.IsAsciiLetter(trimmed[0]);
+        }
+
+        /// <summary>
+        /// 判断单个英文字母是否处于中/日文语境中（如 A座、维生素C、我买了B、A、C三个）。
+        /// 会跨越标点、符号、空白以及其他单字母片段查找相邻的中文或日文片段。
+        /// </summary>
+        internal static bool IsSingleLetterInCjkContext(
+            List<(string segment, Language lang)> subSegments,
+            int index,
+            Language? prevLang)
+        {
+            if (index < 0 || index >= subSegments.Count) return false;
+            var (segment, lang) = subSegments[index];
+            if (lang != Language.English || !IsSingleAsciiLetter(segment)) return false;
+
+            // 向前扫描：跳过标点、符号、纯空白以及其他单字母英文片段
+            bool reachedStart = true;
+            for (int j = index - 1; j >= 0; j--)
             {
-                if (ChineseContextMarkers.Contains(c)) return false;
+                var (segText, segLang) = subSegments[j];
+                if (segLang == Language.Chinese || segLang == Language.Japanese)
+                    return true;
+                if (segLang == Language.Punctuation || segLang == Language.Symbol || string.IsNullOrWhiteSpace(segText))
+                    continue;
+                if (segLang == Language.English && IsSingleAsciiLetter(segText))
+                    continue;
+                reachedStart = false;
+                break;
+            }
+
+            if (reachedStart && (prevLang == Language.Chinese || prevLang == Language.Japanese))
+                return true;
+
+            // 向后扫描：跳过标点、符号、纯空白以及其他单字母英文片段
+            for (int j = index + 1; j < subSegments.Count; j++)
+            {
+                var (segText, segLang) = subSegments[j];
+                if (segLang == Language.Chinese || segLang == Language.Japanese)
+                    return true;
+                if (segLang == Language.Punctuation || segLang == Language.Symbol || string.IsNullOrWhiteSpace(segText))
+                    continue;
+                if (segLang == Language.English && IsSingleAsciiLetter(segText))
+                    continue;
+                break;
+            }
+
+            return false;
+        }
+
+        private static bool IsNonTerminalPunctuation(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            foreach (char c in text)
+            {
+                if (c != '，' && c != '、' && c != '；' && c != '：' && c != ',' && c != ';' && c != ':')
+                    return false;
             }
             return true;
+        }
+
+        private static bool IsJapaneseClauseAnchor(string text)
+        {
+            // 平假名或已消歧为日文的汉字片段（不含片假名）可作为日文子句上下文锚点；
+            // 纯片假名借词（如“ラーメン”）不跨标点将中文子句拉向日文。
+            return ContainsHiragana(text) || !ContainsKatakana(text);
+        }
+
+        private static bool HasExtendedJapaneseContext(List<(string text, Language lang)> segments, int index)
+        {
+            // 中文语境标记保护：包含高频中文助词或简体专用字的片段不跨标点/空格归入日文
+            if (ContainsChineseContextMarker(segments[index].text))
+                return false;
+
+            // 向前跨非句末标点、空格、中性英文/数字查找平假名或已解析的日文汉字
+            for (int j = index - 1; j >= 0; j--)
+            {
+                var s = segments[j];
+                if (s.lang == Language.Japanese)
+                {
+                    if (IsJapaneseClauseAnchor(s.text))
+                        return true;
+                    break;
+                }
+                if (s.lang == Language.Punctuation && IsNonTerminalPunctuation(s.text))
+                    continue;
+                if (s.lang == Language.Other && string.IsNullOrWhiteSpace(s.text))
+                    continue;
+                if (s.lang == Language.English || s.lang == Language.Numeric)
+                    continue;
+                break;
+            }
+
+            // 向后跨非句末标点、空格、中性英文/数字以及无中文标记的未解析汉字查找平假名
+            for (int j = index + 1; j < segments.Count; j++)
+            {
+                var s = segments[j];
+                if (s.lang == Language.Japanese)
+                {
+                    if (IsJapaneseClauseAnchor(s.text))
+                        return true;
+                    break;
+                }
+                if (s.lang == Language.Han && !ContainsChineseContextMarker(s.text))
+                    continue;
+                if (s.lang == Language.Punctuation && IsNonTerminalPunctuation(s.text))
+                    continue;
+                if (s.lang == Language.Other && string.IsNullOrWhiteSpace(s.text))
+                    continue;
+                if (s.lang == Language.English || s.lang == Language.Numeric)
+                    continue;
+                break;
+            }
+
+            return false;
         }
 
         internal List<(string segment, Language lang)> SplitByLanguage(string text, Language? preference = null)
@@ -401,154 +521,159 @@ namespace AstraTTS.Core.Frontend.G2P
             }
             var segments = rawSegments;
 
-            // 3. 上下文修正
+            // 3. 上下文修正（两阶段路由）
+            // Pass 1: 先完成所有 Language.Han 的语种消歧，避免句首数字在汉字消歧前误计入中文权重
             for (int i = 0; i < segments.Count; i++)
             {
                 var seg = segments[i];
-                if (seg.lang == Language.Han)
+                if (seg.lang != Language.Han) continue;
+
+                Language detected = Language.Chinese; // 默认中文
+                if (preference == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
                 {
-                    Language detected = Language.Chinese; // 默认中文
-                    if (preference == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
-                    {
-                        detected = Language.Japanese;
-                    }
-                    else if (!_allowedLanguages.Contains(Language.Chinese) && _allowedLanguages.Contains(Language.Japanese))
-                    {
-                        // 未允许中文但允许日文时，汉字归属为日文汉字
-                        detected = Language.Japanese;
-                    }
-                    else if (_allowedLanguages.Contains(Language.Japanese))
-                    {
-                        // 判定是否具备明确的日文语法上下文
-                        bool hasJaContext = false;
-
-                        // 1. 如果前面紧邻日文假名片段
-                        if (i > 0 && segments[i - 1].lang == Language.Japanese)
-                        {
-                            var prev = segments[i - 1].text;
-                            if (ContainsHiragana(prev))
-                            {
-                                hasJaContext = true;
-                            }
-                            else if (ContainsKatakana(prev) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
-                            {
-                                hasJaContext = true;
-                            }
-                            else if (seg.text.Length <= 2 && i > 1 && segments[i - 2].lang == Language.Japanese && ContainsHiragana(segments[i - 2].text))
-                            {
-                                hasJaContext = true;
-                            }
-                        }
-
-                        // 2. 如果后面紧邻日文假名片段
-                        if (!hasJaContext && i + 1 < segments.Count && segments[i + 1].lang == Language.Japanese)
-                        {
-                            var next = segments[i + 1].text;
-                            if (ContainsHiragana(next))
-                            {
-                                hasJaContext = true;
-                            }
-                            else if (ContainsKatakana(next) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
-                            {
-                                hasJaContext = true;
-                            }
-                            else if (seg.text.Length <= 2 && i + 2 < segments.Count && segments[i + 2].lang == Language.Japanese && ContainsHiragana(segments[i + 2].text))
-                            {
-                                hasJaContext = true;
-                            }
-                        }
-
-                        if (hasJaContext)
-                            detected = Language.Japanese;
-                        else
-                            detected = Language.Chinese;
-                    }
-                    segments[i] = (seg.text, detected);
+                    detected = Language.Japanese;
                 }
-                else if (seg.lang == Language.Numeric || seg.lang == Language.Other)
+                else if (!_allowedLanguages.Contains(Language.Chinese) && _allowedLanguages.Contains(Language.Japanese))
                 {
-                    // === 主体语言加权决策策略 (仅在允许范围内选择) ===
-                    int zhCount = 0, enCount = 0, jaCount = 0;
-                    foreach (var s in segments)
-                    {
-                        if ((s.lang == Language.Chinese || s.lang == Language.Han) && _allowedLanguages.Contains(Language.Chinese))
-                            zhCount += s.text.Length * 3;
-                        else if (s.lang == Language.English && _allowedLanguages.Contains(Language.English))
-                            enCount += s.text.Where(c => !char.IsWhiteSpace(c)).Count();
-                        else if (s.lang == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
-                            jaCount += s.text.Length * 3;
-                    }
-
-                    Language dominantLang;
-                    if (preference.HasValue && _allowedLanguages.Contains(preference.Value))
-                        dominantLang = preference.Value;
-                    else if (jaCount > 0 && jaCount >= zhCount && jaCount >= enCount)
-                        dominantLang = Language.Japanese;
-                    else if (zhCount >= enCount && zhCount > 0)
-                        dominantLang = Language.Chinese;
-                    else if (enCount > 0)
-                        dominantLang = Language.English;
-                    else
-                        dominantLang = _allowedLanguages.Contains(Language.English) ? Language.English : _allowedLanguages.First();
-
-                    Language context;
-
-                    if (seg.lang == Language.Numeric)
-                    {
-                        bool hasCurrencyPrefix = false;
-                        bool hasYenCurrency = seg.text.Contains('¥') || seg.text.Contains('￥');
-                        if (i > 0)
-                        {
-                            string prevText = segments[i - 1].text.Trim();
-                            if ((prevText == "$" || prevText == "£" || prevText == "€") && _allowedLanguages.Contains(Language.English))
-                                hasCurrencyPrefix = true;
-                            if (prevText == "¥" || prevText == "￥")
-                                hasYenCurrency = true;
-                        }
-                        if (hasCurrencyPrefix)
-                            context = Language.English;
-                        else if (hasYenCurrency && dominantLang == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
-                            context = Language.Japanese;
-                        else if (hasYenCurrency && _allowedLanguages.Contains(Language.Chinese))
-                            context = Language.Chinese;
-                        else if (hasYenCurrency && _allowedLanguages.Contains(Language.Japanese))
-                            context = Language.Japanese;
-                        else
-                            context = dominantLang;
-                    }
-                    else
-                    {
-                        // Other (空格/符号)
-                        context = Language.Other;
-                        Language? prevLangCandidate = null, nextLangCandidate = null;
-
-                        for (int j = i - 1, skipped = 0; j >= 0 && skipped < 2; j--)
-                        {
-                            var l = segments[j].lang;
-                            if (l == Language.Han) l = Language.Chinese;
-                            if (_allowedLanguages.Contains(l)) { prevLangCandidate = l; break; }
-                            skipped++;
-                        }
-
-                        for (int j = i + 1, skipped = 0; j < segments.Count && skipped < 2; j++)
-                        {
-                            var l = segments[j].lang;
-                            if (l == Language.Han) l = Language.Chinese;
-                            if (_allowedLanguages.Contains(l)) { nextLangCandidate = l; break; }
-                            skipped++;
-                        }
-
-                        if (prevLangCandidate.HasValue && nextLangCandidate.HasValue)
-                            context = (prevLangCandidate == nextLangCandidate) ? prevLangCandidate.Value : dominantLang;
-                        else if (prevLangCandidate.HasValue)
-                            context = prevLangCandidate.Value;
-                        else if (nextLangCandidate.HasValue)
-                            context = nextLangCandidate.Value;
-                        else
-                            context = dominantLang;
-                    }
-                    segments[i] = (seg.text, context);
+                    // 未允许中文但允许日文时，汉字归属为日文汉字
+                    detected = Language.Japanese;
                 }
+                else if (_allowedLanguages.Contains(Language.Japanese))
+                {
+                    // 判定是否具备明确的日文语法上下文
+                    bool hasJaContext = false;
+
+                    // 1. 如果前面紧邻日文假名片段
+                    if (i > 0 && segments[i - 1].lang == Language.Japanese)
+                    {
+                        var prev = segments[i - 1].text;
+                        if (ContainsHiragana(prev))
+                        {
+                            hasJaContext = true;
+                        }
+                        else if (ContainsKatakana(prev) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
+                        {
+                            hasJaContext = true;
+                        }
+                        else if (seg.text.Length <= 2 && i > 1 && segments[i - 2].lang == Language.Japanese && ContainsHiragana(segments[i - 2].text))
+                        {
+                            hasJaContext = true;
+                        }
+                    }
+
+                    // 2. 如果后面紧邻日文假名片段
+                    if (!hasJaContext && i + 1 < segments.Count && segments[i + 1].lang == Language.Japanese)
+                    {
+                        var next = segments[i + 1].text;
+                        if (ContainsHiragana(next))
+                        {
+                            hasJaContext = true;
+                        }
+                        else if (ContainsKatakana(next) && IsLikelyJapaneseKanjiKatakanaCompound(seg.text))
+                        {
+                            hasJaContext = true;
+                        }
+                        else if (seg.text.Length <= 2 && i + 2 < segments.Count && segments[i + 2].lang == Language.Japanese && ContainsHiragana(segments[i + 2].text))
+                        {
+                            hasJaContext = true;
+                        }
+                    }
+
+                    // 3. 跨非句末标点、空格与中性英文/数字查找日文平假名或已消歧日文汉字上下文
+                    if (!hasJaContext)
+                    {
+                        hasJaContext = HasExtendedJapaneseContext(segments, i);
+                    }
+
+                    detected = hasJaContext ? Language.Japanese : Language.Chinese;
+                }
+                segments[i] = (seg.text, detected);
+            }
+
+            // Pass 2: 基于已消歧的汉字结果计算一次主体语言，再解析 Numeric 与 Other
+            int zhCount = 0, enCount = 0, jaCount = 0;
+            foreach (var s in segments)
+            {
+                if (s.lang == Language.Chinese && _allowedLanguages.Contains(Language.Chinese))
+                    zhCount += s.text.Length * 3;
+                else if (s.lang == Language.English && _allowedLanguages.Contains(Language.English))
+                    enCount += s.text.Where(c => !char.IsWhiteSpace(c)).Count();
+                else if (s.lang == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
+                    jaCount += s.text.Length * 3;
+            }
+
+            Language dominantLang;
+            if (preference.HasValue && _allowedLanguages.Contains(preference.Value))
+                dominantLang = preference.Value;
+            else if (jaCount > 0 && jaCount >= zhCount && jaCount >= enCount)
+                dominantLang = Language.Japanese;
+            else if (zhCount >= enCount && zhCount > 0)
+                dominantLang = Language.Chinese;
+            else if (enCount > 0)
+                dominantLang = Language.English;
+            else
+                dominantLang = _allowedLanguages.Contains(Language.English) ? Language.English : _allowedLanguages.First();
+
+            for (int i = 0; i < segments.Count; i++)
+            {
+                var seg = segments[i];
+                if (seg.lang != Language.Numeric && seg.lang != Language.Other) continue;
+
+                Language context;
+
+                if (seg.lang == Language.Numeric)
+                {
+                    bool hasCurrencyPrefix = false;
+                    bool hasYenCurrency = seg.text.Contains('¥') || seg.text.Contains('￥');
+                    if (i > 0)
+                    {
+                        string prevText = segments[i - 1].text.Trim();
+                        if ((prevText == "$" || prevText == "£" || prevText == "€") && _allowedLanguages.Contains(Language.English))
+                            hasCurrencyPrefix = true;
+                        if (prevText == "¥" || prevText == "￥")
+                            hasYenCurrency = true;
+                    }
+                    if (hasCurrencyPrefix)
+                        context = Language.English;
+                    else if (hasYenCurrency && dominantLang == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
+                        context = Language.Japanese;
+                    else if (hasYenCurrency && _allowedLanguages.Contains(Language.Chinese))
+                        context = Language.Chinese;
+                    else if (hasYenCurrency && _allowedLanguages.Contains(Language.Japanese))
+                        context = Language.Japanese;
+                    else
+                        context = dominantLang;
+                }
+                else
+                {
+                    // Other (空格/符号)
+                    context = Language.Other;
+                    Language? prevLangCandidate = null, nextLangCandidate = null;
+
+                    for (int j = i - 1, skipped = 0; j >= 0 && skipped < 2; j--)
+                    {
+                        var l = segments[j].lang;
+                        if (_allowedLanguages.Contains(l)) { prevLangCandidate = l; break; }
+                        skipped++;
+                    }
+
+                    for (int j = i + 1, skipped = 0; j < segments.Count && skipped < 2; j++)
+                    {
+                        var l = segments[j].lang;
+                        if (_allowedLanguages.Contains(l)) { nextLangCandidate = l; break; }
+                        skipped++;
+                    }
+
+                    if (prevLangCandidate.HasValue && nextLangCandidate.HasValue)
+                        context = (prevLangCandidate == nextLangCandidate) ? prevLangCandidate.Value : dominantLang;
+                    else if (prevLangCandidate.HasValue)
+                        context = prevLangCandidate.Value;
+                    else if (nextLangCandidate.HasValue)
+                        context = nextLangCandidate.Value;
+                    else
+                        context = dominantLang;
+                }
+                segments[i] = (seg.text, context);
             }
 
             // 4. 合并相同语言的相邻片段
@@ -640,6 +765,96 @@ namespace AstraTTS.Core.Frontend.G2P
             "GHz", "MHz", "Hz", "kW"
         };
 
+        private static bool IsHorizontalWhitespace(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            foreach (char c in text)
+            {
+                if (c != ' ' && c != '\t') return false;
+            }
+            return true;
+        }
+
+        private static bool IsNonHyphenRangeOtherSegment(string text)
+        {
+            int pos = 0;
+            while (pos < text.Length && (text[pos] == ' ' || text[pos] == '\t')) pos++;
+            if (pos >= text.Length) return false;
+            char conn = text[pos];
+            if (conn != '~' && conn != '～' && conn != '–') return false;
+            pos++;
+            while (pos < text.Length && (text[pos] == ' ' || text[pos] == '\t')) pos++;
+            if (pos == text.Length) return true;
+            if (text[pos] == '-' && pos + 1 == text.Length) return true;
+            return false;
+        }
+
+        private static bool IsOptionalWsAndMinus(string text)
+        {
+            int pos = 0;
+            while (pos < text.Length && (text[pos] == ' ' || text[pos] == '\t')) pos++;
+            if (pos == text.Length) return true;
+            return text[pos] == '-' && pos + 1 == text.Length;
+        }
+
+        private static bool TryMatchRangeConnector(
+            List<(string text, Language lang)> segments,
+            int startIndex,
+            out string connectorText,
+            out int nextNumericIndex)
+        {
+            connectorText = string.Empty;
+            nextNumericIndex = -1;
+            if (startIndex >= segments.Count) return false;
+
+            var first = segments[startIndex];
+
+            // 1. 紧凑连字符 10-20（不含两侧空格，避免把算术减法 "5 - 3 = 2" 当成范围）
+            if (first.lang == Language.Other && first.text == "-" &&
+                startIndex + 1 < segments.Count && segments[startIndex + 1].lang == Language.Numeric)
+            {
+                connectorText = "-";
+                nextNumericIndex = startIndex + 1;
+                return true;
+            }
+
+            // 2. ~ / ～ / –（允许两侧水平空白与右侧可选负号）
+            if (first.lang == Language.Other && IsNonHyphenRangeOtherSegment(first.text) &&
+                startIndex + 1 < segments.Count && segments[startIndex + 1].lang == Language.Numeric)
+            {
+                connectorText = first.text;
+                nextNumericIndex = startIndex + 1;
+                return true;
+            }
+
+            // 3. 破折号 —（Symbol，允许两侧可选水平空白与右侧可选负号）
+            int idx = startIndex;
+            var sb = new StringBuilder();
+            if (idx < segments.Count && segments[idx].lang == Language.Other && IsHorizontalWhitespace(segments[idx].text))
+            {
+                sb.Append(segments[idx].text);
+                idx++;
+            }
+            if (idx < segments.Count && segments[idx].lang == Language.Symbol && segments[idx].text == "—")
+            {
+                sb.Append(segments[idx].text);
+                idx++;
+                if (idx < segments.Count && segments[idx].lang == Language.Other && IsOptionalWsAndMinus(segments[idx].text))
+                {
+                    sb.Append(segments[idx].text);
+                    idx++;
+                }
+                if (idx < segments.Count && segments[idx].lang == Language.Numeric)
+                {
+                    connectorText = sb.ToString();
+                    nextNumericIndex = idx;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static List<(string text, Language lang)> MergeNumericUnits(List<(string text, Language lang)> segments)
         {
             var merged = new List<(string text, Language lang)>(segments.Count);
@@ -650,49 +865,76 @@ namespace AstraTTS.Core.Frontend.G2P
                 {
                     while (i + 1 < segments.Count)
                     {
-                        // 100km/h（必须先于 NumericUnitSuffixes，避免 km 抢先匹配）
-                        if (i + 3 < segments.Count &&
-                            segments[i + 1].lang == Language.English &&
-                            segments[i + 1].text.Equals("km", StringComparison.OrdinalIgnoreCase) &&
-                            segments[i + 2].text == "/" &&
-                            segments[i + 3].lang == Language.English &&
-                            segments[i + 3].text.Equals("h", StringComparison.OrdinalIgnoreCase))
+                        // 0. 数值范围连接符：10—20 / 10~20 / 10～20 / 10–20 / 10-20
+                        if (TryMatchRangeConnector(segments, i + 1, out string connText, out int nextNumIdx))
                         {
-                            seg = (seg.text + segments[i + 1].text + "/" + segments[i + 3].text, Language.Numeric);
-                            i += 3;
+                            seg = (seg.text + connText + segments[nextNumIdx].text, Language.Numeric);
+                            i = nextNumIdx;
                             continue;
                         }
-                        // 25°C / 77°F
+
+                        // 允许数字与英文单位之间存在可选水平空白（如 100 km/h、5 kg）
+                        int unitIdx = i + 1;
+                        string wsPrefix = string.Empty;
+                        if (segments[unitIdx].lang == Language.Other && IsHorizontalWhitespace(segments[unitIdx].text))
+                        {
+                            wsPrefix = segments[unitIdx].text;
+                            unitIdx++;
+                        }
+
+                        // 1. 100km/h / 100 km/h（必须先于 NumericUnitSuffixes，避免 km 抢先匹配）
+                        if (unitIdx + 2 < segments.Count &&
+                            segments[unitIdx].lang == Language.English &&
+                            segments[unitIdx].text.Equals("km", StringComparison.OrdinalIgnoreCase) &&
+                            segments[unitIdx + 1].text == "/" &&
+                            segments[unitIdx + 2].lang == Language.English &&
+                            segments[unitIdx + 2].text.Equals("h", StringComparison.OrdinalIgnoreCase))
+                        {
+                            seg = (seg.text + wsPrefix + segments[unitIdx].text + "/" + segments[unitIdx + 2].text, Language.Numeric);
+                            i = unitIdx + 2;
+                            continue;
+                        }
+
+                        // 2. 25°C / 25 °C / 77°F / 77 °F
                         if (i + 2 < segments.Count &&
                             segments[i + 1].lang == Language.Other &&
-                            segments[i + 1].text == "°" &&
+                            segments[i + 1].text.TrimStart(' ', '\t') == "°" &&
                             segments[i + 2].lang == Language.English &&
                             (segments[i + 2].text.Equals("C", StringComparison.OrdinalIgnoreCase) ||
                              segments[i + 2].text.Equals("F", StringComparison.OrdinalIgnoreCase)))
                         {
-                            seg = (seg.text + "°" + segments[i + 2].text, Language.Numeric);
+                            seg = (seg.text + segments[i + 1].text + segments[i + 2].text, Language.Numeric);
                             i += 2;
                             continue;
                         }
-                        // 25℃ / 77℉
-                        if (segments[i + 1].lang == Language.Other &&
-                            segments[i + 1].text.Length > 0 &&
-                            (segments[i + 1].text[0] == '℃' || segments[i + 1].text[0] == '℉'))
+
+                        // 3. 25℃ / 25 ℃ / 77℉ / 77 ℉
+                        if (segments[i + 1].lang == Language.Other && segments[i + 1].text.Length > 0)
                         {
-                            seg = (seg.text + segments[i + 1].text[0], Language.Numeric);
-                            if (segments[i + 1].text.Length == 1)
+                            string otherText = segments[i + 1].text;
+                            int nonWsIdx = 0;
+                            while (nonWsIdx < otherText.Length && (otherText[nonWsIdx] == ' ' || otherText[nonWsIdx] == '\t'))
+                                nonWsIdx++;
+                            if (nonWsIdx < otherText.Length && (otherText[nonWsIdx] == '℃' || otherText[nonWsIdx] == '℉'))
                             {
-                                i++;
-                                continue;
+                                seg = (seg.text + otherText.Substring(0, nonWsIdx + 1), Language.Numeric);
+                                if (nonWsIdx + 1 == otherText.Length)
+                                {
+                                    i++;
+                                    continue;
+                                }
+                                segments[i + 1] = (otherText.Substring(nonWsIdx + 1), Language.Other);
+                                break;
                             }
-                            segments[i + 1] = (segments[i + 1].text.Substring(1), Language.Other);
-                            break;
                         }
-                        // 3kg / 100km / 5mL / 2.4GHz / 5kW
-                        if (segments[i + 1].lang == Language.English && NumericUnitSuffixes.Contains(segments[i + 1].text))
+
+                        // 4. 3kg / 5 kg / 100km / 5mL / 2.4GHz / 5kW
+                        if (unitIdx < segments.Count &&
+                            segments[unitIdx].lang == Language.English &&
+                            NumericUnitSuffixes.Contains(segments[unitIdx].text))
                         {
-                            seg = (seg.text + segments[i + 1].text, Language.Numeric);
-                            i++;
+                            seg = (seg.text + wsPrefix + segments[unitIdx].text, Language.Numeric);
+                            i = unitIdx;
                             continue;
                         }
                         break;
@@ -701,6 +943,42 @@ namespace AstraTTS.Core.Frontend.G2P
                 merged.Add(seg);
             }
             return merged;
+        }
+
+        private static bool IsThousandsGroupingComma(string text, int index)
+        {
+            // 逗号后必须紧跟恰好 3 位 ASCII 数字（不能是 4 位及以上）
+            if (index <= 0 || index + 3 >= text.Length) return false;
+            if (!char.IsAsciiDigit(text[index + 1]) ||
+                !char.IsAsciiDigit(text[index + 2]) ||
+                !char.IsAsciiDigit(text[index + 3]))
+                return false;
+            if (index + 4 < text.Length && char.IsAsciiDigit(text[index + 4]))
+                return false;
+
+            // 向左校验各千分位分组：首组 1~3 位数字，后续各组必须恰好 3 位数字
+            int cur = index;
+            while (true)
+            {
+                int left = cur;
+                while (left > 0 && char.IsAsciiDigit(text[left - 1]))
+                    left--;
+
+                int digitCount = cur - left;
+                if (digitCount < 1 || digitCount > 3)
+                    return false;
+
+                // 若当前数字组前紧邻 "<digit>,"，则当前组属于中间分组，必须恰好 3 位并继续向左校验
+                if (left >= 2 && text[left - 1] == ',' && char.IsAsciiDigit(text[left - 2]))
+                {
+                    if (digitCount != 3)
+                        return false;
+                    cur = left - 1;
+                    continue;
+                }
+
+                return true;
+            }
         }
 
         private Language DetectCharLanguage(string text, int index)
@@ -720,6 +998,9 @@ namespace AstraTTS.Core.Frontend.G2P
                 if (isDigitBefore && isDigitAfter)
                     return Language.Numeric;
             }
+
+            if (c == ',' && IsThousandsGroupingComma(text, index))
+                return Language.Numeric;
 
             if (char.IsDigit(c) || c == '￥' || c == '¥') return Language.Numeric;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Language.English;

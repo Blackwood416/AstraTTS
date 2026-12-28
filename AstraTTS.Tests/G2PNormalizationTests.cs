@@ -230,5 +230,38 @@ namespace AstraTTS.Tests
             var letter = Mixed.Process("A座");
             Assert.Contains("EY1", letter.Phones.Select(p => p.ToUpperInvariant()));
         }
+
+        [SkippableFact]
+        public void GroupedNumbersRangesAndSpacedUnits_NormalizeEndToEnd()
+        {
+            EnsureResources();
+
+            var zhCurrency = Mixed.Process("售价￥12,800");
+            Assert.Contains("一万两千八百元", zhCurrency.NormalizedText);
+
+            var enCurrency = Mixed.Process("Price is $1,000");
+            Assert.Contains("one thousand dollars", enCurrency.NormalizedText, StringComparison.OrdinalIgnoreCase);
+
+            var tempRange = Mixed.Process("今天10—20℃");
+            Assert.Contains("十到二十摄氏度", tempRange.NormalizedText);
+
+            var spacedSpeed = Mixed.Process("限速100 km/h");
+            Assert.Contains("一百公里每小时", spacedSpeed.NormalizedText);
+
+            var spacedWeight = Mixed.Process("他买了5 kg苹果");
+            Assert.Contains("五公斤", spacedWeight.NormalizedText);
+        }
+
+        [SkippableFact]
+        public void CjkSingleLetterList_UsesLetterNameForAllLetters()
+        {
+            EnsureResources();
+
+            var res = Mixed.Process("我买了B、A、C三个");
+            var upperPhones = res.Phones.Select(p => p.ToUpperInvariant()).ToList();
+
+            Assert.Contains("EY1", upperPhones);
+            Assert.DoesNotContain("AH0", upperPhones);
+        }
     }
 }
