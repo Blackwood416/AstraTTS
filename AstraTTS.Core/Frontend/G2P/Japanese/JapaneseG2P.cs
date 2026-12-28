@@ -53,23 +53,57 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
         };
 
         public JapaneseG2P(string dictPath, string? customDictPath = null)
+            : this(
+                dictPath,
+                customDictPath,
+                openJTalkInitializer: path =>
+                {
+                    var api = new OpenJTalkAPI();
+                    // Note: userDictPath is for OpenJTalk's internal binary user dict, we use our own text-based dict
+                    bool initialized = api.Initialize(path, string.Empty);
+                    return (api, initialized, segment => api.GetLabels(segment));
+                })
         {
-            _api = new OpenJTalkAPI();
-            _labelProvider = segment => _api.GetLabels(segment);
+        }
+
+        internal JapaneseG2P(
+            string dictPath,
+            string? customDictPath,
+            Func<string, (OpenJTalkAPI? Api, bool Initialized, Func<string, IEnumerable<string>?> LabelProvider)> openJTalkInitializer)
+        {
+            ArgumentNullException.ThrowIfNull(openJTalkInitializer);
+
+            _api = null;
+            _labelProvider = _ => null;
             _dictPath = dictPath;
             _customDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
-            if (!Directory.Exists(dictPath))
+            if (string.IsNullOrWhiteSpace(dictPath) || !Directory.Exists(dictPath))
             {
                 Console.WriteLine($"[JapaneseG2P] Warning: Dictionary not found at {dictPath}");
                 LoadCustomDictionary(customDictPath);
                 return;
             }
 
-            lock (_lock)
+            try
             {
-                // Note: userDictPath is for OpenJTalk's internal binary user dict, we use our own text-based dict
-                _initialized = _api.Initialize(dictPath, string.Empty);
+                lock (_lock)
+                {
+                    var (api, initialized, labelProvider) = openJTalkInitializer(dictPath);
+                    _api = api;
+                    _initialized = initialized;
+                    _labelProvider = labelProvider ?? (_ => null);
+                }
+            }
+            catch (Exception ex) when (IsNativeLoadException(ex, out var rootCause))
+            {
+                Console.WriteLine(
+                    $"[JapaneseG2P] Warning: Failed to load OpenJTalk native library ({rootCause.GetType().Name}: {rootCause.Message}). Japanese G2P will be disabled.");
+                _api = null;
+                _initialized = false;
+                _labelProvider = _ => null;
+                LoadCustomDictionary(customDictPath);
+                return;
             }
 
             if (_initialized)
@@ -82,6 +116,21 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             }
 
             LoadCustomDictionary(customDictPath);
+        }
+
+        private static bool IsNativeLoadException(Exception ex, out Exception rootCause)
+        {
+            Exception current = ex;
+            while (current is TypeInitializationException tie && tie.InnerException != null)
+            {
+                current = tie.InnerException;
+            }
+
+            rootCause = current;
+            return ex is TypeInitializationException
+                || current is DllNotFoundException
+                || current is BadImageFormatException
+                || current is EntryPointNotFoundException;
         }
 
         internal JapaneseG2P(Func<string, IEnumerable<string>?> labelProvider, string? customDictPath = null, bool initialized = true)
