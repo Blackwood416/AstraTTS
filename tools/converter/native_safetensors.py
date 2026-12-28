@@ -234,8 +234,10 @@ def convert_model(
                 pass
 
     outputs: list[Path] = []
+    resolved_sources: dict[str, Path] = {}
     for part in parts:
         source = resolve_source(part, model_dir, templates, vocoder)
+        resolved_sources[part] = source
         output = model_dir / f"{part}.safetensors"
         if provenance_json is not None and part in PROVENANCE_PARTS:
             convert_part(part, source, output, provenance_json=provenance_json)
@@ -263,6 +265,7 @@ def convert_model(
             fmt=resolved,
             check_sources=True,
             check_values=True,
+            source_overrides=resolved_sources,
         )
         print(format_report(report), flush=True)
         if not report["valid"]:
