@@ -12,6 +12,7 @@ const App = {
         info: null,
         status: null,
         avatars: [],
+        modelCatalog: null,
         activeTab: 'dashboard',
         isDark: true,
         currentEditingAvatar: null,
@@ -297,10 +298,11 @@ const App = {
     async fetchAll() {
         console.log('[App] Fetching all data...');
         try {
-            const [infoResp, configResp, statusResp] = await Promise.all([
+            const [infoResp, configResp, statusResp, modelsResp] = await Promise.all([
                 fetch('/api/tts/info', { cache: 'no-cache' }),
                 fetch('/api/tts/config', { cache: 'no-cache', silentAdminAuth: true }).catch(() => null),
-                fetch('/api/tts/status', { cache: 'no-cache' }).catch(() => null)
+                fetch('/api/tts/status', { cache: 'no-cache' }).catch(() => null),
+                fetch('/api/tts/models', { cache: 'no-cache' }).catch(() => null)
             ]);
 
             if (!infoResp.ok) throw new Error('API request failed');
@@ -312,6 +314,7 @@ const App = {
                 this.state.config = null;
             }
             this.state.status = statusResp && statusResp.ok ? await statusResp.json() : null;
+            this.state.modelCatalog = modelsResp && modelsResp.ok ? await modelsResp.json() : null;
 
             if (this.state.config) {
                 this.state.avatars = this.getProp(this.state.config, 'avatars') || [];

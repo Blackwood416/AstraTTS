@@ -817,6 +817,127 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public async Task ConverterRun_V2WithVerifierFailure_StreamsVerificationErrorsAndDoesNotEmitSuccess()
+        {
+            var script = """
+                import os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sovits.safetensors','sv_emb.npy']:
+                    with open(os.path.join(out_dir, f), 'wb') as fh:
+                        fh.write(b'corrupted')
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            File.WriteAllText(Path.Combine(fixture.ConverterDir, "verify_model_dir.py"), """
+                import json, sys
+                model_dir = sys.argv[1]
+                report = {
+                    "valid": False,
+                    "format": "v2",
+                    "errors": [f"{model_dir}/sovits.safetensors: invalid safetensors header"],
+                    "warnings": ["sv_emb.npy: non-standard shape"],
+                    "files": {}
+                }
+                print(json.dumps(report))
+                sys.exit(1)
+                """);
+
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            await controller.ConverterRun(
+                ckpt: fixture.CkptPath,
+                pth: fixture.PthPath,
+                avatarId: "corrupted_v2",
+                format: "v2");
+
+            var rawSse = body.ReadAllUtf8();
+            var events = ParseSseEvents(rawSse);
+
+            Assert.Contains(events, e => e.Type == "verification");
+            Assert.Contains(events, e => e.Type == "warn" && e.Data.Contains("non-standard shape"));
+            Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("invalid safetensors header"));
+            Assert.DoesNotContain(events, e => e.Type == "success");
+            Assert.DoesNotContain(events, e => e.Type == "refs_dir");
+            Assert.Equal("done", events[^1].Type);
+            Assert.Equal("error", events[^1].Status);
+
+            // Verify structured verification payload is sanitized (no server absolute paths)
+            var verificationFrame = rawSse.Replace("\r\n", "\n")
+                .Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .Select(b => b.Split('\n').FirstOrDefault(l => l.StartsWith("data:", StringComparison.Ordinal)))
+                .FirstOrDefault(l => l != null && l.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+            using var doc = JsonDocument.Parse(verificationFrame!.Substring(5).TrimStart());
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal("corrupted_v2", verification.GetProperty("id").GetString());
+            Assert.Equal("v2", verification.GetProperty("format").GetString());
+            Assert.False(verification.GetProperty("valid").GetBoolean());
+            Assert.True(verification.GetProperty("validationAvailable").GetBoolean());
+            Assert.Equal(1, verification.GetProperty("errorCount").GetInt32());
+            Assert.Equal(1, verification.GetProperty("warningCount").GetInt32());
+            var firstErr = verification.GetProperty("errors")[0].GetString() ?? "";
+            Assert.Contains("models_v2/corrupted_v2/sovits.safetensors", firstErr);
+            Assert.DoesNotContain(fixture.Root, firstErr, StringComparison.OrdinalIgnoreCase);
+
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "corrupted_v2", "references");
+            Assert.False(Directory.Exists(refsDir));
+        }
+
+        [Fact]
+        public async Task ConverterRun_V5WithVerifierPassAndWarnings_StreamsVerificationBeforeSuccess()
+        {
+            var script = """
+                import os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, 'config.json'), 'w') as fh:
+                    fh.write('{"model":{"version":"v5turbo"}}')
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            File.WriteAllText(Path.Combine(fixture.ConverterDir, "verify_model_dir.py"), """
+                import json, sys
+                report = {
+                    "valid": True,
+                    "format": "v5",
+                    "errors": [],
+                    "warnings": ["fp32 weights increase memory usage"],
+                    "files": {}
+                }
+                print(json.dumps(report))
+                sys.exit(0)
+                """);
+
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            await controller.ConverterRun(
+                ckpt: null,
+                pth: fixture.PthPath,
+                avatarId: "verified_v5",
+                format: "v5",
+                vocoder: fixture.VocoderPath,
+                modelVersion: "v5turbo");
+
+            var events = ParseSseEvents(body.ReadAllUtf8());
+            int verificationIdx = events.FindIndex(e => e.Type == "verification");
+            int warnIdx = events.FindIndex(e => e.Type == "warn" && e.Data.Contains("fp32 weights increase memory usage"));
+            int successIdx = events.FindIndex(e => e.Type == "success");
+            int doneIdx = events.FindIndex(e => e.Type == "done");
+
+            Assert.True(verificationIdx >= 0);
+            Assert.True(warnIdx > verificationIdx);
+            Assert.True(successIdx > warnIdx);
+            Assert.Equal(events.Count - 1, doneIdx);
+            Assert.Equal("success", events[doneIdx].Status);
+
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "verified_v5", "references");
+            Assert.True(Directory.Exists(refsDir));
+        }
+
+        [Fact]
         public async Task ProbeConverterDeps_UsesCacheUntilRefreshTtlExpiryOrClear()
         {
             var root = Path.Combine(Path.GetTempPath(), "astratts-probe-cache-" + Guid.NewGuid().ToString("N"));
