@@ -144,7 +144,14 @@ def resolve_source(part: str, model_dir: Path, templates: Path | None, vocoder: 
 PROVENANCE_PARTS = {"gpt_encoder", "gpt_step", "vq_encoder", "sovits"}
 
 
-def convert_part(part: str, source: Path, output: Path, provenance_json: Path | None = None) -> None:
+def convert_part(
+    part: str,
+    source: Path,
+    output: Path,
+    provenance_json: Path | None = None,
+    *,
+    allow_unsafe_pickle: bool = False,
+) -> None:
     script = CONVERTER_DIR / SCRIPTS[part]
     if not script.is_file():
         raise FileNotFoundError(f"converter script missing: {script}")
@@ -158,6 +165,8 @@ def convert_part(part: str, source: Path, output: Path, provenance_json: Path | 
     ]
     if provenance_json is not None and part in PROVENANCE_PARTS:
         cmd.extend(["--provenance-json", str(provenance_json)])
+    if allow_unsafe_pickle and part == "vocoder":
+        cmd.append("--allow-unsafe-pickle")
     print(f"[native] {part}: {source.name} -> {output.name}", flush=True)
     env = os.environ.copy()
     # Embedded Windows Python uses python311._pth (isolated path), so make the
@@ -208,6 +217,7 @@ def convert_model(
     only: list[str] | None = None,
     verify: bool = True,
     allow_template_sv_emb: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> list[Path]:
     model_dir = model_dir.resolve()
     templates = templates.resolve() if templates is not None else None
@@ -241,6 +251,8 @@ def convert_model(
         output = model_dir / f"{part}.safetensors"
         if provenance_json is not None and part in PROVENANCE_PARTS:
             convert_part(part, source, output, provenance_json=provenance_json)
+        elif allow_unsafe_pickle and part == "vocoder":
+            convert_part(part, source, output, allow_unsafe_pickle=True)
         else:
             convert_part(part, source, output)
         outputs.append(output)

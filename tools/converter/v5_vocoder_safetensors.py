@@ -56,24 +56,26 @@ def _expected_shapes() -> dict[str, tuple[int, ...]]:
     return shapes
 
 
-def load_state(path: Path) -> dict[str, Any]:
+def load_state(path: Path, *, allow_unsafe_pickle: bool = False) -> dict[str, Any]:
     """Load a trusted local PyTorch vocoder checkpoint (.pth/.pt).
 
-    Tries ``weights_only=True`` first and falls back to ``weights_only=False`` when
-    the checkpoint contains non-primitive metadata that triggers an unpickling error.
+    Enforces ``weights_only=True`` by default. Falling back to ``weights_only=False``
+    requires explicit CLI opt-in via ``--allow-unsafe-pickle``.
     """
     import torch
 
-    try:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    except pickle.UnpicklingError:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    except RuntimeError as exc:
-        msg = str(exc).lower()
-        if "weights only" in msg or "weights_only" in msg or "unpickl" in msg:
-            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-        else:
-            raise
+    converter_dir = str(Path(__file__).resolve().parent)
+    if converter_dir not in sys.path:
+        sys.path.insert(0, converter_dir)
+    from _safe_torch_load import safe_torch_load
+
+    checkpoint = safe_torch_load(
+        path,
+        map_location="cpu",
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        patch_pk_header=False,
+        desc="vocoder checkpoint",
+    )
 
     state = (
         checkpoint.get("weight")
@@ -169,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", required=True, type=Path, help="trusted vocoder.pth checkpoint or vocoder_48k.onnx")
     parser.add_argument("--output", required=True, type=Path, help="destination vocoder.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="CLI-only opt-in: allow weights_only=False fallback for trusted legacy checkpoints")
     args = parser.parse_args(argv)
 
     source = args.source.resolve()
@@ -180,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     is_onnx = source.suffix.lower() == ".onnx"
-    state = load_onnx_state(source) if is_onnx else load_state(source)
+    state = load_onnx_state(source) if is_onnx else load_state(source, allow_unsafe_pickle=args.allow_unsafe_pickle)
     validated = validate_state(state)
     digest = sha256_file(source)
     _save_safetensors(validated, output, metadata={

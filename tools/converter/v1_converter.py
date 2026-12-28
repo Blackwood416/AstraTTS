@@ -15,11 +15,17 @@ import shutil
 from io import BytesIO
 from pathlib import Path
 
+_CONVERTER_DIR = str(Path(__file__).resolve().parent)
+if _CONVERTER_DIR not in sys.path:
+    sys.path.insert(0, _CONVERTER_DIR)
+
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-def load_weights(path, name="Model"):
+def load_weights(path, name="Model", *, allow_unsafe_pickle=False):
+    from _safe_torch_load import safe_torch_load
+
     if not os.path.exists(path):
         raise FileNotFoundError(f"❌ {name} weight file not found: {path}")
     
@@ -30,21 +36,15 @@ def load_weights(path, name="Model"):
         raise ValueError(f"❌ {name} weight file is EMPTY (0 bytes): {path}. Please check your download.")
 
     try:
-        # Check for missing 'PK' header (common in some SoVITS formats)
-        with open(path, "rb") as f:
-            meta = f.read(2)
-            if meta != b"PK":
-                logger.warning(f"  Missing 'PK' header in {name}. Attempting to patch in-memory...")
-                data = b"PK" + f.read()
-                bio = BytesIO(data)
-                checkpoint = torch.load(bio, map_location='cpu', weights_only=False)
-            else:
-                # Try weights_only=True first (Safer for newer models)
-                try:
-                    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-                except Exception:
-                    logger.warning(f"  Standard safe load failed for {name}, trying legacy load...")
-                    checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+        checkpoint = safe_torch_load(
+            path,
+            map_location='cpu',
+            allow_unsafe_pickle=allow_unsafe_pickle,
+            patch_pk_header=True,
+            safe_globals=(HParams,),
+            logger_obj=logger,
+            desc=name,
+        )
     except Exception as e2:
         if "stack underflow" in str(e2).lower() or "pickle" in str(e2).lower():
             logger.error(f"❌ CRITICAL ERROR: Failed to unpickle {name} weights.")
@@ -337,8 +337,9 @@ def run_conversion(args):
     os.makedirs(args.out, exist_ok=True)
     
     logger.info("Loading PyTorch weights...")
-    gpt_weights = load_weights(args.ckpt, "GPT")
-    sovits_weights = load_weights(args.pth, "SoVITS")
+    allow_unsafe = bool(getattr(args, "allow_unsafe_pickle", False))
+    gpt_weights = load_weights(args.ckpt, "GPT", allow_unsafe_pickle=allow_unsafe)
+    sovits_weights = load_weights(args.pth, "SoVITS", allow_unsafe_pickle=allow_unsafe)
     
     work_items = [
         {
@@ -438,6 +439,8 @@ if __name__ == "__main__":
     parser.add_argument("--simplify", action="store_true", help="Enable model simplification")
     parser.add_argument("--quantize", action="store_true", help="Enable dynamic INT8 quantization")
     parser.add_argument("--clean", action="store_true", help="Remove intermediate files")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="CLI-only opt-in: allow weights_only=False fallback for trusted legacy checkpoints")
 
     args = parser.parse_args()
     run_conversion(args)

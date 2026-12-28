@@ -687,6 +687,12 @@ namespace AstraTTS.Core.Config
         /// </summary>
         public string? ConverterPython { get; set; }
 
+        /// <summary>
+        /// V5 模型转换器使用的 GPT-SoVITS 上游源码目录。仅允许通过磁盘 config.yaml 修改，
+        /// 同时作为 converter/run 的 upstream 参数白名单来源（与环境变量 GPT_SOVITS_UPSTREAM 并列）。
+        /// </summary>
+        public string? ConverterUpstream { get; set; }
+
         // ============================================================
         // 环境变量密钥覆盖（不持久化回磁盘）
         // ============================================================
@@ -1047,6 +1053,7 @@ namespace AstraTTS.Core.Config
                     ? new List<string>(AllowedBrowseRoots)
                     : null,
                 ConverterPython = ConverterPython,
+                ConverterUpstream = ConverterUpstream,
             };
         }
 

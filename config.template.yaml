@@ -195,6 +195,8 @@ Inference:
 # AllowedBrowseRoots: []
 # ConverterPython: 转换器使用的 Python 解释器路径（留空 = 自动解析内置 runtime / venv / python3）。
 # ConverterPython: ""
+# ConverterUpstream: V5 转换器使用的 GPT-SoVITS 上游源码目录（仅允许通过磁盘配置修改；留空则使用 GPT_SOVITS_UPSTREAM 环境变量）。
+# ConverterUpstream: ""
 
 # --- 语种与 G2P (文本转音素) 配置 ---
 G2P:

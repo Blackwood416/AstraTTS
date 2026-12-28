@@ -1227,6 +1227,22 @@ namespace AstraTTS.Web.Controllers
                         return false;
                     }
                 }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.ConverterUpstream), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Null && prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        statusCode = StatusCodes.Status400BadRequest;
+                        errorMessage = "ConverterUpstream must be a string or null.";
+                        return false;
+                    }
+                    var incoming = prop.Value.ValueKind == JsonValueKind.Null ? null : prop.Value.GetString();
+                    if (!string.Equals(incoming, current.ConverterUpstream, StringComparison.Ordinal))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = "ConverterUpstream cannot be modified via HTTP API. Edit config.yaml on disk.";
+                        return false;
+                    }
+                }
                 else if (string.Equals(prop.Name, nameof(TTSConfig.ResourcesDir), StringComparison.OrdinalIgnoreCase))
                 {
                     if (prop.Value.ValueKind != JsonValueKind.String)
@@ -1308,6 +1324,7 @@ namespace AstraTTS.Web.Controllers
             target.AdminApiKey = current.PersistedAdminApiKey;
             target.OpenAIApiKey = current.PersistedOpenAIApiKey;
             target.ConverterPython = current.ConverterPython;
+            target.ConverterUpstream = current.ConverterUpstream;
             target.ResourcesDir = current.ResourcesDir;
             target.AllowedBrowseRoots = current.AllowedBrowseRoots != null
                 ? new List<string>(current.AllowedBrowseRoots)
@@ -2128,44 +2145,68 @@ namespace AstraTTS.Web.Controllers
                     return;
                 }
 
-                // 校验用户提供的权重/上游路径：拒绝 NUL 字符，指定时必须存在（允许任意绝对路径）。
-                async Task<bool> ValidateFileInput(string? value, string label)
+                // 校验用户提供的权重路径：先做 NUL / AllowedBrowseRoots 白名单（含符号链接）校验，
+                // 再检查文件是否存在，避免越界路径泄露宿主机目录或文件存在性。
+                async Task<(bool Ok, string? FullPath)> ValidateFileInput(string? value, string label)
                 {
-                    if (string.IsNullOrWhiteSpace(value)) return true;
+                    if (string.IsNullOrWhiteSpace(value)) return (true, null);
                     if (WebInputValidation.ContainsNullChar(value))
                     {
                         await SendEvent("error", $"{label} 路径包含非法字符");
                         await SendEvent("done", "Process finished with error.", "error");
-                        return false;
+                        return (false, null);
                     }
-                    if (!System.IO.File.Exists(value))
+                    string fullPath;
+                    try
                     {
-                        await SendEvent("error", $"{label} 文件不存在: {value}");
-                        await SendEvent("done", "Process finished with error.", "error");
-                        return false;
+                        fullPath = Path.GetFullPath(value);
                     }
-                    return true;
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                    {
+                        await SendEvent("error", $"{label} 路径无效");
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return (false, null);
+                    }
+                    if (!WebInputValidation.TryValidateBrowseRoot(fullPath, _sdk.Config.AllowedBrowseRoots, out _))
+                    {
+                        await SendEvent("error", $"{label} 路径不在允许访问的目录范围内");
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return (false, null);
+                    }
+                    if (!System.IO.File.Exists(fullPath))
+                    {
+                        await SendEvent("error", $"{label} 文件不存在");
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return (false, null);
+                    }
+                    return (true, fullPath);
                 }
 
-                if (!await ValidateFileInput(ckpt, "GPT 权重 (.ckpt)")) return;
-                if (!await ValidateFileInput(pth, "SoVITS 权重 (.pth)")) return;
-                if (!await ValidateFileInput(vocoder, "声码器权重 (.pth)")) return;
-                if (!await ValidateFileInput(refAudio, "说话人参考音频 (.wav)")) return;
-                if (!await ValidateFileInput(svEmb, "说话人嵌入文件 (.npy)")) return;
-                if (!string.IsNullOrWhiteSpace(upstream))
+                var (ckptOk, resolvedCkpt) = await ValidateFileInput(ckpt, "GPT 权重 (.ckpt)");
+                if (!ckptOk) return;
+                var (pthOk, resolvedPth) = await ValidateFileInput(pth, "SoVITS 权重 (.pth)");
+                if (!pthOk) return;
+                var (vocoderOk, resolvedVocoder) = await ValidateFileInput(vocoder, "声码器权重 (.pth)");
+                if (!vocoderOk) return;
+                var (refAudioOk, resolvedRefAudio) = await ValidateFileInput(refAudio, "说话人参考音频 (.wav)");
+                if (!refAudioOk) return;
+                var (svEmbOk, resolvedSvEmb) = await ValidateFileInput(svEmb, "说话人嵌入文件 (.npy)");
+                if (!svEmbOk) return;
+
+                if (!ConverterUpstreamPolicy.TryResolveAllowedUpstream(
+                    upstream, _sdk.Config.ConverterUpstream, out var resolvedUpstream, out var upstreamError))
                 {
-                    if (WebInputValidation.ContainsNullChar(upstream))
-                    {
-                        await SendEvent("error", "上游目录路径包含非法字符");
-                        await SendEvent("done", "Process finished with error.", "error");
-                        return;
-                    }
-                    if (!System.IO.Directory.Exists(upstream) && !System.IO.File.Exists(upstream))
-                    {
-                        await SendEvent("error", $"上游目录不存在: {upstream}");
-                        await SendEvent("done", "Process finished with error.", "error");
-                        return;
-                    }
+                    await SendEvent("error", upstreamError ?? "不允许的上游源码目录");
+                    await SendEvent("done", "Process finished with error.", "error");
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(resolvedUpstream)
+                    && (format == "v5" || !string.IsNullOrWhiteSpace(upstream))
+                    && !System.IO.Directory.Exists(resolvedUpstream))
+                {
+                    await SendEvent("error", "配置的上游源码目录不存在");
+                    await SendEvent("done", "Process finished with error.", "error");
+                    return;
                 }
 
                 var scriptName = format == "v1" ? "v1_converter.py" : "v2_converter.py";
@@ -2200,7 +2241,7 @@ namespace AstraTTS.Web.Controllers
 
                     args.AddRange(new[]
                     {
-                        "--ckpt", ckpt!, "--pth", pth!,
+                        "--ckpt", resolvedCkpt!, "--pth", resolvedPth!,
                         "--shells", Path.Combine(converterDir, "templates"),
                         "--out", outDir
                     });
@@ -2226,19 +2267,19 @@ namespace AstraTTS.Web.Controllers
                         return;
                     }
 
-                    args.AddRange(new[] { "--sovits", pth!, "--templates", templatesDir, "--out", outDir });
+                    args.AddRange(new[] { "--sovits", resolvedPth!, "--templates", templatesDir, "--out", outDir });
 
                     if (format == "v2")
                     {
-                        if (string.IsNullOrWhiteSpace(ckpt))
+                        if (string.IsNullOrWhiteSpace(resolvedCkpt))
                         {
                             await SendEvent("error", "v2ProPlus 转换需要 GPT 权重 (.ckpt)");
                             await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
 
-                        var hasRefAudio = !string.IsNullOrWhiteSpace(refAudio);
-                        var hasSvEmb = !string.IsNullOrWhiteSpace(svEmb);
+                        var hasRefAudio = !string.IsNullOrWhiteSpace(resolvedRefAudio);
+                        var hasSvEmb = !string.IsNullOrWhiteSpace(resolvedSvEmb);
                         if (hasRefAudio && hasSvEmb)
                         {
                             await SendEvent("error", "不能同时指定说话人参考音频 (refAudio) 与预计算嵌入文件 (svEmb)，请仅选择其一");
@@ -2258,14 +2299,14 @@ namespace AstraTTS.Web.Controllers
                             return;
                         }
 
-                        args.AddRange(new[] { "--gpt", ckpt! });
+                        args.AddRange(new[] { "--gpt", resolvedCkpt! });
                         if (hasRefAudio)
                         {
-                            args.AddRange(new[] { "--ref_audio", refAudio! });
+                            args.AddRange(new[] { "--ref_audio", resolvedRefAudio! });
                         }
                         else if (hasSvEmb)
                         {
-                            args.AddRange(new[] { "--sv_emb", svEmb! });
+                            args.AddRange(new[] { "--sv_emb", resolvedSvEmb! });
                         }
                         else if (allowTemplateSvEmb)
                         {
@@ -2274,7 +2315,7 @@ namespace AstraTTS.Web.Controllers
                     }
                     else
                     {
-                        if (string.IsNullOrWhiteSpace(vocoder))
+                        if (string.IsNullOrWhiteSpace(resolvedVocoder))
                         {
                             await SendEvent("error", "v5 转换需要 48 kHz 声码器权重 (vocoder.pth)");
                             await SendEvent("done", "Process finished with error.", "error");
@@ -2297,10 +2338,11 @@ namespace AstraTTS.Web.Controllers
                             return;
                         }
 
-                        // 显式声明版本，避免转换器靠 checkpoint 结构探测（探测阶段缺依赖会误判回 v2 分支）
-                        args.AddRange(new[] { "--vocoder", vocoder!, "--model_version", version, "--precision", prec });
-                        if (!string.IsNullOrWhiteSpace(ckpt)) args.AddRange(new[] { "--gpt", ckpt! });
-                        if (!string.IsNullOrWhiteSpace(upstream)) args.AddRange(new[] { "--upstream", upstream! });
+                        // 显式声明版本，避免转换器靠 checkpoint 结构探测（探测阶段缺依赖会误判回 v2 分支）；
+                        // 同时开启 --strict-upstream 禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测。
+                        args.AddRange(new[] { "--vocoder", resolvedVocoder!, "--model_version", version, "--precision", prec, "--strict-upstream" });
+                        if (!string.IsNullOrWhiteSpace(resolvedCkpt)) args.AddRange(new[] { "--gpt", resolvedCkpt! });
+                        if (!string.IsNullOrWhiteSpace(resolvedUpstream)) args.AddRange(new[] { "--upstream", resolvedUpstream! });
                     }
                 }
 

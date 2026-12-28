@@ -242,6 +242,7 @@ namespace AstraTTS.Web.Tests
             {
                 ResourcesDir = ws.ResourcesDir,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AllowedBrowseRoots = new List<string> { allowedRoot },
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -274,6 +275,7 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(2, sdk.Config.G2P.PriorityMode);
             Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
             Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal("/opt/gpt-sovits-upstream", sdk.Config.ConverterUpstream);
             Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
             Assert.Equal("env-admin-roundtrip", sdk.Config.AdminApiKey);
             Assert.Equal("env-openai-roundtrip", sdk.Config.OpenAIApiKey);
@@ -286,6 +288,7 @@ namespace AstraTTS.Web.Tests
 
         [Theory]
         [InlineData("converterPython", "/bin/sh")]
+        [InlineData("converterUpstream", "/tmp/evil-upstream")]
         [InlineData("resourcesDir", "/etc")]
         [InlineData("adminApiKey", "attacker-key")]
         [InlineData("openAIApiKey", "attacker-openai-key")]
@@ -296,6 +299,7 @@ namespace AstraTTS.Web.Tests
             {
                 ResourcesDir = ws.ResourcesDir,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AdminApiKey = "real-admin-key",
                 OpenAIApiKey = "real-openai-key"
             }.Save(ws.ConfigPath);
@@ -387,6 +391,7 @@ namespace AstraTTS.Web.Tests
                 Speed = 1.0f,
                 TopK = 15,
                 ConverterPython = null,
+                ConverterUpstream = null,
                 AllowedBrowseRoots = null,
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -401,6 +406,7 @@ namespace AstraTTS.Web.Tests
                 Speed = 1.8f,
                 TopK = 42,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AllowedBrowseRoots = new List<string> { allowedRoot },
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -423,6 +429,7 @@ namespace AstraTTS.Web.Tests
             // Security-critical fields and env overrides preserved
             Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
             Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal("/opt/gpt-sovits-upstream", sdk.Config.ConverterUpstream);
             Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
             Assert.True(sdk.Config.EnableAdminEndpoints);
             Assert.Equal("env-admin-reset", sdk.Config.AdminApiKey);

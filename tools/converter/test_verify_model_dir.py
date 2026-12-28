@@ -1185,7 +1185,12 @@ class V5VocoderConverterTests(unittest.TestCase):
         fake_torch.load = fake_load
 
         with mock.patch.dict(sys.modules, {"torch": fake_torch}):
-            state = voc.load_state(self.root / "dummy.pth")
+            with self.assertRaises(pickle.UnpicklingError):
+                voc.load_state(self.root / "dummy.pth")
+            self.assertEqual(calls, [True])
+
+            calls.clear()
+            state = voc.load_state(self.root / "dummy.pth", allow_unsafe_pickle=True)
         self.assertEqual(calls, [True, False])
         self.assertIn("conv_pre.bias", state)
         self.assertTrue(state["conv_pre.bias"].contiguous_flag)
