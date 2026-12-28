@@ -173,11 +173,42 @@ namespace AstraTTS.Core.Frontend.G2P.English
             List<string> phones = new List<string>();
             List<int> word2ph = new List<int>();
 
-            // 2.5 词性标注 (仅针对字母词)
+            // 2.5 词性标注 (按句子分段，避免跨句标点污染上下文和过去时启发式)
             var alphabeticWords = words.Where(w => Regex.IsMatch(w, @"[a-zA-Z]", RegexOptions.IgnoreCase)).Select(w => w.Trim()).Where(w => !string.IsNullOrEmpty(w)).ToArray();
-            string[] tags = _posTagger != null && alphabeticWords.Length > 0
-                ? _posTagger.Tag(alphabeticWords)
-                : Array.Empty<string>();
+            string[] tags;
+            if (_posTagger != null && alphabeticWords.Length > 0)
+            {
+                var tagList = new List<string>(alphabeticWords.Length);
+                var currentSegment = new List<string>();
+                foreach (var w in words)
+                {
+                    if (w == "." || w == "!" || w == "?")
+                    {
+                        if (currentSegment.Count > 0)
+                        {
+                            tagList.AddRange(_posTagger.Tag(currentSegment.ToArray()));
+                            currentSegment.Clear();
+                        }
+                    }
+                    else if (Regex.IsMatch(w, @"[a-zA-Z]", RegexOptions.IgnoreCase))
+                    {
+                        string trimmed = w.Trim();
+                        if (!string.IsNullOrEmpty(trimmed))
+                        {
+                            currentSegment.Add(trimmed);
+                        }
+                    }
+                }
+                if (currentSegment.Count > 0)
+                {
+                    tagList.AddRange(_posTagger.Tag(currentSegment.ToArray()));
+                }
+                tags = tagList.ToArray();
+            }
+            else
+            {
+                tags = Array.Empty<string>();
+            }
 
             if (DebugMode)
             {
@@ -289,7 +320,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     case '（': case '）': case '【': case '】': case '(': case ')': case '[': case ']':
                         sb.Append(' ');
                         break;
-                    case '—': case '–':
+                    case '—': case '–': case '-':
                         sb.Append(' ');
                         break;
                     default:
@@ -408,6 +439,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             }
 
             if (lower == "a") return new List<string> { (word == "A" && tag != "DT") ? "EY1" : "AH0" };
+            if (word == "AM") return new List<string> { "EY1", "EH1", "M" };
+            if (word == "PM") return new List<string> { "P", "IY1", "EH1", "M" };
 
             // 5. CMUDict Lookup
             if (_cmuDict.TryGetValue(lower, out var phonemes))
@@ -416,7 +449,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                                          lower == "an" || lower == "am" || lower == "is" ||
                                          lower == "it" || lower == "in" || lower == "on" ||
                                          lower == "or" || lower == "at" || lower == "to";
-                if (phonemes.Length >= 2 || isCommonShortWord) return phonemes.ToList();
+                if (phonemes.Length > 0 && (phonemes.Length >= 2 || lower.Length >= 2 || isCommonShortWord)) return phonemes.ToList();
             }
 
             // 6. Manual Dict (Single Letters)

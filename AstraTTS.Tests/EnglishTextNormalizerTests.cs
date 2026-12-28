@@ -12,6 +12,10 @@ namespace AstraTTS.Tests
         [InlineData("Mrs. Brown, Prof. Lee", "Missus Brown, Professor Lee")]
         [InlineData("e.g. apples, i.e. fruit", "for example apples, that is fruit")]
         [InlineData("Main St. Co. Ltd. office", "Main Street Company Limited office")]
+        [InlineData("Dr.?", "Doctor?")]
+        [InlineData("Dr.!", "Doctor!")]
+        [InlineData("(Dr.)", "(Doctor)")]
+        [InlineData("Main St.", "Main Street")]
         public void Normalize_ExpandsAbbreviations(string input, string expected)
         {
             Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
@@ -27,6 +31,12 @@ namespace AstraTTS.Tests
         [InlineData("$5 million", "five million dollars")]
         [InlineData("£2 billion", "two billion pounds")]
         [InlineData("€3 thousand", "three thousand euros")]
+        [InlineData("-$5.20", "minus five dollars and twenty cents")]
+        [InlineData("-€10", "minus ten euros")]
+        [InlineData("-10€", "minus ten euros")]
+        [InlineData("-$5 million", "minus five million dollars")]
+        [InlineData("$1,234.56", "one thousand two hundred thirty four dollars and fifty six cents")]
+        [InlineData("-$1,234.56", "minus one thousand two hundred thirty four dollars and fifty six cents")]
         public void Normalize_ExpandsCurrencies(string input, string expected)
         {
             Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
@@ -39,15 +49,17 @@ namespace AstraTTS.Tests
         [InlineData("07/04/05", "July fourth, two thousand and five")]
         [InlineData("1990s", "nineteen nineties")]
         [InlineData("1980s", "nineteen eighties")]
+        [InlineData("80s", "eighties")]
+        [InlineData("20s", "twenties")]
         public void Normalize_ExpandsDatesAndDecades(string input, string expected)
         {
             Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
         }
 
         [Theory]
-        [InlineData("10:30pm", "ten thirty pm")]
-        [InlineData("8:05am", "eight oh five am")]
-        [InlineData("0:15am", "twelve fifteen am")]
+        [InlineData("10:30pm", "ten thirty PM")]
+        [InlineData("8:05am", "eight oh five AM")]
+        [InlineData("0:15am", "twelve fifteen AM")]
         [InlineData("14:00:30", "fourteen and thirty seconds")]
         public void Normalize_ExpandsTimes(string input, string expected)
         {
@@ -63,6 +75,10 @@ namespace AstraTTS.Tests
         [InlineData("-5℃", "minus five degrees celsius")]
         [InlineData("32℉", "thirty two degrees fahrenheit")]
         [InlineData("1/2 ft", "one half feet")]
+        [InlineData("5 s", "five seconds")]
+        [InlineData("1 s", "one second")]
+        [InlineData("1,000 km", "one thousand kilometers")]
+        [InlineData("iPhone 5s", "iPhone five s")]
         public void Normalize_ExpandsMeasurements(string input, string expected)
         {
             Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
@@ -70,12 +86,19 @@ namespace AstraTTS.Tests
 
         [Theory]
         [InlineData("1/2", "one half")]
+        [InlineData("-1/2", "minus one half")]
         [InlineData("1/4", "one quarter")]
         [InlineData("3/4", "three quarters")]
+        [InlineData("-3/4", "minus three quarters")]
         [InlineData("2/3", "two over three")]
         [InlineData("3.14", "three point one four")]
+        [InlineData("-3.14", "minus three point one four")]
+        [InlineData("1,234.56", "one thousand two hundred thirty four point five six")]
+        [InlineData("-1,234.56", "minus one thousand two hundred thirty four point five six")]
         [InlineData("0.05", "zero point zero five")]
         [InlineData("1,000", "one thousand")]
+        [InlineData("1,234", "one thousand two hundred thirty four")]
+        [InlineData("-1,234", "minus one thousand two hundred thirty four")]
         [InlineData("1,234,567", "one million two hundred thirty four thousand five hundred sixty seven")]
         [InlineData("10x20", "ten by twenty")]
         [InlineData("2x3x4", "two by three by four")]
@@ -124,6 +147,10 @@ namespace AstraTTS.Tests
         [InlineData("-42", "minus forty two")]
         [InlineData("1984", "nineteen eighty four")]
         [InlineData("2005", "two thousand and five")]
+        [InlineData("1000000000000000", "one quadrillion")]
+        [InlineData("1000000000000000000", "one quintillion")]
+        [InlineData("12345678901234567890", "one two three four five six seven eight nine zero one two three four five six seven eight nine zero")]
+        [InlineData("-9223372036854775808", "minus nine two two three three seven two zero three six eight five four seven seven five eight zero eight")]
         public void NormalizeNumbers_ConvertsFallbackIntegersAndYears(string input, string expected)
         {
             Assert.Equal(expected, EnglishTextNormalizer.NormalizeNumbers(input).Trim());
