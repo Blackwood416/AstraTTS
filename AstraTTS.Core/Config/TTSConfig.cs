@@ -584,14 +584,16 @@ namespace AstraTTS.Core.Config
             public float MinTokenMultiplierOther { get; set; } = 0.5f;
 
             /// <summary>
-            /// V5 条件流匹配 (CFM) ODE 积分步数 (默认 4 步)。
+            /// V5 条件流匹配 (CFM) ODE 积分步数（合法值 4/8/16/32）。
+            /// 留空时使用模型 config.json 的 export_options.sample_steps（缺省回退 4）。
             /// </summary>
-            public int SampleSteps { get; set; } = 4;
+            public int? SampleSteps { get; set; }
 
             /// <summary>
-            /// V5 条件流匹配 (CFM) CFG 系数 (默认 0.0)。
+            /// V5 条件流匹配 (CFM) CFG 系数（合法范围 [0, 2]）。
+            /// 留空时使用模型 config.json 的 export_options.cfg_rate（缺省回退 0.0）。
             /// </summary>
-            public float CfgRate { get; set; } = 0.0f;
+            public float? CfgRate { get; set; }
 
             /// <summary>
             /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
