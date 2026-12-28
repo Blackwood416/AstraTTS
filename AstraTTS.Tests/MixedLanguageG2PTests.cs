@@ -551,5 +551,215 @@ namespace AstraTTS.Tests
             Assert.All(explicitJa.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
                 s => Assert.Equal(PhoneLanguage.Japanese, s.Language));
         }
+
+        [Fact]
+        public void SplitByLanguage_ThousandsCommasStayIntact_WhileNonThousandsListsSplit()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Grouped numbers stay intact in Chinese, English, Japanese, and standalone contexts
+            var standalone = router.SplitByLanguage("1,000");
+            Assert.Single(standalone);
+            Assert.Equal(("1,000", MixedLanguageG2P.Language.English), standalone[0]);
+
+            var zhYen = router.SplitByLanguage("售价￥12,800");
+            Assert.Single(zhYen);
+            Assert.Equal(("售价￥12,800", MixedLanguageG2P.Language.Chinese), zhYen[0]);
+
+            var enUsd = router.SplitByLanguage("Price is $1,000");
+            Assert.Single(enUsd);
+            Assert.Equal(("Price is $1,000", MixedLanguageG2P.Language.English), enUsd[0]);
+
+            var mixedUsd = router.SplitByLanguage("价格为$1,000");
+            Assert.Equal(2, mixedUsd.Count);
+            Assert.Equal(("价格为", MixedLanguageG2P.Language.Chinese), mixedUsd[0]);
+            Assert.Equal(("$1,000", MixedLanguageG2P.Language.English), mixedUsd[1]);
+
+            var jaYen = router.SplitByLanguage("価格は¥12,800です。");
+            Assert.Equal(2, jaYen.Count);
+            Assert.Equal(("価格は¥12,800です", MixedLanguageG2P.Language.Japanese), jaYen[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), jaYen[1]);
+
+            var multiGroup = router.SplitByLanguage("总计1,000,000.50元");
+            Assert.Single(multiGroup);
+            Assert.Equal(("总计1,000,000.50元", MixedLanguageG2P.Language.Chinese), multiGroup[0]);
+
+            // Non-thousands comma lists must still split on commas
+            var commaList = router.SplitByLanguage("1,2,3");
+            Assert.Equal(5, commaList.Count);
+            Assert.Equal(2, commaList.Count(s => s.segment == "," && s.lang == MixedLanguageG2P.Language.Punctuation));
+
+            var invalidGroups1 = router.SplitByLanguage("1,2,300");
+            Assert.Equal(2, invalidGroups1.Count(s => s.segment == "," && s.lang == MixedLanguageG2P.Language.Punctuation));
+
+            var invalidGroups2 = router.SplitByLanguage("1234,567");
+            Assert.Contains(invalidGroups2, s => s.segment == "," && s.lang == MixedLanguageG2P.Language.Punctuation);
+
+            var invalidGroups3 = router.SplitByLanguage("1,2345");
+            Assert.Contains(invalidGroups3, s => s.segment == "," && s.lang == MixedLanguageG2P.Language.Punctuation);
+        }
+
+        [Fact]
+        public void SplitByLanguage_BridgesOptionalWhitespaceBeforeUnits_AndMergesNumericRanges()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Spaced units in Chinese and English
+            var speedZh = router.SplitByLanguage("限速100 km/h。");
+            Assert.Equal(2, speedZh.Count);
+            Assert.Equal(("限速100 km/h", MixedLanguageG2P.Language.Chinese), speedZh[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), speedZh[1]);
+
+            var weightZh = router.SplitByLanguage("他买了5 kg苹果。");
+            Assert.Equal(2, weightZh.Count);
+            Assert.Equal(("他买了5 kg苹果", MixedLanguageG2P.Language.Chinese), weightZh[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), weightZh[1]);
+
+            var tempSpacedZh = router.SplitByLanguage("今天25 °C，明天25 ℃。");
+            Assert.DoesNotContain(tempSpacedZh, s => s.lang == MixedLanguageG2P.Language.English);
+            Assert.Contains(tempSpacedZh, s => s.segment == "今天25 °C" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(tempSpacedZh, s => s.segment == "明天25 ℃" && s.lang == MixedLanguageG2P.Language.Chinese);
+
+            var speedEn = router.SplitByLanguage("Speed is 100 km/h.");
+            Assert.Equal(2, speedEn.Count);
+            Assert.Equal(("Speed is 100 km/h", MixedLanguageG2P.Language.English), speedEn[0]);
+
+            var weightEn = router.SplitByLanguage("Weight is 5 kg.");
+            Assert.Equal(2, weightEn.Count);
+            Assert.Equal(("Weight is 5 kg", MixedLanguageG2P.Language.English), weightEn[0]);
+
+            var tempSpacedEn = router.SplitByLanguage("It is 25 ℃ today.");
+            Assert.Equal(2, tempSpacedEn.Count);
+            Assert.Equal(("It is 25 ℃ today", MixedLanguageG2P.Language.English), tempSpacedEn[0]);
+
+            // Numeric ranges with — / ~ / ～ / – / -
+            var emDashRange = router.SplitByLanguage("气温10—20℃。");
+            Assert.Equal(2, emDashRange.Count);
+            Assert.Equal(("气温10—20℃", MixedLanguageG2P.Language.Chinese), emDashRange[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), emDashRange[1]);
+
+            var tildeRange = router.SplitByLanguage("气温10~20℃。");
+            Assert.Equal(2, tildeRange.Count);
+            Assert.Equal(("气温10~20℃", MixedLanguageG2P.Language.Chinese), tildeRange[0]);
+
+            var fullTildeRange = router.SplitByLanguage("气温10～20℃。");
+            Assert.Equal(2, fullTildeRange.Count);
+            Assert.Equal(("气温10～20℃", MixedLanguageG2P.Language.Chinese), fullTildeRange[0]);
+
+            var enDashRange = router.SplitByLanguage("气温10–20℃。");
+            Assert.Equal(2, enDashRange.Count);
+            Assert.Equal(("气温10–20℃", MixedLanguageG2P.Language.Chinese), enDashRange[0]);
+
+            var hyphenSpeedRange = router.SplitByLanguage("限速100-200 km/h。");
+            Assert.Equal(2, hyphenSpeedRange.Count);
+            Assert.Equal(("限速100-200 km/h", MixedLanguageG2P.Language.Chinese), hyphenSpeedRange[0]);
+
+            // Regressions: arithmetic subtraction and English word spacing remain intact
+            var subtraction = router.SplitByLanguage("计算5 - 3 = 2");
+            Assert.Single(subtraction);
+            Assert.Equal(("计算5 - 3 = 2", MixedLanguageG2P.Language.Chinese), subtraction[0]);
+            Assert.Equal("计算五 减 三 等于 二", ChineseTextNormalizer.Normalize(subtraction[0].segment));
+
+            var enWords = router.SplitByLanguage("Hello World");
+            Assert.Single(enWords);
+            Assert.Equal(("Hello World", MixedLanguageG2P.Language.English), enWords[0]);
+        }
+
+        [Fact]
+        public void SplitByLanguage_TwoPassJapaneseRouting_AndRegressionGuards()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Leading number before Japanese kanji + hiragana routes completely to Japanese
+            var leadingNumJa = router.SplitByLanguage("2026年東京の夏");
+            Assert.Single(leadingNumJa);
+            Assert.Equal(("2026年東京の夏", MixedLanguageG2P.Language.Japanese), leadingNumJa[0]);
+
+            // Punctuation-separated Japanese kanji routes completely to Japanese without Chinese segments
+            var commaJa = router.SplitByLanguage("東京、大阪へ行きます");
+            Assert.DoesNotContain(commaJa, s => s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Equal(3, commaJa.Count);
+            Assert.Equal(("東京", MixedLanguageG2P.Language.Japanese), commaJa[0]);
+            Assert.Equal(("、", MixedLanguageG2P.Language.Punctuation), commaJa[1]);
+            Assert.Equal(("大阪へ行きます", MixedLanguageG2P.Language.Japanese), commaJa[2]);
+
+            // Japanese kanji + punctuation + English + Hiragana routes to Japanese & English only (no 3-lang exception)
+            var jaEn = router.SplitByLanguage("東京、Appleへ行きます");
+            Assert.DoesNotContain(jaEn, s => s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(jaEn, s => s.segment == "東京" && s.lang == MixedLanguageG2P.Language.Japanese);
+            Assert.Contains(jaEn, s => s.segment == "Apple" && s.lang == MixedLanguageG2P.Language.English);
+            Assert.Contains(jaEn, s => s.segment == "へ行きます" && s.lang == MixedLanguageG2P.Language.Japanese);
+
+            // Regression: Chinese sentence with borrowed katakana keeps Chinese clauses in Chinese
+            var zhWithKatakana = router.SplitByLanguage("今天天气真好，我们去吃ラーメン吧。");
+            Assert.Contains(zhWithKatakana, s => s.segment == "今天天气真好" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(zhWithKatakana, s => s.segment == "我们去吃" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(zhWithKatakana, s => s.segment == "ラーメン" && s.lang == MixedLanguageG2P.Language.Japanese);
+            Assert.Contains(zhWithKatakana, s => s.segment == "吧" && s.lang == MixedLanguageG2P.Language.Chinese);
+
+            // Regression: True 3-language input still throws TtsValidationException
+            Assert.Throws<AstraTTS.Core.Core.TtsValidationException>(() => router.SplitByLanguage("GPT さくら 刚刚发布"));
+        }
+
+        [Fact]
+        public void IsSingleLetterInCjkContext_ScansAcrossPunctuationAndSingleLetterLists()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Middle, leading, and trailing letters in CJK punctuation list
+            var listSegs = router.SplitByLanguage("我买了B、A、C三个");
+            int idxB = listSegs.FindIndex(s => s.segment == "B");
+            int idxA = listSegs.FindIndex(s => s.segment == "A");
+            int idxC = listSegs.FindIndex(s => s.segment == "C");
+
+            Assert.True(idxB >= 0 && idxA >= 0 && idxC >= 0);
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(listSegs, idxB, null));
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(listSegs, idxA, MixedLanguageG2P.Language.English));
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(listSegs, idxC, MixedLanguageG2P.Language.English));
+
+            // Leading list (CJK only after) and trailing list (CJK only before)
+            var leadingList = router.SplitByLanguage("B、A、C三个");
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(leadingList, leadingList.FindIndex(s => s.segment == "B"), null));
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(leadingList, leadingList.FindIndex(s => s.segment == "A"), MixedLanguageG2P.Language.English));
+
+            var trailingList = router.SplitByLanguage("我买了B、A、C");
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(trailingList, trailingList.FindIndex(s => s.segment == "A"), MixedLanguageG2P.Language.English));
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(trailingList, trailingList.FindIndex(s => s.segment == "C"), MixedLanguageG2P.Language.English));
+
+            // ASCII comma + space list in CJK context
+            var asciiCommaList = router.SplitByLanguage("我买了B, A, C三个");
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(asciiCommaList, asciiCommaList.FindIndex(s => s.segment.Trim() == "A"), MixedLanguageG2P.Language.English));
+
+            // Japanese context single-letter list
+            var jaList = router.SplitByLanguage("東京のB、A、Cです");
+            Assert.True(MixedLanguageG2P.IsSingleLetterInCjkContext(jaList, jaList.FindIndex(s => s.segment == "A"), MixedLanguageG2P.Language.English));
+
+            // Pure English list must NOT be treated as CJK context
+            var enListSegs = router.SplitByLanguage("A, B, C are letters");
+            int enIdxA = enListSegs.FindIndex(s => s.segment.Trim() == "A");
+            int enIdxB = enListSegs.FindIndex(s => s.segment.Trim() == "B");
+            Assert.True(enIdxA >= 0 && enIdxB >= 0);
+            Assert.False(MixedLanguageG2P.IsSingleLetterInCjkContext(enListSegs, enIdxA, null));
+            Assert.False(MixedLanguageG2P.IsSingleLetterInCjkContext(enListSegs, enIdxB, MixedLanguageG2P.Language.English));
+
+            // English article "a live show" is multi-letter and not CJK
+            var enArticle = router.SplitByLanguage("a live show");
+            Assert.False(MixedLanguageG2P.IsSingleLetterInCjkContext(enArticle, 0, null));
+        }
+
+        [SkippableFact]
+        public void Process_SingleLettersInCjkPunctuationList_UseProcessSingleLetter()
+        {
+            EnsureResources();
+
+            var res = Mixed.Process("我买了B、A、C三个");
+            var upperPhones = res.Phones.Select(p => p.ToUpperInvariant()).ToList();
+
+            // 'A' must be pronounced as letter name EY1 (via ProcessSingleLetter), NOT English article AH0
+            Assert.Contains("EY1", upperPhones);
+            Assert.DoesNotContain("AH0", upperPhones);
+            Assert.Contains("B", upperPhones);
+            Assert.Contains("S", upperPhones);
+        }
     }
 }
