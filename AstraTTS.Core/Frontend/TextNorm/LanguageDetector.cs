@@ -91,6 +91,100 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static readonly char[] TerminalSplitChars = { '。', '！', '？', '.', '!', '?', '…' };
         private static readonly char[] ClosingQuotesAndBrackets = { '"', '\'', '\u201D', '\u2019', '」', '』', ')', ']', '）', '】', '》', '〉' };
+        private static readonly System.Collections.Generic.HashSet<string> KnownAbbreviations =
+            new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+            {
+                "Mr.", "Mrs.", "Dr.", "Prof.", "St.", "Co.", "Ltd."
+            };
+
+        private static bool IsDottedAbbreviationPair(char first, char second, out bool isTimeSuffix)
+        {
+            char a = char.ToLowerInvariant(first);
+            char b = char.ToLowerInvariant(second);
+            if ((a == 'a' && b == 'm') || (a == 'p' && b == 'm'))
+            {
+                isTimeSuffix = true;
+                return true;
+            }
+            if ((a == 'e' && b == 'g') || (a == 'i' && b == 'e'))
+            {
+                isTimeSuffix = false;
+                return true;
+            }
+            isTimeSuffix = false;
+            return false;
+        }
+
+        private static bool IsNonSplittingPeriod(string text, int dotIndex)
+        {
+            // 1. 小数点逻辑：前后都是数字，不视为句号
+            bool isDigitBefore = dotIndex > 0 && char.IsDigit(text[dotIndex - 1]);
+            bool isDigitAfter = dotIndex < text.Length - 1 && char.IsDigit(text[dotIndex + 1]);
+            if (isDigitBefore && isDigitAfter) return true;
+
+            // 省略号（如 ...）仍按句末标点切分
+            if (dotIndex + 1 < text.Length && text[dotIndex + 1] == '.') return false;
+
+            // 2. 双点缩写内部点号：e.g. / i.e. / a.m. / p.m. 的第一个点号
+            if (dotIndex >= 1 && dotIndex + 2 < text.Length && text[dotIndex + 2] == '.')
+            {
+                bool boundaryBefore = dotIndex - 1 == 0 || !char.IsLetterOrDigit(text[dotIndex - 2]);
+                bool boundaryAfter = dotIndex + 3 == text.Length || !char.IsLetterOrDigit(text[dotIndex + 3]);
+                if (boundaryBefore && boundaryAfter &&
+                    IsDottedAbbreviationPair(text[dotIndex - 1], text[dotIndex + 1], out _))
+                {
+                    return true;
+                }
+            }
+
+            // 3. 双点缩写末尾点号：e.g. / i.e. / a.m. / p.m. 的第二个点号
+            if (dotIndex >= 3 && text[dotIndex - 2] == '.')
+            {
+                bool boundaryBefore = dotIndex - 3 == 0 || !char.IsLetterOrDigit(text[dotIndex - 4]);
+                bool boundaryAfter = dotIndex + 1 == text.Length || !char.IsLetterOrDigit(text[dotIndex + 1]);
+                if (boundaryBefore && boundaryAfter &&
+                    IsDottedAbbreviationPair(text[dotIndex - 3], text[dotIndex - 1], out bool isTimeSuffix))
+                {
+                    if (!isTimeSuffix)
+                    {
+                        // e.g. / i.e. 不在末尾点号断句
+                        return true;
+                    }
+
+                    // a.m. / p.m. 末尾点号若紧跟空白与大写英文字母（如 "10:30 p.m. He left early."），视为句末并断句；
+                    // 否则（如 "10:30 a.m. today" / "10:30 p.m., then" / 句尾）不断句。
+                    int next = dotIndex + 1;
+                    bool sawSpace = false;
+                    while (next < text.Length && (text[next] == ' ' || text[next] == '\t'))
+                    {
+                        sawSpace = true;
+                        next++;
+                    }
+                    if (sawSpace && next < text.Length && char.IsAsciiLetterUpper(text[next]))
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+
+            // 4. 常见英文单点缩写：Mr. / Mrs. / Dr. / Prof. / St. / Co. / Ltd.
+            int wordStart = dotIndex;
+            while (wordStart > 0 && char.IsAsciiLetter(text[wordStart - 1]))
+            {
+                wordStart--;
+            }
+            if (wordStart < dotIndex && (wordStart == 0 || !char.IsLetterOrDigit(text[wordStart - 1])))
+            {
+                string candidate = text.Substring(wordStart, dotIndex - wordStart + 1);
+                if (KnownAbbreviations.Contains(candidate))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         /// <summary>
         /// 将长文本智能切分为句子列表，支持中英文标点及换行
@@ -128,12 +222,10 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
                 if (System.Array.IndexOf(TerminalSplitChars, c) >= 0)
                 {
-                    // 小数点逻辑：如果是 . 且前后都是数字，则不视为句号
-                    if (c == '.')
+                    // 小数点与英文缩写/时间点号逻辑：非句末点号不触发断句
+                    if (c == '.' && IsNonSplittingPeriod(text, i))
                     {
-                        bool isDigitBefore = i > 0 && char.IsDigit(text[i - 1]);
-                        bool isDigitAfter = i < text.Length - 1 && char.IsDigit(text[i + 1]);
-                        if (isDigitBefore && isDigitAfter) continue;
+                        continue;
                     }
 
                     // 合并连续句末标点（如 ...、?!、……）

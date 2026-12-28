@@ -67,13 +67,13 @@ namespace AstraTTS.Core.Frontend.TextNorm
                     return ConvertDigits(m.Groups[4].Value) + " " + ConvertDigits(m.Groups[5].Value) + " " + ConvertDigits(m.Groups[6].Value);
                 });
             text = Regex.Replace(text,
-                $@"(?<!\d)(0\d{{2,3}})-(\d{{7,8}})(?![\d.])(?!\s*(?:[%％‰℃℉元块]|°[CcFf]|(?i:{UnitNamesPattern})(?![A-Za-z])|[Lm](?![A-Za-z])))",
+                $@"(?<!\d)(0\d{{2,3}})-(\d{{7,8}})(?!\d|\.\d)(?!\s*(?:[%％‰℃℉元块]|°[CcFf]|(?i:{UnitNamesPattern})(?![A-Za-z])|[Lm](?![A-Za-z])))",
                 m => ConvertDigits(m.Groups[1].Value) + " " + ConvertDigits(m.Groups[2].Value));
 
             // 2. 日期（年份逐位读，月/日按基数词；校验月日范围避免误匹配）。
             text = Regex.Replace(text, @"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*([日号])",
                 m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月" + ConvertCardinal(m.Groups[3].Value) + m.Groups[4].Value);
-            text = Regex.Replace(text, @"(?<![\d.])(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?![\d.])",
+            text = Regex.Replace(text, @"(?<![\d.])(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d|\.\d)",
                 m =>
                 {
                     int month = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
@@ -81,7 +81,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                     if (month < 1 || month > 12 || day < 1 || day > 31) return m.Value;
                     return ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[3].Value) + "月" + ConvertCardinal(m.Groups[4].Value) + "日";
                 });
-            text = Regex.Replace(text, @"(?<![\d-/.])((?:19|20)\d{2})[-/](0[1-9]|1[0-2])(?![\d-/.])",
+            text = Regex.Replace(text, @"(?<![\d-/.])((?:19|20)\d{2})[-/](0[1-9]|1[0-2])(?![\d-/]|\.\d)",
                 m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月");
             text = Regex.Replace(text, @"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?!\d)",
                 m => ConvertYear(m.Groups[1].Value) + "年" + ConvertCardinal(m.Groups[2].Value) + "月");
@@ -172,7 +172,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             // 11. 普通范围（~ / ～ / — / – / 数字间的 -）。
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*(?:~|～|—|–)\s*({SignedNumberPattern})",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(m.Groups[2].Value));
-            text = Regex.Replace(text, $@"(?<![\d.])({UnsignedNumberPattern})\s*-\s*({UnsignedNumberPattern})(?![\d.])",
+            text = Regex.Replace(text, $@"(?<![\d.])({UnsignedNumberPattern})\s*-\s*({UnsignedNumberPattern})(?!\d|\.\d)",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(m.Groups[2].Value));
 
             // 12. 多段点分数字（版本号如 v2.1.0、IP 如 192.168.1.1），须先于两段小数规则。

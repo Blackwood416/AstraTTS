@@ -253,6 +253,10 @@ namespace AstraTTS.Tests
             // Uppercase PM spells out P IY1 EH1 M
             var timePm = g2p.Process("8:05pm");
             Assert.Equal(new[] { "EY1", "T", "OW1", "F", "AY1", "V", "P", "IY1", "EH1", "M" }, timePm.Phones);
+
+            // padShortInput: false suppresses sub-3-phoneme trailing SP padding while default Process preserves it
+            Assert.Equal(new[] { "OW1" }, g2p.Process("oh", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "AY1" }, g2p.Process("I", priorityMode: null, padShortInput: false).Phones);
         }
 
         [Fact]

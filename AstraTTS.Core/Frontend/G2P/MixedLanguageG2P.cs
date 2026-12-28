@@ -163,7 +163,7 @@ namespace AstraTTS.Core.Frontend.G2P
                         }
                         result = letterInCjkContext
                             ? _englishG2P.ProcessSingleLetter(trimmed[0])
-                            : _englishG2P.Process(segment, priorityMode);
+                            : _englishG2P.Process(segment, priorityMode, padShortInput: false);
                         phoneLang = PhoneLanguage.English;
                         prevLang = Language.English;
                     }
@@ -427,6 +427,34 @@ namespace AstraTTS.Core.Frontend.G2P
             return true;
         }
 
+        private static bool IsJapaneseContextBracket(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            foreach (char c in text)
+            {
+                if (c != '（' && c != '）' && c != '(' && c != ')' &&
+                    c != '【' && c != '】' && c != '[' && c != ']')
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsContentLanguage(Language lang) =>
+            lang == Language.Chinese || lang == Language.English || lang == Language.Japanese;
+
+        private static bool IsDottedEnglishAbbreviationPair(string prevText, string nextText)
+        {
+            string p = prevText.Trim();
+            string n = nextText.Trim();
+            if (p.Length != 1 || n.Length != 1) return false;
+            char a = char.ToLowerInvariant(p[0]);
+            char b = char.ToLowerInvariant(n[0]);
+            return (a == 'a' && b == 'm') ||
+                   (a == 'p' && b == 'm') ||
+                   (a == 'e' && b == 'g') ||
+                   (a == 'i' && b == 'e');
+        }
+
         private static bool IsJapaneseClauseAnchor(string text)
         {
             // 平假名或已消歧为日文的汉字片段（不含片假名）可作为日文子句上下文锚点；
@@ -440,7 +468,7 @@ namespace AstraTTS.Core.Frontend.G2P
             if (ContainsChineseContextMarker(segments[index].text))
                 return false;
 
-            // 向前跨非句末标点、空格、中性英文/数字查找平假名或已解析的日文汉字
+            // 向前跨非句末标点、括号、空格、中性英文/数字查找平假名或已解析的日文汉字
             for (int j = index - 1; j >= 0; j--)
             {
                 var s = segments[j];
@@ -452,6 +480,8 @@ namespace AstraTTS.Core.Frontend.G2P
                 }
                 if (s.lang == Language.Punctuation && IsNonTerminalPunctuation(s.text))
                     continue;
+                if (s.lang == Language.Symbol && IsJapaneseContextBracket(s.text))
+                    continue;
                 if (s.lang == Language.Other && string.IsNullOrWhiteSpace(s.text))
                     continue;
                 if (s.lang == Language.English || s.lang == Language.Numeric)
@@ -459,7 +489,7 @@ namespace AstraTTS.Core.Frontend.G2P
                 break;
             }
 
-            // 向后跨非句末标点、空格、中性英文/数字以及无中文标记的未解析汉字查找平假名
+            // 向后跨非句末标点、括号、空格、中性英文/数字以及无中文标记的未解析汉字查找平假名
             for (int j = index + 1; j < segments.Count; j++)
             {
                 var s = segments[j];
@@ -472,6 +502,8 @@ namespace AstraTTS.Core.Frontend.G2P
                 if (s.lang == Language.Han && !ContainsChineseContextMarker(s.text))
                     continue;
                 if (s.lang == Language.Punctuation && IsNonTerminalPunctuation(s.text))
+                    continue;
+                if (s.lang == Language.Symbol && IsJapaneseContextBracket(s.text))
                     continue;
                 if (s.lang == Language.Other && string.IsNullOrWhiteSpace(s.text))
                     continue;
@@ -674,6 +706,94 @@ namespace AstraTTS.Core.Frontend.G2P
                         context = dominantLang;
                 }
                 segments[i] = (seg.text, context);
+            }
+
+            // Pass 3: 同语种标点与符号吸收，避免单语种句子在逗号、句号、括号等处被碎片化；
+            // 仅在跨语种边界、句首异语种边界或纯标点文本中保留独立 Punctuation/Symbol。
+            bool[] isSingleLetterCjk = new bool[segments.Count];
+            for (int i = 0; i < segments.Count; i++)
+            {
+                if (segments[i].lang == Language.English && IsSingleAsciiLetter(segments[i].text))
+                {
+                    isSingleLetterCjk[i] = IsSingleLetterInCjkContext(segments, i, null);
+                }
+            }
+
+            for (int i = 0; i < segments.Count; i++)
+            {
+                var seg = segments[i];
+                if (seg.lang != Language.Punctuation && seg.lang != Language.Symbol)
+                    continue;
+
+                int prevContentIdx = -1;
+                for (int j = i - 1; j >= 0; j--)
+                {
+                    if (IsContentLanguage(segments[j].lang) && !string.IsNullOrWhiteSpace(segments[j].text))
+                    {
+                        prevContentIdx = j;
+                        break;
+                    }
+                }
+
+                int nextContentIdx = -1;
+                for (int j = i + 1; j < segments.Count; j++)
+                {
+                    if (IsContentLanguage(segments[j].lang) && !string.IsNullOrWhiteSpace(segments[j].text))
+                    {
+                        nextContentIdx = j;
+                        break;
+                    }
+                }
+
+                if (prevContentIdx < 0 && nextContentIdx < 0)
+                {
+                    // 纯标点/符号文本：保持独立
+                    continue;
+                }
+
+                if (prevContentIdx >= 0 && nextContentIdx >= 0)
+                {
+                    Language prevContentLang = segments[prevContentIdx].lang;
+                    Language nextContentLang = segments[nextContentIdx].lang;
+                    if (prevContentLang != nextContentLang)
+                    {
+                        // 跨语种边界标点/符号：保持独立
+                        continue;
+                    }
+
+                    // 保护 CJK 语境下的单字母列表（如“我买了B、A、C三个”），但允许英文点号缩写（如 a.m. / p.m. / e.g. / i.e.）
+                    if (prevContentLang == Language.English &&
+                        (isSingleLetterCjk[prevContentIdx] || isSingleLetterCjk[nextContentIdx]) &&
+                        !(seg.text == "." && IsDottedEnglishAbbreviationPair(segments[prevContentIdx].text, segments[nextContentIdx].text)))
+                    {
+                        continue;
+                    }
+
+                    segments[i] = (seg.text, prevContentLang);
+                }
+                else if (prevContentIdx >= 0)
+                {
+                    Language prevContentLang = segments[prevContentIdx].lang;
+                    if (prevContentLang == Language.English && isSingleLetterCjk[prevContentIdx])
+                    {
+                        continue;
+                    }
+                    segments[i] = (seg.text, prevContentLang);
+                }
+                else // nextContentIdx >= 0
+                {
+                    Language nextContentLang = segments[nextContentIdx].lang;
+                    if (nextContentLang != dominantLang)
+                    {
+                        // 句首标点/符号位于异语种片段之前：保持独立
+                        continue;
+                    }
+                    if (nextContentLang == Language.English && isSingleLetterCjk[nextContentIdx])
+                    {
+                        continue;
+                    }
+                    segments[i] = (seg.text, nextContentLang);
+                }
             }
 
             // 4. 合并相同语言的相邻片段

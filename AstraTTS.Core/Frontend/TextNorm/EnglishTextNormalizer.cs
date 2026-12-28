@@ -304,8 +304,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandTimes(string text)
         {
-            // \b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?\b
-            return Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?\b", m =>
+            // \b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?(?!\w)
+            text = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?(?!\w)", m =>
             {
                 int h = int.Parse(m.Groups[1].Value);
                 int min = int.Parse(m.Groups[2].Value);
@@ -322,6 +322,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 if (!string.IsNullOrEmpty(ampm)) result += (ampm.Contains("p") ? " PM" : " AM");
                 return result;
             }, RegexOptions.IgnoreCase);
+
+            // Standalone dotted time suffixes (e.g. "9 a.m." / "10 p.m." / "a.m." / "p.m.")
+            text = Regex.Replace(text, @"\ba\.m\.(?!\w)", "AM", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\bp\.m\.(?!\w)", "PM", RegexOptions.IgnoreCase);
+            return text;
         }
 
         private static string ExpandCommaNumbers(string text)
