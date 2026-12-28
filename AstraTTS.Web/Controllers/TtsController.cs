@@ -9,6 +9,7 @@ using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
@@ -954,33 +955,63 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
+        private static readonly JsonSerializerOptions ConfigResponseJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
+
+        private static readonly JsonSerializerOptions ConfigDeserializeJsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
         /// <summary>
-        /// 获取完整配置。
+        /// 获取脱敏后的配置（不返回明文 AdminApiKey / OpenAIApiKey，附带配置状态布尔值）。
         /// </summary>
         [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpGet("config")]
         public IActionResult GetConfig()
         {
-            return Ok(_sdk.Config);
+            return Ok(BuildRedactedConfigResponse(_sdk.Config));
         }
 
         /// <summary>
-        /// 更新并保存配置。
+        /// 更新并保存配置（冻结安全敏感字段，禁止通过 HTTP 修改）。
         /// </summary>
         [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
         [HttpPost("config")]
-        public async Task<IActionResult> UpdateConfig([FromBody] TTSConfig newConfig)
+        public async Task<IActionResult> UpdateConfig([FromBody] JsonElement payload)
         {
-            if (newConfig is null)
-                return BadRequest(new { success = false, message = "Configuration body is required." });
-
             await _configMutationLock.WaitAsync();
             try
             {
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "No config file loaded to save to." });
+
+                if (payload.ValueKind != JsonValueKind.Object)
+                    return BadRequest(new { success = false, error = "Configuration payload must be a JSON object.", message = "Configuration payload must be a JSON object." });
+
+                var current = _sdk.Config;
+                if (!ValidateFrozenConfigFields(payload, current, out var statusCode, out var errorMessage))
+                    return StatusCode(statusCode, new { success = false, error = errorMessage, message = errorMessage });
+
+                TTSConfig? newConfig;
+                try
+                {
+                    newConfig = payload.Deserialize<TTSConfig>(ConfigDeserializeJsonOptions);
+                }
+                catch (JsonException ex)
+                {
+                    return BadRequest(new { success = false, error = ex.Message, message = "Invalid configuration payload." });
+                }
+
+                if (newConfig == null)
+                    return BadRequest(new { success = false, error = "Configuration payload is empty.", message = "Configuration payload is empty." });
+
+                PreserveFrozenConfigFields(newConfig, current);
+                newConfig.ApplyEnvironmentOverrides();
 
                 var updatedConfig = newConfig.Clone();
                 updatedConfig.Save(TTSConfig.LoadedPath);
@@ -1017,7 +1048,7 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
-        /// 重置设置为默认配置
+        /// 重置设置为默认配置（保留安全敏感字段与环境变量密钥覆盖）。
         /// </summary>
         [AdminEndpoint]
         [ApiExplorerSettings(IgnoreApi = true)]
@@ -1039,30 +1070,9 @@ namespace AstraTTS.Web.Controllers
                     return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {primaryPath} or {fallbackPath}." });
                 }
 
-                var targetPath = Path.GetFullPath(TTSConfig.LoadedPath);
-                var targetDir = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(targetDir))
-                    Directory.CreateDirectory(targetDir);
-                var tempPath = Path.Combine(targetDir ?? "", $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
-                try
-                {
-                    // 读取内容后写入目标文件，避免从只读 .app 包复制只读权限位导致后续写入失败
-                    System.IO.File.WriteAllBytes(tempPath, System.IO.File.ReadAllBytes(templatePath));
-                    System.IO.File.Move(tempPath, targetPath, overwrite: true);
-                }
-                catch
-                {
-                    try
-                    {
-                        if (System.IO.File.Exists(tempPath))
-                            System.IO.File.Delete(tempPath);
-                    }
-                    catch
-                    {
-                        // best effort cleanup
-                    }
-                    throw;
-                }
+                var resetConfig = TTSConfig.DeserializeFile(templatePath);
+                PreserveFrozenConfigFields(resetConfig, _sdk.Config);
+                resetConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ReloadConfigAsync();
                 ModelCatalogService.InvalidateSharedCache();
 
@@ -1076,6 +1086,173 @@ namespace AstraTTS.Web.Controllers
             {
                 _configMutationLock.Release();
             }
+        }
+
+        internal static JsonObject BuildRedactedConfigResponse(TTSConfig config)
+        {
+            var node = JsonSerializer.SerializeToNode(config, ConfigResponseJsonOptions)?.AsObject()
+                ?? new JsonObject();
+
+            var keysToRemove = node
+                .Select(kvp => kvp.Key)
+                .Where(k => string.Equals(k, nameof(TTSConfig.AdminApiKey), StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(k, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            foreach (var key in keysToRemove)
+            {
+                node.Remove(key);
+            }
+
+            node["adminApiKeyConfigured"] = !string.IsNullOrEmpty(config.AdminApiKey);
+            node["openAIApiKeyConfigured"] = !string.IsNullOrEmpty(config.OpenAIApiKey);
+            return node;
+        }
+
+        private static bool ValidateFrozenConfigFields(
+            JsonElement payload,
+            TTSConfig current,
+            out int statusCode,
+            out string errorMessage)
+        {
+            statusCode = StatusCodes.Status200OK;
+            errorMessage = string.Empty;
+
+            foreach (var prop in payload.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, nameof(TTSConfig.AdminApiKey), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!IsUnchangedSecretField(prop.Value, current.AdminApiKey, current.PersistedAdminApiKey))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = $"AdminApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.AdminApiKeyEnvVar}.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!IsUnchangedSecretField(prop.Value, current.OpenAIApiKey, current.PersistedOpenAIApiKey))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = $"OpenAIApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.OpenAIApiKeyEnvVar}.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.EnableAdminEndpoints), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.True && prop.Value.ValueKind != JsonValueKind.False)
+                    {
+                        statusCode = StatusCodes.Status400BadRequest;
+                        errorMessage = "EnableAdminEndpoints must be a boolean.";
+                        return false;
+                    }
+                    if (prop.Value.GetBoolean() != current.EnableAdminEndpoints)
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = "EnableAdminEndpoints cannot be modified via HTTP API. Edit config.yaml on disk.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.ConverterPython), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Null && prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        statusCode = StatusCodes.Status400BadRequest;
+                        errorMessage = "ConverterPython must be a string or null.";
+                        return false;
+                    }
+                    var incoming = prop.Value.ValueKind == JsonValueKind.Null ? null : prop.Value.GetString();
+                    if (!string.Equals(incoming, current.ConverterPython, StringComparison.Ordinal))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = "ConverterPython cannot be modified via HTTP API. Edit config.yaml on disk.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.ResourcesDir), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        statusCode = StatusCodes.Status400BadRequest;
+                        errorMessage = "ResourcesDir must be a string.";
+                        return false;
+                    }
+                    if (!string.Equals(prop.Value.GetString(), current.ResourcesDir, StringComparison.Ordinal))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = "ResourcesDir cannot be modified via HTTP API. Edit config.yaml on disk.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.AllowedBrowseRoots), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        if (current.AllowedBrowseRoots != null)
+                        {
+                            statusCode = StatusCodes.Status403Forbidden;
+                            errorMessage = "AllowedBrowseRoots cannot be modified via HTTP API. Edit config.yaml on disk.";
+                            return false;
+                        }
+                    }
+                    else if (prop.Value.ValueKind == JsonValueKind.Array)
+                    {
+                        var incomingRoots = new List<string>();
+                        foreach (var item in prop.Value.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.String)
+                            {
+                                statusCode = StatusCodes.Status400BadRequest;
+                                errorMessage = "AllowedBrowseRoots entries must be strings.";
+                                return false;
+                            }
+                            incomingRoots.Add(item.GetString()!);
+                        }
+
+                        if (current.AllowedBrowseRoots == null
+                            || !incomingRoots.SequenceEqual(current.AllowedBrowseRoots, StringComparer.Ordinal))
+                        {
+                            statusCode = StatusCodes.Status403Forbidden;
+                            errorMessage = "AllowedBrowseRoots cannot be modified via HTTP API. Edit config.yaml on disk.";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        statusCode = StatusCodes.Status400BadRequest;
+                        errorMessage = "AllowedBrowseRoots must be an array of strings or null.";
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsUnchangedSecretField(JsonElement value, string? effectiveKey, string? persistedKey)
+        {
+            // 若服务端已配置密钥（来自磁盘或环境变量），拒绝任何显式提交该字段的请求，避免覆盖或探测密钥。
+            if (!string.IsNullOrEmpty(effectiveKey) || !string.IsNullOrEmpty(persistedKey))
+                return false;
+
+            if (value.ValueKind == JsonValueKind.Null)
+                return persistedKey == null;
+
+            if (value.ValueKind == JsonValueKind.String)
+                return string.IsNullOrEmpty(value.GetString()) && persistedKey == "";
+
+            return false;
+        }
+
+        private static void PreserveFrozenConfigFields(TTSConfig target, TTSConfig current)
+        {
+            target.EnableAdminEndpoints = current.EnableAdminEndpoints;
+            target.AdminApiKey = current.PersistedAdminApiKey;
+            target.OpenAIApiKey = current.PersistedOpenAIApiKey;
+            target.ConverterPython = current.ConverterPython;
+            target.ResourcesDir = current.ResourcesDir;
+            target.AllowedBrowseRoots = current.AllowedBrowseRoots != null
+                ? new List<string>(current.AllowedBrowseRoots)
+                : null;
         }
 
 
@@ -1600,7 +1777,18 @@ namespace AstraTTS.Web.Controllers
                     return BadRequest(new { error = "Invalid path.", message = "Invalid path." });
                 if (WebInputValidation.HasTraversalSegment(targetDir))
                     return BadRequest(new { error = "targetDir must not contain '..' segments.", message = "Invalid targetDir." });
-                if (!System.IO.File.Exists(sourcePath))
+
+                var fullSourcePath = Path.GetFullPath(sourcePath);
+                if (!WebInputValidation.TryValidateBrowseRoot(fullSourcePath, _sdk.Config.AllowedBrowseRoots, out var browseRootError))
+                {
+                    return StatusCode(403, new
+                    {
+                        error = browseRootError,
+                        message = browseRootError
+                    });
+                }
+
+                if (!System.IO.File.Exists(fullSourcePath))
                     return BadRequest(new { error = "Source file does not exist.", message = "Source file does not exist." });
 
                 var resourcesRoot = Path.GetFullPath(_sdk.Config.ResourcesDir);
@@ -1633,7 +1821,7 @@ namespace AstraTTS.Web.Controllers
                     });
                 }
 
-                var fileName = Path.GetFileName(sourcePath);
+                var fileName = Path.GetFileName(fullSourcePath);
                 if (string.IsNullOrEmpty(fileName))
                     return BadRequest(new { error = "Invalid source file name.", message = "Invalid source file name." });
 
@@ -1644,7 +1832,7 @@ namespace AstraTTS.Web.Controllers
                 if (!Directory.Exists(physicalTargetDir))
                     Directory.CreateDirectory(physicalTargetDir);
 
-                System.IO.File.Copy(sourcePath, destPath, true);
+                System.IO.File.Copy(fullSourcePath, destPath, true);
 
                 return Ok(new { success = true, fileName, destPath });
             }

@@ -294,6 +294,18 @@ body {
     border-radius: 6px;
 }
 
+.field input[readonly] {
+    opacity: 0.72;
+    cursor: not-allowed;
+}
+
+.field-hint {
+    display: block;
+    margin-top: 0.3rem;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
 /* Playground */
 .playground-layout {
     display: grid;

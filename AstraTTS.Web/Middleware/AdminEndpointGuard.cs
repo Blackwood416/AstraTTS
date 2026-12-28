@@ -1,5 +1,7 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 
 namespace AstraTTS.Web.Middleware
@@ -35,11 +37,19 @@ namespace AstraTTS.Web.Middleware
             var expectedKey = config.AdminApiKey;
             if (string.IsNullOrEmpty(expectedKey))
             {
+                if (!IsDirectLoopbackRequest(context))
+                {
+                    return new AdminAuthorizationFailure(
+                        StatusCodes.Status403Forbidden,
+                        $"Admin endpoints require AdminApiKey (or {TTSConfig.AdminApiKeyEnvVar}) for non-loopback or proxy-forwarded requests.");
+                }
+
                 if (Interlocked.Exchange(ref _unauthenticatedWarningLogged, 1) == 0)
                 {
                     _logger.LogWarning(
-                        "[AstraTTS.Web] Admin endpoints are enabled without AdminApiKey; admin endpoints are unauthenticated. " +
-                        "Set AdminApiKey in config.yaml to require Authorization: Bearer <key> or X-Admin-Key: <key>.");
+                        "[AstraTTS.Web] Admin endpoints are enabled without AdminApiKey; allowing direct loopback requests only. " +
+                        "Set AdminApiKey in config.yaml or {EnvVar} to allow authenticated remote access.",
+                        TTSConfig.AdminApiKeyEnvVar);
                 }
                 return null;
             }
@@ -73,6 +83,41 @@ namespace AstraTTS.Web.Middleware
                 return false;
 
             return Authorize(context) == null;
+        }
+
+        internal static bool IsDirectLoopbackRequest(HttpContext context)
+        {
+            if (HasProxyForwardedHeaders(context.Request))
+                return false;
+
+            var remoteIp = context.Connection.RemoteIpAddress;
+            if (remoteIp == null)
+                return false;
+
+            if (remoteIp.IsIPv4MappedToIPv6)
+                remoteIp = remoteIp.MapToIPv4();
+
+            return IPAddress.IsLoopback(remoteIp);
+        }
+
+        private static bool HasProxyForwardedHeaders(HttpRequest request)
+        {
+            return HasNonEmptyHeader(request, "X-Forwarded-For")
+                || HasNonEmptyHeader(request, "Forwarded")
+                || HasNonEmptyHeader(request, "X-Real-IP");
+        }
+
+        private static bool HasNonEmptyHeader(HttpRequest request, string headerName)
+        {
+            if (!request.Headers.TryGetValue(headerName, out var values) || values.Count == 0)
+                return false;
+
+            foreach (var value in values)
+            {
+                if (!string.IsNullOrWhiteSpace(value))
+                    return true;
+            }
+            return false;
         }
 
         private static List<string> ExtractProvidedKeys(HttpRequest request)

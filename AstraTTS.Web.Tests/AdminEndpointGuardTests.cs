@@ -1,3 +1,4 @@
+using System.Net;
 using System.Reflection;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
@@ -27,9 +28,10 @@ namespace AstraTTS.Web.Tests
             return (guard, sdk);
         }
 
-        private static DefaultHttpContext CreateContext(Action<HttpRequest>? configure = null)
+        private static DefaultHttpContext CreateContext(Action<HttpRequest>? configure = null, IPAddress? remoteIp = null)
         {
             var context = new DefaultHttpContext();
+            context.Connection.RemoteIpAddress = remoteIp;
             configure?.Invoke(context.Request);
             return context;
         }
@@ -72,21 +74,90 @@ namespace AstraTTS.Web.Tests
             var (guard, sdk) = CreateGuard(enabled: false, key: null);
             using var _ = sdk;
 
-            var failure = guard.Authorize(CreateContext());
+            var failure = guard.Authorize(CreateContext(remoteIp: IPAddress.Loopback));
 
             Assert.NotNull(failure);
             Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
         }
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("")]
-        public void EmptyKey_AllowsRequest(string? configuredKey)
+        [InlineData(null, "127.0.0.1")]
+        [InlineData("", "127.0.0.1")]
+        [InlineData(null, "::1")]
+        [InlineData("", "::1")]
+        [InlineData(null, "::ffff:127.0.0.1")]
+        public void EmptyKey_DirectLoopback_AllowsRequest(string? configuredKey, string ipText)
         {
             var (guard, sdk) = CreateGuard(enabled: true, key: configuredKey);
             using var _ = sdk;
+            var context = CreateContext(remoteIp: IPAddress.Parse(ipText));
 
-            Assert.Null(guard.Authorize(CreateContext()));
+            Assert.Null(guard.Authorize(context));
+        }
+
+        [Theory]
+        [InlineData("192.168.1.10")]
+        [InlineData("10.0.0.5")]
+        [InlineData("203.0.113.10")]
+        [InlineData("2001:db8::1")]
+        [InlineData("::ffff:192.168.1.10")]
+        public void EmptyKey_NonLoopbackIp_Returns403(string ipText)
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var context = CreateContext(remoteIp: IPAddress.Parse(ipText));
+
+            var failure = guard.Authorize(context);
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Fact]
+        public void EmptyKey_NullRemoteIp_Returns403()
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+
+            var failure = guard.Authorize(CreateContext(remoteIp: null));
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("127.0.0.1", "X-Forwarded-For", "203.0.113.10")]
+        [InlineData("127.0.0.1", "X-Forwarded-For", "127.0.0.1")]
+        [InlineData("::1", "Forwarded", "for=203.0.113.10")]
+        [InlineData("127.0.0.1", "X-Real-IP", "203.0.113.10")]
+        public void EmptyKey_LoopbackWithProxyHeader_Returns403(string ipText, string headerName, string headerValue)
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var context = CreateContext(
+                r => r.Headers[headerName] = headerValue,
+                remoteIp: IPAddress.Parse(ipText));
+
+            var failure = guard.Authorize(context);
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Fact]
+        public void ValidKey_AllowsNonLoopbackAndProxyHeaders()
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: "secret");
+            using var _ = sdk;
+            var context = CreateContext(
+                r =>
+                {
+                    r.Headers["X-Admin-Key"] = "secret";
+                    r.Headers["X-Forwarded-For"] = "203.0.113.10";
+                },
+                remoteIp: IPAddress.Parse("192.168.1.50"));
+
+            Assert.Null(guard.Authorize(context));
         }
 
         [Fact]
