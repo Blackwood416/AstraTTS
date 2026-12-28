@@ -89,6 +89,9 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 .Replace('\u3011', ']'); // \u3011 = \u3011
         }
 
+        private static readonly char[] TerminalSplitChars = { '。', '！', '？', '.', '!', '?', '…' };
+        private static readonly char[] ClosingQuotesAndBrackets = { '"', '\'', '\u201D', '\u2019', '」', '』', ')', ']', '）', '】', '》', '〉' };
+
         /// <summary>
         /// 将长文本智能切分为句子列表，支持中英文标点及换行
         /// </summary>
@@ -98,7 +101,6 @@ namespace AstraTTS.Core.Frontend.TextNorm
             if (string.IsNullOrWhiteSpace(text)) return sentences;
 
             var sb = new System.Text.StringBuilder();
-            char[] splitChars = { '。', '！', '？', '.', '!', '?', '\n', '\r' };
             bool inTag = false;
 
             for (int i = 0; i < text.Length; i++)
@@ -111,7 +113,20 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
                 sb.Append(c);
 
-                if (!inTag && System.Array.IndexOf(splitChars, c) >= 0)
+                if (inTag) continue;
+
+                if (c == '\n' || c == '\r')
+                {
+                    string s = sb.ToString().Trim();
+                    if (!string.IsNullOrEmpty(s))
+                    {
+                        sentences.Add(s);
+                    }
+                    sb.Clear();
+                    continue;
+                }
+
+                if (System.Array.IndexOf(TerminalSplitChars, c) >= 0)
                 {
                     // 小数点逻辑：如果是 . 且前后都是数字，则不视为句号
                     if (c == '.')
@@ -119,6 +134,20 @@ namespace AstraTTS.Core.Frontend.TextNorm
                         bool isDigitBefore = i > 0 && char.IsDigit(text[i - 1]);
                         bool isDigitAfter = i < text.Length - 1 && char.IsDigit(text[i + 1]);
                         if (isDigitBefore && isDigitAfter) continue;
+                    }
+
+                    // 合并连续句末标点（如 ...、?!、……）
+                    while (i + 1 < text.Length && System.Array.IndexOf(TerminalSplitChars, text[i + 1]) >= 0)
+                    {
+                        i++;
+                        sb.Append(text[i]);
+                    }
+
+                    // 吸收紧随句末标点后的闭合引号/括号（如 ”、'、」、)、] 等）
+                    while (i + 1 < text.Length && System.Array.IndexOf(ClosingQuotesAndBrackets, text[i + 1]) >= 0)
+                    {
+                        i++;
+                        sb.Append(text[i]);
                     }
 
                     string s = sb.ToString().Trim();

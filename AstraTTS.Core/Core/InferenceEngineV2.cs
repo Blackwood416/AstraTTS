@@ -1111,7 +1111,8 @@ namespace AstraTTS.Core.Core
                 // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
                 // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
                 bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
-                int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
+                bool useV5NativeStream = _isV5 && Math.Abs(speed - 1f) <= 0.01f;
+                int maxRetries = (useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
                 int retryCount = 0;
                 bool emittedAnyAudio = false;
                 // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
@@ -1132,7 +1133,7 @@ namespace AstraTTS.Core.Core
                 // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
                 Task<IReadOnlyList<float[]>>? pendingBlocks = null;
                 bool streamPipeline = _config.StreamPipeline ?? true;
-                if (_isV5)
+                if (useV5NativeStream)
                 {
                     v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
                     {
@@ -1216,7 +1217,7 @@ namespace AstraTTS.Core.Core
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
                         // V5 与 native SoVITS 重叠管线均需每步检查在途任务是否落地，以便尽快吐出首块并衔接下一窗
-                        bool shouldEmit = _isV5 || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        bool shouldEmit = v5Stream != null || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
