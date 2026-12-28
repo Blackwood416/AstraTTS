@@ -178,6 +178,9 @@ const App = {
             if (/admin endpoints are disabled/i.test(text)) {
                 return '管理端点已被禁用（EnableAdminEndpoints=false），无法从 WebUI 调用管理接口。';
             }
+            if (/require AdminApiKey/i.test(text) || /non-loopback or proxy-forwarded/i.test(text)) {
+                return '非本机或代理访问需要管理 API Key：请先在 config.yaml 中配置 AdminApiKey 或设置环境变量 ASTRATTS_ADMIN_API_KEY，并在右上角「API Key」中填写保存。';
+            }
         } catch { /* ignore body read errors */ }
         return null;
     },
