@@ -252,10 +252,13 @@ namespace AstraTTS.Tests
                 if (Interlocked.Increment(ref _callCount) == 1 && FirstCallEntered != null)
                 {
                     FirstCallEntered.Set();
-                    ReleaseFirstCall?.Wait(TimeSpan.FromSeconds(5));
+                    ReleaseFirstCall?.Wait(TimeSpan.FromSeconds(30));
                 }
             }
         }
+
+        private static Task<T> RunOnDedicatedThread<T>(Func<T> func) =>
+            Task.Factory.StartNew(func, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         [Fact]
         public void BertBatcher_IdleSingleCaller_DispatchesImmediatelyWithoutWait()
@@ -286,19 +289,28 @@ namespace AstraTTS.Tests
             using var batcher = new BertBatcher(fake, maxBatchSize: 4, batchWaitMs: 10.0, maxBatchTokens: 32);
 
             // Hold first call so the next 4 requests queue up together.
+            // Use dedicated threads so parallel CPU-heavy tests (e.g. portable fallback without AVX2/FMA)
+            // cannot starve the ThreadPool and delay enqueueing past the blocker timeout.
             var blockerInput = MakePhoneInput(8, 60);
-            var blockerTask = Task.Run(() => batcher.EncodePhoneFeatures(blockerInput.InputIds, blockerInput.AttentionMask, blockerInput.Repeats));
-            Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(5)));
+            var blockerTask = RunOnDedicatedThread(() => batcher.EncodePhoneFeatures(blockerInput.InputIds, blockerInput.AttentionMask, blockerInput.Repeats));
+            try
+            {
+                Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(15)));
 
-            var queuedInputs = Enumerable.Range(0, 4).Select(i => MakePhoneInput(16, 61 + i)).ToArray();
-            var tasks = queuedInputs.Select(x => Task.Run(() =>
-                batcher.EncodePhoneFeatures(x.InputIds, x.AttentionMask, x.Repeats))).ToArray();
+                var queuedInputs = Enumerable.Range(0, 4).Select(i => MakePhoneInput(16, 61 + i)).ToArray();
+                var tasks = queuedInputs.Select(x => RunOnDedicatedThread(() =>
+                    batcher.EncodePhoneFeatures(x.InputIds, x.AttentionMask, x.Repeats))).ToArray();
 
-            // Wait deterministically for all 4 tasks to enqueue.
-            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(15)));
-            fake.ReleaseFirstCall.Set();
+                // Wait deterministically for all 4 tasks to enqueue.
+                Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(15)));
+                fake.ReleaseFirstCall.Set();
 
-            Task.WaitAll(new[] { blockerTask }.Concat(tasks).ToArray());
+                Task.WaitAll(new[] { blockerTask }.Concat(tasks).ToArray());
+            }
+            finally
+            {
+                fake.ReleaseFirstCall.Set();
+            }
 
             // Every batch after the initial blocker must respect maxBatchTokens=32 (at most 2 x 16 = 32 tokens).
             foreach (int tokens in fake.ObservedBatchTokens)
@@ -351,38 +363,45 @@ namespace AstraTTS.Tests
 
             // 2. Start a blocking leader batch so subsequent callers wait in the queue.
             var leaderInput = MakePhoneInput(8, 91);
-            var leaderTask = Task.Run(() => batcher.EncodePhoneFeatures(leaderInput.InputIds, leaderInput.AttentionMask, leaderInput.Repeats));
-            Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(5)));
+            var leaderTask = RunOnDedicatedThread(() => batcher.EncodePhoneFeatures(leaderInput.InputIds, leaderInput.AttentionMask, leaderInput.Repeats));
+            try
+            {
+                Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(15)));
 
-            using var cancelCts = new CancellationTokenSource();
-            var cancelledInput = MakePhoneInput(8, 92);
-            var peer1Input = MakePhoneInput(9, 93);
-            var peer2Input = MakePhoneInput(10, 94);
+                using var cancelCts = new CancellationTokenSource();
+                var cancelledInput = MakePhoneInput(8, 92);
+                var peer1Input = MakePhoneInput(9, 93);
+                var peer2Input = MakePhoneInput(10, 94);
 
-            var cancelledTask = Task.Run(() =>
-                batcher.EncodePhoneFeatures(cancelledInput.InputIds, cancelledInput.AttentionMask, cancelledInput.Repeats, cancellationToken: cancelCts.Token));
-            var peer1Task = Task.Run(() =>
-                batcher.EncodePhoneFeatures(peer1Input.InputIds, peer1Input.AttentionMask, peer1Input.Repeats));
-            var peer2Task = Task.Run(() =>
-                batcher.EncodePhoneFeatures(peer2Input.InputIds, peer2Input.AttentionMask, peer2Input.Repeats));
+                var cancelledTask = RunOnDedicatedThread(() =>
+                    batcher.EncodePhoneFeatures(cancelledInput.InputIds, cancelledInput.AttentionMask, cancelledInput.Repeats, cancellationToken: cancelCts.Token));
+                var peer1Task = RunOnDedicatedThread(() =>
+                    batcher.EncodePhoneFeatures(peer1Input.InputIds, peer1Input.AttentionMask, peer1Input.Repeats));
+                var peer2Task = RunOnDedicatedThread(() =>
+                    batcher.EncodePhoneFeatures(peer2Input.InputIds, peer2Input.AttentionMask, peer2Input.Repeats));
 
-            // Wait deterministically for all 3 followers to enqueue behind the running leader.
-            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 3, TimeSpan.FromSeconds(5)));
+                // Wait deterministically for all 3 followers to enqueue behind the running leader.
+                Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 3, TimeSpan.FromSeconds(15)));
 
-            // Cancel the waiting follower before the leader finishes.
-            cancelCts.Cancel();
-            var cancelEx = Assert.ThrowsAny<OperationCanceledException>(() => cancelledTask.GetAwaiter().GetResult());
-            Assert.NotNull(cancelEx);
-            Assert.True(batcher.CancelledBeforeRun >= 1, $"Expected CancelledBeforeRun >= 1, got {batcher.CancelledBeforeRun}");
+                // Cancel the waiting follower before the leader finishes.
+                cancelCts.Cancel();
+                var cancelEx = Assert.ThrowsAny<OperationCanceledException>(() => cancelledTask.GetAwaiter().GetResult());
+                Assert.NotNull(cancelEx);
+                Assert.True(batcher.CancelledBeforeRun >= 1, $"Expected CancelledBeforeRun >= 1, got {batcher.CancelledBeforeRun}");
 
-            // Release the leader; the two remaining peers must succeed cleanly.
-            fake.ReleaseFirstCall.Set();
-            Task.WaitAll(leaderTask, peer1Task, peer2Task);
+                // Release the leader; the two remaining peers must succeed cleanly.
+                fake.ReleaseFirstCall.Set();
+                Task.WaitAll(leaderTask, peer1Task, peer2Task);
 
-            Assert.Equal(peer1Input.InputIds[1], peer1Task.Result[0]);
-            Assert.Equal(peer2Input.InputIds[1], peer2Task.Result[0]);
-            // Total items executed should be 3 (leader + 2 peers), NOT 4 (cancelled item never ran).
-            Assert.Equal(3, batcher.TotalItems);
+                Assert.Equal(peer1Input.InputIds[1], peer1Task.Result[0]);
+                Assert.Equal(peer2Input.InputIds[1], peer2Task.Result[0]);
+                // Total items executed should be 3 (leader + 2 peers), NOT 4 (cancelled item never ran).
+                Assert.Equal(3, batcher.TotalItems);
+            }
+            finally
+            {
+                fake.ReleaseFirstCall.Set();
+            }
         }
 
         [Fact]
