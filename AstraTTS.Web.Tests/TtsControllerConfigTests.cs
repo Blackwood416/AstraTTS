@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
@@ -226,7 +227,7 @@ namespace AstraTTS.Web.Tests
             var updated = sdk.Config.Clone();
             updated.Speed = 1.75f;
 
-            var result = await controller.UpdateConfig(updated);
+            var result = await controller.UpdateConfig(JsonSerializer.SerializeToElement(updated));
 
             var obj = Assert.IsType<ObjectResult>(result);
             Assert.Equal(500, obj.StatusCode);

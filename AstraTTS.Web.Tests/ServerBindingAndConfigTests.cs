@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
@@ -164,7 +165,7 @@ namespace AstraTTS.Web.Tests
                 // Subsequent config update must still succeed (user config must remain writable)
                 var updated = TTSConfig.Load(userConfigPath);
                 updated.DefaultAvatarId = "after_reset";
-                var updateResult = await controller.UpdateConfig(updated);
+                var updateResult = await controller.UpdateConfig(JsonSerializer.SerializeToElement(updated));
                 Assert.IsType<OkObjectResult>(updateResult);
                 Assert.Equal("after_reset", TTSConfig.Load(userConfigPath).DefaultAvatarId);
             }
