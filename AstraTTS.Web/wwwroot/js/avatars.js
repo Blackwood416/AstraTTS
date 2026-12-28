@@ -30,36 +30,67 @@ const Avatars = {
     renderList() {
         const body = document.getElementById('avatar-list-body');
         if (!Array.isArray(App.state.avatars)) {
-            body.innerHTML = '<tr><td colspan="5">音色列表格式错误</td></tr>';
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 5;
+            td.textContent = '音色列表格式错误';
+            tr.appendChild(td);
+            body.replaceChildren(tr);
             return;
         }
-        body.innerHTML = App.state.avatars.map(a => {
-            if (!a) return '';
-            const id = App.getProp(a, 'id');
+
+        const rows = [];
+        App.state.avatars.forEach(a => {
+            if (!a) return;
+            const id = App.getProp(a, 'id') ?? '';
             const name = App.getProp(a, 'name');
             const useV2 = App.getProp(a, 'useEngineV2');
             const refs = App.getProp(a, 'references') || [];
 
             const engineLabel = useV2 === true ? 'V2' : (useV2 === false ? 'V1' : 'AUTO');
-            return `
-            <tr>
-                <td><code>${id}</code></td>
-                <td><strong>${name || 'Unnamed'}</strong></td>
-                <td><span class="badge">${engineLabel}</span></td>
-                <td>${refs.length} 个</td>
-                <td>
-                    <button class="text-btn edit-btn" data-id="${id}">编辑</button>
-                    <button class="danger-btn delete-btn" data-id="${id}">删除</button>
-                </td>
-            </tr>
-        `}).join('');
 
-        body.querySelectorAll('.edit-btn').forEach(btn => {
-            btn.addEventListener('click', () => this.openEditor(btn.dataset.id));
+            const tr = document.createElement('tr');
+
+            const idTd = document.createElement('td');
+            const idCode = document.createElement('code');
+            idCode.textContent = id;
+            idTd.appendChild(idCode);
+
+            const nameTd = document.createElement('td');
+            const nameStrong = document.createElement('strong');
+            nameStrong.textContent = name || 'Unnamed';
+            nameTd.appendChild(nameStrong);
+
+            const engineTd = document.createElement('td');
+            const badge = document.createElement('span');
+            badge.className = 'badge';
+            badge.textContent = engineLabel;
+            engineTd.appendChild(badge);
+
+            const refsTd = document.createElement('td');
+            refsTd.textContent = `${refs.length} 个`;
+
+            const actionsTd = document.createElement('td');
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'text-btn edit-btn';
+            editBtn.dataset.id = id;
+            editBtn.textContent = '编辑';
+            editBtn.addEventListener('click', () => this.openEditor(editBtn.dataset.id));
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.type = 'button';
+            deleteBtn.className = 'danger-btn delete-btn';
+            deleteBtn.dataset.id = id;
+            deleteBtn.textContent = '删除';
+            deleteBtn.addEventListener('click', () => this.delete(deleteBtn.dataset.id));
+
+            actionsTd.append(editBtn, ' ', deleteBtn);
+            tr.append(idTd, nameTd, engineTd, refsTd, actionsTd);
+            rows.push(tr);
         });
-        body.querySelectorAll('.delete-btn').forEach(btn => {
-            btn.addEventListener('click', () => this.delete(btn.dataset.id));
-        });
+
+        body.replaceChildren(...rows);
     },
 
     async openEditor(avatarId = null) {
@@ -115,20 +146,29 @@ const Avatars = {
             const entries = await resp.json();
             const registeredIds = new Set(App.state.avatars.map(a => App.getProp(a, 'id')));
 
-            let options = isNew ? '<option value="">— 请选择 —</option>' : '';
+            const options = [];
+            if (isNew) {
+                options.push(new Option('— 请选择 —', ''));
+            }
+            let hasCurrentId = false;
             entries.forEach(e => {
                 if (isNew && registeredIds.has(e.id) && e.id !== currentId) return;
-                let label = e.id + (e.valid ? ' ✓' : (!e.hasModel ? ' ⚠ 缺少模型' : ' ⚠ 缺少音色目录'));
-                options += `<option value="${e.id}"${e.id === currentId ? ' selected' : ''}>${label}</option>`;
+                const label = e.id + (e.valid ? ' ✓' : (!e.hasModel ? ' ⚠ 缺少模型' : ' ⚠ 缺少音色目录'));
+                const selected = e.id === currentId;
+                if (selected) hasCurrentId = true;
+                options.push(new Option(label, e.id, selected, selected));
             });
 
-            if (!isNew && currentId && !options.includes(`value="${currentId}"`)) {
-                options = `<option value="${currentId}" selected>${currentId}</option>` + options;
+            if (!isNew && currentId && !hasCurrentId) {
+                options.unshift(new Option(currentId, currentId, true, true));
             }
-            idSelect.innerHTML = options;
+            idSelect.replaceChildren(...options);
             idSelect.disabled = !isNew;
         } catch (err) {
-            idSelect.innerHTML = currentId ? `<option value="${currentId}" selected>${currentId}</option>` : '<option value="">加载失败</option>';
+            const fallback = currentId
+                ? new Option(currentId, currentId, true, true)
+                : new Option('加载失败', '');
+            idSelect.replaceChildren(fallback);
         }
     },
 
@@ -137,7 +177,14 @@ const Avatars = {
         const refs = App.getProp(App.state.currentEditingAvatar, 'references') || [];
         const avatarId = document.getElementById('edit-avatar-id').value;
 
-        container.innerHTML = refs.map((r, idx) => {
+        const langOptions = [
+            { value: '', label: '自动/缺省' },
+            { value: 'zh', label: '中文 (zh)' },
+            { value: 'en', label: '英文 (en)' },
+            { value: 'ja', label: '日文 (ja)' }
+        ];
+
+        const nodes = refs.map((r, idx) => {
             const rid = App.getProp(r, 'id') || '';
             const rname = App.getProp(r, 'name') || '';
             const rlang = App.getProp(r, 'language') || '';
@@ -145,30 +192,88 @@ const Avatars = {
             const rtext = App.getProp(r, 'text') || '';
             const hintText = this.extractTextHint(rpath);
 
-            return `
-                <div class="reference-item" data-idx="${idx}">
-                    <div class="field-row">
-                        <div class="field"><label>ID</label><input type="text" value="${rid}" class="ref-id" placeholder="default"></div>
-                        <div class="field"><label>名称</label><input type="text" value="${rname}" class="ref-name" placeholder="显示名称"></div>
-                        <div class="field">
-                            <label>语言</label>
-                            <select class="ref-lang styled-select">
-                                <option value="" ${rlang === '' ? 'selected' : ''}>自动/缺省</option>
-                                <option value="zh" ${rlang === 'zh' ? 'selected' : ''}>中文 (zh)</option>
-                                <option value="en" ${rlang === 'en' ? 'selected' : ''}>英文 (en)</option>
-                                <option value="ja" ${rlang === 'ja' ? 'selected' : ''}>日文 (ja)</option>
-                            </select>
-                        </div>
-                    </div>
-                    <div class="field"><label>音频文件 (AudioPath)</label>
-                        <select class="ref-path styled-select"><option value="${rpath}">${rpath || '(选择文件)'}</option></select>
-                        <div class="ref-path-hint" title="点击复制文件名">${hintText}</div>
-                    </div>
-                    <div class="field"><label>文本 (Text)</label><input type="text" value="${rtext}" class="ref-text"></div>
-                    <button type="button" class="danger-btn remove-ref-btn">移除</button>
-                </div>`;
-        }).join('');
+            const item = document.createElement('div');
+            item.className = 'reference-item';
+            item.dataset.idx = String(idx);
 
+            const fieldRow = document.createElement('div');
+            fieldRow.className = 'field-row';
+
+            // ID field
+            const idField = document.createElement('div');
+            idField.className = 'field';
+            const idLabel = document.createElement('label');
+            idLabel.textContent = 'ID';
+            const idInput = document.createElement('input');
+            idInput.type = 'text';
+            idInput.className = 'ref-id';
+            idInput.placeholder = 'default';
+            idInput.value = rid;
+            idField.append(idLabel, idInput);
+
+            // Name field
+            const nameField = document.createElement('div');
+            nameField.className = 'field';
+            const nameLabel = document.createElement('label');
+            nameLabel.textContent = '名称';
+            const nameInput = document.createElement('input');
+            nameInput.type = 'text';
+            nameInput.className = 'ref-name';
+            nameInput.placeholder = '显示名称';
+            nameInput.value = rname;
+            nameField.append(nameLabel, nameInput);
+
+            // Language field
+            const langField = document.createElement('div');
+            langField.className = 'field';
+            const langLabel = document.createElement('label');
+            langLabel.textContent = '语言';
+            const langSelect = document.createElement('select');
+            langSelect.className = 'ref-lang styled-select';
+            langOptions.forEach(opt => {
+                const selected = rlang === opt.value;
+                langSelect.appendChild(new Option(opt.label, opt.value, selected, selected));
+            });
+            langField.append(langLabel, langSelect);
+
+            fieldRow.append(idField, nameField, langField);
+
+            // AudioPath field
+            const pathField = document.createElement('div');
+            pathField.className = 'field';
+            const pathLabel = document.createElement('label');
+            pathLabel.textContent = '音频文件 (AudioPath)';
+            const pathSelect = document.createElement('select');
+            pathSelect.className = 'ref-path styled-select';
+            pathSelect.appendChild(new Option(rpath || '(选择文件)', rpath, true, true));
+            const hintDiv = document.createElement('div');
+            hintDiv.className = 'ref-path-hint';
+            hintDiv.title = '点击复制文件名';
+            hintDiv.textContent = hintText;
+            pathField.append(pathLabel, pathSelect, hintDiv);
+
+            // Text field
+            const textField = document.createElement('div');
+            textField.className = 'field';
+            const textLabel = document.createElement('label');
+            textLabel.textContent = '文本 (Text)';
+            const textInput = document.createElement('input');
+            textInput.type = 'text';
+            textInput.className = 'ref-text';
+            textInput.value = rtext;
+            textField.append(textLabel, textInput);
+
+            // Remove button
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'danger-btn remove-ref-btn';
+            removeBtn.textContent = '移除';
+
+            item.append(fieldRow, pathField, textField, removeBtn);
+            return item;
+        });
+
+        container.replaceChildren(...nodes);
         this.bindRefEvents(avatarId);
     },
 
@@ -180,7 +285,12 @@ const Avatars = {
                 .then(files => {
                     container.querySelectorAll('.ref-path').forEach(sel => {
                         const val = sel.value;
-                        sel.innerHTML = '<option value="">(选择文件)</option>' + files.map(f => `<option value="${f}"${f === val ? ' selected' : ''}>${f}</option>`).join('');
+                        const opts = [new Option('(选择文件)', '')];
+                        files.forEach(f => {
+                            const selected = f === val;
+                            opts.push(new Option(f, f, selected, selected));
+                        });
+                        sel.replaceChildren(...opts);
                         sel.onchange = () => {
                             const item = sel.closest('.reference-item');
                             const extracted = this.extractTextHint(sel.value);
@@ -241,8 +351,17 @@ const Avatars = {
         const select = document.getElementById('avatar-form').elements.DefaultReferenceId;
         const refs = App.state.currentEditingAvatar.references || [];
         const current = App.getProp(App.state.currentEditingAvatar, 'defaultReferenceId') || 'default';
-        select.innerHTML = refs.length === 0 ? '<option value="default">default</option>' :
-            refs.map(r => `<option value="${r.id}"${r.id === current ? ' selected' : ''}>${r.name || r.id}</option>`).join('');
+        if (refs.length === 0) {
+            select.replaceChildren(new Option('default', 'default'));
+            return;
+        }
+        const opts = refs.map(r => {
+            const rid = App.getProp(r, 'id') || '';
+            const rname = App.getProp(r, 'name') || '';
+            const selected = rid === current;
+            return new Option(rname || rid, rid, selected, selected);
+        });
+        select.replaceChildren(...opts);
     },
 
     extractTextHint(filename) {

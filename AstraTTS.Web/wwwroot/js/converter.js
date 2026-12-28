@@ -28,6 +28,8 @@ const Converter = {
         document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
         this.onFormatChange();
         document.getElementById('conv-start-btn').addEventListener('click', () => this.start());
+        document.getElementById('conv-open-output-btn')?.addEventListener('click', () => window.openConverterOutput());
+        document.getElementById('conv-import-ref-btn')?.addEventListener('click', () => window.importReferenceAudio());
 
         document.getElementById('fp-confirm').addEventListener('click', () => {
             if (this.fpSelectedFile && this.fpCallback) this.fpCallback(this.fpSelectedFile);
