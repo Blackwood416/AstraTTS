@@ -156,6 +156,32 @@ namespace AstraTTS.Tests
             Assert.Equal(expected, EnglishTextNormalizer.NormalizeNumbers(input).Trim());
         }
 
+        [Theory]
+        [InlineData("$10-20", "ten to twenty dollars")]
+        [InlineData("$10-$20", "ten to twenty dollars")]
+        [InlineData("€5-10", "five to ten euros")]
+        [InlineData("10-20€", "ten to twenty euros")]
+        [InlineData("$1.50-2.50", "one dollar and fifty cents to two dollars and fifty cents")]
+        [InlineData("It costs $10-20.", "It costs ten to twenty dollars.")]
+        [InlineData("5-10 kg", "five to ten kilograms")]
+        [InlineData("10-20°C", "ten to twenty degrees celsius")]
+        [InlineData("10-20℃", "ten to twenty degrees celsius")]
+        [InlineData("-5-10°C", "minus five to ten degrees celsius")]
+        [InlineData("1-2 km/h", "one to two kilometers per hour")]
+        [InlineData("1.5-2.5 kg", "one point five to two point five kilograms")]
+        [InlineData("10-20.5", "ten to twenty point five")]
+        [InlineData("1.5-2.5", "one point five to two point five")]
+        [InlineData("1.5-2", "one point five to two")]
+        [InlineData("It is 10-20.5.", "It is ten to twenty point five.")]
+        [InlineData("-5-10", "minus five - ten")]
+        [InlineData("1-2-3", "one - two - three")]
+        [InlineData("3-1", "three to one")]
+        [InlineData("The score is 3-1.", "The score is three to one.")]
+        public void Normalize_ExpandsRangesAndGuardsScores(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
+
         [Fact]
         public void NormalizeSymbols_ConvertsProgrammingAndCommonSymbols()
         {

@@ -230,7 +230,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             text = NormalizePunctuation(text);
 
             // 2. Split by whitespace and punctuation, but KEEPing them as tokens
-            var words = Regex.Split(text, @"([\s,\.!?;:\(\)\[\]])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
+            var words = Regex.Split(text, @"([\s,\.!?;:\(\)\[\]/])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
 
             List<string> phones = new List<string>();
             List<int> word2ph = new List<int>();
@@ -382,7 +382,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     case '（': case '）': case '【': case '】': case '(': case ')': case '[': case ']':
                         sb.Append(' ');
                         break;
-                    case '—': case '–': case '-':
+                    case '—': case '–': case '-': case '/': case '／':
                         sb.Append(' ');
                         break;
                     default:

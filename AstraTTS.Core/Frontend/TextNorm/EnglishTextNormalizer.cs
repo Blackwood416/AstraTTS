@@ -106,15 +106,15 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = ExpandRomanNumerals(text);
             text = ExpandDecades(text); // 1990s
             text = ExpandIsoDates(text); // 2024-10-01
-            text = ExpandScores(text); // 3-1
             text = ExpandDates(text); // 10/1/2023
             text = ExpandTimes(text); // 10:30pm
-            text = ExpandCurrencies(text); // $5.20
-            text = ExpandMeasurements(text); // 5km
+            text = ExpandCurrencies(text); // $5.20, $10-20
+            text = ExpandMeasurements(text); // 5km, 5-10 kg, 10-20°C
             text = ExpandFractions(text); // 1/2
-            text = ExpandDecimals(text); // 3.14
+            text = ExpandDecimals(text); // 3.14, 10-20.5
             text = ExpandCommaNumbers(text); // 1,000
             text = ExpandOrdinals(text); // 1st, 2nd, 3rd, 12th
+            text = ExpandScores(text); // 3-1
             text = ExpandAlphanumeric(text); // GPT4
             // text = ExpandAcronyms(text); // HTML - Deprecated, G2P handles this better
 
@@ -266,8 +266,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandScores(string text)
         {
-            // \b(\d{1,2})-(\d{1,2})\b
-            return Regex.Replace(text, @"\b(\d{1,2})-(\d{1,2})\b", m =>
+            // Guard against currency prefixes/suffixes, decimal points, leading minus signs, and chained hyphens.
+            return Regex.Replace(text, @"(?<![£$€.\-\w])(\d{1,2})-(\d{1,2})(?![£$€\-\w]|\.\d)", m =>
             {
                 return $"{ConvertNumber(m.Groups[1].Value)} to {ConvertNumber(m.Groups[2].Value)}";
             });
@@ -338,44 +338,104 @@ namespace AstraTTS.Core.Frontend.TextNorm
         private static string ExpandCurrencies(string text)
         {
             const string numPattern = @"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+";
+
+            // Expand currency ranges before single-amount matching (e.g., $10-20, $10-$20, 10-20€).
+            string rangePattern = $@"(?<![\w-])([£$€])({numPattern})-\1?({numPattern})(?![\w-]|\.\d)|(?<![\w.-])({numPattern})-({numPattern})\s*([£$€])(?![\w-])";
+            text = Regex.Replace(text, rangePattern, m =>
+            {
+                string symbol = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[6].Value;
+                string startStr = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[4].Value;
+                string endStr = m.Groups[3].Success ? m.Groups[3].Value : m.Groups[5].Value;
+
+                if (!startStr.Contains('.') && !endStr.Contains('.'))
+                {
+                    var (majorS, majorP) = GetCurrencyMajorUnit(symbol);
+                    string cleanStart = startStr.Replace(",", "");
+                    string cleanEnd = endStr.Replace(",", "");
+                    bool endIsOne = long.TryParse(cleanEnd, out long endVal) && endVal == 1;
+                    return $"{ConvertNumber(cleanStart)} to {ConvertNumber(cleanEnd)} {(endIsOne ? majorS : majorP)}";
+                }
+
+                return $"{FormatSingleCurrency(symbol, startStr, false)} to {FormatSingleCurrency(symbol, endStr, false)}";
+            });
+
             string pattern = $@"((?<!\w)-)?([£$€])({numPattern})|(?<!\w)(-?)({numPattern})\s*([£$€])";
             return Regex.Replace(text, pattern, m =>
             {
                 bool isNeg = m.Groups[1].Success || m.Groups[4].Value == "-";
                 string symbol = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[6].Value;
                 string amountStr = m.Groups[3].Success ? m.Groups[3].Value : m.Groups[5].Value;
-                amountStr = amountStr.Replace(",", "");
-                if (amountStr.StartsWith(".")) amountStr = "0" + amountStr;
-
-                var majorMap = new Dictionary<string, (string, string)> { { "$", ("dollar", "dollars") }, { "£", ("pound", "pounds") }, { "€", ("euro", "euros") } };
-                var minorMap = new Dictionary<string, (string, string)> { { "$", ("cent", "cents") }, { "£", ("penny", "pence") }, { "€", ("cent", "cents") } };
-
-                var (majorS, majorP) = majorMap.GetValueOrDefault(symbol, ("", ""));
-                string[] parts = amountStr.Split('.');
-                bool hasMajorLong = long.TryParse(parts[0], out long majorVal);
-                long minorVal = parts.Length > 1 && long.TryParse(parts[1].PadRight(2, '0').Substring(0, 2), out long parsedMinor) ? parsedMinor : 0;
-
-                List<string> result = new List<string>();
-                if (!hasMajorLong)
-                {
-                    result.Add($"{ConvertNumber(parts[0])} {majorP}");
-                }
-                else if (majorVal > 0)
-                {
-                    result.Add($"{ConvertNumber(majorVal.ToString())} {(majorVal == 1 ? majorS : majorP)}");
-                }
-                if (minorVal > 0)
-                {
-                    var (minorS, minorP) = minorMap.GetValueOrDefault(symbol, ("", ""));
-                    result.Add($"{ConvertNumber(minorVal.ToString())} {(minorVal == 1 ? minorS : minorP)}");
-                }
-                string body = result.Count == 0 ? $"zero {majorP}" : string.Join(" and ", result);
-                return isNeg ? " minus " + body : body;
+                return FormatSingleCurrency(symbol, amountStr, isNeg);
             });
+        }
+
+        private static (string singular, string plural) GetCurrencyMajorUnit(string symbol) => symbol switch
+        {
+            "$" => ("dollar", "dollars"),
+            "£" => ("pound", "pounds"),
+            "€" => ("euro", "euros"),
+            _ => ("", "")
+        };
+
+        private static (string singular, string plural) GetCurrencyMinorUnit(string symbol) => symbol switch
+        {
+            "$" => ("cent", "cents"),
+            "£" => ("penny", "pence"),
+            "€" => ("cent", "cents"),
+            _ => ("", "")
+        };
+
+        private static string FormatSingleCurrency(string symbol, string amountStr, bool isNeg)
+        {
+            amountStr = amountStr.Replace(",", "");
+            if (amountStr.StartsWith(".")) amountStr = "0" + amountStr;
+
+            var (majorS, majorP) = GetCurrencyMajorUnit(symbol);
+            string[] parts = amountStr.Split('.');
+            bool hasMajorLong = long.TryParse(parts[0], out long majorVal);
+            long minorVal = parts.Length > 1 && long.TryParse(parts[1].PadRight(2, '0').Substring(0, 2), out long parsedMinor) ? parsedMinor : 0;
+
+            List<string> result = new List<string>();
+            if (!hasMajorLong)
+            {
+                result.Add($"{ConvertNumber(parts[0])} {majorP}");
+            }
+            else if (majorVal > 0)
+            {
+                result.Add($"{ConvertNumber(majorVal.ToString())} {(majorVal == 1 ? majorS : majorP)}");
+            }
+            if (minorVal > 0)
+            {
+                var (minorS, minorP) = GetCurrencyMinorUnit(symbol);
+                result.Add($"{ConvertNumber(minorVal.ToString())} {(minorVal == 1 ? minorS : minorP)}");
+            }
+            string body = result.Count == 0 ? $"zero {majorP}" : string.Join(" and ", result);
+            return isNeg ? " minus " + body : body;
         }
 
         private static string ExpandMeasurements(string text)
         {
+            const string rangeNumPattern = @"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?";
+            string rangePattern = $@"(?<![\w.-])(-?{rangeNumPattern})-({rangeNumPattern})(\s*)({MeasurementUnitsRegexPart})\b";
+            text = Regex.Replace(text, rangePattern, m =>
+            {
+                string startRaw = m.Groups[1].Value;
+                string endRaw = m.Groups[2].Value;
+                string whitespace = m.Groups[3].Value;
+                string unit = m.Groups[4].Value;
+
+                // Require whitespace before bare "s" so tokens like "iPhone 5s" or "5-10s" do not become seconds.
+                if (unit == "s" && whitespace.Length == 0) return m.Value;
+
+                string cleanEnd = endRaw.Replace(",", "");
+                string startWord = ConvertDecimalOrInt(startRaw);
+                string endWord = ConvertDecimalOrInt(endRaw);
+                bool isPlural = !double.TryParse(cleanEnd, NumberStyles.Float, CultureInfo.InvariantCulture, out double endVal) || endVal != 1.0;
+
+                var (singular, plural) = MeasurementMap[unit];
+                return $"{startWord} to {endWord} {(isPlural ? plural : singular)}";
+            });
+
             // (?<!\w)(-?(?:\d+/\d+|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?))(\s*)({units})\b
             string pattern = $@"(?<!\w)(-?(?:\d+/\d+|(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d+)?))(\s*)({MeasurementUnitsRegexPart})\b";
             return Regex.Replace(text, pattern, m =>
@@ -400,7 +460,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 }
                 else
                 {
-                    numWord = ConvertNumber(cleanNum);
+                    numWord = ConvertDecimalOrInt(cleanNum);
                     isPlural = !double.TryParse(cleanNum, NumberStyles.Float, CultureInfo.InvariantCulture, out double dVal) || dVal != 1.0;
                 }
 
@@ -434,16 +494,44 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandDecimals(string text)
         {
+            const string intOrDec = @"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?";
+            string rangePattern = $@"(?<![\w.-])({intOrDec})-({intOrDec})(?![\w-]|\.\d)";
+            text = Regex.Replace(text, rangePattern, m =>
+            {
+                string start = m.Groups[1].Value;
+                string end = m.Groups[2].Value;
+                if (!start.Contains('.') && !end.Contains('.')) return m.Value;
+                return $"{ConvertDecimalOrInt(start)} to {ConvertDecimalOrInt(end)}";
+            });
+
             return Regex.Replace(text, @"(?<!\w)(-?)((?:\d{1,3}(?:,\d{3})+|\d+)\.\d+)", m =>
             {
                 bool isNeg = m.Groups[1].Value == "-";
-                var parts = m.Groups[2].Value.Split('.');
+                string result = ConvertDecimalOrInt(m.Groups[2].Value);
+                return isNeg ? " minus " + result : result;
+            });
+        }
+
+        private static string ConvertDecimalOrInt(string numStr)
+        {
+            bool isNeg = numStr.StartsWith("-");
+            if (isNeg) numStr = numStr.Substring(1);
+
+            string result;
+            if (numStr.Contains('.'))
+            {
+                var parts = numStr.Split('.');
                 string intPart = ConvertNumber(parts[0].Replace(",", ""));
                 StringBuilder decPart = new StringBuilder();
                 foreach (char c in parts[1]) decPart.Append(" " + (c == '0' ? "zero" : Ones[c - '0']));
-                string result = $"{intPart} point{decPart}";
-                return isNeg ? " minus " + result : result;
-            });
+                result = $"{intPart} point{decPart}";
+            }
+            else
+            {
+                result = ConvertNumber(numStr.Replace(",", ""));
+            }
+
+            return isNeg ? "minus " + result : result;
         }
 
         private static string ExpandOrdinals(string text)
