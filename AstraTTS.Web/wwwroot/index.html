@@ -527,6 +527,37 @@
                             <button type="button" class="text-btn" id="conv-vocoder-browse">浏览</button>
                         </div>
                     </div>
+                    <div id="conv-v2-sv-section" style="display:none;padding:0.85rem;margin-bottom:1rem;border:1px solid var(--border-color);border-radius:8px;">
+                        <div style="font-weight:600;margin-bottom:0.35rem;">说话人声纹嵌入 (sv_emb.npy) <span style="color:#ef4444">*</span></div>
+                        <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:0.75rem;">
+                            v2ProPlus 必须三选一：提供目标说话人参考音频提取声纹、提供预计算的 sv_emb.npy，或显式勾选模板嵌入回退。
+                        </div>
+                        <div class="field">
+                            <label>说话人参考音频 (.wav)（推荐，用于计算目标说话人 sv_emb.npy）</label>
+                            <div class="file-input-row">
+                                <input type="text" id="conv-ref-audio" placeholder="点击右侧按钮选择 .wav 参考音频..." readonly>
+                                <button type="button" class="text-btn" id="conv-ref-audio-browse">浏览</button>
+                                <button type="button" class="text-btn" id="conv-ref-audio-clear" title="清除已选参考音频">清除</button>
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label>预计算说话人嵌入 (.npy)（可选，与参考音频互斥）</label>
+                            <div class="file-input-row">
+                                <input type="text" id="conv-sv-emb" placeholder="点击右侧按钮选择预计算的 sv_emb.npy..." readonly>
+                                <button type="button" class="text-btn" id="conv-sv-emb-browse">浏览</button>
+                                <button type="button" class="text-btn" id="conv-sv-emb-clear" title="清除已选 sv_emb.npy">清除</button>
+                            </div>
+                        </div>
+                        <div class="field checkbox-group" style="margin-bottom:0;">
+                            <label>
+                                <input type="checkbox" id="conv-allow-template-sv">
+                                <span>允许回退使用共享模板 sv_emb.npy（不推荐）</span>
+                            </label>
+                        </div>
+                        <div id="conv-allow-template-sv-warning" style="font-size:0.8rem;color:#f59e0b;margin-top:0.35rem;">
+                            ⚠ 警告：使用共享模板 sv_emb.npy 会导致合成音色偏离目标说话人，仅建议用于快速冒烟测试。
+                        </div>
+                    </div>
                     <div class="field">
                         <label>目标音色 ID（输出目录名）</label>
                         <input type="text" id="conv-avatar-id" placeholder="例如: astra">

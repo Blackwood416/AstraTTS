@@ -49,6 +49,38 @@ const Converter = {
         document.getElementById('conv-vocoder-browse').addEventListener('click', () => {
             this.openFilePicker('*.pth', (path) => document.getElementById('conv-vocoder').value = path);
         });
+        document.getElementById('conv-ref-audio-browse')?.addEventListener('click', () => {
+            this.openFilePicker('*.wav', (path) => {
+                document.getElementById('conv-ref-audio').value = path;
+                const svEmbInput = document.getElementById('conv-sv-emb');
+                if (svEmbInput) svEmbInput.value = '';
+                const allowTmpl = document.getElementById('conv-allow-template-sv');
+                if (allowTmpl) allowTmpl.checked = false;
+            });
+        });
+        document.getElementById('conv-ref-audio-clear')?.addEventListener('click', () => {
+            document.getElementById('conv-ref-audio').value = '';
+        });
+        document.getElementById('conv-sv-emb-browse')?.addEventListener('click', () => {
+            this.openFilePicker('*.npy', (path) => {
+                document.getElementById('conv-sv-emb').value = path;
+                const refAudioInput = document.getElementById('conv-ref-audio');
+                if (refAudioInput) refAudioInput.value = '';
+                const allowTmpl = document.getElementById('conv-allow-template-sv');
+                if (allowTmpl) allowTmpl.checked = false;
+            });
+        });
+        document.getElementById('conv-sv-emb-clear')?.addEventListener('click', () => {
+            document.getElementById('conv-sv-emb').value = '';
+        });
+        document.getElementById('conv-allow-template-sv')?.addEventListener('change', (e) => {
+            if (e.target.checked) {
+                const refAudioInput = document.getElementById('conv-ref-audio');
+                if (refAudioInput) refAudioInput.value = '';
+                const svEmbInput = document.getElementById('conv-sv-emb');
+                if (svEmbInput) svEmbInput.value = '';
+            }
+        });
         document.getElementById('conv-format').addEventListener('change', () => this.onFormatChange());
         document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
         this.onFormatChange();
@@ -199,12 +231,15 @@ const Converter = {
     onFormatChange() {
         const v = document.getElementById('conv-format').value;
         const isV1 = v === 'v1';
+        const isV2 = v === 'v2';
         const isV5 = v === 'v5turbo' || v === 'v5dev';
 
         document.getElementById('conv-v1-options').style.display = isV1 ? '' : 'none';
+        const v2SvSection = document.getElementById('conv-v2-sv-section');
+        if (v2SvSection) v2SvSection.style.display = isV2 ? '' : 'none';
         document.getElementById('conv-vocoder-field').style.display = isV5 ? '' : 'none';
         document.getElementById('conv-precision-field').style.display = isV5 ? '' : 'none';
-        document.getElementById('conv-python-field').style.display = (isV5 || v === 'v2') ? '' : 'none';
+        document.getElementById('conv-python-field').style.display = (isV5 || isV2) ? '' : 'none';
         document.getElementById('conv-upstream-field').style.display = isV5 ? '' : 'none';
         document.getElementById('conv-ckpt-hint').textContent = isV5
             ? '（可选，留空则复用共享的 GPT 子图）'
@@ -388,6 +423,7 @@ const Converter = {
 
         const sel = document.getElementById('conv-format').value;
         const isV1 = sel === 'v1';
+        const isV2 = sel === 'v2';
         const isV5 = sel === 'v5turbo' || sel === 'v5dev';
         const format = isV5 ? 'v5' : sel;
 
@@ -395,10 +431,22 @@ const Converter = {
         const pth = document.getElementById('conv-pth').value;
         const vocoder = document.getElementById('conv-vocoder').value;
         const avatarId = document.getElementById('conv-avatar-id').value.trim();
+        const refAudio = (document.getElementById('conv-ref-audio')?.value || '').trim();
+        const svEmb = (document.getElementById('conv-sv-emb')?.value || '').trim();
+        const allowTemplateSvEmb = Boolean(document.getElementById('conv-allow-template-sv')?.checked);
 
         if (!pth || !avatarId) return App.showToast('请选择 SoVITS 权重并填写音色 ID', 'error');
         if (!isV5 && !ckpt) return App.showToast('请选择 GPT 权重文件 (.ckpt)', 'error');
         if (isV5 && !vocoder) return App.showToast('v5 转换需要选择 48 kHz 声码器权重 (.pth)', 'error');
+        if (isV2) {
+            const svSourceCount = (refAudio ? 1 : 0) + (svEmb ? 1 : 0) + (allowTemplateSvEmb ? 1 : 0);
+            if (svSourceCount === 0) {
+                return App.showToast('v2ProPlus 转换需要选择说话人参考音频 (.wav)、预计算 sv_emb.npy，或勾选模板嵌入回退', 'error');
+            }
+            if (svSourceCount > 1) {
+                return App.showToast('说话人参考音频、预计算 sv_emb.npy 与模板嵌入回退只能三选一', 'error');
+            }
+        }
 
         const startBtn = document.getElementById('conv-start-btn');
         const cancelBtn = document.getElementById('conv-cancel-btn');
@@ -438,6 +486,10 @@ const Converter = {
                 query.set('simplify', document.getElementById('conv-simplify').checked);
                 query.set('quantize', document.getElementById('conv-quantize').checked);
                 query.set('clean', document.getElementById('conv-clean').checked);
+            } else if (isV2) {
+                if (refAudio) query.set('refAudio', refAudio);
+                else if (svEmb) query.set('svEmb', svEmb);
+                else if (allowTemplateSvEmb) query.set('allowTemplateSvEmb', 'true');
             } else if (isV5) {
                 query.set('vocoder', vocoder);
                 query.set('modelVersion', sel);
