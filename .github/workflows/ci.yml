@@ -23,6 +23,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RESOURCES_RELEASE_VERSION: '1.2.2'
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.real_models == true && 'real-models' || 'standard' }}
   cancel-in-progress: true
@@ -68,7 +71,7 @@ jobs:
           path: |
             resources/shared/g2p
             resources/shared/custom_dict.txt
-          key: g2p-resources-1.2.2
+          key: g2p-resources-${{ env.RESOURCES_RELEASE_VERSION }}
 
       - name: Download G2P resources
         if: steps.g2p-cache.outputs.cache-hit != 'true'
@@ -76,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
-            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+            "https://github.com/Blackwood416/AstraTTS/releases/download/${RESOURCES_RELEASE_VERSION}/resources-minimal.zip"
           if command -v unzip >/dev/null 2>&1; then
             unzip -q resources-minimal.zip \
               'resources-minimal/shared/g2p/*' \
@@ -160,14 +163,76 @@ jobs:
             echo "$info"
             echo "$info" | grep -Eqi 'ELF 64-bit.*(ARM aarch64|AArch64)'
           done
+          bash -n pack-release.sh pack-mac-dmg.sh init-env.sh
+          expected_version="v$(tr -d '[:space:]' < VERSION)"
           ./pack-release.sh
           for arch in x64 arm64; do
-            archive=$(ls releases/AstraTTS-*-linux-"$arch".tar.gz)
+            archive="releases/AstraTTS-${expected_version}-linux-${arch}.tar.gz"
+            test -f "$archive"
             listing=$(tar -tzf "$archive")
             for expected in astra-server astra-cli config.yaml init-env.sh; do
               echo "$listing" | grep -Eq "(^|/)$expected$"
             done
           done
+
+      - name: Verify shell script error propagation
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          # 1. Failing tar in pack-release.sh must exit non-zero
+          pack_dir="$tmpdir/pack"
+          mkdir -p "$pack_dir/bin" "$pack_dir/publish-linux-x64"
+          cp pack-release.sh VERSION "$pack_dir/"
+          echo "dummy" > "$pack_dir/publish-linux-x64/dummy.txt"
+          cat > "$pack_dir/bin/tar" <<'EOF'
+          #!/bin/bash
+          exit 42
+          EOF
+          chmod +x "$pack_dir/bin/tar" "$pack_dir/pack-release.sh"
+          if (cd "$pack_dir" && PATH="$pack_dir/bin:$PATH" ./pack-release.sh >/dev/null 2>&1); then
+            echo "expected pack-release.sh to exit non-zero when tar fails"
+            exit 1
+          fi
+
+          # 2. Failing pip in init-env.sh must exit non-zero (with unset PS1 during venv activate)
+          init_dir="$tmpdir/init"
+          mkdir -p "$init_dir/bin"
+          cp init-env.sh "$init_dir/"
+          cat > "$init_dir/bin/python3" <<'EOF'
+          #!/bin/bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "Python 3.12.0"
+            exit 0
+          fi
+          if [ "${1:-}" = "-m" ] && [ "${2:-}" = "venv" ]; then
+            mkdir -p "$3/bin"
+            cat > "$3/bin/activate" <<'ACT'
+          _OLD_PS1="$PS1"
+          export VIRTUAL_ENV="$PWD/$3"
+          ACT
+            exit 0
+          fi
+          exit 1
+          EOF
+          cat > "$init_dir/bin/pip" <<'EOF'
+          #!/bin/bash
+          echo "simulated pip failure" >&2
+          exit 23
+          EOF
+          chmod +x "$init_dir/bin/python3" "$init_dir/bin/pip" "$init_dir/init-env.sh"
+          set +e
+          (cd "$init_dir" && env -u PS1 PATH="$init_dir/bin:$PATH" ./init-env.sh >"$init_dir/out.log" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 23 ]; then
+            echo "expected init-env.sh to exit 23 on pip failure, got $rc"
+            cat "$init_dir/out.log"
+            exit 1
+          fi
 
       - name: Publish and verify Windows (x64)
         if: runner.os == 'Windows'
@@ -353,7 +418,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
-            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+            "https://github.com/Blackwood416/AstraTTS/releases/download/${RESOURCES_RELEASE_VERSION}/resources-minimal.zip"
           python3 - <<'PY'
           import zipfile
           prefixes = (

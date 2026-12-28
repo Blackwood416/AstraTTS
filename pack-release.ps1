@@ -1,4 +1,9 @@
-﻿# AstraTTS 资源与发布整合打包脚本
+# AstraTTS 资源与发布整合打包脚本
+param(
+    [string]$Version,
+    [string]$ReleaseDir = "releases"
+)
+
 $ErrorActionPreference = "Stop"
 
 # 设置控制台输出编码为 UTF8，防止中文乱码
@@ -13,8 +18,19 @@ try {
     # 非交互式控制台环境可能不支持重设编码
 }
 
-$Version = "v1.2.2"
-$ReleaseDir = "releases"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $versionFile = Join-Path $PSScriptRoot "VERSION"
+    if (-not (Test-Path $versionFile -PathType Leaf)) {
+        throw "未找到版本文件: $versionFile"
+    }
+    $rawVersion = (Get-Content -Path $versionFile -Raw).Trim()
+    if ([string]::IsNullOrWhiteSpace($rawVersion)) {
+        throw "版本文件内容为空: $versionFile"
+    }
+    $Version = "v$($rawVersion -replace '^v', '')"
+} elseif (-not $Version.StartsWith("v")) {
+    $Version = "v$Version"
+}
 
 if (!(Test-Path $ReleaseDir)) {
     New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
