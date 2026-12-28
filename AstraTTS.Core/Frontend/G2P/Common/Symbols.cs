@@ -809,13 +809,20 @@ namespace AstraTTS.Core.Frontend.G2P.Common
         }
 
         /// <summary>
-        /// 使用指定符号表获取 ID（优先使用传入映射，未命中或映射为空时回退到静态表）
+        /// 使用指定符号表获取 ID（优先使用传入映射；未命中时优先使用该映射的 UNK，若无 UNK 或映射为空则回退到静态表）
         /// </summary>
         public static int GetIdV2(string symbol, IReadOnlyDictionary<string, int>? symbolToId)
         {
-            if (symbolToId != null && symbolToId.TryGetValue(symbol, out int id))
+            if (symbolToId != null)
             {
-                return id;
+                if (symbolToId.TryGetValue(symbol, out int id))
+                {
+                    return id;
+                }
+                if (symbolToId.TryGetValue("UNK", out int unkId))
+                {
+                    return unkId;
+                }
             }
             // 回退到静态表
             return GetId(symbol);

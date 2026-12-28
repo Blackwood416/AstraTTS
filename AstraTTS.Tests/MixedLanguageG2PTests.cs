@@ -6,6 +6,7 @@ using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Core.Frontend.G2P.Chinese;
 using AstraTTS.Core.Frontend.G2P.English;
 using AstraTTS.Core.Frontend.G2P.Japanese;
+using AstraTTS.Core.Frontend.TextNorm;
 using Xunit;
 
 namespace AstraTTS.Tests
@@ -393,6 +394,127 @@ namespace AstraTTS.Tests
             Assert.NotNull(res.LanguageTags);
             Assert.Contains(PhoneLanguage.Chinese, res.LanguageTags!);
             Assert.Contains(PhoneLanguage.Japanese, res.LanguageTags!);
+        }
+
+        [Fact]
+        public void SplitByLanguage_AsciiPeriod_OnlyNumericBetweenAsciiDigits()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Sentence-ending period after English / Chinese / digits is Punctuation
+            var enPeriod = router.SplitByLanguage("Hello world.");
+            Assert.Equal(2, enPeriod.Count);
+            Assert.Equal(("Hello world", MixedLanguageG2P.Language.English), enPeriod[0]);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), enPeriod[1]);
+
+            var zhPeriod = router.SplitByLanguage("你好.");
+            Assert.Equal(2, zhPeriod.Count);
+            Assert.Equal(("你好", MixedLanguageG2P.Language.Chinese), zhPeriod[0]);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), zhPeriod[1]);
+
+            var trailingDigitPeriod = router.SplitByLanguage("100.");
+            Assert.Equal(2, trailingDigitPeriod.Count);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), trailingDigitPeriod[1]);
+
+            // Abbreviations like "10 a.m." do not spawn extra dominant-language segments for '.'
+            var amSegs = router.SplitByLanguage("上午10 a.m.开会");
+            Assert.Equal(2, amSegs.Count(s => s.segment == "." && s.lang == MixedLanguageG2P.Language.Punctuation));
+            Assert.DoesNotContain(amSegs, s => s.segment == "." && s.lang == MixedLanguageG2P.Language.Chinese);
+
+            // Decimal between ASCII digits remains Numeric and inherits dominant language
+            var decimalSegs = router.SplitByLanguage("版本5.3发布");
+            Assert.Single(decimalSegs);
+            Assert.Equal(("版本5.3发布", MixedLanguageG2P.Language.Chinese), decimalSegs[0]);
+        }
+
+        [Fact]
+        public void SplitByLanguage_MergesCompoundAndExtendedNumericUnits()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // 100km/h must merge as a single numeric unit rather than matching km first
+            var speed = router.SplitByLanguage("限速100km/h。");
+            Assert.Equal(2, speed.Count);
+            Assert.Equal(("限速100km/h", MixedLanguageG2P.Language.Chinese), speed[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), speed[1]);
+
+            // Frequency and power units: GHz, MHz, Hz, kW
+            var freqPower = router.SplitByLanguage("主频2.4GHz，带宽100MHz，刷新60Hz，功率5kW。");
+            Assert.DoesNotContain(freqPower, s => s.lang == MixedLanguageG2P.Language.English);
+            Assert.Contains(freqPower, s => s.segment == "主频2.4GHz" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(freqPower, s => s.segment == "带宽100MHz" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(freqPower, s => s.segment == "刷新60Hz" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(freqPower, s => s.segment == "功率5kW" && s.lang == MixedLanguageG2P.Language.Chinese);
+
+            // Temperature units: °C, °F, ℃, ℉
+            var tempsZh = router.SplitByLanguage("今天25°C，明天77°F，后天25℃。");
+            Assert.DoesNotContain(tempsZh, s => s.lang == MixedLanguageG2P.Language.English);
+            Assert.Contains(tempsZh, s => s.segment == "今天25°C" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(tempsZh, s => s.segment == "明天77°F" && s.lang == MixedLanguageG2P.Language.Chinese);
+            Assert.Contains(tempsZh, s => s.segment == "后天25℃" && s.lang == MixedLanguageG2P.Language.Chinese);
+
+            // ℃ followed by space in English context
+            var tempsEn = router.SplitByLanguage("It is 25℃ today.");
+            Assert.Equal(2, tempsEn.Count);
+            Assert.Equal(("It is 25℃ today", MixedLanguageG2P.Language.English), tempsEn[0]);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), tempsEn[1]);
+        }
+
+        [Fact]
+        public void SplitByLanguage_YenInheritsDominantLanguageAndRespectsAllowedLanguages()
+        {
+            var routerAll = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            // Japanese text with ¥ routes to Japanese, not hardcoded Chinese
+            var jaYen = routerAll.SplitByLanguage("価格は¥1000です。");
+            Assert.Equal(2, jaYen.Count);
+            Assert.Equal(("価格は¥1000です", MixedLanguageG2P.Language.Japanese), jaYen[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), jaYen[1]);
+
+            // Chinese text with ￥ still routes to Chinese
+            var zhYen = routerAll.SplitByLanguage("售价￥8999。");
+            Assert.Equal(2, zhYen.Count);
+            Assert.Equal(("售价￥8999", MixedLanguageG2P.Language.Chinese), zhYen[0]);
+            Assert.Equal(("。", MixedLanguageG2P.Language.Punctuation), zhYen[1]);
+
+            // Japanese-only allowedLanguages must not throw TtsValidationException for ¥1000
+            var routerJaOnly = new MixedLanguageG2P(null!, null!, null, new[] { "ja" });
+            var jaOnlyYen = routerJaOnly.SplitByLanguage("¥1000");
+            Assert.Single(jaOnlyYen);
+            Assert.Equal(("¥1000", MixedLanguageG2P.Language.Japanese), jaOnlyYen[0]);
+
+            // Dollar/Euro/Pound English routing remains intact
+            var mixedUsd = routerAll.SplitByLanguage("价格为$5.20");
+            Assert.Equal(2, mixedUsd.Count);
+            Assert.Equal(("价格为", MixedLanguageG2P.Language.Chinese), mixedUsd[0]);
+            Assert.Equal(("$5.20", MixedLanguageG2P.Language.English), mixedUsd[1]);
+        }
+
+        [Fact]
+        public void NormalizePunctuationAndSplitByLanguage_PreservesBookTitlesWithoutSp()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+
+            string normalizedMixed = LanguageDetector.NormalizePunctuation("我刚才在听《さくら》。");
+            Assert.Equal("我刚才在听《さくら》.", normalizedMixed);
+
+            var mixedSegs = router.SplitByLanguage(normalizedMixed);
+            Assert.Equal(5, mixedSegs.Count);
+            Assert.Equal(("我刚才在听", MixedLanguageG2P.Language.Chinese), mixedSegs[0]);
+            Assert.Equal(("《", MixedLanguageG2P.Language.Symbol), mixedSegs[1]);
+            Assert.Equal(("さくら", MixedLanguageG2P.Language.Japanese), mixedSegs[2]);
+            Assert.Equal(("》", MixedLanguageG2P.Language.Symbol), mixedSegs[3]);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), mixedSegs[4]);
+
+            string normalizedJa = LanguageDetector.NormalizePunctuation("《さくら》。");
+            Assert.Equal("《さくら》.", normalizedJa);
+
+            var jaSegs = router.SplitByLanguage(normalizedJa);
+            Assert.Equal(4, jaSegs.Count);
+            Assert.Equal(("《", MixedLanguageG2P.Language.Symbol), jaSegs[0]);
+            Assert.Equal(("さくら", MixedLanguageG2P.Language.Japanese), jaSegs[1]);
+            Assert.Equal(("》", MixedLanguageG2P.Language.Symbol), jaSegs[2]);
+            Assert.Equal((".", MixedLanguageG2P.Language.Punctuation), jaSegs[3]);
         }
 
         [SkippableFact]

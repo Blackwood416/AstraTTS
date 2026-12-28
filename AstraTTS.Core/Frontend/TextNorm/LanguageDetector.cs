@@ -86,9 +86,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 .Replace('\uFF08', '(')  // \uFF08 = \uFF08
                 .Replace('\uFF09', ')')  // \uFF09 = \uFF09
                 .Replace('\u3010', '[')  // \u3010 = \u3010
-                .Replace('\u3011', ']')  // \u3011 = \u3011
-                .Replace('\u300A', '<')  // \u300A = \u300A
-                .Replace('\u300B', '>'); // \u300B = \u300B
+                .Replace('\u3011', ']'); // \u3011 = \u3011
         }
 
         /// <summary>
