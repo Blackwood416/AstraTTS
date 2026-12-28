@@ -195,6 +195,133 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void VulkanGraphRecorder_Dispatch_ZeroHeapAllocations_AcrossAllOperatorHelpers()
+        {
+            int dispatches = 0;
+            int totalBindings = 0;
+            int totalPushBytes = 0;
+
+            var recorder = new VulkanGraphRecorder(
+                supportsPushDescriptors: () => true,
+                onBegin: () => { },
+                onEndAndWait: () => { },
+                onDispatchSpan: (_, _, bindingCount, slices, pushConstants, _, _, _, _) =>
+                {
+                    dispatches++;
+                    totalBindings += slices.Length;
+                    totalPushBytes += pushConstants.Length;
+                    if (slices.Length != bindingCount)
+                        throw new InvalidOperationException("Slice count mismatch");
+                });
+
+            VulkanBufferSlice s0 = default, s1 = default, s2 = default, s3 = default;
+            VulkanBufferSlice s4 = default, s5 = default, s6 = default, s7 = default;
+
+            void RecordAllOps()
+            {
+                recorder.Begin();
+                recorder.Dispatch("raw_shader", 8, 2, [s0, s1], VulkanCfmOps.AsPushBytes(stackalloc uint[] { 1u, 2u }), 1);
+                VulkanCfmOps.GemmF32(recorder, s0, s1, s2, 64, 64, 64);
+                VulkanCfmOps.CfmLayerNormModulateBatch(recorder, s0, s1, s2, s3, 32, 2, 6, 0, 1, 1e-5f);
+                VulkanCfmOps.CfmBiasRopeBatch(recorder, s0, s1, s2, s3, s4, s5, s6, s7, 32, 2);
+                VulkanCfmOps.CfmAttentionBatch(recorder, s0, s1, s2, s3, s4, 32, 2, useSubgroup32: true);
+                VulkanGptOps.Embed(recorder, s0, s1, s2, s3, s4, s5, s6, 16, 8, 1.0f, 1.0f, 1);
+                VulkanGptOps.Attention(recorder, s0, s1, 16, 24, 16, 32, 1536, 512, 0.1767767f);
+                VulkanVocoderOps.ConvGemm(recorder, s0, s1, s2, s3, s4, 64, 32, 64, 3, 1, 1, 32, true, 0.1f);
+                VulkanVocoderOps.ConvT(recorder, s0, s1, s2, s3, 16, 64, 32, 16, 4, 2, 2, 0.1f);
+                VulkanEncpOps.Fill(recorder, s0, 256, 0.5f);
+                VulkanEncpOps.MishBias(recorder, s0, s1, s2, 16, 64);
+                VulkanSovitsOps.SampleZ(recorder, s0, s1, 32, 192, 0.667f, true, 4, 0x0123456789ABCDEFUL);
+                recorder.EndAndWait();
+            }
+
+            // Warm up JIT and static initializers.
+            RecordAllOps();
+
+            dispatches = 0;
+            totalBindings = 0;
+            totalPushBytes = 0;
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 10; i++)
+                RecordAllOps();
+            long after = GC.GetAllocatedBytesForCurrentThread();
+
+            Assert.Equal(0L, after - before);
+            Assert.Equal(120, dispatches);
+            Assert.Equal((2 + 3 + 4 + 8 + 5 + 7 + 2 + 5 + 4 + 1 + 3 + 2) * 10, totalBindings);
+            Assert.Equal((8 + 12 + 24 + 8 + 0 + 20 + 28 + 40 + 28 + 8 + 8 + 28) * 10, totalPushBytes);
+        }
+
+        [Fact]
+        public void VulkanCfmOps_AsPushBytes_AndOperatorDispatches_ProduceByteExactLittleEndianPushConstants()
+        {
+            const ulong seed = 0x0123456789ABCDEFUL;
+            uint[] words =
+            {
+                0u,
+                1u,
+                0xDEADBEEFu,
+                VulkanCfmOps.F32Bits(0f),
+                VulkanCfmOps.F32Bits(-1.5f),
+                VulkanCfmOps.F32Bits(1e-5f),
+                unchecked((uint)seed),
+                unchecked((uint)(seed >> 32)),
+            };
+
+            byte[] expected = VulkanCfmOps.Push(words);
+            Span<uint> stackWords = stackalloc uint[words.Length];
+            words.CopyTo(stackWords);
+            byte[] actual = VulkanCfmOps.AsPushBytes(stackWords).ToArray();
+            Assert.Equal(expected, actual);
+
+            // Verify end-to-end operator helpers emit exact push-constant bytes through VulkanGraphRecorder.
+            var recorded = new List<(string Shader, int Bindings, byte[] PushConstants, uint Gx, uint Gy, uint Gz)>();
+            var recorder = new VulkanGraphRecorder(
+                supportsPushDescriptors: () => true,
+                onBegin: () => { },
+                onDispatch: (shader, _, bindingCount, _, pc, gx, gy, gz, _) =>
+                    recorded.Add((shader, bindingCount, pc, gx, gy, gz)),
+                onEndAndWait: () => { });
+
+            VulkanBufferSlice s = default;
+            recorder.Begin();
+            VulkanCfmOps.CfmLayerNormModulate(recorder, s, s, s, s, rows: 128, eps: 1e-5f);
+            VulkanGptOps.Attention(recorder, s, s, t: 10, l: 24, heads: 16, headDim: 32, stride: 1536, hidden: 512, scale: 0.1767767f);
+            VulkanVocoderOps.ConvGemm(recorder, s, s, s, s, s, frames: 64, inC: 32, outC: 64, kernel: 3, dilation: 1, pad: 1, tapStrideFloats: 32, addResidual: true, slope: 0.1f);
+            VulkanEncpOps.Fill(recorder, s, count: 512, value: -0.25f);
+            VulkanSovitsOps.SampleZ(recorder, s, s, frames: 32, channels: 192, noiseScale: 0.667f, perFrameNoise: true, frameOffset: 7, seed: seed);
+            recorder.EndAndWait();
+
+            Assert.Equal(5, recorded.Count);
+
+            Assert.Equal("cfm_layernorm_modulate_f32", recorded[0].Shader);
+            Assert.Equal(4, recorded[0].Bindings);
+            Assert.Equal(VulkanCfmOps.Push(128u, VulkanCfmOps.F32Bits(1e-5f)), recorded[0].PushConstants);
+            Assert.Equal((128u, 1u, 1u), (recorded[0].Gx, recorded[0].Gy, recorded[0].Gz));
+
+            Assert.Equal("gpt_attention_f32", recorded[1].Shader);
+            Assert.Equal(2, recorded[1].Bindings);
+            Assert.Equal(VulkanCfmOps.Push(10u, 24u, 16u, 32u, 1536u, 512u, VulkanCfmOps.F32Bits(0.1767767f)), recorded[1].PushConstants);
+            Assert.Equal((3u, 16u, 1u), (recorded[1].Gx, recorded[1].Gy, recorded[1].Gz));
+
+            Assert.Equal("conv1d_gemm_f32", recorded[2].Shader);
+            Assert.Equal(5, recorded[2].Bindings);
+            Assert.Equal(VulkanCfmOps.Push(64u, 64u, 96u, 32u, 3u, 1u, 1u, 32u, 1u, VulkanCfmOps.F32Bits(0.1f)), recorded[2].PushConstants);
+            Assert.Equal((1u, 1u, 1u), (recorded[2].Gx, recorded[2].Gy, recorded[2].Gz));
+
+            Assert.Equal("fill_f32", recorded[3].Shader);
+            Assert.Equal(1, recorded[3].Bindings);
+            Assert.Equal(VulkanCfmOps.Push(512u, VulkanCfmOps.F32Bits(-0.25f)), recorded[3].PushConstants);
+            Assert.Equal((2u, 1u, 1u), (recorded[3].Gx, recorded[3].Gy, recorded[3].Gz));
+
+            Assert.Equal("sovits_sample_z_f32", recorded[4].Shader);
+            Assert.Equal(2, recorded[4].Bindings);
+            Assert.Equal(VulkanCfmOps.Push(32u, 192u, VulkanCfmOps.F32Bits(0.667f), 1u, 7u, unchecked((uint)seed), unchecked((uint)(seed >> 32))), recorded[4].PushConstants);
+            Assert.Equal((24u, 1u, 1u), (recorded[4].Gx, recorded[4].Gy, recorded[4].Gz));
+        }
+
+        [Fact]
         public void InferenceEngineV2_LoadModels_FailsImmediatelyWithPushDescriptorMessage_WhenFallbackDisabled()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_gate_" + Guid.NewGuid().ToString("N"));

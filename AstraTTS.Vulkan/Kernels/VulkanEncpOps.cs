@@ -5,16 +5,16 @@ public static class VulkanEncpOps
 {
     public static void Fill(VulkanGraphRecorder r, VulkanBufferSlice output, uint count, float value)
     {
-        r.Dispatch("fill_f32", 8, 1, new[] { output },
-            VulkanCfmOps.Push(count, VulkanCfmOps.F32Bits(value)), (count + 255) / 256);
+        r.Dispatch("fill_f32", 8, 1, [output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count, VulkanCfmOps.F32Bits(value) }), (count + 255) / 256);
     }
 
     public static void MishBias(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice bias,
         VulkanBufferSlice output, uint rows, uint cols)
     {
         uint total = checked(rows * cols);
-        r.Dispatch("bias_mish_f32", 8, 3, new[] { x, bias, output },
-            VulkanCfmOps.Push(rows, cols), (total + 255) / 256);
+        r.Dispatch("bias_mish_f32", 8, 3, [x, bias, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { rows, cols }), (total + 255) / 256);
     }
 
     public static void Attention(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
@@ -32,14 +32,15 @@ public static class VulkanEncpOps
             && (di.MinSubgroupSize == 0 || di.MinSubgroupSize >= 8)
             && di.MaxSubgroupSize > 0 && di.MaxSubgroupSize <= 32;
 
+        var pc = VulkanCfmOps.AsPushBytes(stackalloc uint[] { tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale) });
+
         if (sgOk && window == 0)
         {
             if (headDim == 64 && (totalDim & 1u) == 0u
                 && di.MaxComputeWorkGroupInvocations >= 512 && di.MaxComputeSharedMemorySize >= 12288
                 && ((q.Offset | k.Offset | v.Offset | output.Offset) & 7UL) == 0UL)
             {
-                r.Dispatch("encp_attention_d64_f32", 24, 6, new[] { q, k, v, output, relK, relV },
-                    VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+                r.Dispatch("encp_attention_d64_f32", 24, 6, [q, k, v, output, relK, relV], pc,
                     (tq + 15) / 16, heads);
                 return;
             }
@@ -47,8 +48,7 @@ public static class VulkanEncpOps
                 && di.MaxComputeWorkGroupInvocations >= 512 && di.MaxComputeSharedMemorySize >= 20480
                 && ((q.Offset | k.Offset | v.Offset | output.Offset) & 15UL) == 0UL)
             {
-                r.Dispatch("encp_attention_d128_f32", 24, 6, new[] { q, k, v, output, relK, relV },
-                    VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+                r.Dispatch("encp_attention_d128_f32", 24, 6, [q, k, v, output, relK, relV], pc,
                     (tq + 15) / 16, heads);
                 return;
             }
@@ -57,41 +57,41 @@ public static class VulkanEncpOps
         if (sgOk && headDim <= 96
             && di.MaxComputeWorkGroupInvocations >= 256 && di.MaxComputeSharedMemorySize >= 16384)
         {
-            r.Dispatch("encp_attention_rel_f32", 24, 6, new[] { q, k, v, output, relK, relV },
-                VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+            r.Dispatch("encp_attention_rel_f32", 24, 6, [q, k, v, output, relK, relV], pc,
                 (tq + 7) / 8, heads);
             return;
         }
 
-        r.Dispatch("encp_attention_f32", 24, 6, new[] { q, k, v, output, relK, relV },
-            VulkanCfmOps.Push(tq, tk, headDim, totalDim, window, VulkanCfmOps.F32Bits(scale)),
+        r.Dispatch("encp_attention_f32", 24, 6, [q, k, v, output, relK, relV], pc,
             (tq + 7) / 8, heads);
     }
 
     public static void GluAdd(VulkanGraphRecorder r, VulkanBufferSlice y, VulkanBufferSlice x, uint t, uint c)
     {
         uint total = checked(t * c);
-        r.Dispatch("glu_add_f32", 8, 2, new[] { y, x }, VulkanCfmOps.Push(t, c), (total + 255) / 256);
+        r.Dispatch("glu_add_f32", 8, 2, [y, x],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { t, c }), (total + 255) / 256);
     }
 
     public static void WnGate(VulkanGraphRecorder r, VulkanBufferSlice xIn, VulkanBufferSlice gt,
         VulkanBufferSlice gs, VulkanBufferSlice acts, uint t)
     {
         uint total = checked(t * 512u);
-        r.Dispatch("wn_gate_f32", 4, 4, new[] { xIn, gt, gs, acts },
-            VulkanCfmOps.Push(t), (total + 255) / 256);
+        r.Dispatch("wn_gate_f32", 4, 4, [xIn, gt, gs, acts],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { t }), (total + 255) / 256);
     }
 
     public static void WnAddSplit(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice output,
         VulkanBufferSlice rs, uint count)
     {
-        r.Dispatch("wn_add_split_f32", 4, 3, new[] { x, output, rs },
-            VulkanCfmOps.Push(count), (count + 255) / 256);
+        r.Dispatch("wn_add_split_f32", 4, 3, [x, output, rs],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (count + 255) / 256);
     }
 
     public static void Upsample2(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst, uint t, uint c)
     {
         uint total = checked(t * 2u * c);
-        r.Dispatch("upsample2_f32", 8, 2, new[] { src, dst }, VulkanCfmOps.Push(t, c), (total + 255) / 256);
+        r.Dispatch("upsample2_f32", 8, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { t, c }), (total + 255) / 256);
     }
 }
