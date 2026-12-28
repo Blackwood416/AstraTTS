@@ -606,6 +606,8 @@ namespace AstraTTS.Core.Core
                 IntraOpAllowSpinning = source.IntraOpAllowSpinning,
                 PoolCapacity = source.PoolCapacity,
                 MaxQueueDepth = source.MaxQueueDepth,
+                MaxHighQueueDepth = source.MaxHighQueueDepth,
+                MaxNormalQueueDepth = source.MaxNormalQueueDepth,
                 QueueTimeoutMs = source.QueueTimeoutMs,
                 QueueRetryAfterSeconds = source.QueueRetryAfterSeconds,
                 MaxConsecutiveHighPriorityLeases = source.MaxConsecutiveHighPriorityLeases,

@@ -120,7 +120,9 @@ CoreMLFlags: 2
 # 4 可让 /api/tts/batch 与并发请求充分利用 gpt_step 自动批处理）
 PoolCapacity: 4
 # 调度与背压配置（均有安全默认值，可按需覆盖）：
-# MaxQueueDepth: 64                     # 单模型池最大等待队列深度（超限返回 HTTP 429）
+# MaxQueueDepth: 64                     # 单模型池最大等待队列深度（未分车道设置时默认预留约 25% 给 High 车道）
+# MaxHighQueueDepth:                    # High 优先级（交互式流式）等待队列上限（留空时从 MaxQueueDepth 派生）
+# MaxNormalQueueDepth:                  # Normal 优先级（非流式/批量）等待队列上限（留空时从 MaxQueueDepth 派生）
 # QueueTimeoutMs: 30000                 # 等待租约/转码槽位超时毫秒数（超时返回 HTTP 503；<=0 不限时）
 # QueueRetryAfterSeconds: 1             # HTTP 429 响应的 Retry-After 秒数
 # MaxConsecutiveHighPriorityLeases: 4   # 防饥饿：Normal 非空时最多连续放行 High 的次数

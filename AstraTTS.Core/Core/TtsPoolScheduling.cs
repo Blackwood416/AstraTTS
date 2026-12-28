@@ -21,12 +21,16 @@ namespace AstraTTS.Core.Core
     {
         public int MaxQueueDepth { get; }
         public int RetryAfterSeconds { get; }
+        public EngineLeasePriority? Priority { get; }
 
-        public TtsQueueFullException(int maxQueueDepth, int retryAfterSeconds = 1)
-            : base($"Engine pool wait queue is full (max queue depth: {maxQueueDepth}).")
+        public TtsQueueFullException(int maxQueueDepth, int retryAfterSeconds = 1, EngineLeasePriority? priority = null)
+            : base(priority.HasValue
+                ? $"Engine pool {priority.Value} wait queue is full (max queue depth: {maxQueueDepth})."
+                : $"Engine pool wait queue is full (max queue depth: {maxQueueDepth}).")
         {
             MaxQueueDepth = maxQueueDepth;
             RetryAfterSeconds = Math.Max(1, retryAfterSeconds);
+            Priority = priority;
         }
     }
 

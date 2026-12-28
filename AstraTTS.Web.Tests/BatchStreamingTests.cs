@@ -709,5 +709,45 @@ namespace AstraTTS.Web.Tests
             Assert.True(schemas.TryGetProperty("TtsRequest", out _));
             Assert.True(schemas.TryGetProperty("TtsBatchRequest", out _));
         }
+
+        [Fact]
+        public async Task PredictBatchStream_AllInvalidItems_EmitsStartItemsAndDone()
+        {
+            var (controller, sdk, res, http, body) = await CreateControllerAsync();
+            try
+            {
+                var request = new TtsBatchRequest
+                {
+                    Items = new List<TtsBatchItemRequest>
+                    {
+                        new() { Id = "bad1", Text = "   " },
+                        new() { Id = "bad2", Text = "" }
+                    }
+                };
+
+                var result = await controller.PredictBatchStream(request);
+
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(200, http.Response.StatusCode);
+                Assert.Equal("application/x-ndjson; charset=utf-8", http.Response.ContentType);
+
+                body.Position = 0;
+                var lines = Encoding.UTF8.GetString(body.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                var events = lines.Select(l => JsonDocument.Parse(l).RootElement.Clone()).ToList();
+
+                Assert.Equal(4, events.Count);
+                Assert.Equal("start", events[0].GetProperty("type").GetString());
+                Assert.Equal("item", events[1].GetProperty("type").GetString());
+                Assert.Equal("item", events[2].GetProperty("type").GetString());
+                Assert.Equal("done", events[3].GetProperty("type").GetString());
+                Assert.Equal(0, events[3].GetProperty("succeeded").GetInt32());
+                Assert.Equal(2, events[3].GetProperty("failed").GetInt32());
+            }
+            finally
+            {
+                sdk.Dispose();
+                res.Dispose();
+            }
+        }
     }
 }

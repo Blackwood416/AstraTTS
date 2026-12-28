@@ -83,6 +83,8 @@ namespace AstraTTS.Web.Middleware
                 return;
             }
 
+            ClearStaleStreamingHeaders(context.Response.Headers);
+
             if (retryAfterSeconds.HasValue)
             {
                 context.Response.Headers.RetryAfter = retryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
@@ -101,6 +103,29 @@ namespace AstraTTS.Web.Middleware
             });
 
             await context.Response.WriteAsync(result);
+        }
+
+        private static void ClearStaleStreamingHeaders(IHeaderDictionary headers)
+        {
+            headers.Remove("Content-Disposition");
+
+            List<string>? audioHeaderKeys = null;
+            foreach (var key in headers.Keys)
+            {
+                if (key.StartsWith("X-Audio-", StringComparison.OrdinalIgnoreCase))
+                {
+                    audioHeaderKeys ??= new List<string>();
+                    audioHeaderKeys.Add(key);
+                }
+            }
+
+            if (audioHeaderKeys != null)
+            {
+                foreach (var key in audioHeaderKeys)
+                {
+                    headers.Remove(key);
+                }
+            }
         }
     }
 }

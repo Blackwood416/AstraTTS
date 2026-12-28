@@ -530,8 +530,249 @@ namespace AstraTTS.Web.Tests
             Assert.False(stillRunning, $"Child process {childPid} should have been terminated on cancellation.");
         }
 
+        [Fact]
+        public async Task TtsController_PredictBatchStream_Returns429WithRetryAfterAndJson_WhenPoolSaturated()
+        {
+            using var res = new TempResources();
+            var blockerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                MaxQueueDepth = 0,
+                QueueRetryAfterSeconds = 4,
+                QueueTimeoutMs = 15000,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine(async text =>
+            {
+                if (text == "hold")
+                {
+                    blockerEntered.TrySetResult();
+                    await releaseBlocker.Task;
+                }
+            }));
+            await sdk.InitializeAsync();
+
+            var holdTask = sdk.PredictAsync("hold");
+            await blockerEntered.Task;
+
+            var sessions = new StreamSessionManager();
+            var (status, retryAfter, contentType, headers, body) = await InvokeThroughMiddlewareDetailedAsync(http =>
+            {
+                var ctrl = new TtsController(sdk, sessions) { ControllerContext = new ControllerContext { HttpContext = http } };
+                return ctrl.PredictBatchStream(new TtsBatchRequest
+                {
+                    Items = new List<TtsBatchItemRequest>
+                    {
+                        new() { Id = "invalid", Text = "   " },
+                        new() { Id = "valid", Text = "overflow" }
+                    }
+                });
+            });
+
+            Assert.Equal(429, status);
+            Assert.Equal("4", retryAfter);
+            Assert.Equal("application/json", contentType);
+            Assert.False(headers.ContainsKey("X-Batch-Count"));
+            using var doc = JsonDocument.Parse(body);
+            Assert.False(doc.RootElement.GetProperty("success").GetBoolean());
+            Assert.Equal(nameof(TtsQueueFullException), doc.RootElement.GetProperty("type").GetString());
+
+            releaseBlocker.SetResult();
+            await holdTask;
+        }
+
+        [Fact]
+        public async Task TtsController_GetStream_ReturnsJsonErrorWithoutAudioHeaders_WhenPredictStreamFailsBeforeFirstChunk()
+        {
+            using var res = new TempResources();
+            var blockerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                MaxQueueDepth = 0,
+                QueueRetryAfterSeconds = 3,
+                QueueTimeoutMs = 15000,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine(async text =>
+            {
+                if (text == "hold")
+                {
+                    blockerEntered.TrySetResult();
+                    await releaseBlocker.Task;
+                }
+            }));
+            await sdk.InitializeAsync();
+
+            var holdTask = sdk.PredictAsync("hold");
+            await blockerEntered.Task;
+
+            var sessions = new StreamSessionManager();
+            var created = sessions.CreateSession(
+                text: "stream-overflow",
+                avatarId: "default",
+                referenceId: null,
+                speed: 1.0f,
+                noiseScale: 0.5f,
+                temperature: 1.0f,
+                topK: 15,
+                streamingChunkSize: 24,
+                priorityMode: null,
+                languages: null,
+                sampleSteps: null,
+                cfgRate: null);
+
+            var (status, retryAfter, contentType, headers, body) = await InvokeThroughMiddlewareDetailedAsync(http =>
+            {
+                http.Request.Headers["X-Stream-Token"] = created.SessionToken;
+                var ctrl = new TtsController(sdk, sessions) { ControllerContext = new ControllerContext { HttpContext = http } };
+                return ctrl.GetStream(created.SessionId);
+            });
+
+            Assert.Equal(429, status);
+            Assert.Equal("3", retryAfter);
+            Assert.Equal("application/json", contentType);
+            Assert.False(headers.ContainsKey("Content-Disposition"));
+            Assert.DoesNotContain(headers.Keys, k => k.StartsWith("X-Audio-", StringComparison.OrdinalIgnoreCase));
+
+            using var doc = JsonDocument.Parse(body);
+            Assert.False(doc.RootElement.GetProperty("success").GetBoolean());
+            Assert.Equal(nameof(TtsQueueFullException), doc.RootElement.GetProperty("type").GetString());
+
+            releaseBlocker.SetResult();
+            await holdTask;
+        }
+
+        [Fact]
+        public async Task OpenAIAudioController_Speech_Returns503WithOpenAIError_WhenModelPoolCapacityReached()
+        {
+            using var res = new TempResources();
+            Directory.CreateDirectory(Path.Combine(res.Root, "models_v2", "secondary"));
+
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                MaxLoadedModels = 1,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar { Id = "default", ModelId = "default", UseEngineV2 = true },
+                    new Avatar { Id = "secondary", ModelId = "secondary", UseEngineV2 = true }
+                }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine());
+            await sdk.InitializeAsync();
+
+            var http = new DefaultHttpContext();
+            var ctrl = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var actionResult = await ctrl.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "secondary",
+                ResponseFormat = "wav"
+            });
+
+            var obj = Assert.IsType<ObjectResult>(actionResult);
+            Assert.Equal(503, obj.StatusCode);
+
+            string json = JsonSerializer.Serialize(obj.Value);
+            using var doc = JsonDocument.Parse(json);
+            var error = doc.RootElement.GetProperty("error");
+            Assert.Equal("server_error", error.GetProperty("type").GetString());
+            Assert.Contains("capacity limit", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task FfmpegProcessLimiter_EnforcesUpdatedLimit_AfterSdkConfigReload()
+        {
+            using var res = new TempResources();
+            var initialCfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                MaxConcurrentFfmpeg = 2,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(initialCfg, _ => new GatedEngine());
+            await sdk.InitializeAsync();
+            using var limiter = new FfmpegProcessLimiter(sdk);
+
+            Assert.Equal(2, limiter.MaxConcurrency);
+
+            // Acquire 2 slots while limit is 2.
+            var lease1 = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
+            var lease2 = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
+            Assert.Equal(2, limiter.ActiveCount);
+
+            // Reload config reducing MaxConcurrentFfmpeg from 2 -> 1.
+            var reducedCfg = initialCfg.Clone();
+            reducedCfg.MaxConcurrentFfmpeg = 1;
+            await sdk.ApplyConfigAsync(reducedCfg);
+
+            Assert.Equal(1, limiter.MaxConcurrency);
+            // In-flight leases remain intact.
+            Assert.Equal(2, limiter.ActiveCount);
+
+            // Releasing 1 of 2 still leaves 1 active == new limit (1), so a new caller must time out.
+            lease1.Dispose();
+            Assert.Equal(1, limiter.ActiveCount);
+            await Assert.ThrowsAsync<TtsQueueTimeoutException>(
+                () => limiter.AcquireAsync(timeoutMs: 50, CancellationToken.None));
+
+            // Releasing the 2nd brings active to 0; now 1 slot can be acquired, and a 2nd concurrent one times out.
+            lease2.Dispose();
+            Assert.Equal(0, limiter.ActiveCount);
+
+            var lease3 = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
+            Assert.Equal(1, limiter.ActiveCount);
+            await Assert.ThrowsAsync<TtsQueueTimeoutException>(
+                () => limiter.AcquireAsync(timeoutMs: 50, CancellationToken.None));
+
+            // Queue two waiters, then reload config increasing MaxConcurrentFfmpeg from 1 -> 3;
+            // both waiters must be woken immediately without releasing lease3.
+            var waiter1 = limiter.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+            var waiter2 = limiter.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+
+            var expandedCfg = initialCfg.Clone();
+            expandedCfg.MaxConcurrentFfmpeg = 3;
+            await sdk.ApplyConfigAsync(expandedCfg);
+
+            Assert.Equal(3, limiter.MaxConcurrency);
+            using var lease4 = await waiter1.WaitAsync(TimeSpan.FromSeconds(5));
+            using var lease5 = await waiter2.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(3, limiter.ActiveCount);
+
+            lease3.Dispose();
+        }
+
         private static async Task<(int StatusCode, string RetryAfter, string Body)> InvokeThroughMiddlewareAsync(
             Func<HttpContext, Task> action)
+        {
+            var (status, retryAfter, _, _, body) = await InvokeThroughMiddlewareDetailedAsync(action);
+            return (status, retryAfter, body);
+        }
+
+        private static async Task<(int StatusCode, string RetryAfter, string? ContentType, IHeaderDictionary Headers, string Body)>
+            InvokeThroughMiddlewareDetailedAsync(Func<HttpContext, Task> action)
         {
             var middleware = new TtsExceptionMiddleware(
                 async ctx => await action(ctx),
@@ -545,7 +786,12 @@ namespace AstraTTS.Web.Tests
             await middleware.InvokeAsync(http);
 
             body.Position = 0;
-            return (http.Response.StatusCode, http.Response.Headers.RetryAfter.ToString(), Encoding.UTF8.GetString(body.ToArray()));
+            return (
+                http.Response.StatusCode,
+                http.Response.Headers.RetryAfter.ToString(),
+                http.Response.ContentType,
+                http.Response.Headers,
+                Encoding.UTF8.GetString(body.ToArray()));
         }
     }
 }
