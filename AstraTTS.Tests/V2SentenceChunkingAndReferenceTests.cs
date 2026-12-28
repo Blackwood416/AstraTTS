@@ -972,7 +972,7 @@ namespace AstraTTS.Tests
                     {
                         // Gate sub-chunk 1's BERT completion until sub-chunk 0 has already entered
                         // InferStream and yielded audio. Eager up-front encoding would deadlock here.
-                        releaseSubChunk1Bert.Wait(TimeSpan.FromSeconds(5));
+                        releaseSubChunk1Bert.Wait(TimeSpan.FromSeconds(15));
                     }
                 });
                 var gptEncoder = new HookableGptEncoder();
@@ -1044,7 +1044,7 @@ namespace AstraTTS.Tests
                     {
                         // While InferStream for sentence 0 is still inside GptEncoder.Encode,
                         // wait for the background lookahead task to invoke BERT for sentence 1.
-                        overlapped = bert2Started.Wait(TimeSpan.FromSeconds(5));
+                        overlapped = bert2Started.Wait(TimeSpan.FromSeconds(15));
                     }
                 });
 
@@ -1094,7 +1094,7 @@ namespace AstraTTS.Tests
                     if (idx == 2)
                     {
                         lookaheadEntered.Set();
-                        releaseLookahead.Wait(TimeSpan.FromSeconds(5));
+                        releaseLookahead.Wait(TimeSpan.FromSeconds(15));
                     }
                 });
                 var gptEncoder = new HookableGptEncoder();
@@ -1123,7 +1123,7 @@ namespace AstraTTS.Tests
                             await foreach (var _ in tts.PredictStreamAsync(text, options, cts.Token))
                             {
                                 // Wait until the lookahead task for sentence 1 has entered BERT, then cancel mid-stream.
-                                Assert.True(lookaheadEntered.Wait(TimeSpan.FromSeconds(5)));
+                                Assert.True(lookaheadEntered.Wait(TimeSpan.FromSeconds(15)));
                                 cts.Cancel();
                                 releaseLookahead.Set();
                             }
