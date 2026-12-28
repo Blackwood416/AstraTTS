@@ -13,7 +13,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
-    [Collection("ConverterRun")]
+    [Collection(nameof(WebSharedStateCollection))]
     public class ConverterRunLifecycleTests
     {
         private sealed class FakeResponseBodyFeature : IHttpResponseBodyFeature
