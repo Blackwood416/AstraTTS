@@ -56,7 +56,12 @@ def load_upstream_streaming(upstream_root):
     return mod.stream_v5_windows
 
 
-def main(argv=None) -> int:
+def should_round_reference_to_fp16(export_precision: str, reference_precision: str) -> bool:
+    """Return True only when caller explicitly requests matching fp16-weights rounding."""
+    return export_precision == "fp16-weights" and reference_precision == "match-export"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="V5 流式合成等价性验证")
     ap.add_argument("--models", default="resources/models_v2/v5turbo")
     ap.add_argument("--sovits", default="test_models/gsv-v5-pretrained/s2Gv5turbo.pth")
@@ -66,6 +71,19 @@ def main(argv=None) -> int:
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--cfg", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=99)
+    ap.add_argument(
+        "--reference-precision", "--reference_precision",
+        dest="reference_precision",
+        default="fp32",
+        choices=("fp32", "match-export"),
+        help="PyTorch 参考侧权重精度：fp32（默认，保持原始 FP32 权重以测量真实量化漂移）"
+             " 或 match-export（按 config.json 精度舍入，仅隔离流式算法差异）",
+    )
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     import v5_export as V
@@ -81,16 +99,16 @@ def main(argv=None) -> int:
     torch = W["torch"]
     torch.set_num_threads(8)
 
-    # 部署目录可能是 fp16 存储权重：参考侧要做同样的舍入，
-    # 否则会把「权重精度差」误判成「流式算法差」。
     cfg_path = Path(args.models) / "config.json"
     precision = "fp32"
     if cfg_path.exists():
         precision = (json.loads(cfg_path.read_text(encoding="utf-8"))
                      .get("export_options", {}).get("precision") or "fp32")
-    if precision == "fp16-weights":
+    round_ref = should_round_reference_to_fp16(precision, args.reference_precision)
+    if round_ref:
         V.round_modules_to_fp16(vits)
-    print(f"ONNX 精度: {precision}")
+    ref_label = "fp16-rounded" if round_ref else "fp32"
+    print(f"ONNX 精度: {precision}, PyTorch 参考精度: {ref_label}")
 
     def denorm(x):
         return (x + 1) / 2 * 14 - 12
