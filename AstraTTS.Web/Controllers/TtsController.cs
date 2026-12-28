@@ -2297,7 +2297,15 @@ namespace AstraTTS.Web.Controllers
                 else
                 {
                     // v2ProPlus / v5 共用 v2_converter.py（单一入口）
-                    var templatesDir = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
+                    var templatesDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default"));
+                    if (string.Equals(avatarId.Trim(), "default", StringComparison.OrdinalIgnoreCase)
+                        || WebInputValidation.IsSamePath(outDir, templatesDir))
+                    {
+                        await SendEvent("error",
+                            "音色 ID \"default\" 为共享基础模型模板目录（resources/models_v2/default）保留，不能作为 v2/v5 转换输出目标，请使用其他音色 ID。");
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return;
+                    }
                     if (!Directory.Exists(templatesDir))
                     {
                         await SendEvent("error",

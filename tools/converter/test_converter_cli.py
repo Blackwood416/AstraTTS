@@ -347,6 +347,62 @@ class V2ConverterMockCliTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 v2.load_checkpoint(str(self.root / "missing.pth"))
 
+    def test_blocks_output_targeting_templates_dir_in_cli_and_direct_calls(self) -> None:
+        with _import_with_fake_torch("v2_converter") as (v2, _fake_torch):
+            tmpl = self.root / "models_v2" / "default"
+            tmpl.mkdir(parents=True)
+            sentinel = tmpl / "config.json"
+            sentinel.write_text('{"template": true}', encoding="utf-8")
+
+            # Exact match, trailing separator, and relative traversal via CLI -> parser.error (SystemExit 2)
+            out_candidates = [
+                str(tmpl),
+                str(tmpl) + "/",
+                str(tmpl / ".." / "default"),
+            ]
+            symlink_out = self.root / "models_v2" / "default_link"
+            try:
+                symlink_out.symlink_to(tmpl, target_is_directory=True)
+                out_candidates.append(str(symlink_out))
+            except (OSError, NotImplementedError):
+                symlink_out = None
+
+            for out_arg in out_candidates:
+                stderr = io.StringIO()
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "v2_converter.py",
+                        "--sovits", "s.pth",
+                        "--vocoder", "v.pth",
+                        "--out", out_arg,
+                        "--templates", str(tmpl),
+                        "--model_version", "v5turbo",
+                    ],
+                ), mock.patch.object(v5_export, "export_v5") as mock_export, \
+                        contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        v2.main()
+                self.assertEqual(ctx.exception.code, 2, msg=f"out={out_arg}")
+                mock_export.assert_not_called()
+
+                # Direct convert_v2 call raises ValueError before touching files
+                with self.assertRaises(ValueError):
+                    v2.convert_v2("g.ckpt", "s.pth", out_arg, templates_dir=str(tmpl))
+
+            # Case-insensitive platform normalization (e.g. macOS darwin / Windows normcase)
+            upper_out = str(tmpl.parent / "Default")
+            with mock.patch.object(v2.sys, "platform", "darwin"):
+                self.assertTrue(v2.is_same_directory_path(upper_out, str(tmpl)))
+                with self.assertRaises(ValueError):
+                    v2.convert_v2("g.ckpt", "s.pth", upper_out, templates_dir=str(tmpl))
+
+            # Non-matching sibling directory is allowed by the path equality helper
+            self.assertFalse(v2.is_same_directory_path(str(tmpl.parent / "custom_voice"), str(tmpl)))
+            # Template sentinel file must remain untouched
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), '{"template": true}')
+
 
 class V5ExportMockCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -395,6 +451,76 @@ class V5ExportMockCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 v5_export.main(["--sovits", "s.pth", "--vocoder", "v.pth", "--out", str(out), "--precision", "int4"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_export_v5_and_cli_block_templates_dir_overwrite(self) -> None:
+        tmpl = self.root / "models_v2" / "default"
+        tmpl.mkdir(parents=True)
+        sentinel = tmpl / "config.json"
+        sentinel.write_text('{"template": true}', encoding="utf-8")
+
+        out_candidates = [
+            str(tmpl),
+            str(tmpl) + "/",
+            str(tmpl / ".." / "default"),
+        ]
+        symlink_out = self.root / "models_v2" / "default_link"
+        try:
+            symlink_out.symlink_to(tmpl, target_is_directory=True)
+            out_candidates.append(str(symlink_out))
+        except (OSError, NotImplementedError):
+            symlink_out = None
+
+        for out_arg in out_candidates:
+            # Direct export_v5 raises ValueError before touching files or bootstrapping upstream
+            with self.assertRaises(ValueError):
+                v5_export.export_v5(
+                    sovits_path="s.pth",
+                    vocoder_path="v.pth",
+                    out_dir=out_arg,
+                    model_version="v5turbo",
+                    templates_dir=str(tmpl),
+                )
+
+            # Legacy v5_converter forwarding also raises ValueError
+            with self.assertLogs("v5_converter", level="WARNING"):
+                with self.assertRaises(ValueError):
+                    v5_converter.convert_v5(
+                        sovits_path="s.pth",
+                        vocoder_path="v.pth",
+                        out_dir=out_arg,
+                        model_version="v5turbo",
+                        templates_dir=str(tmpl),
+                    )
+
+            # v5_export.main() rejects via parser.error (SystemExit 2)
+            with mock.patch.object(v5_export, "export_v5") as mock_export, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    v5_export.main([
+                        "--sovits", "s.pth",
+                        "--vocoder", "v.pth",
+                        "--out", out_arg,
+                        "--templates", str(tmpl),
+                    ])
+            self.assertEqual(ctx.exception.code, 2)
+            mock_export.assert_not_called()
+
+        # Case-insensitive platform check (e.g. macOS)
+        upper_out = str(tmpl.parent / "Default")
+        with mock.patch.object(v5_export.sys, "platform", "darwin"):
+            self.assertTrue(v5_export.is_same_directory_path(upper_out, str(tmpl)))
+            with self.assertRaises(ValueError):
+                v5_export.export_v5(
+                    sovits_path="s.pth",
+                    vocoder_path="v.pth",
+                    out_dir=upper_out,
+                    model_version="v5turbo",
+                    templates_dir=str(tmpl),
+                )
+
+        # Sibling directory does not match
+        self.assertFalse(v5_export.is_same_directory_path(str(tmpl.parent / "v5_voice"), str(tmpl)))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), '{"template": true}')
 
 
 class V5VocoderSafetensorsMockTests(unittest.TestCase):
