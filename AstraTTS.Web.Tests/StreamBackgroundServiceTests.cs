@@ -103,9 +103,11 @@ namespace AstraTTS.Web.Tests
                     now = now.AddSeconds(61);
                 }
 
-                // Wait for the background service to evict the idle non-default pool.
+                // Wait for the background service to evict the idle non-default pool
+                // and for the router's background disposal queue to finish disposing it.
+                var v5Engine = engines.Single(e => e.ModelId == "v5model");
                 var deadline = DateTime.UtcNow.AddSeconds(5);
-                while (sdk.GetModelPools().Count > 1 && DateTime.UtcNow < deadline)
+                while ((sdk.GetModelPools().Count > 1 || v5Engine.DisposeCount == 0) && DateTime.UtcNow < deadline)
                 {
                     await Task.Delay(25);
                 }

@@ -268,8 +268,8 @@ namespace AstraTTS.Tests
             Assert.Contains(segments, s => s.Text.Contains("ラーメン") && s.Language == PhoneLanguage.Japanese);
             Assert.Contains(segments, s => s.Text.Contains("吧") && s.Language == PhoneLanguage.Chinese);
 
-            // BERT must have been invoked for the 3 Chinese segments (not skipped due to kana presence)
-            Assert.Equal(3, fakeBert.CallCount);
+            // BERT must have been invoked for the 2 Chinese segments ("今天天气真好，我们去吃" and "吧。")
+            Assert.Equal(2, fakeBert.CallCount);
 
             foreach (var seg in segments)
             {
@@ -318,7 +318,7 @@ namespace AstraTTS.Tests
                 Assert.Contains(segments, s => s.Text.Contains("ラーメン") && s.Language == PhoneLanguage.Japanese);
                 Assert.Contains(segments, s => s.Text.Contains("吧") && s.Language == PhoneLanguage.Chinese);
 
-                Assert.Equal(3, fakeBert.CallCount);
+                Assert.Equal(2, fakeBert.CallCount);
 
                 foreach (var seg in segments)
                 {
@@ -394,6 +394,58 @@ namespace AstraTTS.Tests
             Assert.Equal(LanguageDetector.LanguageMode.Japanese, LanguageDetector.DetectMode("今天天气真好，我们去吃ラーメン吧。"));
             Assert.Equal(LanguageDetector.LanguageMode.Chinese, LanguageDetector.DetectMode("今天天气真好。"));
             Assert.Equal(LanguageDetector.LanguageMode.Mixed, LanguageDetector.DetectMode("今天测试 Hello。"));
+        }
+
+        [Fact]
+        public void TtsEngineV2_ProcessFrontend_PunctuatedMonolingualChinese_SingleSegmentAndSingleBertPrepare()
+        {
+            using var engine = new TtsEngineV2();
+            var fakeBert = new RecordingFakeBertEncoder();
+            using var bert = new RobertaFeatureExtractor("unused.onnx", _tokenizerJsonPath, null, fakeBert);
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
+
+            SetPrivateField(engine, "_chineseG2p", _chinese);
+            SetPrivateField(engine, "_englishG2p", _english);
+            SetPrivateField(engine, "_japaneseG2p", _japanese);
+            SetPrivateField(engine, "_mixedG2p", mixed);
+            SetPrivateField(engine, "_bert", bert);
+
+            var options = new TtsOptions { Languages = new List<string> { "zh", "en" } };
+            var processFrontend = typeof(TtsEngineV2).GetMethod("ProcessFrontend", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("ProcessFrontend not found");
+
+            var rawResult = processFrontend.Invoke(engine, new object?[] { "今天天气真好，（我们）去吃—很漂亮。", options, null });
+            var (res, _, bertFeat) = ((G2PResult, long[], float[,]))rawResult!;
+
+            var segments = res.Segments ?? new List<LanguageSegment>();
+            Assert.Single(segments);
+            Assert.Equal(PhoneLanguage.Chinese, segments[0].Language);
+            Assert.Equal(1, fakeBert.CallCount);
+
+            // Verify PhoneSpans cover every phoneme in the Chinese segment without gaps or out-of-range indices
+            var spans = segments[0].PhoneSpans;
+            Assert.NotNull(spans);
+            Assert.NotEmpty(spans!);
+            Assert.Equal(segments[0].PhoneCount, spans!.Sum(s => s.PhoneCount));
+            int expectedPhoneCursor = 0;
+            foreach (var span in spans!)
+            {
+                Assert.Equal(expectedPhoneCursor, span.PhoneStart);
+                Assert.True(span.PhoneCount > 0);
+                Assert.True(span.CharStart >= 0 && span.CharEnd <= segments[0].Text.Length);
+                expectedPhoneCursor += span.PhoneCount;
+            }
+
+            // No duplicate terminal period
+            Assert.Equal(".", res.Phones[^1]);
+            Assert.NotEqual(".", res.Phones[^2]);
+
+            // Every phoneme row in the Chinese segment receives non-zero BERT features
+            for (int r = segments[0].StartPhoneIndex; r < segments[0].StartPhoneIndex + segments[0].PhoneCount; r++)
+            {
+                Assert.False(RowIsAllZero(bertFeat, r),
+                    $"Expected non-zero BERT features at phone row {r}");
+            }
         }
 
         public void Dispose()

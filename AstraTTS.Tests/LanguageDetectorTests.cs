@@ -107,5 +107,37 @@ namespace AstraTTS.Tests
                 new[] { "第一行", "\"第二行\"" },
                 LanguageDetector.SplitSentences("第一行\n\"第二行\""));
         }
+
+        [Fact]
+        public void SplitSentences_PreservesEnglishAbbreviationsAndDottedTimes()
+        {
+            // Acceptance criterion: Dr. and 10:30 p.m. do not cause 5 fragments; splits into 2 sentences
+            Assert.Equal(
+                new[] { "Dr. Smith arrived at 10:30 p.m.", "He left early." },
+                LanguageDetector.SplitSentences("Dr. Smith arrived at 10:30 p.m. He left early."));
+
+            // Mid-sentence a.m./p.m. followed by lowercase or punctuation does not split
+            Assert.Equal(
+                new[] { "Meet at 9:30 a.m. in room two." },
+                LanguageDetector.SplitSentences("Meet at 9:30 a.m. in room two."));
+
+            Assert.Equal(
+                new[] { "At 10:30 p.m., we left." },
+                LanguageDetector.SplitSentences("At 10:30 p.m., we left."));
+
+            // All AbbreviationMap entries (Mr., Mrs., Dr., Prof., St., Co., Ltd., e.g., i.e.)
+            Assert.Equal(
+                new[] { "Mr. and Mrs. Smith met Prof. Lee on Main St. at Acme Co. Ltd. office." },
+                LanguageDetector.SplitSentences("Mr. and Mrs. Smith met Prof. Lee on Main St. at Acme Co. Ltd. office."));
+
+            Assert.Equal(
+                new[] { "Fruits, e.g. apples, i.e. red ones." },
+                LanguageDetector.SplitSentences("Fruits, e.g. apples, i.e. red ones."));
+
+            // Standard sentences ending in periods still split properly (including words ending in abbreviation letters)
+            Assert.Equal(
+                new[] { "She is smart.", "He said no.", "Call him." },
+                LanguageDetector.SplitSentences("She is smart. He said no. Call him."));
+        }
     }
 }

@@ -31,11 +31,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
         private static readonly Regex ThousandsNumberRegex = new Regex(@"(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)", RegexOptions.Compiled);
 
         // 日期 YYYY/MM/DD 与 YYYY/MM (校验月日范围，避免误匹配非法日期)
-        private static readonly Regex SlashDateRegex = new Regex(@"(?<![\d/.])(\d{4})/(\d{1,2})/(\d{1,2})(?![\d/.])", RegexOptions.Compiled);
-        private static readonly Regex SlashYearMonthRegex = new Regex(@"(?<![\d/.])((?:19|20)\d{2})/(0[1-9]|1[0-2])(?![\d/.])", RegexOptions.Compiled);
+        private static readonly Regex SlashDateRegex = new Regex(@"(?<![\d/.])(\d{4})/(\d{1,2})/(\d{1,2})(?![\d/]|\.\d)", RegexOptions.Compiled);
+        private static readonly Regex SlashYearMonthRegex = new Regex(@"(?<![\d/.])((?:19|20)\d{2})/(0[1-9]|1[0-2])(?![\d/]|\.\d)", RegexOptions.Compiled);
 
         // 分数 (如 1/2 -> 2分の1，在日期规则之后执行并排除多段斜杠如 2024/13/45；跳过 0 分母)
-        private static readonly Regex FractionRegex = new Regex(@"(?<![\d./])(\d+)\s*/\s*(\d+)(?![\d./])", RegexOptions.Compiled);
+        private static readonly Regex FractionRegex = new Regex(@"(?<![\d./])(\d+)\s*/\s*(\d+)(?![\d/]|\.\d)", RegexOptions.Compiled);
 
         // 时间 HH:MM 或 HH:MM:SS (避免匹配畸形多冒号串如 10:30:45:99)
         private static readonly Regex TimeRegex = new Regex(@"(?<![\d:：])(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?(?![\d:：])", RegexOptions.Compiled);
@@ -62,7 +62,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             RegexOptions.Compiled);
 
         // 小数 (排除多点版本号如 1.2.3)
-        private static readonly Regex DecimalNumberRegex = new Regex(@"(?<![\d.])(\d+)\.(\d+)(?![\d.])", RegexOptions.Compiled);
+        private static readonly Regex DecimalNumberRegex = new Regex(@"(?<![\d.])(\d+)\.(\d+)(?!\d|\.\d)", RegexOptions.Compiled);
 
         /// <summary>
         /// 规范化日语文本

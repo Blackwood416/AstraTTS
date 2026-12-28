@@ -221,7 +221,12 @@ namespace AstraTTS.Core.Frontend.G2P.English
         /// <summary>
         /// 处理纯英文文本。
         /// </summary>
-        public G2PResult Process(string text, int? priorityMode = null)
+        public G2PResult Process(string text, int? priorityMode = null) => Process(text, priorityMode, padShortInput: true);
+
+        /// <summary>
+        /// 处理纯英文文本，可控制是否对短片段（&lt;3 个音素）追加尾部 SP 静音补齐。
+        /// </summary>
+        public G2PResult Process(string text, int? priorityMode, bool padShortInput)
         {
             // Use override if provided, otherwise use property
             int effectiveMode = priorityMode ?? PriorityMode;
@@ -230,7 +235,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             text = NormalizePunctuation(text);
 
             // 2. Split by whitespace and punctuation, but KEEPing them as tokens
-            var words = Regex.Split(text, @"([\s,\.!?;:\(\)\[\]/])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
+            var words = Regex.Split(text, @"([\s,\.!?;:…\(\)\[\]/])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
 
             List<string> phones = new List<string>();
             List<int> word2ph = new List<int>();
@@ -318,11 +323,14 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            // 补全静音音素 (用于对齐 BERT 等后续模块的最小长度要求)
-            while (phones.Count < 3)
+            if (padShortInput)
             {
-                phones.Add("SP");
-                word2ph.Add(1);
+                // 补全静音音素 (用于对齐 BERT 等后续模块的最小长度要求)
+                while (phones.Count < 3)
+                {
+                    phones.Add("SP");
+                    word2ph.Add(1);
+                }
             }
 
             if (DebugMode)
@@ -379,7 +387,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     case '？':
                         sb.Append('?');
                         break;
-                    case '（': case '）': case '【': case '】': case '(': case ')': case '[': case ']':
+                    case '（': case '）': case '【': case '】': case '《': case '》': case '(': case ')': case '[': case ']':
                         sb.Append(' ');
                         break;
                     case '—': case '–': case '-': case '/': case '／':
