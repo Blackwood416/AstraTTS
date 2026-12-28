@@ -34,18 +34,25 @@ namespace AstraTTS.Web.Controllers
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
         private readonly AdminEndpointGuard? _adminGuard;
+        private readonly ShutdownCoordinator? _shutdownCoordinator;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
 
         public TtsController(
             AstraTtsSdk sdk,
             StreamSessionManager sessionManager,
-            AdminEndpointGuard? adminGuard = null)
+            AdminEndpointGuard? adminGuard = null,
+            ShutdownCoordinator? shutdownCoordinator = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
             _adminGuard = adminGuard;
+            _shutdownCoordinator = shutdownCoordinator;
         }
+
+        private bool IsShuttingDown => (_shutdownCoordinator?.IsShuttingDown ?? false) || _sessionManager.IsShuttingDown;
+
+        private CancellationToken DrainExpiredToken => _shutdownCoordinator?.DrainExpiredToken ?? CancellationToken.None;
 
         private AdminEndpointGuard ResolveAdminGuard()
         {
@@ -286,7 +293,8 @@ namespace AstraTTS.Web.Controllers
             var items = request!.Items!;
             int count = items.Count;
             var prepared = PrepareBatch(request);
-            var ct = HttpContext.RequestAborted;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+            var ct = linkedCts.Token;
             bool streamStarted = false;
 
             async Task WriteEventAsync(object payload)
@@ -546,7 +554,7 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = cfgRate
             };
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
             var streamToken = linkedCts.Token;
             int sampleRate;
             try
@@ -556,7 +564,11 @@ namespace AstraTTS.Web.Controllers
             catch (OperationCanceledException)
             {
                 if (!Response.HasStarted)
-                    Response.StatusCode = 499;
+                {
+                    Response.StatusCode = HttpContext.RequestAborted.IsCancellationRequested
+                        ? 499
+                        : StatusCodes.Status503ServiceUnavailable;
+                }
                 return;
             }
 
@@ -586,7 +598,11 @@ namespace AstraTTS.Web.Controllers
             catch (OperationCanceledException)
             {
                 if (!Response.HasStarted)
-                    Response.StatusCode = 499;
+                {
+                    Response.StatusCode = HttpContext.RequestAborted.IsCancellationRequested
+                        ? 499
+                        : StatusCodes.Status503ServiceUnavailable;
+                }
             }
         }
 
@@ -598,6 +614,15 @@ namespace AstraTTS.Web.Controllers
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest? request)
         {
+            if (IsShuttingDown)
+            {
+                Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    error = "Server is shutting down. Please retry on another instance."
+                });
+            }
+
             if (request == null || string.IsNullOrWhiteSpace(request.Text))
                 return BadRequest(new { error = "Text cannot be empty" });
 
@@ -634,6 +659,14 @@ namespace AstraTTS.Web.Controllers
                     request.CfgRate))
             {
                 Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                if (IsShuttingDown)
+                {
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
+
                 return StatusCode(StatusCodes.Status429TooManyRequests, new
                 {
                     error = "Too many active stream sessions. Please retry later."
@@ -707,18 +740,9 @@ namespace AstraTTS.Web.Controllers
                     return;
                 }
 
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted, DrainExpiredToken);
                 var streamToken = linkedCts.Token;
                 int sampleRate = await _sdk.GetSamplingRateAsync(session.AvatarId, streamToken);
-
-                Response.ContentType = "audio/pcm";
-                Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
-                Response.Headers.Append("Cache-Control", "no-cache, no-transform");
-                Response.Headers.Append("X-Accel-Buffering", "no");
-                Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
-                Response.Headers.Append("X-Audio-Channels", "1");
-                Response.Headers.Append("X-Audio-Format", "f32le");
-                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
                 var options = new TtsOptions
                 {
@@ -761,8 +785,16 @@ namespace AstraTTS.Web.Controllers
             {
                 if (!Response.HasStarted)
                 {
-                    Response.StatusCode = 499;
-                    await Response.WriteAsync("Stream cancelled by client");
+                    if (DrainExpiredToken.IsCancellationRequested && !HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                        await Response.WriteAsync("Stream cancelled due to server shutdown");
+                    }
+                    else
+                    {
+                        Response.StatusCode = 499;
+                        await Response.WriteAsync("Stream cancelled by client");
+                    }
                 }
             }
             finally
@@ -1971,7 +2003,8 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] string? svEmb = null,
             [FromQuery] bool allowTemplateSvEmb = false)
         {
-            var requestAborted = HttpContext.RequestAborted;
+            using var shutdownLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+            var requestAborted = shutdownLinkedCts.Token;
             if (!await ConverterRunLock.WaitAsync(0))
             {
                 Response.StatusCode = StatusCodes.Status409Conflict;

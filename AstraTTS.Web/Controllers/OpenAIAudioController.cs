@@ -55,6 +55,7 @@ namespace AstraTTS.Web.Controllers
         private readonly FfmpegProcessLimiter _ffmpegLimiter;
         private readonly Func<int, string, ProcessStartInfo>? _ffmpegProcessStartInfoFactory;
         private readonly IHostEnvironment? _environment;
+        private readonly ShutdownCoordinator? _shutdownCoordinator;
 
         private static readonly ConditionalWeakTable<AstraTtsSdk, FfmpegProcessLimiter> FallbackLimiters = new();
 
@@ -70,8 +71,9 @@ namespace AstraTTS.Web.Controllers
             AstraTtsSdk sdk,
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter = null,
+            ShutdownCoordinator? shutdownCoordinator = null,
             IHostEnvironment? environment = null)
-            : this(sdk, logger, ffmpegLimiter, null, null, environment)
+            : this(sdk, logger, ffmpegLimiter, null, null, shutdownCoordinator, environment)
         {
         }
 
@@ -80,8 +82,9 @@ namespace AstraTTS.Web.Controllers
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter,
             Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory,
+            ShutdownCoordinator? shutdownCoordinator = null,
             IHostEnvironment? environment = null)
-            : this(sdk, logger, ffmpegLimiter, ffmpegProcessStartInfoFactory, null, environment)
+            : this(sdk, logger, ffmpegLimiter, ffmpegProcessStartInfoFactory, null, shutdownCoordinator, environment)
         {
         }
 
@@ -89,8 +92,9 @@ namespace AstraTTS.Web.Controllers
             AstraTtsSdk sdk,
             ILogger<OpenAIAudioController> logger,
             Func<string?>? findFfmpeg,
-            IHostEnvironment? environment = null)
-            : this(sdk, logger, null, null, findFfmpeg, environment)
+            IHostEnvironment? environment = null,
+            ShutdownCoordinator? shutdownCoordinator = null)
+            : this(sdk, logger, null, null, findFfmpeg, shutdownCoordinator, environment)
         {
         }
 
@@ -100,6 +104,7 @@ namespace AstraTTS.Web.Controllers
             FfmpegProcessLimiter? ffmpegLimiter,
             Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory,
             Func<string?>? findFfmpeg,
+            ShutdownCoordinator? shutdownCoordinator,
             IHostEnvironment? environment)
         {
             _sdk = sdk;
@@ -108,6 +113,7 @@ namespace AstraTTS.Web.Controllers
             _ffmpegProcessStartInfoFactory = ffmpegProcessStartInfoFactory;
             _environment = environment;
             FfmpegLocator = findFfmpeg ?? FindFfmpeg;
+            _shutdownCoordinator = shutdownCoordinator;
         }
 
         [HttpGet("models")]
@@ -166,16 +172,25 @@ namespace AstraTTS.Web.Controllers
                 Languages = cfg.G2P.Languages != null ? new List<string>(cfg.G2P.Languages) : null
             };
 
+            var drainExpired = _shutdownCoordinator?.DrainExpiredToken ?? CancellationToken.None;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, drainExpired);
+            var ct = linkedCts.Token;
+
             var sw = Stopwatch.StartNew();
             TtsResult result;
             try
             {
-                result = await _sdk.PredictAsync(request.Input, options, avatarId, null, HttpContext.RequestAborted);
+                result = await _sdk.PredictAsync(request.Input, options, avatarId, null, ct);
             }
-            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 if (!Response.HasStarted)
-                    Response.StatusCode = 499;
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                        Response.StatusCode = 499;
+                    else
+                        return OpenAIError(StatusCodes.Status503ServiceUnavailable, "server is shutting down", "server_error", null);
+                }
                 return new EmptyResult();
             }
             catch (TtsQueueFullException ex)
@@ -238,7 +253,7 @@ namespace AstraTTS.Web.Controllers
                         extension = "pcm";
                         break;
                     default:
-                        payload = await EncodeWithFfmpegLimitedAsync(audio24k, 24000, format, HttpContext.RequestAborted);
+                        payload = await EncodeWithFfmpegLimitedAsync(audio24k, 24000, format, ct);
                         contentType = format switch
                         {
                             "mp3" => "audio/mpeg",
@@ -251,10 +266,15 @@ namespace AstraTTS.Web.Controllers
                         break;
                 }
             }
-            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 if (!Response.HasStarted)
-                    Response.StatusCode = 499;
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                        Response.StatusCode = 499;
+                    else
+                        return OpenAIError(StatusCodes.Status503ServiceUnavailable, "server is shutting down", "server_error", null);
+                }
                 return new EmptyResult();
             }
             catch (TtsQueueFullException ex)
