@@ -1066,6 +1066,7 @@ def export_v5(
     torch.manual_seed(1234)
 
     reports = {}
+    wrapper_reports = {}
     out.mkdir(parents=True, exist_ok=True)
 
     # ---------------- 1. reference frontend ----------------
@@ -1153,7 +1154,7 @@ def export_v5(
     )
 
     # ---------------- CFG / static-cache 等价性门禁 ----------------
-    _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], reports)
+    _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], wrapper_reports)
 
     # ---------------- 4b. 带 padding mask 的变体（定长桶专用） ----------------
     cfm_masked = W["CfmStepMasked"](vits.cfm.estimator).eval()
@@ -1169,7 +1170,7 @@ def export_v5(
         },
         opset=18,
     )
-    _assert_masked_equals_padded(cfm, cfm_masked, W["torch"], reports)
+    _assert_masked_equals_padded(cfm, cfm_masked, W["torch"], wrapper_reports)
 
     # ---------------- 5. 48 kHz vocoder ----------------
     log.info("[5/5] 导出 vocoder_48k.onnx")
@@ -1317,14 +1318,33 @@ def export_v5(
         log.info("已写入自定义 GPT 子图: %s, %s", enc_out.name, step_out.name)
 
     # ---------------- config.json ----------------
-    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision, fp16_summary=fp16_summary, gpt_path=gpt_path)
+    write_config(
+        out,
+        ckpt,
+        hps,
+        version,
+        sovits_path,
+        vocoder_path,
+        reports,
+        precision,
+        fp16_summary=fp16_summary,
+        gpt_path=gpt_path,
+        verify=verify,
+        wrapper_reports=wrapper_reports,
+    )
 
     # ---------------- shared base models ----------------
     if templates_dir:
         copy_shared_models(Path(templates_dir), out, include_gpt=(prepared_gpt is None))
 
     log.info("\n✅ V5 真实模型导出完成: %s", out.resolve())
-    return {"version": version, "out_dir": str(out), "reports": reports}
+    return {
+        "version": version,
+        "out_dir": str(out),
+        "verified": bool(verify),
+        "reports": reports,
+        "wrapper_reports": wrapper_reports,
+    }
 
 
 def _assert_masked_equals_padded(cfm, cfm_masked, torch, reports) -> None:
@@ -1428,7 +1448,8 @@ V5_META = {
 
 def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: str,
                  vocoder_path: str, reports: dict, precision: str = "fp32",
-                 fp16_summary: dict | None = None, gpt_path: str | None = None) -> dict:
+                 fp16_summary: dict | None = None, gpt_path: str | None = None,
+                 verify: bool = True, wrapper_reports: dict | None = None) -> dict:
     import hashlib
 
     def sha256(path, limit=None):
@@ -1490,8 +1511,11 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
                 else {"gpt_source": "shared_template"}
             ),
         },
+        "verified": bool(verify),
         "numeric_check": {k: float(v) for k, v in reports.items()},
     }
+    if wrapper_reports is not None:
+        cfg["export_options"]["wrapper_check"] = {k: float(v) for k, v in wrapper_reports.items()}
     if fp16_summary:
         cfg["export_options"]["fp16_weights_summary"] = fp16_summary
     cfg["v5"] = dict(V5_META)
