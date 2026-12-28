@@ -505,6 +505,7 @@ const Converter = {
             this.activeController = controller;
             let verifiedSuccess = false;
             let sawError = false;
+            let sawDone = false;
 
             const onSseEvent = (payload) => {
                 try {
@@ -512,6 +513,7 @@ const Converter = {
                     const { type, data, status } = msg;
 
                     if (type === 'done') {
+                        sawDone = true;
                         controller.abort();
                         clearInterval(timerTask);
                         const isSuccess = status === 'success' || (status === undefined && verifiedSuccess && !sawError);
@@ -548,23 +550,42 @@ const Converter = {
                 }
             };
 
+            const reportStreamInterrupted = () => {
+                const disconnectMsg = '转换日志流意外中断（连接已关闭且未收到完成事件），请检查网络连接或后端日志。';
+                if (postActions) postActions.style.display = 'none';
+                if (importHint) importHint.style.display = 'none';
+                this.appendLog(disconnectMsg, 'log-err log-error');
+                App.showToast(disconnectMsg, 'error');
+            };
+
             try {
                 await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, {
                     method: 'POST',
                     signal: controller.signal
                 });
+                if (!sawDone && !this.cancelledByUser) {
+                    reportStreamInterrupted();
+                }
             } catch (err) {
                 if (err && err.name === 'AbortError') {
                     if (this.cancelledByUser) {
                         this.appendLog('转换任务已取消。', 'log-warn');
                         App.showToast('转换已取消', 'info');
+                    } else if (!sawDone) {
+                        reportStreamInterrupted();
                     }
                 } else {
                     throw err;
                 }
             }
         } catch (err) {
-            App.showToast(err && err.isAdminAuthError ? err.message : ('启动转换失败: ' + (err && err.message ? err.message : err)), 'error');
+            const errMsg = err && err.isAdminAuthError
+                ? err.message
+                : ('启动转换失败: ' + (err && err.message ? err.message : err));
+            if (postActions) postActions.style.display = 'none';
+            if (importHint) importHint.style.display = 'none';
+            this.appendLog(errMsg, 'log-err log-error');
+            App.showToast(errMsg, 'error');
         } finally {
             clearInterval(timerTask);
             this.isRunning = false;
