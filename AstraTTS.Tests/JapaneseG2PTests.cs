@@ -480,6 +480,133 @@ namespace AstraTTS.Tests
             var afterDispose = g2p.Process("こん");
             Assert.Equal(new[] { "SP" }, afterDispose.Phones);
         }
+
+        [Fact]
+        public void Process_SharedCustomDict_SkipsNonJapaneseEntries_ZeroUnk_AndEnforcesAsciiWordBoundaries()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_shared_{Guid.NewGuid():N}.txt");
+            try
+            {
+                // Shared custom_dict.txt containing Chinese Pinyin (for shared kanji), English ARPAbet, and Japanese entries
+                File.WriteAllText(tempDict, string.Join("\n", new[]
+                {
+                    "今日\tjin1 ri4",
+                    "单县\tshan4 xian4",
+                    "会稽山\tkuai4 ji1 shan1",
+                    "AI\tEY1 AY1",
+                    "アストラ\ta s u",
+                }));
+
+                var observedClauses = new System.Collections.Generic.List<string>();
+                using var g2p = new JapaneseG2P(clause =>
+                {
+                    observedClauses.Add(clause);
+                    return clause switch
+                    {
+                        "今日" => MakeLabels("k", "y", "o", "o"),
+                        "mailを送る" => MakeLabels("m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u"),
+                        _ => MakeLabels("a")
+                    };
+                }, tempDict);
+
+                long unkId = Symbols.GetId("UNK");
+
+                // Chinese Pinyin entry for shared kanji "今日" must be skipped; OpenJTalk produces valid Japanese phones
+                var kanjiResult = g2p.Process("今日");
+                Assert.Equal(new[] { "k", "y", "o", "o" }, kanjiResult.Phones);
+                Assert.All(kanjiResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+                // English ARPAbet entry "AI" must be skipped; "mailを送る" is never sliced
+                var mailResult = g2p.Process("mailを送る");
+                Assert.Contains("mailを送る", observedClauses);
+                Assert.All(mailResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+                // Valid Japanese custom entry still works
+                var jpCustomResult = g2p.Process("アストラ");
+                Assert.Equal(new[] { "a", "s", "u" }, jpCustomResult.Phones);
+                Assert.All(jpCustomResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Process_AsciiCustomKey_RequiresAlphanumericWordBoundaries()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_boundary_{Guid.NewGuid():N}.txt");
+            try
+            {
+                // Even when "AI" has valid Japanese phonemes, it must not slice "mail"
+                File.WriteAllText(tempDict, "AI\te e a i\n");
+
+                var observedClauses = new System.Collections.Generic.List<string>();
+                using var g2p = new JapaneseG2P(clause =>
+                {
+                    observedClauses.Add(clause);
+                    return clause switch
+                    {
+                        "mailを送る" => MakeLabels("m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u"),
+                        "を使う" => MakeLabels("o", "ts", "u", "k", "a", "u"),
+                        "生成" => MakeLabels("s", "e", "e", "s", "e", "e"),
+                        "です" => MakeLabels("d", "e", "s", "u"),
+                        _ => MakeLabels("a")
+                    };
+                }, tempDict);
+
+                // "mailを送る" must not be sliced by "AI"
+                var mailResult = g2p.Process("mailを送る");
+                Assert.Contains("mailを送る", observedClauses);
+                Assert.Equal(new[] { "m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u" }, mailResult.Phones);
+
+                // Standalone "AIを使う" and kanji-bounded "生成AIです" must match "AI"
+                var standaloneResult = g2p.Process("AIを使う");
+                Assert.Equal(new[] { "e", "e", "a", "i", "o", "ts", "u", "k", "a", "u" }, standaloneResult.Phones);
+
+                var kanjiBoundedResult = g2p.Process("生成AIです");
+                Assert.Equal(new[] { "s", "e", "e", "s", "e", "e", "e", "e", "a", "i", "d", "e", "s", "u" }, kanjiBoundedResult.Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Process_CustomDict_SupportsExplicitLanguagePrefixAndSectionMarkers()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_langtag_{Guid.NewGuid():N}.txt");
+            try
+            {
+                File.WriteAllText(tempDict, string.Join("\n", new[]
+                {
+                    "ja\tアストラ\ta s u",
+                    "zh\t青\ta o",
+                    "# [en]",
+                    "AI\te e a i",
+                    "# [ja]",
+                    "桜\ts a k u r a",
+                }));
+
+                using var g2p = new JapaneseG2P(clause => clause switch
+                {
+                    "青" => MakeLabels("a", "o", "i"),
+                    "AI" => MakeLabels("a", "i"),
+                    _ => MakeLabels("a")
+                }, tempDict);
+
+                Assert.Equal(new[] { "a", "s", "u" }, g2p.Process("アストラ").Phones);
+                Assert.Equal(new[] { "s", "a", "k", "u", "r", "a" }, g2p.Process("桜").Phones);
+                // Explicitly tagged zh / en entries must be ignored even if tokens happen to look like Japanese phonemes
+                Assert.Equal(new[] { "a", "o", "i" }, g2p.Process("青").Phones);
+                Assert.Equal(new[] { "a", "i" }, g2p.Process("AI").Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
     }
 
     /// <summary>
