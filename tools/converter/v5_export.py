@@ -960,6 +960,42 @@ def prepare_custom_gpt(
 
 
 # ---------------------------------------------------------------------------
+# output / template path guard
+# ---------------------------------------------------------------------------
+def _normalize_canonical_path(path: str | Path) -> str:
+    """Resolve symlinks and normalize path case on case-insensitive platforms."""
+    resolved = os.path.realpath(os.path.abspath(os.fspath(path)))
+    normalized = os.path.normcase(resolved)
+    if sys.platform == "darwin":
+        normalized = normalized.casefold()
+    return normalized
+
+
+def is_same_directory_path(path_a: str | Path | None, path_b: str | Path | None) -> bool:
+    """Return True when two directory paths resolve to the same canonical target."""
+    if not path_a or not path_b:
+        return False
+    real_a = os.path.realpath(os.path.abspath(os.fspath(path_a)))
+    real_b = os.path.realpath(os.path.abspath(os.fspath(path_b)))
+    if os.path.exists(real_a) and os.path.exists(real_b):
+        try:
+            if os.path.samefile(real_a, real_b):
+                return True
+        except OSError:
+            pass
+    return _normalize_canonical_path(real_a) == _normalize_canonical_path(real_b)
+
+
+def ensure_output_not_templates_dir(out_dir: str | Path, templates_dir: str | Path | None) -> None:
+    """Reject conversions whose output directory resolves to the shared template directory."""
+    if templates_dir and is_same_directory_path(out_dir, templates_dir):
+        raise ValueError(
+            f"输出目录 ({out_dir}) 不能与共享模板目录 ({templates_dir}) 相同，"
+            "请指定其他输出目录以免覆盖共享基础模型。"
+        )
+
+
+# ---------------------------------------------------------------------------
 # main conversion
 # ---------------------------------------------------------------------------
 def export_v5(
@@ -974,6 +1010,7 @@ def export_v5(
     precision: str = DEFAULT_PRECISION,
     gpt_path: str | None = None,
 ) -> dict:
+    ensure_output_not_templates_dir(out_dir, templates_dir)
     if precision not in PRECISION_CHOICES:
         raise ValueError(f"precision 必须是 {PRECISION_CHOICES} 之一，收到 {precision!r}")
 
@@ -1492,6 +1529,12 @@ def main(argv=None) -> int:
     if templates is None:
         default = Path("resources/models_v2/default")
         templates = str(default) if default.is_dir() else None
+
+    if templates is not None and is_same_directory_path(args.out, templates):
+        parser.error(
+            f"输出目录 (--out) 不能与共享模板目录 (--templates) 相同: {templates}。"
+            "请指定其他输出目录以免覆盖共享基础模型。"
+        )
 
     export_v5(
         sovits_path=args.sovits,

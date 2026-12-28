@@ -53,6 +53,40 @@ namespace AstraTTS.Web.Services
             }
         }
 
+        /// <summary>
+        /// 判断两个路径在规范化并解析符号链接后是否指向同一位置。
+        /// Windows 与 macOS 下按大小写不敏感比较，其它平台大小写敏感。
+        /// </summary>
+        public static bool IsSamePath(string? pathA, string? pathB) =>
+            IsSamePath(pathA, pathB, OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
+
+        /// <summary>
+        /// 判断两个路径在规范化并解析符号链接后是否指向同一位置（显式指定是否忽略大小写，便于跨平台单元测试）。
+        /// </summary>
+        public static bool IsSamePath(string? pathA, string? pathB, bool ignoreCase)
+        {
+            if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB)) return false;
+            try
+            {
+                var comparison = ignoreCase
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                var fullA = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pathA));
+                var fullB = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pathB));
+                if (string.Equals(fullA, fullB, comparison)) return true;
+
+                var realA = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullA, 0));
+                var realB = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullB, 0));
+                return string.Equals(realA, realB, comparison);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                                           or IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
         private static bool IsLexicallyWithin(string fullPath, string fullRoot)
         {
             var comparison = OperatingSystem.IsWindows()

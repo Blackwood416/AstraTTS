@@ -378,5 +378,114 @@ namespace AstraTTS.Web.Tests
             Assert.Contains("timed out", sseText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
         }
+
+        [Theory]
+        [InlineData("v2", "default")]
+        [InlineData("v2", "Default")]
+        [InlineData("v2", "DEFAULT")]
+        [InlineData("v5", "default")]
+        [InlineData("v5", "Default")]
+        [InlineData("v5", "DEFAULT")]
+        public async Task ConverterRun_RejectsDefaultAvatarIdForV2AndV5_WithoutLaunchingPython(string format, string avatarId)
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var (controller, sdk, _, body, _) = env.CreateController();
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                avatarId,
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null);
+
+            Assert.False(File.Exists(env.PidFile), "Python subprocess must not be launched when targeting the shared template directory.");
+            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("default", sseText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"error\"", sseText, StringComparison.Ordinal);
+        }
+
+        [SkippableTheory]
+        [InlineData("v2")]
+        [InlineData("v5")]
+        public async Task ConverterRun_RejectsSymlinkPointingToTemplatesDir_ForV2AndV5(string format)
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\n");
+
+            var templatesDir = Path.Combine(env.ResourcesDir, "models_v2", "default");
+            Directory.CreateDirectory(templatesDir);
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var symlinkOut = Path.Combine(env.ResourcesDir, "models_v2", "alias_default");
+            try
+            {
+                Directory.CreateSymbolicLink(symlinkOut, templatesDir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                Skip.If(true, $"无符号链接权限的环境跳过: {ex.Message}");
+            }
+
+            var (controller, sdk, _, body, _) = env.CreateController();
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                "alias_default",
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null);
+
+            Assert.False(File.Exists(env.PidFile), "Python subprocess must not be launched when outDir symlinks to templatesDir.");
+            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"error\"", sseText, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_StillAllowsDefaultAvatarIdForV1_AndNonDefaultForV2()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\necho ok\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\necho ok\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+
+            var (v1Controller, v1Sdk, _, v1Body, _) = env.CreateController();
+            using var _1 = v1Sdk;
+            await v1Controller.ConverterRun(env.CkptFile, env.PthFile, "default", format: "v1");
+
+            Assert.True(File.Exists(env.PidFile), "V1 conversion with avatarId='default' must still launch Python.");
+            var v1Sse = Encoding.UTF8.GetString(((MemoryStream)v1Body).ToArray());
+            Assert.DoesNotContain("\"status\":\"error\"", v1Sse, StringComparison.Ordinal);
+
+            File.Delete(env.PidFile);
+
+            var (v2Controller, v2Sdk, _, v2Body, _) = env.CreateController();
+            using var _2 = v2Sdk;
+            await v2Controller.ConverterRun(env.CkptFile, env.PthFile, "custom_voice", format: "v2");
+
+            Assert.True(File.Exists(env.PidFile), "V2 conversion with non-default avatarId must still launch Python.");
+            var v2Sse = Encoding.UTF8.GetString(((MemoryStream)v2Body).ToArray());
+            Assert.Contains("\"type\":\"log\"", v2Sse, StringComparison.Ordinal);
+            Assert.Contains("\"data\":\"ok\"", v2Sse, StringComparison.Ordinal);
+            Assert.DoesNotContain("共享基础模型模板目录", v2Sse, StringComparison.Ordinal);
+        }
     }
 }

@@ -397,6 +397,9 @@ const Converter = {
         const avatarId = document.getElementById('conv-avatar-id').value.trim();
 
         if (!pth || !avatarId) return App.showToast('请选择 SoVITS 权重并填写音色 ID', 'error');
+        if (!isV1 && avatarId.toLowerCase() === 'default') {
+            return App.showToast('音色 ID "default" 为 V2/V5 共享基础模型模板目录保留，请使用其他名称', 'error');
+        }
         if (!isV5 && !ckpt) return App.showToast('请选择 GPT 权重文件 (.ckpt)', 'error');
         if (isV5 && !vocoder) return App.showToast('v5 转换需要选择 48 kHz 声码器权重 (.pth)', 'error');
 
