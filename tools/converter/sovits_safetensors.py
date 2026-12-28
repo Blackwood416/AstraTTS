@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -51,8 +52,8 @@ UPSAMPLE_RATES = (10, 8, 2, 2, 2)
 UPSAMPLE_KERNELS = (20, 16, 8, 2, 2)
 RESBLOCK_KERNELS = (3, 7, 11)
 
-# Anonymous MatMul weights -> canonical tensor names.
-_MATMUL_MAP = {
+# Anonymous MatMul weights -> canonical tensor names (shared with v2_converter.py).
+MATMUL_MAP = {
     "/ref_enc/spectral/spectral.0/fc/MatMul": "ref_enc.spectral.0.fc.weight",
     "/ref_enc/spectral/spectral.3/fc/MatMul": "ref_enc.spectral.3.fc.weight",
     "/ref_enc/slf_attn/w_qs/MatMul": "ref_enc.slf_attn.w_qs.weight",
@@ -62,6 +63,38 @@ _MATMUL_MAP = {
     "/ref_enc/fc/fc/MatMul": "ref_enc.fc.fc.weight",
     "/ge_to512/MatMul": "ge_to512.weight",
 }
+_MATMUL_MAP = MATMUL_MAP
+PRELU_NODE_NAME = "/prelu/PRelu"
+PRELU_WEIGHT_KEY = "prelu.weight"
+
+
+def _load_provenance_metadata(provenance_json: Path | None, component: str, ckpt_kind: str) -> dict[str, str]:
+    if provenance_json is None or not provenance_json.is_file():
+        return {}
+    try:
+        data = json.loads(provenance_json.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    prov = data.get("provenance") if isinstance(data, dict) else None
+    if not isinstance(prov, dict):
+        return {}
+    extra: dict[str, str] = {}
+    ckpt = (prov.get("checkpoints") or {}).get(ckpt_kind)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("sha256"), str):
+        extra["checkpoint_sha256"] = ckpt["sha256"]
+    injected = (prov.get("injected_tensors") or {}).get(component)
+    if isinstance(injected, dict):
+        if "matched" in injected:
+            extra["injected_tensors"] = str(injected["matched"])
+        if "anonymous_matched" in injected:
+            extra["anonymous_injected_tensors"] = str(injected["anonymous_matched"])
+    sv = prov.get("sv_emb")
+    if isinstance(sv, dict):
+        if isinstance(sv.get("source"), str):
+            extra["sv_emb_source"] = sv["source"]
+        if isinstance(sv.get("sha256"), str):
+            extra["sv_emb_sha256"] = sv["sha256"]
+    return extra
 
 
 def sha256_file(path: Path) -> str:
@@ -104,7 +137,7 @@ def _fold_weight_norm(initializers, base, tensors, used):
     tensors[out_base + ".weight"] = np.ascontiguousarray(w)
 
 
-def convert(source: Path, output: Path, force: bool = False) -> dict:
+def convert(source: Path, output: Path, force: bool = False, provenance_json: Path | None = None) -> dict:
     if output.exists() and not force:
         raise SystemExit(f"refusing to overwrite {output} (use --force)")
     raw = source.read_bytes()
@@ -147,9 +180,9 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
                 raise ValueError(f"{node.name}: weight {w_name} is not an initializer")
             out_name = _MATMUL_MAP[node.name]
             _take_initializer(initializers, w_name, tensors, used, out_name)
-        elif node.op_type == "PRelu" and node.name == "/prelu/PRelu":
+        elif node.op_type == "PRelu" and node.name == PRELU_NODE_NAME:
             w_name = node.input[1]
-            out_name = "prelu.weight"
+            out_name = PRELU_WEIGHT_KEY
             _take_initializer(initializers, w_name, tensors, used, out_name)
 
     # 4. dec.conv_post has no bias in PyTorch (is_bias=False); provide an explicit zero bias
@@ -273,14 +306,16 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
     if unused:
         raise ValueError(f"unused initializers in sovits.onnx: {unused[:8]}")
 
-    save_file(tensors, str(output), metadata={
+    metadata = {
         "schema": SCHEMA,
         "component": COMPONENT,
         "architecture": "GPT-SoVITS-V2ProPlus-SoVITS",
         "format": "onnx-extracted",
         "source_sha256": sha,
         "sampling_rate": "32000",
-    })
+    }
+    metadata.update(_load_provenance_metadata(provenance_json, COMPONENT, "sovits"))
+    save_file(tensors, str(output), metadata=metadata)
     print(f"saved {output}: {len(tensors)} F32 tensors, {output.stat().st_size:,} bytes")
     print(f"source_sha256={sha}")
     return {"tensors": len(tensors), "source_sha256": sha}
@@ -291,13 +326,14 @@ def main() -> int:
     parser.add_argument("--source", required=True, type=Path, help="trusted sovits.onnx graph")
     parser.add_argument("--output", required=True, type=Path, help="destination sovits.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    parser.add_argument("--provenance-json", type=Path, default=None, help="optional config.json with V2 provenance")
     args = parser.parse_args()
     source = args.source.resolve()
     output = args.output.resolve()
     if not source.is_file():
         raise FileNotFoundError(source)
     output.parent.mkdir(parents=True, exist_ok=True)
-    convert(source, output, args.force)
+    convert(source, output, args.force, provenance_json=args.provenance_json)
     return 0
 
 

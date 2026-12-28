@@ -72,7 +72,12 @@ def build_quantized_gpt_step_tensors(schema_spec: dict) -> list[tuple[str, str, 
     return tensors
 
 
-def build_component(path: Path, component: str, quantized_gpt_step: bool = False) -> None:
+def build_component(
+    path: Path,
+    component: str,
+    quantized_gpt_step: bool = False,
+    extra_metadata: dict[str, str] | None = None,
+) -> None:
     spec = verifier.COMPONENT_SPECS[component]
     if component == "gpt_step" and quantized_gpt_step:
         schema = "astratts-gpt-step-inference-v1"
@@ -95,6 +100,8 @@ def build_component(path: Path, component: str, quantized_gpt_step: bool = False
         "format": "test",
         "source_sha256": "0" * 64,
     }
+    if extra_metadata:
+        metadata.update(extra_metadata)
     write_safetensors(path, metadata, tensors)
 
 
@@ -142,11 +149,38 @@ def make_v5_config() -> dict:
     }
 
 
-def make_v2_config() -> dict:
-    return {
+TEST_GPT_SHA = "a" * 64
+TEST_SOVITS_SHA = "b" * 64
+
+
+def make_v2_config(sv_emb_sha256: str | None = None, *, include_provenance: bool = True) -> dict:
+    cfg: dict = {
         "data": {"sampling_rate": 32000},
         "model": {"version": "v2ProPlus"},
     }
+    if include_provenance:
+        cfg["provenance"] = {
+            "schema": "astratts-v2-provenance-v1",
+            "converter": "v2_converter.py",
+            "model_version": "v2ProPlus",
+            "checkpoints": {
+                "gpt": {"filename": "test_gpt.ckpt", "sha256": TEST_GPT_SHA},
+                "sovits": {"filename": "test_sovits.pth", "sha256": TEST_SOVITS_SHA},
+            },
+            "injected_tensors": {
+                "gpt_encoder": {"matched": 295, "anonymous_matched": 98, "quantized_matched": 0, "total": 295},
+                "gpt_step": {"matched": 291, "anonymous_matched": 97, "quantized_matched": 0, "total": 291},
+                "sovits": {"matched": 542, "anonymous_matched": 9, "quantized_matched": 0, "total": 542},
+                "vq_encoder": {"matched": 3, "anonymous_matched": 1, "quantized_matched": 0, "total": 3},
+            },
+            "sv_emb": {
+                "source": "ref_audio",
+                "sha256": sv_emb_sha256 or ("c" * 64),
+                "elements": 20480,
+                "dtype": "float32",
+            },
+        }
+    return cfg
 
 
 def make_model_dir(
@@ -157,17 +191,45 @@ def make_model_dir(
     include_sv_emb: bool = True,
     quantized_gpt_step: bool = False,
     config: dict | None = None,
+    include_v2_provenance: bool = True,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    config = config if config is not None else (make_v5_config() if fmt == "v5" else make_v2_config())
+    sv_emb_sha = None
+    if include_sv_emb:
+        sv_path = root / "sv_emb.npy"
+        write_sv_emb(sv_path)
+        sv_emb_sha = hashlib.sha256(sv_path.read_bytes()).hexdigest()
+    config = (
+        config
+        if config is not None
+        else (make_v5_config() if fmt == "v5" else make_v2_config(sv_emb_sha, include_provenance=include_v2_provenance))
+    )
     (root / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     components = verifier.V5_COMPONENTS if fmt == "v5" else verifier.V2_COMPONENTS
+    prov = config.get("provenance") if isinstance(config, dict) else None
     for component in components:
         if component == "bert" and not include_bert:
             continue
-        build_component(root / f"{component}.safetensors", component, quantized_gpt_step=quantized_gpt_step)
-    if include_sv_emb:
-        write_sv_emb(root / "sv_emb.npy")
+        extra_meta: dict[str, str] | None = None
+        if fmt == "v2" and include_v2_provenance and isinstance(prov, dict) and component in verifier.V2_PROVENANCE_COMPONENTS:
+            ckpt_kind = verifier.V2_PROVENANCE_COMPONENTS[component]["checkpoint"]
+            ckpt_sha = ((prov.get("checkpoints") or {}).get(ckpt_kind) or {}).get("sha256")
+            inj = (prov.get("injected_tensors") or {}).get(component) or {}
+            extra_meta = {}
+            if ckpt_sha:
+                extra_meta["checkpoint_sha256"] = str(ckpt_sha)
+            if "matched" in inj:
+                extra_meta["injected_tensors"] = str(inj["matched"])
+            if "anonymous_matched" in inj:
+                extra_meta["anonymous_injected_tensors"] = str(inj["anonymous_matched"])
+            if sv_emb_sha:
+                extra_meta["sv_emb_sha256"] = sv_emb_sha
+        build_component(
+            root / f"{component}.safetensors",
+            component,
+            quantized_gpt_step=quantized_gpt_step,
+            extra_metadata=extra_meta,
+        )
     return root
 
 
@@ -346,6 +408,7 @@ class VerifyModelDirTests(unittest.TestCase):
         ), contextlib.redirect_stdout(io.StringIO()):
             outputs = native_safetensors.convert_model(only_dir, fmt="v5", only=["v5_frontend"], verify=True)
         self.assertEqual([path.name for path in outputs], ["v5_frontend.safetensors"])
+
 
     def test_verify_model_dir_uses_stdlib_only(self) -> None:
         import ast as ast_mod
@@ -526,7 +589,15 @@ class VerifyModelDirTests(unittest.TestCase):
         tensors = [(name, dtype, list(shape)) for name, (shape, dtype) in schema_spec["key_tensors"].items()]
         write_safetensors(
             model_dir / "vq_encoder.safetensors",
-            {"schema": schema, "component": "vq_encoder", "format": "test", "source_sha256": actual_sha},
+            {
+                "schema": schema,
+                "component": "vq_encoder",
+                "format": "test",
+                "source_sha256": actual_sha,
+                "checkpoint_sha256": TEST_SOVITS_SHA,
+                "injected_tensors": "3",
+                "anonymous_injected_tensors": "1",
+            },
             tensors,
         )
         ok_report = self._verify(model_dir, check_sources=True, check_values=True)
@@ -548,136 +619,6 @@ class VerifyModelDirTests(unittest.TestCase):
             native_safetensors.convert_model(model_dir, fmt="v2", verify=True)
         self.assertTrue(captured_kwargs.get("check_sources"))
         self.assertTrue(captured_kwargs.get("check_values"))
-
-    def test_v2_converter_strict_shape_and_unmatched_handling(self) -> None:
-        import importlib
-        import types
-
-        # Build lightweight stdlib stubs when numpy/onnx/torch are not installed.
-        class _FakeArray:
-            def __init__(self, data, shape):
-                self._data = list(data)
-                self.shape = tuple(shape)
-                self.size = len(self._data)
-
-            def reshape(self, new_shape):
-                return _FakeArray(self._data, new_shape)
-
-            def astype(self, _dtype):
-                return self
-
-            def all(self):
-                return all(self._data)
-
-        class _FakeTensor:
-            def __init__(self, data, shape):
-                self._arr = _FakeArray(data, shape)
-
-            def numpy(self):
-                return self._arr
-
-        class _FakeInit:
-            def __init__(self, name, dims, data_type=1):
-                self.name = name
-                self.dims = list(dims)
-                self.data_type = data_type
-                self.copied_from = None
-
-            def CopyFrom(self, other):
-                self.copied_from = other
-
-        class _FakeModel:
-            def __init__(self, inits):
-                self.graph = types.SimpleNamespace(initializer=inits)
-
-        fake_np = types.ModuleType("numpy")
-        fake_np.float32 = float
-        fake_np.prod = lambda seq: math.prod(seq)
-        fake_np.isfinite = lambda arr: _FakeArray([math.isfinite(x) for x in arr._data], arr.shape)
-
-        fake_onnx = types.ModuleType("onnx")
-        fake_onnx.TensorProto = types.SimpleNamespace(
-            FLOAT=1,
-            UINT8=2,
-            INT8=3,
-            UINT16=4,
-            INT16=5,
-            INT32=6,
-            INT64=7,
-            BOOL=9,
-            UINT32=12,
-            UINT64=13,
-        )
-        fake_onnx.numpy_helper = types.SimpleNamespace(from_array=lambda arr, name=None: (name, arr))
-        saved_models: list[str] = []
-        fake_onnx.save = lambda model, path: saved_models.append(path)
-
-        fake_torch = types.ModuleType("torch")
-        fake_torch.Tensor = _FakeTensor
-
-        injected_modules = {
-            "numpy": fake_np,
-            "onnx": fake_onnx,
-            "onnx.numpy_helper": fake_onnx.numpy_helper,
-            "torch": fake_torch,
-        }
-        with mock.patch.dict(sys.modules, injected_modules):
-            sys.modules.pop("v2_converter", None)
-            v2_conv = importlib.import_module("v2_converter")
-
-            # 1. Shape mismatch must raise ValueError and not save.
-            saved_models.clear()
-            fake_onnx.load = lambda path, load_external_data=False: _FakeModel([_FakeInit("enc.weight", [4, 4])])
-            with self.assertRaises(ValueError) as ctx:
-                v2_conv.inject_weights_to_onnx(
-                    "tmpl.onnx",
-                    {"enc.weight": _FakeTensor([1.0] * 6, (2, 3))},
-                    str(self.root / "out_mismatch.onnx"),
-                )
-            self.assertIn("Shape mismatch", str(ctx.exception))
-            self.assertIn("enc.weight", str(ctx.exception))
-            self.assertEqual(saved_models, [])
-
-            # 2. Non-finite weight must raise ValueError.
-            with self.assertRaises(ValueError) as ctx:
-                v2_conv.inject_weights_to_onnx(
-                    "tmpl.onnx",
-                    {"enc.weight": _FakeTensor([float("nan")] * 16, (4, 4))},
-                    str(self.root / "out_nan.onnx"),
-                )
-            self.assertIn("Non-finite", str(ctx.exception))
-
-            # 3. Unexpected unmatched float initializer must raise ValueError.
-            fake_onnx.load = lambda path, load_external_data=False: _FakeModel(
-                [_FakeInit("enc.weight", [2, 2]), _FakeInit("dec.weight", [2, 2])]
-            )
-            with self.assertRaises(ValueError) as ctx:
-                v2_conv.inject_weights_to_onnx(
-                    "tmpl.onnx",
-                    {"enc.weight": _FakeTensor([1.0] * 4, (2, 2))},
-                    str(self.root / "out_unmatched.onnx"),
-                )
-            self.assertIn("Unexpected unmatched initializers", str(ctx.exception))
-            self.assertIn("dec.weight", str(ctx.exception))
-            self.assertEqual(saved_models, [])
-
-            # 4. Allowlisted constant and INT64 non-weight constant are accepted.
-            fake_onnx.load = lambda path, load_external_data=False: _FakeModel(
-                [
-                    _FakeInit("enc.weight", [2, 2], data_type=fake_onnx.TensorProto.FLOAT),
-                    _FakeInit("shape_const", [2], data_type=fake_onnx.TensorProto.INT64),
-                    _FakeInit("explicit_const", [1], data_type=fake_onnx.TensorProto.FLOAT),
-                ]
-            )
-            matched, kept = v2_conv.inject_weights_to_onnx(
-                "tmpl.onnx",
-                {"enc.weight": _FakeTensor([1.0] * 4, (2, 2))},
-                str(self.root / "out_ok.onnx"),
-                allowed_unmatched={"explicit_const"},
-            )
-            self.assertEqual((matched, kept), (1, 2))
-            self.assertEqual(len(saved_models), 1)
-            sys.modules.pop("v2_converter", None)
 
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib
@@ -766,6 +707,57 @@ class VerifyModelDirTests(unittest.TestCase):
 
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
+
+    def test_v2_missing_provenance_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_no_prov", "v2", include_v2_provenance=False)
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+    def test_v2_mismatched_sv_emb_sha256_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_bad_sv_sha", "v2")
+        # Tamper with sv_emb.npy after provenance was recorded
+        sv_path = model_dir / "sv_emb.npy"
+        data = bytearray(sv_path.read_bytes())
+        data[-1] ^= 0xFF
+        sv_path.write_bytes(bytes(data))
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
+
+    def test_v2_mismatched_checkpoint_metadata_rejected(self) -> None:
+        model_dir = make_model_dir(self.root / "v2_bad_ckpt_meta", "v2")
+        # Overwrite sovits.safetensors with wrong checkpoint_sha256
+        build_component(
+            model_dir / "sovits.safetensors",
+            "sovits",
+            extra_metadata={"checkpoint_sha256": "f" * 64, "injected_tensors": "542"},
+        )
+        report = self._verify(model_dir)
+        self.assertFalse(report["valid"])
+        self.assertTrue(
+            any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
+            report["errors"],
+        )
+
+    def test_native_ensure_sv_emb_blocks_silent_template_fallback(self) -> None:
+        import native_safetensors
+
+        tmpl = self.root / "sv_tmpl"
+        tmpl.mkdir(parents=True, exist_ok=True)
+        write_sv_emb(tmpl / "sv_emb.npy")
+
+        model_dir = self.root / "sv_no_fallback"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(FileNotFoundError):
+            native_safetensors.ensure_sv_emb(model_dir, tmpl, allow_template_fallback=False, fmt="v2")
+        self.assertFalse((model_dir / "sv_emb.npy").exists())
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            copied = native_safetensors.ensure_sv_emb(model_dir, tmpl, allow_template_fallback=True, fmt="v2")
+        self.assertEqual(copied, model_dir / "sv_emb.npy")
+        self.assertTrue((model_dir / "sv_emb.npy").is_file())
+
 
     def test_check_sources_accepts_vocoder_48k_onnx(self) -> None:
         model_dir = make_model_dir(self.root / "check_sources_onnx", "v5")

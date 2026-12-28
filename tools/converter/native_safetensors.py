@@ -141,7 +141,10 @@ def resolve_source(part: str, model_dir: Path, templates: Path | None, vocoder: 
     )
 
 
-def convert_part(part: str, source: Path, output: Path) -> None:
+PROVENANCE_PARTS = {"gpt_encoder", "gpt_step", "vq_encoder", "sovits"}
+
+
+def convert_part(part: str, source: Path, output: Path, provenance_json: Path | None = None) -> None:
     script = CONVERTER_DIR / SCRIPTS[part]
     if not script.is_file():
         raise FileNotFoundError(f"converter script missing: {script}")
@@ -153,6 +156,8 @@ def convert_part(part: str, source: Path, output: Path) -> None:
         "--output", str(output),
         "--force",
     ]
+    if provenance_json is not None and part in PROVENANCE_PARTS:
+        cmd.extend(["--provenance-json", str(provenance_json)])
     print(f"[native] {part}: {source.name} -> {output.name}", flush=True)
     env = os.environ.copy()
     # Embedded Windows Python uses python311._pth (isolated path), so make the
@@ -166,18 +171,32 @@ def convert_part(part: str, source: Path, output: Path) -> None:
         raise RuntimeError(f"{part} conversion produced no output: {output}")
 
 
-def ensure_sv_emb(model_dir: Path, templates: Path | None) -> Path:
+def ensure_sv_emb(
+    model_dir: Path,
+    templates: Path | None,
+    *,
+    allow_template_fallback: bool = False,
+    fmt: str = "v2",
+) -> Path | None:
     dst = model_dir / "sv_emb.npy"
     if dst.is_file() and dst.stat().st_size > 0:
         return dst
-    if templates is not None:
+    if fmt == "v5":
+        if templates is not None and (templates / "sv_emb.npy").is_file():
+            src = templates / "sv_emb.npy"
+            print(f"[native] copying optional v5 sv_emb.npy from {src}", flush=True)
+            shutil.copy2(src, dst)
+            return dst
+        return None
+    if allow_template_fallback and templates is not None:
         src = templates / "sv_emb.npy"
         if src.is_file():
-            print(f"[native] copying sv_emb.npy from {src}", flush=True)
+            print(f"[native] WARNING: copying template sv_emb.npy fallback from {src}", flush=True)
             shutil.copy2(src, dst)
             return dst
     raise FileNotFoundError(
-        f"missing speaker embedding {dst}; copy sv_emb.npy from {templates or 'resources/models_v2/default'}"
+        f"missing speaker embedding {dst}; silent template fallback is disabled. "
+        "Provide --ref_audio or --sv_emb during conversion, or pass --allow-template-sv-emb explicitly."
     )
 
 
@@ -188,6 +207,7 @@ def convert_model(
     vocoder: Path | None = None,
     only: list[str] | None = None,
     verify: bool = True,
+    allow_template_sv_emb: bool = False,
 ) -> list[Path]:
     model_dir = model_dir.resolve()
     templates = templates.resolve() if templates is not None else None
@@ -202,17 +222,35 @@ def convert_model(
             raise ValueError(f"unknown converter parts: {unknown}")
         parts = [p for p in parts if p in only]
 
+    provenance_json: Path | None = None
+    if resolved == "v2":
+        cfg_path = model_dir / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict) and isinstance(cfg_data.get("provenance"), dict):
+                    provenance_json = cfg_path
+            except Exception:
+                pass
+
     outputs: list[Path] = []
     for part in parts:
         source = resolve_source(part, model_dir, templates, vocoder)
         output = model_dir / f"{part}.safetensors"
-        convert_part(part, source, output)
+        if provenance_json is not None and part in PROVENANCE_PARTS:
+            convert_part(part, source, output, provenance_json=provenance_json)
+        else:
+            convert_part(part, source, output)
         outputs.append(output)
 
-    # Every native V2/V5 model needs the speaker embedding; v2_converter only
-    # copied legacy sv.onnx, so make sure sv_emb.npy is present.
+    # Every native V2 model needs sv_emb.npy; refuse silent template fallback unless opted in.
     if not only:
-        ensure_sv_emb(model_dir, templates)
+        ensure_sv_emb(
+            model_dir,
+            templates,
+            allow_template_fallback=allow_template_sv_emb,
+            fmt=resolved,
+        )
 
     if only:
         if verify:
@@ -249,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="comma-separated subset: " + ",".join(SCRIPTS))
     parser.add_argument("--skip-verify", action="store_true",
                         help="skip post-conversion model directory verification")
+    parser.add_argument("--allow-template-sv-emb", action="store_true",
+                        help="explicitly allow copying template sv_emb.npy when missing")
     args = parser.parse_args(argv)
 
     templates = args.templates
@@ -266,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             vocoder=args.vocoder,
             only=only,
             verify=not args.skip_verify,
+            allow_template_sv_emb=args.allow_template_sv_emb,
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI surface

@@ -22,6 +22,11 @@ namespace AstraTTS.Core.Utils
                     ConfigManager.ConfigFileBaseDir = dictDir;
                 }
                 _posSeg = new PosSegmenter();
+                // Force JiebaNet's process-wide static singletons to finish loading
+                // while holding the lock so concurrent constructions with different
+                // dictDir paths cannot interleave ConfigFileBaseDir mid-load.
+                _ = WordDictionary.Instance;
+                _ = JiebaNet.Segmenter.PosSeg.Viterbi.Instance;
             }
         }
 

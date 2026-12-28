@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,59 @@ TEXT_VOCAB = 732
 AUDIO_VOCAB = 1025
 PREDICT_VOCAB = 1025
 MAX_POS = 4000
+
+
+def get_matmul_mappings() -> list[tuple[str, str, str, tuple[int, int]]]:
+    """Return the 98 anonymous MatMul weight mappings for gpt_encoder.onnx.
+
+    Each tuple is ``(node_name, canonical_out_name, pt_state_dict_key, onnx_shape)``.
+    PyTorch Linear/MultiheadAttention weights are stored as ``[out, in]`` and must be
+    transposed to ``[in, out]`` when injecting into ONNX ``MatMul`` initializers.
+    """
+    mappings: list[tuple[str, str, str, tuple[int, int]]] = [
+        ("/bert_proj/MatMul", "bert_proj.weight", "bert_proj.weight", (1024, HIDDEN)),
+        ("/ar_predict_layer/MatMul", "predict.weight", "ar_predict_layer.weight", (HIDDEN, PREDICT_VOCAB)),
+    ]
+    for n in range(LAYERS):
+        out = f"layers.{n}"
+        mm_base = 6 * n
+        in_proj_node = "/MatMul" if n == 0 else f"/MatMul_{mm_base}"
+        mappings.extend([
+            (in_proj_node, f"{out}.in_proj.weight", f"h.layers.{n}.self_attn.in_proj_weight", (HIDDEN, 3 * HIDDEN)),
+            (f"/MatMul_{mm_base + 3}", f"{out}.out_proj.weight", f"h.layers.{n}.self_attn.out_proj.weight", (HIDDEN, HIDDEN)),
+            (f"/MatMul_{mm_base + 4}", f"{out}.linear1.weight", f"h.layers.{n}.linear1.weight", (HIDDEN, FFN)),
+            (f"/MatMul_{mm_base + 5}", f"{out}.linear2.weight", f"h.layers.{n}.linear2.weight", (FFN, HIDDEN)),
+        ])
+    return mappings
+
+
+def _load_provenance_metadata(provenance_json: Path | None, component: str, ckpt_kind: str) -> dict[str, str]:
+    if provenance_json is None or not provenance_json.is_file():
+        return {}
+    try:
+        data = json.loads(provenance_json.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    prov = data.get("provenance") if isinstance(data, dict) else None
+    if not isinstance(prov, dict):
+        return {}
+    extra: dict[str, str] = {}
+    ckpt = (prov.get("checkpoints") or {}).get(ckpt_kind)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("sha256"), str):
+        extra["checkpoint_sha256"] = ckpt["sha256"]
+    injected = (prov.get("injected_tensors") or {}).get(component)
+    if isinstance(injected, dict):
+        if "matched" in injected:
+            extra["injected_tensors"] = str(injected["matched"])
+        if "anonymous_matched" in injected:
+            extra["anonymous_injected_tensors"] = str(injected["anonymous_matched"])
+    sv = prov.get("sv_emb")
+    if isinstance(sv, dict):
+        if isinstance(sv.get("source"), str):
+            extra["sv_emb_source"] = sv["source"]
+        if isinstance(sv.get("sha256"), str):
+            extra["sv_emb_sha256"] = sv["sha256"]
+    return extra
 
 
 def sha256_file(path: Path) -> str:
@@ -57,6 +111,7 @@ def main() -> int:
     parser.add_argument("--source", required=True, type=Path, help="trusted gpt_encoder.onnx graph")
     parser.add_argument("--output", required=True, type=Path, help="destination gpt_encoder.safetensors")
     parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    parser.add_argument("--provenance-json", type=Path, default=None, help="optional config.json with V2 provenance")
     args = parser.parse_args()
 
     source = args.source.resolve()
@@ -110,19 +165,14 @@ def main() -> int:
          "text_embedding", (TEXT_VOCAB, HIDDEN))
     take("t2s_model.model.ar_audio_embedding.word_embeddings.weight",
          "audio_embedding", (AUDIO_VOCAB, HIDDEN))
-    matmul_weight("/bert_proj/MatMul", (1024, HIDDEN), "bert_proj.weight")
     take("t2s_model.model.bert_proj.bias", "bert_proj.bias", (HIDDEN,))
-    matmul_weight("/ar_predict_layer/MatMul", (HIDDEN, PREDICT_VOCAB), "predict.weight")
+
+    for node_name, out_name, _pt_key, expected_shape in get_matmul_mappings():
+        matmul_weight(node_name, expected_shape, out_name)
 
     for n in range(LAYERS):
         base = f"t2s_model.model.h.layers.{n}"
         out = f"layers.{n}"
-        mm_base = 6 * n
-        in_proj_node = "/MatMul" if n == 0 else f"/MatMul_{mm_base}"
-        matmul_weight(in_proj_node, (HIDDEN, 3 * HIDDEN), f"{out}.in_proj.weight")
-        matmul_weight(f"/MatMul_{mm_base + 3}", (HIDDEN, HIDDEN), f"{out}.out_proj.weight")
-        matmul_weight(f"/MatMul_{mm_base + 4}", (HIDDEN, FFN), f"{out}.linear1.weight")
-        matmul_weight(f"/MatMul_{mm_base + 5}", (FFN, HIDDEN), f"{out}.linear2.weight")
         take(f"{base}.self_attn.in_proj_bias", f"{out}.in_proj.bias", (3 * HIDDEN,))
         take(f"{base}.self_attn.out_proj.bias", f"{out}.out_proj.bias", (HIDDEN,))
         take(f"{base}.linear1.bias", f"{out}.linear1.bias", (FFN,))
@@ -139,13 +189,15 @@ def main() -> int:
     if unused:
         raise ValueError(f"unused initializers in gpt_encoder.onnx: {unused[:8]}")
 
-    save_file(tensors, str(output), metadata={
+    metadata = {
         "schema": "astratts-gpt-encoder-inference-v1",
         "component": "gpt_encoder",
         "architecture": "GPT-SoVITS-V2/V5-AR-Text-Encoder",
         "format": "onnx-extracted",
         "source_sha256": sha256_file(source),
-    })
+    }
+    metadata.update(_load_provenance_metadata(args.provenance_json, "gpt_encoder", "gpt"))
+    save_file(tensors, str(output), metadata=metadata)
     print(f"saved {output}: {len(tensors)} F32 tensors, {output.stat().st_size:,} bytes")
     print(f"source_sha256={sha256_file(source)}")
     return 0

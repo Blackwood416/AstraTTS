@@ -107,6 +107,7 @@ namespace AstraTTS.Tests
             WriteMinimalBertTokenizerJson(_tokenizerJsonPath);
         }
 
+
         private static void WriteMinimalBertTokenizerJson(string path)
         {
             var vocab = new Dictionary<string, int>

@@ -148,6 +148,10 @@ def load_checkpoint(path: str):
     return {"weight": ckpt, "config": {}}
 
 
+class UnsupportedCheckpointVersionError(ValueError):
+    """Raised when a checkpoint belongs to an explicitly unsupported model family (e.g. v3/v4)."""
+
+
 def detect_version(ckpt: dict, explicit: str | None = None) -> str:
     """Decide v5turbo / v5dev from the checkpoint, refusing to guess silently."""
     sd = ckpt["weight"]
@@ -165,7 +169,7 @@ def detect_version(ckpt: dict, explicit: str | None = None) -> str:
     declared = (ckpt.get("config") or {}).get("model", {}).get("version")
 
     if is_v3v4:
-        raise ValueError(
+        raise UnsupportedCheckpointVersionError(
             "checkpoint 是 v3/v4 系列（含 cfm.estimator.d_embed.* step-embedding 参数），"
             "不是 v5。v5 使用 use_step_embedding=False 的 CFMV5；请使用对应的 v3/v4 转换流程。"
         )
