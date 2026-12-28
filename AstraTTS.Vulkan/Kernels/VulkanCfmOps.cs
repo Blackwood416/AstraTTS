@@ -60,11 +60,28 @@ public static class VulkanCfmOps
         r.Dispatch("cfm_bias_gelu_f32", 4, 3, [x, bias, output], AsPushBytes(stackalloc uint[] { rows }), rows);
     }
 
+    public static void CfmBiasGeluFp16(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice bias,
+        VulkanBufferSlice output, uint rows, uint mPadded)
+    {
+        if (mPadded < rows)
+            throw new ArgumentOutOfRangeException(nameof(mPadded), $"mPadded ({mPadded}) must be >= rows ({rows}).");
+        r.Dispatch("cfm_bias_gelu_fp16", 4, 3, new[] { x, bias, output }, Push(rows), mPadded);
+    }
+
     public static void CfmLayerNormModulate(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice shift,
         VulkanBufferSlice scale, VulkanBufferSlice output, uint rows, float eps)
     {
         r.Dispatch("cfm_layernorm_modulate_f32", 8, 4, [x, shift, scale, output],
             AsPushBytes(stackalloc uint[] { rows, F32Bits(eps) }), rows);
+    }
+
+    public static void CfmLayerNormModulateFp16(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice shift,
+        VulkanBufferSlice scale, VulkanBufferSlice output, uint rows, uint mPadded, float eps)
+    {
+        if (mPadded < rows)
+            throw new ArgumentOutOfRangeException(nameof(mPadded), $"mPadded ({mPadded}) must be >= rows ({rows}).");
+        r.Dispatch("cfm_layernorm_modulate_fp16", 8, 4, new[] { x, shift, scale, output },
+            Push(rows, F32Bits(eps)), mPadded);
     }
 
     public static void CfmMatVecBias(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
@@ -232,6 +249,25 @@ public static class VulkanCfmOps
         }
     }
 
+    public static void CfmAttentionFp16(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice output, uint frames, uint mPadded, bool useSubgroupClustered = false)
+    {
+        if (mPadded < frames || (mPadded & 63u) != 0u)
+            throw new ArgumentOutOfRangeException(nameof(mPadded), $"mPadded ({mPadded}) must be a multiple of 64 and >= frames ({frames}).");
+        if (useSubgroupClustered)
+        {
+            r.Dispatch("cfm_attention_c8_fp16", 4, 4, new[] { q, k, v, output }, Push(frames), mPadded / 64, 16);
+        }
+        else if (frames <= 256)
+        {
+            r.Dispatch("cfm_attention_fp16", 4, 4, new[] { q, k, v, output }, Push(frames), mPadded / 32, 16);
+        }
+        else
+        {
+            r.Dispatch("cfm_attention_q4_fp16", 4, 4, new[] { q, k, v, output }, Push(frames), mPadded / 64, 16);
+        }
+    }
+
     public static void CfmGateResidual(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice bias,
         VulkanBufferSlice gate, VulkanBufferSlice hiddenIn, VulkanBufferSlice hiddenOut, uint rows, uint cols)
     {
@@ -298,6 +334,16 @@ public static class VulkanCfmOps
             AsPushBytes(stackalloc uint[] { sumFrames, batchSize, modStride, shiftOff, scaleOff, F32Bits(eps) }), sumFrames);
     }
 
+    public static void CfmLayerNormModulateBatchFp16(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice mod,
+        VulkanBufferSlice meta, VulkanBufferSlice output, uint sumFrames, uint mPadded, uint batchSize,
+        uint modStride, uint shiftOff, uint scaleOff, float eps)
+    {
+        if (mPadded < sumFrames)
+            throw new ArgumentOutOfRangeException(nameof(mPadded), $"mPadded ({mPadded}) must be >= sumFrames ({sumFrames}).");
+        r.Dispatch("cfm_layernorm_modulate_batch_fp16", 24, 4, new[] { x, mod, meta, output },
+            Push(sumFrames, batchSize, modStride, shiftOff, scaleOff, F32Bits(eps)), mPadded);
+    }
+
     public static void CfmBiasRopeBatch(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
         VulkanBufferSlice qb, VulkanBufferSlice kb, VulkanBufferSlice vb, VulkanBufferSlice ropeFreq,
         VulkanBufferSlice meta, uint sumFrames, uint batchSize)
@@ -327,6 +373,26 @@ public static class VulkanCfmOps
         {
             r.Dispatch("cfm_attention_portable_batch_f32", 0, 5, [q, k, v, output, meta],
                 ReadOnlySpan<byte>.Empty, (maxFrames + 127) / 128, 16, batchSize);
+        }
+    }
+
+    public static void CfmAttentionBatchFp16(VulkanGraphRecorder r, VulkanBufferSlice q, VulkanBufferSlice k, VulkanBufferSlice v,
+        VulkanBufferSlice output, VulkanBufferSlice meta, uint maxFrames, uint batchSize, bool useSubgroupClustered = false)
+    {
+        if (useSubgroupClustered)
+        {
+            r.Dispatch("cfm_attention_c8_batch_fp16", 0, 5, new[] { q, k, v, output, meta },
+                ReadOnlySpan<byte>.Empty, (maxFrames + 63) / 64, 16, batchSize);
+        }
+        else if (maxFrames <= 256)
+        {
+            r.Dispatch("cfm_attention_batch_fp16", 0, 5, new[] { q, k, v, output, meta },
+                ReadOnlySpan<byte>.Empty, (maxFrames + 31) / 32, 16, batchSize);
+        }
+        else
+        {
+            r.Dispatch("cfm_attention_q4_batch_fp16", 0, 5, new[] { q, k, v, output, meta },
+                ReadOnlySpan<byte>.Empty, (maxFrames + 63) / 64, 16, batchSize);
         }
     }
 

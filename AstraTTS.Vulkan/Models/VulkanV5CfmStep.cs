@@ -1171,55 +1171,57 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                         VulkanCfmOps.CfmMatVecBiasFp16W(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
                     else
                         VulkanCfmOps.CfmMatVecBias(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
-                    VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
-                        normModView, uT, LayerNormEps);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, normModView, aLow1024, uT, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
+                            aLow1024, uT, tPad, LayerNormEps);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
+                            normModView, uT, LayerNormEps);
                         RecordLinearF32(rec, normModView, block.QWeight, qView, uT, Hidden, Hidden, barrierAfter: false);
                         RecordLinearF32(rec, normModView, block.KWeight, kView, uT, Hidden, Hidden, barrierAfter: false);
                         RecordLinearF32(rec, normModView, block.VWeight, vView, uT, Hidden, Hidden, barrierAfter: true);
                     }
                     VulkanCfmOps.CfmBiasRope(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
-                    VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, attnView, aLow1024, uT, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmAttentionFp16(rec, qView, kView, vView, aLow1024, uT, tPad, _useSubgroupClusteredAttn);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                         RecordLinearF32(rec, attnView, block.OutWeight, projView, uT, Hidden, Hidden);
                     }
                     VulkanCfmOps.CfmGateResidual(rec, projView, block.OutBias, Sub(_mod, 2 * modBytes, modBytes),
                         hidden, hiddenAlt, uT, Hidden);
                     (hidden, hiddenAlt) = (hiddenAlt, hidden);
 
-                    VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
-                        normModView, uT, LayerNormEps);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, normModView, aLow1024, uT, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
+                            aLow1024, uT, tPad, LayerNormEps);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
+                            normModView, uT, LayerNormEps);
                         RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uT, Ffn, Hidden);
                     }
-                    VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uT);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, inter2View, aLow2048, uT, Ffn, tPad, Ffn);
+                        VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uT, tPad);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uT);
                         RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uT, Hidden, Ffn);
                     }
                     VulkanCfmOps.CfmGateResidual(rec, ffOutView, block.Ff2Bias, Sub(_mod, 5 * modBytes, modBytes),
@@ -1480,8 +1482,19 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                     var upStatic = new VkBufferCopy { srcOffset = staticUpOff, dstOffset = staticView.Offset, size = hiddenBytes };
                     api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &upStatic);
                 }
+                if (_useFp16 && tPad > uSum)
+                {
+                    // Zero-initialize tail padding rows [uSum, tPad) of aLow1024 once before the 22-block loop
+                    // so ragged batched attention only needs to write valid rows [0, uSum).
+                    ulong tailOffset = aLow1024.Offset + (ulong)uSum * Hidden * 2UL;
+                    ulong tailBytes = (ulong)(tPad - uSum) * Hidden * 2UL;
+                    api.vkCmdFillBuffer(cmd, aLow1024.Buffer!.Buffer, tailOffset, tailBytes, 0u);
+                }
                 ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                    VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
+                    VkPipelineStageFlags.ComputeShader,
+                    _useFp16 && tPad > uSum
+                        ? VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite
+                        : VkAccessFlags.ShaderRead);
 
                 // GPU time_mlp per distinct t (reads time_mlp weights ONCE).
                 VulkanCfmOps.CfmMatVecBiasBatch(rec, _timeW0, timeInView, _timeB0, timeHView, Hidden, TimeIn, uU, applySilu: true, _subgroupSize);
@@ -1507,56 +1520,58 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                     else
                         VulkanCfmOps.CfmMatVecBiasBatch(rec, block.AttnNormWeight, timeEmbView, block.AttnNormBias,
                             modView, 6 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
-                    VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
-                        uSum, uB, ModStride, 0u, Hidden, LayerNormEps);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, normModView, aLow1024, uSum, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
+                            uSum, tPad, uB, ModStride, 0u, Hidden, LayerNormEps);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
+                            uSum, uB, ModStride, 0u, Hidden, LayerNormEps);
                         RecordLinearF32(rec, normModView, block.QWeight, qView, uSum, Hidden, Hidden, barrierAfter: false);
                         RecordLinearF32(rec, normModView, block.KWeight, kView, uSum, Hidden, Hidden, barrierAfter: false);
                         RecordLinearF32(rec, normModView, block.VWeight, vView, uSum, Hidden, Hidden, barrierAfter: true);
                     }
                     VulkanCfmOps.CfmBiasRopeBatch(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias,
                         _ropeFreq, metaView, uSum, uB);
-                    VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, attnView, aLow1024, uSum, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmAttentionBatchFp16(rec, qView, kView, vView, aLow1024, metaView, uMax, uB, _useSubgroupClusteredAttn);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn, _useSubgroupClusteredAttn);
                         RecordLinearF32(rec, attnView, block.OutWeight, projView, uSum, Hidden, Hidden);
                     }
                     VulkanCfmOps.CfmGateResidualBatch(rec, projView, block.OutBias, modView, hidden, hiddenAlt,
                         metaView, uSum, Hidden, uB, ModStride, 2u * Hidden);
                     (hidden, hiddenAlt) = (hiddenAlt, hidden);
 
-                    VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
-                        uSum, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, normModView, aLow1024, uSum, Hidden, tPad, Hidden);
+                        VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
+                            uSum, tPad, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
+                            uSum, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
                         RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uSum, Ffn, Hidden);
                     }
-                    VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uSum);
                     if (_useFp16)
                     {
-                        VulkanCfmOps.PadF32ToFp16(rec, inter2View, aLow2048, uSum, Ffn, tPad, Ffn);
+                        VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uSum, tPad);
                         VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
                     }
                     else
                     {
+                        VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uSum);
                         RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uSum, Hidden, Ffn);
                     }
                     VulkanCfmOps.CfmGateResidualBatch(rec, ffOutView, block.Ff2Bias, modView, hidden, hiddenAlt,

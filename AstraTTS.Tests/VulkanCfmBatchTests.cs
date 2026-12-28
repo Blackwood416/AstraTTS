@@ -193,6 +193,65 @@ namespace AstraTTS.Tests
                 $"StepPair resized negative mismatch: max={cmpLargeNeg.MaxAbs:E3} rel={cmpLargeNeg.RelL2:E3}");
         }
 
+        [SkippableFact]
+        public void VulkanCfmStepBatch_Fp16Mixed_MatchesSequential_Non64AlignedFrames()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "cfm_step.safetensors")), "cfm_step weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+            Skip.If(!VulkanV5CfmStep.SupportsFp16Mixed(runtime.Context.DeviceInfo),
+                "FP16 8x8x16 cooperative matrix (subgroupSize=32) unavailable");
+
+            string path = Path.Combine(models!, "cfm_step.safetensors");
+            var cpu = SafetensorsV5CfmStep.Load(path);
+            using var vk = VulkanV5CfmStep.Load(path, runtime, "fp16");
+            Assert.Equal("Vulkan FP16-mixed", vk.ComputeBackend);
+
+            // Ragged non-64-aligned batch (sumFrames = 173 + 65 = 238 -> tPad = 256) exercises tail padding rows.
+            var b2 = new[]
+            {
+                new V5CfmStepInput(RandomArray(100 * 173, 801), 173, 0.25f, RandomArray(1024 * 173, 802)),
+                new V5CfmStepInput(RandomArray(100 * 65, 803), 65, 0.25f, RandomArray(1024 * 65, 804)),
+            };
+            var gotB2 = vk.StepBatch(b2);
+            for (int i = 0; i < b2.Length; i++)
+            {
+                var seq = vk.Step(b2[i].X, b2[i].Frames, b2[i].T, b2[i].StaticCond);
+                var cmpSeq = Compare(seq, gotB2[i]);
+                Console.WriteLine($"[VulkanCfmBatch FP16 vs seq] item={i} T={b2[i].Frames} max={cmpSeq.MaxAbs:E3} rel={cmpSeq.RelL2:E3} cos={cmpSeq.Cos:F8}");
+                Assert.True(cmpSeq.RelL2 < 5e-5 && cmpSeq.Cos > 0.999999,
+                    $"FP16 batch vs seq item {i} failed: max={cmpSeq.MaxAbs:E3} rel={cmpSeq.RelL2:E3} cos={cmpSeq.Cos:F8}");
+
+                var cpuVel = cpu.Step(b2[i].X, b2[i].Frames, b2[i].T, b2[i].StaticCond);
+                var cmpCpu = Compare(cpuVel, gotB2[i]);
+                Console.WriteLine($"[VulkanCfmBatch FP16 vs CPU] item={i} T={b2[i].Frames} max={cmpCpu.MaxAbs:E3} rel={cmpCpu.RelL2:E3} cos={cmpCpu.Cos:F8}");
+                Assert.True(cmpCpu.RelL2 < 2e-4 && cmpCpu.Cos > 0.999999,
+                    $"FP16 batch vs CPU item {i} failed: max={cmpCpu.MaxAbs:E3} rel={cmpCpu.RelL2:E3} cos={cmpCpu.Cos:F8}");
+            }
+
+            // Cross-sample isolation check with non-64-aligned sumFrames = 17 + 65 + 37 = 119 -> tPad = 128.
+            var b3 = new[]
+            {
+                new V5CfmStepInput(RandomArray(100 * 17, 901), 17, 0.125f, RandomArray(1024 * 17, 902)),
+                new V5CfmStepInput(RandomArray(100 * 65, 903), 65, 0.375f, RandomArray(1024 * 65, 904)),
+                new V5CfmStepInput(RandomArray(100 * 37, 905), 37, 0.125f, RandomArray(1024 * 37, 906)),
+            };
+            var gotB3A = vk.StepBatch(b3);
+            var perturbed = new[]
+            {
+                new V5CfmStepInput(RandomArray(100 * 17, 999), 17, 0.125f, RandomArray(1024 * 17, 998)),
+                b3[1],
+                b3[2],
+            };
+            var gotB3B = vk.StepBatch(perturbed);
+            for (int i = 1; i < 3; i++)
+            {
+                var cmpIso = Compare(gotB3A[i], gotB3B[i]);
+                Assert.True(cmpIso.MaxAbs == 0.0, $"FP16 cross-sample leakage on item {i}: max={cmpIso.MaxAbs:E3}");
+            }
+        }
+
         private sealed class RecordingCfmStep : IV5CfmStep
         {
             public string ComputeBackend => "recording-fake";
