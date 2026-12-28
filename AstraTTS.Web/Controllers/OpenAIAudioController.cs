@@ -69,7 +69,7 @@ namespace AstraTTS.Web.Controllers
             AstraTtsSdk sdk,
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter = null)
-            : this(sdk, logger, ffmpegLimiter, null)
+            : this(sdk, logger, ffmpegLimiter, null, null)
         {
         }
 
@@ -78,11 +78,27 @@ namespace AstraTTS.Web.Controllers
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter,
             Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory)
+            : this(sdk, logger, ffmpegLimiter, ffmpegProcessStartInfoFactory, null)
+        {
+        }
+
+        internal OpenAIAudioController(AstraTtsSdk sdk, ILogger<OpenAIAudioController> logger, Func<string?>? findFfmpeg)
+            : this(sdk, logger, null, null, findFfmpeg)
+        {
+        }
+
+        private OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            FfmpegProcessLimiter? ffmpegLimiter,
+            Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory,
+            Func<string?>? findFfmpeg)
         {
             _sdk = sdk;
             _logger = logger;
             _ffmpegLimiter = ffmpegLimiter ?? FallbackLimiters.GetValue(sdk, s => new FfmpegProcessLimiter(s));
             _ffmpegProcessStartInfoFactory = ffmpegProcessStartInfoFactory;
+            FfmpegLocator = findFfmpeg ?? FindFfmpeg;
         }
 
         [HttpGet("models")]
@@ -510,29 +526,27 @@ namespace AstraTTS.Web.Controllers
                 TaskScheduler.Default);
         }
 
-        private static string? FindFfmpeg()
+        internal static string? FindFfmpeg() =>
+            FindFfmpeg(
+                Environment.GetEnvironmentVariable("PATH"),
+                OperatingSystem.IsWindows(),
+                OperatingSystem.IsMacOS(),
+                System.IO.File.Exists);
+
+        internal static string? FindFfmpeg(
+            string? pathEnv,
+            bool isWindows,
+            bool isMacOS,
+            Func<string, bool>? fileExists = null)
         {
-            string exe = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-            var dirs = new List<string>();
-            string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-            if (!string.IsNullOrEmpty(pathEnv))
-                dirs.AddRange(pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
-            if (OperatingSystem.IsMacOS())
-            {
-                // .app launched from Finder has a minimal PATH; Homebrew installs live here.
-                dirs.Add("/opt/homebrew/bin");
-                dirs.Add("/usr/local/bin");
-            }
-            foreach (var dir in dirs)
-            {
-                try
-                {
-                    string candidate = Path.Combine(dir.Trim(), exe);
-                    if (System.IO.File.Exists(candidate)) return candidate;
-                }
-                catch { /* ignore malformed PATH entries */ }
-            }
-            return null;
+            return ExecutableLookup.Find(
+                "ffmpeg",
+                pathEnv,
+                isWindows,
+                isMacOS,
+                extraSearchDirectories: null,
+                fileExists: fileExists,
+                appendExeOnWindows: true);
         }
 
         private ObjectResult OpenAIError(int status, string message, string type, string? param)
