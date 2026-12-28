@@ -619,6 +619,20 @@ class VerifyModelDirTests(unittest.TestCase):
             native_safetensors.convert_model(model_dir, fmt="v2", verify=True)
         self.assertTrue(captured_kwargs.get("check_sources"))
         self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertTrue(captured_kwargs.get("strict"))
+
+        # Legacy V2 directory without provenance should keep non-strict verification mode.
+        legacy_dir = make_model_dir(self.root / "src_hash_legacy", "v2", include_bert=True, include_v2_provenance=False)
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(legacy_dir, fmt="v2", verify=True)
+        self.assertTrue(captured_kwargs.get("check_sources"))
+        self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertFalse(captured_kwargs.get("strict"))
 
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib
@@ -672,61 +686,104 @@ class VerifyModelDirTests(unittest.TestCase):
         ):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
-            cfm_mod = importlib.import_module("cfm_step_safetensors")
-            gpt_mod = importlib.import_module("gpt_step_safetensors")
+            try:
+                cfm_mod = importlib.import_module("cfm_step_safetensors")
+                gpt_mod = importlib.import_module("gpt_step_safetensors")
 
-            # cfm_step: valid decreasing frequencies consumed by Mul pass.
-            mul_node = types.SimpleNamespace(op_type="Mul", input=["t", "/freq_out"], output=["scaled"], name="/Mul")
-            consumers = cfm_mod._build_consumers([mul_node])
-            cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/freq_out", consumers)
+                # cfm_step: valid decreasing frequencies consumed by Mul pass.
+                mul_node = types.SimpleNamespace(op_type="Mul", input=["t", "/freq_out"], output=["scaled"], name="/Mul")
+                consumers = cfm_mod._build_consumers([mul_node])
+                cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/freq_out", consumers)
 
-            # cfm_step: non-decreasing frequencies or unconsumed constant fail.
-            with self.assertRaises(ValueError):
-                cfm_mod._validate_frequency_constant("rope_freq", _Arr([0.25, 0.5, 1.0]), "/freq_out", consumers)
-            with self.assertRaises(ValueError):
-                cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/dangling", consumers)
+                # cfm_step: non-decreasing frequencies or unconsumed constant fail.
+                with self.assertRaises(ValueError):
+                    cfm_mod._validate_frequency_constant("rope_freq", _Arr([0.25, 0.5, 1.0]), "/freq_out", consumers)
+                with self.assertRaises(ValueError):
+                    cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/dangling", consumers)
 
-            # cfm_step: MatMul consumer chain must reach Add with matching bias.
-            mm_node = types.SimpleNamespace(op_type="MatMul", input=["x", "w"], output=["mm_out"], name="/to_q/MatMul")
-            add_node = types.SimpleNamespace(op_type="Add", input=["mm_out", "bias_cast"], output=["y"], name="/to_q/Add")
-            c_map = cfm_mod._build_consumers([mm_node, add_node])
-            cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
-            with self.assertRaises(ValueError):
-                cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.wrong_bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+                # cfm_step: MatMul consumer chain must reach Add with matching bias.
+                mm_node = types.SimpleNamespace(op_type="MatMul", input=["x", "w"], output=["mm_out"], name="/to_q/MatMul")
+                add_node = types.SimpleNamespace(op_type="Add", input=["mm_out", "bias_cast"], output=["y"], name="/to_q/Add")
+                c_map = cfm_mod._build_consumers([mm_node, add_node])
+                cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+                with self.assertRaises(ValueError):
+                    cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.wrong_bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
 
-            # gpt_step: position table range and consumer checks.
-            class _Pos2D(list):
-                @property
-                def shape(self):
-                    return (len(self), len(self[0]))
+                # gpt_step: position table range and consumer checks.
+                class _Pos2D(list):
+                    @property
+                    def shape(self):
+                        return (len(self), len(self[0]))
 
-            gather = types.SimpleNamespace(op_type="Gather", input=["/Constant_52_output_0", "idx"], output=["p"], name="/Gather")
-            gpt_consumers = gpt_mod._build_consumers([gather])
-            valid_pos = _Pos2D([[0.0, 1.0], [0.84, 0.54]])
-            gpt_mod._validate_position_table(valid_pos, "/Constant_52_output_0", gpt_consumers)
-            with self.assertRaises(ValueError):
-                gpt_mod._validate_position_table(_Pos2D([[0.0, 2.5], [0.1, 0.2]]), "/Constant_52_output_0", gpt_consumers)
-            with self.assertRaises(ValueError):
-                gpt_mod._validate_position_table(valid_pos, "/dangling_pos", gpt_consumers)
+                gather = types.SimpleNamespace(op_type="Gather", input=["/Constant_52_output_0", "idx"], output=["p"], name="/Gather")
+                gpt_consumers = gpt_mod._build_consumers([gather])
+                valid_pos = _Pos2D([[0.0, 1.0], [0.84, 0.54]])
+                gpt_mod._validate_position_table(valid_pos, "/Constant_52_output_0", gpt_consumers)
+                with self.assertRaises(ValueError):
+                    gpt_mod._validate_position_table(_Pos2D([[0.0, 2.5], [0.1, 0.2]]), "/Constant_52_output_0", gpt_consumers)
+                with self.assertRaises(ValueError):
+                    gpt_mod._validate_position_table(valid_pos, "/dangling_pos", gpt_consumers)
 
-            # gpt_step: MatMulInteger -> Cast -> Mul -> Add(bias) consumer chain check.
-            mmi = types.SimpleNamespace(op_type="MatMulInteger", input=["x", "w_q"], output=["mmi_out"], name="/MatMul_quant")
-            cast = types.SimpleNamespace(op_type="Cast", input=["mmi_out"], output=["c_out"], name="/Cast")
-            mul = types.SimpleNamespace(op_type="Mul", input=["c_out", "scale"], output=["m_out"], name="/Mul")
-            add = types.SimpleNamespace(op_type="Add", input=["m_out", "layer.0.bias"], output=["y"], name="/Add")
-            g_cons = gpt_mod._build_consumers([mmi, cast, mul, add])
-            gpt_mod._verify_linear_consumer(mmi, "layer.0.bias", g_cons, set())
-            with self.assertRaises(ValueError):
-                gpt_mod._verify_linear_consumer(mmi, "layer.1.bias", g_cons, set())
+                # gpt_step: MatMulInteger -> Cast -> Mul -> Add(bias) consumer chain check.
+                mmi = types.SimpleNamespace(op_type="MatMulInteger", input=["x", "w_q"], output=["mmi_out"], name="/MatMul_quant")
+                cast = types.SimpleNamespace(op_type="Cast", input=["mmi_out"], output=["c_out"], name="/Cast")
+                mul = types.SimpleNamespace(op_type="Mul", input=["c_out", "scale"], output=["m_out"], name="/Mul")
+                add = types.SimpleNamespace(op_type="Add", input=["m_out", "layer.0.bias"], output=["y"], name="/Add")
+                g_cons = gpt_mod._build_consumers([mmi, cast, mul, add])
+                gpt_mod._verify_linear_consumer(mmi, "layer.0.bias", g_cons, set())
+                with self.assertRaises(ValueError):
+                    gpt_mod._verify_linear_consumer(mmi, "layer.1.bias", g_cons, set())
+            finally:
+                sys.modules.pop("cfm_step_safetensors", None)
+                sys.modules.pop("gpt_step_safetensors", None)
 
-            sys.modules.pop("cfm_step_safetensors", None)
-            sys.modules.pop("gpt_step_safetensors", None)
-
-    def test_v2_missing_provenance_rejected(self) -> None:
+    def test_v2_missing_provenance_warns_by_default_and_fails_strict(self) -> None:
         model_dir = make_model_dir(self.root / "v2_no_prov", "v2", include_v2_provenance=False)
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+        # Default mode: legacy V2 directory without provenance passes with a warning.
+        default_report = self._verify(model_dir, strict=False)
+        self.assertTrue(default_report["valid"], default_report["errors"])
+        self.assertEqual(default_report["errors"], [])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in w for w in default_report["warnings"]),
+            default_report["warnings"],
+        )
+        self.assertFalse((default_report.get("provenance") or {}).get("verified", False))
+
+        # CLI without --strict exits 0.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_default = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--json"])
+        self.assertEqual(rc_default, 0)
+        cli_default = json.loads(stdout.getvalue())
+        self.assertTrue(cli_default["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in w for w in cli_default["warnings"]))
+
+        # Strict mode: missing V2 provenance is a hard error.
+        strict_report = self._verify(model_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+        self.assertFalse((strict_report.get("provenance") or {}).get("verified", False))
+
+        # CLI with --strict exits 1.
+        stdout_strict = io.StringIO()
+        with contextlib.redirect_stdout(stdout_strict):
+            rc_strict = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--strict", "--json"])
+        self.assertEqual(rc_strict, 1)
+        cli_strict = json.loads(stdout_strict.getvalue())
+        self.assertFalse(cli_strict["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in e for e in cli_strict["errors"]))
+
+        # Malformed (non-object) provenance block must fail even in default mode.
+        bad_cfg = make_v2_config(include_provenance=False)
+        bad_cfg["provenance"] = "not-an-object"
+        bad_prov_dir = make_model_dir(self.root / "v2_malformed_prov", "v2", config=bad_cfg, include_v2_provenance=False)
+        bad_report = self._verify(bad_prov_dir, strict=False)
+        self.assertFalse(bad_report["valid"])
+        self.assertTrue(any("provenance must be an object" in e for e in bad_report["errors"]), bad_report["errors"])
 
     def test_v2_mismatched_sv_emb_sha256_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_sv_sha", "v2")
@@ -735,9 +792,10 @@ class VerifyModelDirTests(unittest.TestCase):
         data = bytearray(sv_path.read_bytes())
         data[-1] ^= 0xFF
         sv_path.write_bytes(bytes(data))
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
 
     def test_v2_mismatched_checkpoint_metadata_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_ckpt_meta", "v2")
@@ -747,12 +805,13 @@ class VerifyModelDirTests(unittest.TestCase):
             "sovits",
             extra_metadata={"checkpoint_sha256": "f" * 64, "injected_tensors": "542"},
         )
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(
-            any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
-            report["errors"],
-        )
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
+                report["errors"],
+            )
 
     def test_native_ensure_sv_emb_blocks_silent_template_fallback(self) -> None:
         import native_safetensors

@@ -265,6 +265,7 @@ def convert_model(
             fmt=resolved,
             check_sources=True,
             check_values=True,
+            strict=provenance_json is not None,
             source_overrides=resolved_sources,
         )
         print(format_report(report), flush=True)
