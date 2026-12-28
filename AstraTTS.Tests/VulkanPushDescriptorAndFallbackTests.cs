@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Inference;
@@ -92,6 +96,290 @@ namespace AstraTTS.Tests
             Assert.Equal(0, VulkanContext.SelectDeviceIndex(devices, requested: 0));
             Assert.Equal(1, VulkanContext.SelectDeviceIndex(devices, requested: 1));
             Assert.Throws<VulkanException>(() => VulkanContext.SelectDeviceIndex(devices, requested: 2));
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_RejectsSoftwareOnlyDevices_WhenAutoSelectingWithoutOptIn()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "llvmpipe (LLVM 15.0.7, 256 bits)", VkPhysicalDeviceType.Cpu, hasCompute: true, hasPushDescriptors: true, vramGb: 16),
+                MakeDevice(1, "SwiftShader Device (Subzero)", VkPhysicalDeviceType.Cpu, hasCompute: true, hasPushDescriptors: true, vramGb: 8),
+            };
+
+            var ex = Assert.Throws<VulkanException>(() => VulkanContext.SelectDeviceIndex(devices, requested: -1, allowSoftwareDevice: false));
+            Assert.Contains("llvmpipe", ex.Message);
+            Assert.Contains("SwiftShader", ex.Message);
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_SelectsHardwareGpuOverSoftwareDriverWithPushDescriptors()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "Hardware-Integrated-NoPush", VkPhysicalDeviceType.IntegratedGpu, hasCompute: true, hasPushDescriptors: false, vramGb: 4),
+                MakeDevice(1, "llvmpipe", VkPhysicalDeviceType.Cpu, hasCompute: true, hasPushDescriptors: true, vramGb: 32, hasCoopMat: true, hasBf16CoopMat: true),
+            };
+
+            int chosen = VulkanContext.SelectDeviceIndex(devices, requested: -1);
+            Assert.Equal(0, chosen);
+        }
+
+        [Fact]
+        public void SelectDeviceIndex_AllowsSoftwareDevice_WhenOptedInOrExplicitlyIndexed()
+        {
+            var devices = new[]
+            {
+                MakeDevice(0, "llvmpipe", VkPhysicalDeviceType.Cpu, hasCompute: true, hasPushDescriptors: true, vramGb: 8),
+            };
+
+            Assert.Equal(0, VulkanContext.SelectDeviceIndex(devices, requested: -1, allowSoftwareDevice: true));
+            Assert.Equal(0, VulkanContext.SelectDeviceIndex(devices, requested: 0, allowSoftwareDevice: false));
+        }
+
+        [Fact]
+        public void BuildVulkan11And12Features_MapsUniformBufferBitsOnlyFromOwnQueriedFlags()
+        {
+            var storageOnly = new VulkanDeviceInfo
+            {
+                HasStorageBuffer16Bit = true,
+                HasUniformAndStorageBuffer16Bit = false,
+                HasStorageBuffer8Bit = true,
+                HasUniformAndStorageBuffer8Bit = false,
+                HasShaderFloat16 = true,
+                HasShaderInt8 = true,
+                HasVulkanMemoryModel = true,
+            };
+
+            var (f11, f12) = VulkanContext.BuildVulkan11And12Features(storageOnly, api12: true);
+            Assert.True(f11.storageBuffer16BitAccess);
+            Assert.False(f11.uniformAndStorageBuffer16BitAccess);
+            Assert.True(f12.storageBuffer8BitAccess);
+            Assert.False(f12.uniformAndStorageBuffer8BitAccess);
+            Assert.True(f12.shaderFloat16);
+            Assert.True(f12.shaderInt8);
+            Assert.True(f12.vulkanMemoryModel);
+
+            var fullSupport = new VulkanDeviceInfo
+            {
+                HasStorageBuffer16Bit = true,
+                HasUniformAndStorageBuffer16Bit = true,
+                HasStorageBuffer8Bit = true,
+                HasUniformAndStorageBuffer8Bit = true,
+            };
+
+            var (f11Full, f12Full) = VulkanContext.BuildVulkan11And12Features(fullSupport, api12: true);
+            Assert.True(f11Full.storageBuffer16BitAccess);
+            Assert.True(f11Full.uniformAndStorageBuffer16BitAccess);
+            Assert.True(f12Full.storageBuffer8BitAccess);
+            Assert.True(f12Full.uniformAndStorageBuffer8BitAccess);
+
+            var (f11NoApi12, f12NoApi12) = VulkanContext.BuildVulkan11And12Features(fullSupport, api12: false);
+            Assert.False(f11NoApi12.storageBuffer16BitAccess);
+            Assert.False(f11NoApi12.uniformAndStorageBuffer16BitAccess);
+            Assert.False(f12NoApi12.storageBuffer8BitAccess);
+            Assert.False(f12NoApi12.uniformAndStorageBuffer8BitAccess);
+        }
+
+        [Fact]
+        public void TTSConfig_Clone_CopiesVulkanAllowSoftwareDevice()
+        {
+            var defaultCfg = new TTSConfig();
+            Assert.False(defaultCfg.VulkanAllowSoftwareDevice);
+
+            var enabledCfg = new TTSConfig { VulkanAllowSoftwareDevice = true };
+            var cloned = enabledCfg.Clone();
+            Assert.True(cloned.VulkanAllowSoftwareDevice);
+        }
+
+        [Fact]
+        public void InferenceEngineV2_LoadModels_FallsBackToCpu_WhenAutoSelectRejectsSoftwareOnlyDevice()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_sw_fb_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string? prevEnv = Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE");
+            try
+            {
+                Environment.SetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE", null);
+                File.WriteAllText(Path.Combine(tempDir, "config.json"),
+                    """{"model":{"version":"v2ProPlus"},"data":{"sampling_rate":32000}}""");
+
+                bool? capturedAllowSoftware = null;
+                var softwareOnly = new[]
+                {
+                    MakeDevice(0, "llvmpipe", VkPhysicalDeviceType.Cpu, hasCompute: true, hasPushDescriptors: true),
+                };
+
+                using var engine = new InferenceEngineV2
+                {
+                    VulkanRuntimeFactoryWithOptions = (deviceIndex, _, allowSoftware) =>
+                    {
+                        capturedAllowSoftware = allowSoftware;
+                        VulkanContext.SelectDeviceIndex(softwareOnly, deviceIndex, allowSoftware);
+                        throw new InvalidOperationException("Unreachable");
+                    }
+                };
+
+                var cfg = new TTSConfig
+                {
+                    UseEngineV2 = true,
+                    V2Accelerator = "auto",
+                    VulkanDeviceIndex = -1,
+                    VulkanAllowSoftwareDevice = false,
+                    VulkanFallbackToCpu = true,
+                };
+
+                Assert.Throws<FileNotFoundException>(() => engine.LoadModels(tempDir, cfg));
+                Assert.Equal(false, capturedAllowSoftware);
+                Assert.False(engine.HasActiveVulkanBackend);
+                Assert.Equal("CPU", engine.ActiveDevice);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE", prevEnv);
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void InferenceEngineV2_LoadModels_ThreadsAllowSoftwareOptIn_FromConfigAndEnvVar()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_sw_optin_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string? prevEnv = Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE");
+            try
+            {
+                File.WriteAllText(Path.Combine(tempDir, "config.json"),
+                    """{"model":{"version":"v2ProPlus"},"data":{"sampling_rate":32000}}""");
+
+                // 1) Opt-in via TTSConfig.VulkanAllowSoftwareDevice
+                Environment.SetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE", null);
+                bool? capturedFromConfig = null;
+                using (var engine = new InferenceEngineV2
+                {
+                    VulkanRuntimeFactoryWithOptions = (_, _, allowSoftware) =>
+                    {
+                        capturedFromConfig = allowSoftware;
+                        throw new VulkanException("stop after capturing flag");
+                    }
+                })
+                {
+                    var cfg = new TTSConfig
+                    {
+                        UseEngineV2 = true,
+                        V2Accelerator = "vulkan",
+                        VulkanAllowSoftwareDevice = true,
+                        VulkanFallbackToCpu = false,
+                    };
+                    Assert.Throws<VulkanException>(() => engine.LoadModels(tempDir, cfg));
+                    Assert.Equal(true, capturedFromConfig);
+                }
+
+                // 2) Opt-in via ASTRATTS_VK_ALLOW_SOFTWARE=1
+                Environment.SetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE", "1");
+                bool? capturedFromEnv = null;
+                using (var engine = new InferenceEngineV2
+                {
+                    VulkanRuntimeFactoryWithOptions = (_, _, allowSoftware) =>
+                    {
+                        capturedFromEnv = allowSoftware;
+                        throw new VulkanException("stop after capturing flag");
+                    }
+                })
+                {
+                    var cfg = new TTSConfig
+                    {
+                        UseEngineV2 = true,
+                        V2Accelerator = "vulkan",
+                        VulkanAllowSoftwareDevice = false,
+                        VulkanFallbackToCpu = false,
+                    };
+                    Assert.Throws<VulkanException>(() => engine.LoadModels(tempDir, cfg));
+                    Assert.Equal(true, capturedFromEnv);
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE", prevEnv);
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task VulkanOperatorLibrary_GetPipeline_IsThreadSafeAndHoldsContextSyncRoot()
+        {
+            var device = MakeDevice(0, "TestGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: true);
+            using var ctx = VulkanContext.CreateForTest(device);
+            var creationCounts = new ConcurrentDictionary<(string, uint, int), int>();
+            bool allFactoriesHeldSyncRoot = true;
+
+            using var ops = new VulkanOperatorLibrary(ctx, (shader, pushSize, bindings) =>
+            {
+                if (!Monitor.IsEntered(ctx.SyncRoot))
+                    Volatile.Write(ref allFactoriesHeldSyncRoot, false);
+                creationCounts.AddOrUpdate((shader, pushSize, bindings), 1, (_, c) => c + 1);
+                Thread.SpinWait(50);
+                return VulkanComputePipeline.CreateForTest(ctx, pushSize, bindings);
+            });
+
+            var keys = Enumerable.Range(0, 16)
+                .Select(i => ($"shader_{i}", (uint)(4 * (i % 4 + 1)), (i % 3) + 1))
+                .ToArray();
+
+            var returned = new ConcurrentDictionary<(string, uint, int), ConcurrentBag<VulkanComputePipeline>>();
+            var startGate = new ManualResetEventSlim(false);
+
+            var tasks = Enumerable.Range(0, 8).Select(worker => Task.Run(() =>
+            {
+                startGate.Wait();
+                for (int round = 0; round < 50; round++)
+                {
+                    var key = keys[(worker + round) % keys.Length];
+                    var pipe = ops.GetPipeline(key.Item1, key.Item2, key.Item3);
+                    returned.GetOrAdd(key, _ => new ConcurrentBag<VulkanComputePipeline>()).Add(pipe);
+                }
+            })).ToArray();
+
+            startGate.Set();
+            await Task.WhenAll(tasks);
+
+            Assert.True(Volatile.Read(ref allFactoriesHeldSyncRoot));
+            Assert.Equal(keys.Length, creationCounts.Count);
+            foreach (var key in keys)
+            {
+                Assert.Equal(1, creationCounts[key]);
+                var distinctInstances = returned[key].Distinct().ToList();
+                Assert.Single(distinctInstances);
+            }
+        }
+
+        [Fact]
+        public async Task VulkanOperatorLibrary_Dispose_SynchronizesOnContextSyncRootAndRejectsSubsequentGetPipeline()
+        {
+            var device = MakeDevice(0, "TestGpu", VkPhysicalDeviceType.DiscreteGpu, hasCompute: true, hasPushDescriptors: true);
+            using var ctx = VulkanContext.CreateForTest(device);
+            var ops = new VulkanOperatorLibrary(ctx, (_, pushSize, bindings) =>
+                VulkanComputePipeline.CreateForTest(ctx, pushSize, bindings));
+
+            _ = ops.GetPipeline("fill_f32", 8, 1);
+
+            var disposeStarted = new ManualResetEventSlim(false);
+            Task disposeTask;
+            lock (ctx.SyncRoot)
+            {
+                disposeTask = Task.Run(() =>
+                {
+                    disposeStarted.Set();
+                    ops.Dispose();
+                });
+                Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(5)));
+                // Dispose must wait while Context.SyncRoot is held.
+                Thread.Sleep(50);
+                Assert.False(disposeTask.IsCompleted);
+            }
+
+            await disposeTask;
+            Assert.Throws<ObjectDisposedException>(() => ops.GetPipeline("fill_f32", 8, 1));
         }
 
         [Fact]

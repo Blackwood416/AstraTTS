@@ -181,6 +181,9 @@ namespace AstraTTS.Core.Core
         /// <summary>仅供单元测试注入 VulkanRuntime 创建逻辑。</summary>
         internal Func<int, bool, VulkanRuntime>? VulkanRuntimeFactory { get; set; }
 
+        /// <summary>仅供单元测试注入带 allowSoftwareDevice 参数的 VulkanRuntime 创建逻辑。</summary>
+        internal Func<int, bool, bool, VulkanRuntime>? VulkanRuntimeFactoryWithOptions { get; set; }
+
         internal sealed class WarmupFallbackLoaders
         {
             public Func<IGptEncoder>? LoadCpuGptEncoder { get; init; }
@@ -328,9 +331,10 @@ namespace AstraTTS.Core.Core
                 try
                 {
                     bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-                    if (vulkanRegistry != null && seams?.CreateVulkanRuntime == null && VulkanRuntimeFactory == null)
+                    bool allowSoftware = config.VulkanAllowSoftwareDevice || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE"), "1", StringComparison.Ordinal);
+                    if (vulkanRegistry != null && seams?.CreateVulkanRuntime == null && VulkanRuntimeFactory == null && VulkanRuntimeFactoryWithOptions == null)
                     {
-                        _vulkanRuntimeLease = vulkanRegistry.Acquire(config.VulkanDeviceIndex, validation);
+                        _vulkanRuntimeLease = vulkanRegistry.Acquire(config.VulkanDeviceIndex, validation, allowSoftware);
                         _vulkanRuntime = _vulkanRuntimeLease.Runtime;
                         Console.WriteLine($"[V2] 复用共享 Vulkan 运行时：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
                     }
@@ -338,9 +342,11 @@ namespace AstraTTS.Core.Core
                     {
                         _vulkanRuntime = seams?.CreateVulkanRuntime != null
                             ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
-                            : VulkanRuntimeFactory != null
-                                ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
-                                : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
+                            : VulkanRuntimeFactoryWithOptions != null
+                                ? VulkanRuntimeFactoryWithOptions(config.VulkanDeviceIndex, validation, allowSoftware)
+                                : VulkanRuntimeFactory != null
+                                    ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
+                                    : VulkanRuntime.Create(config.VulkanDeviceIndex, validation, allowSoftware);
                         Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
                     }
                 }

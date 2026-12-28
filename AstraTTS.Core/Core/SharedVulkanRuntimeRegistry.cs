@@ -11,7 +11,7 @@ namespace AstraTTS.Core.Core
     /// </summary>
     internal sealed class SharedVulkanRuntimeRegistry : IDisposable
     {
-        public readonly record struct Key(int DeviceIndex, bool Validation);
+        public readonly record struct Key(int DeviceIndex, bool Validation, bool AllowSoftware);
 
         internal sealed class Entry
         {
@@ -44,14 +44,14 @@ namespace AstraTTS.Core.Core
             }
         }
 
-        private readonly Func<int, bool, VulkanRuntime> _runtimeFactory;
+        private readonly Func<int, bool, VulkanRuntime>? _runtimeFactory;
         private readonly object _gate = new();
         private readonly Dictionary<Key, Entry> _entries = new();
         private bool _disposed;
 
         public SharedVulkanRuntimeRegistry(Func<int, bool, VulkanRuntime>? runtimeFactory = null)
         {
-            _runtimeFactory = runtimeFactory ?? VulkanRuntime.Create;
+            _runtimeFactory = runtimeFactory;
         }
 
         internal int EntryCount
@@ -59,19 +59,19 @@ namespace AstraTTS.Core.Core
             get { lock (_gate) return _entries.Count; }
         }
 
-        internal int GetActiveLeaseCount(int deviceIndex, bool validation)
+        internal int GetActiveLeaseCount(int deviceIndex, bool validation, bool allowSoftware = false)
         {
             lock (_gate)
             {
-                return _entries.TryGetValue(new Key(deviceIndex, validation), out var entry)
+                return _entries.TryGetValue(new Key(deviceIndex, validation, allowSoftware), out var entry)
                     ? entry.ActiveLeases
                     : 0;
             }
         }
 
-        public VulkanRuntimeLease Acquire(int deviceIndex, bool validation)
+        public VulkanRuntimeLease Acquire(int deviceIndex, bool validation, bool allowSoftware = false)
         {
-            var key = new Key(deviceIndex, validation);
+            var key = new Key(deviceIndex, validation, allowSoftware);
             while (true)
             {
                 Entry entry;
@@ -124,7 +124,9 @@ namespace AstraTTS.Core.Core
                     VulkanRuntime created;
                     try
                     {
-                        created = _runtimeFactory(deviceIndex, validation);
+                        created = _runtimeFactory != null
+                            ? _runtimeFactory(deviceIndex, validation)
+                            : VulkanRuntime.Create(deviceIndex, validation, allowSoftware);
                         if (created == null)
                             throw new InvalidOperationException("VulkanRuntime factory returned null.");
                     }
