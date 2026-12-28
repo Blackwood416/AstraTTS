@@ -22,7 +22,7 @@ namespace AstraTTS.Web.Tests
 
             public Task LoadAsync(TTSConfig config)
             {
-                ModelId = config.DefaultAvatarId;
+                ModelId = Path.GetFileName(config.UseEngineV2 ? config.ModelsV2Dir : config.ModelsV1Dir);
                 return Task.CompletedTask;
             }
 

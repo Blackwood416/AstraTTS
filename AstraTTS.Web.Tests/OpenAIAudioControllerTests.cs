@@ -674,5 +674,64 @@ namespace AstraTTS.Web.Tests
 
             Assert.Contains("simulated encoder failure", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   ")]
+        public void ResolveVoice_LegacyConfig_NullOrEmptyVoice_FallsBackToGetDefaultAvatar(string? voice)
+        {
+            var cfg = new TTSConfig
+            {
+                DefaultAvatarId = "default",
+                Avatars = new List<Avatar>
+                {
+                    new Avatar { Id = "chenxing", Name = "Chenxing" }
+                }
+            };
+
+            string? resolved = OpenAIAudioController.ResolveVoice(voice, cfg);
+            Assert.Equal("chenxing", resolved);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public async Task Speech_LegacyConfig_NullOrEmptyVoice_SynthesizesUsingResolvedDefaultAvatar(string? voice)
+        {
+            using var res = new TempResources();
+            Directory.CreateDirectory(Path.Combine(res.Root, "models_v2", "chenxing"));
+            var engine = new FakeEngine(24000);
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar>
+                {
+                    new() { Id = "chenxing", Name = "Chenxing" }
+                }
+            };
+
+            using var sdk = new AstraTtsSdk(config, _ => engine);
+            await sdk.InitializeAsync();
+
+            var controller = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = voice,
+                ResponseFormat = "pcm"
+            }));
+
+            Assert.Equal("audio/pcm", result.ContentType);
+            Assert.NotNull(engine.LastOptions);
+            Assert.Equal("chenxing", engine.LastOptions!.AvatarId);
+        }
     }
 }

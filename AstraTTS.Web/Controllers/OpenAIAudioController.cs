@@ -265,11 +265,14 @@ namespace AstraTTS.Web.Controllers
             return File(payload, contentType, $"speech.{extension}");
         }
 
-        private string? ResolveVoice(string? voice, AstraTTS.Core.Config.TTSConfig cfg)
+        internal static string? ResolveVoice(string? voice, AstraTTS.Core.Config.TTSConfig cfg)
         {
             if (string.IsNullOrWhiteSpace(voice))
-                voice = cfg.DefaultAvatarId;
-            var match = cfg.Avatars.Find(a => string.Equals(a.Id, voice, StringComparison.OrdinalIgnoreCase));
+            {
+                var defaultMatch = cfg.Avatars?.Find(a => string.Equals(a.Id, cfg.DefaultAvatarId, StringComparison.OrdinalIgnoreCase));
+                return defaultMatch?.Id ?? cfg.GetDefaultAvatar()?.Id ?? cfg.DefaultAvatarId;
+            }
+            var match = cfg.Avatars?.Find(a => string.Equals(a.Id, voice, StringComparison.OrdinalIgnoreCase));
             if (match != null) return match.Id;
             if (StandardVoices.Contains(voice))
                 return cfg.GetDefaultAvatar()?.Id ?? cfg.DefaultAvatarId;
