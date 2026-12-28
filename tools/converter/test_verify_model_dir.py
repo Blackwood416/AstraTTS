@@ -660,6 +660,7 @@ class VerifyModelDirTests(unittest.TestCase):
                 return _Arr([v < other for v in self._vals])
 
         fake_np = types.ModuleType("numpy")
+        fake_np.ndarray = _Arr
         fake_np.isfinite = lambda a: _Arr([math.isfinite(x) for x in (a._vals if isinstance(a, _Arr) else [v for row in a for v in row])])
         fake_np.diff = lambda a: _Arr([a._vals[i + 1] - a._vals[i] for i in range(len(a._vals) - 1)])
         fake_np.all = lambda seq: all(seq._vals if isinstance(seq, _Arr) else seq)

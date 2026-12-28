@@ -1908,7 +1908,10 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] string? python = null,
             [FromQuery] bool simplify = false,
             [FromQuery] bool quantize = false,
-            [FromQuery] bool clean = true)
+            [FromQuery] bool clean = true,
+            [FromQuery] string? refAudio = null,
+            [FromQuery] string? svEmb = null,
+            [FromQuery] bool allowTemplateSvEmb = false)
         {
             var requestAborted = HttpContext.RequestAborted;
             if (!await ConverterRunLock.WaitAsync(0))
@@ -2056,6 +2059,8 @@ namespace AstraTTS.Web.Controllers
                 if (!await ValidateFileInput(ckpt, "GPT 权重 (.ckpt)")) return;
                 if (!await ValidateFileInput(pth, "SoVITS 权重 (.pth)")) return;
                 if (!await ValidateFileInput(vocoder, "声码器权重 (.pth)")) return;
+                if (!await ValidateFileInput(refAudio, "说话人参考音频 (.wav)")) return;
+                if (!await ValidateFileInput(svEmb, "说话人嵌入文件 (.npy)")) return;
                 if (!string.IsNullOrWhiteSpace(upstream))
                 {
                     if (WebInputValidation.ContainsNullChar(upstream))
@@ -2140,7 +2145,41 @@ namespace AstraTTS.Web.Controllers
                             await SendEvent("done", "Process finished with error.", "error");
                             return;
                         }
+
+                        var hasRefAudio = !string.IsNullOrWhiteSpace(refAudio);
+                        var hasSvEmb = !string.IsNullOrWhiteSpace(svEmb);
+                        if (hasRefAudio && hasSvEmb)
+                        {
+                            await SendEvent("error", "不能同时指定说话人参考音频 (refAudio) 与预计算嵌入文件 (svEmb)，请仅选择其一");
+                            await SendEvent("done", "Process finished with error.", "error");
+                            return;
+                        }
+                        if ((hasRefAudio || hasSvEmb) && allowTemplateSvEmb)
+                        {
+                            await SendEvent("error", "不能在指定参考音频或预计算 sv_emb.npy 的同时启用模板嵌入回退 (allowTemplateSvEmb)");
+                            await SendEvent("done", "Process finished with error.", "error");
+                            return;
+                        }
+                        if (!hasRefAudio && !hasSvEmb && !allowTemplateSvEmb)
+                        {
+                            await SendEvent("error", "v2ProPlus 转换需要提供说话人参考音频 (refAudio)、预计算 sv_emb.npy (svEmb)，或显式启用模板嵌入回退 (allowTemplateSvEmb)");
+                            await SendEvent("done", "Process finished with error.", "error");
+                            return;
+                        }
+
                         args.AddRange(new[] { "--gpt", ckpt! });
+                        if (hasRefAudio)
+                        {
+                            args.AddRange(new[] { "--ref_audio", refAudio! });
+                        }
+                        else if (hasSvEmb)
+                        {
+                            args.AddRange(new[] { "--sv_emb", svEmb! });
+                        }
+                        else if (allowTemplateSvEmb)
+                        {
+                            args.Add("--allow_template_sv_emb");
+                        }
                     }
                     else
                     {
@@ -2313,9 +2352,13 @@ namespace AstraTTS.Web.Controllers
                         }
                         if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
                         {
-                            await SendEvent("error", "缺少 sv_emb.npy；请确认共享模板目录包含该文件");
-                            await SendEvent("done", "Process finished with error.", "error");
-                            return;
+                            if (format == "v2")
+                            {
+                                await SendEvent("error", "缺少 sv_emb.npy；请确认已提供说话人参考音频、sv_emb.npy 或模板嵌入文件");
+                                await SendEvent("done", "Process finished with error.", "error");
+                                return;
+                            }
+                            await SendEvent("info", "sv_emb.npy 不存在（V5 引擎可选，已跳过）");
                         }
                         await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
                     }

@@ -126,6 +126,8 @@ namespace AstraTTS.Web.Tests
             public string CkptPath { get; }
             public string PthPath { get; }
             public string VocoderPath { get; }
+            public string RefAudioPath { get; }
+            public string SvEmbPath { get; }
             public string PythonExecutable { get; }
             public TTSConfig Config { get; }
 
@@ -140,9 +142,13 @@ namespace AstraTTS.Web.Tests
                 CkptPath = Path.Combine(Root, "gpt.ckpt");
                 PthPath = Path.Combine(Root, "sovits.pth");
                 VocoderPath = Path.Combine(Root, "vocoder.pth");
+                RefAudioPath = Path.Combine(Root, "ref.wav");
+                SvEmbPath = Path.Combine(Root, "sv_emb.npy");
                 File.WriteAllText(CkptPath, "ckpt");
                 File.WriteAllText(PthPath, "pth");
                 File.WriteAllText(VocoderPath, "vocoder");
+                File.WriteAllText(RefAudioPath, "wav");
+                File.WriteAllText(SvEmbPath, "npy");
 
                 File.WriteAllText(Path.Combine(ConverterDir, "v2_converter.py"), v2ScriptBody);
 
@@ -251,7 +257,8 @@ namespace AstraTTS.Web.Tests
                 ckpt: fixture.CkptPath,
                 pth: fixture.PthPath,
                 avatarId: "stress_avatar",
-                format: "v2");
+                format: "v2",
+                allowTemplateSvEmb: true);
 
             Assert.Equal(0, body.ConcurrentWriteViolations);
 
@@ -289,7 +296,8 @@ namespace AstraTTS.Web.Tests
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "cancel_avatar",
-                    format: "v2");
+                    format: "v2",
+                    allowTemplateSvEmb: true);
 
                 // Wait until child process is spawned and PIDs are written
                 var sw = Stopwatch.StartNew();
@@ -346,7 +354,8 @@ namespace AstraTTS.Web.Tests
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "cancel_avatar",
-                    format: "v2");
+                    format: "v2",
+                    allowTemplateSvEmb: true);
 
                 var events2 = ParseSseEvents(body2.ReadAllUtf8());
                 Assert.Contains(events2, e => e.Type == "success");
@@ -390,7 +399,8 @@ namespace AstraTTS.Web.Tests
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "shared_avatar",
-                    format: "v2");
+                    format: "v2",
+                    allowTemplateSvEmb: true);
 
                 var sw = Stopwatch.StartNew();
                 while (!File.Exists(readyFile) && sw.Elapsed < TimeSpan.FromSeconds(10))
@@ -404,7 +414,8 @@ namespace AstraTTS.Web.Tests
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "shared_avatar",
-                    format: "v2");
+                    format: "v2",
+                    allowTemplateSvEmb: true);
 
                 Assert.Equal(StatusCodes.Status409Conflict, controller2.HttpContext.Response.StatusCode);
                 Assert.Contains("already in progress", body2.ReadAllUtf8(), StringComparison.OrdinalIgnoreCase);
@@ -452,7 +463,8 @@ namespace AstraTTS.Web.Tests
                     ckpt: fixture.CkptPath,
                     pth: fixture.PthPath,
                     avatarId: "incomplete_v2",
-                    format: "v2");
+                    format: "v2",
+                    allowTemplateSvEmb: true);
 
                 var events = ParseSseEvents(body.ReadAllUtf8());
                 Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sovits.safetensors"));
@@ -472,10 +484,213 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
-        public async Task ConverterRun_V5MissingSvEmb_EmitsErrorWithoutSuccessOrRefsDir()
+        public async Task ConverterRun_V2MissingSpeakerEmbeddingOptions_EmitsErrorBeforeStartingPython()
         {
-            // Exit 0 with all v5 safetensors, but missing sv_emb.npy
-            var filesJson = JsonSerializer.Serialize(V5RequiredSafetensors);
+            var markerFile = Path.Combine(Path.GetTempPath(), "astratts-v2-no-sv-" + Guid.NewGuid().ToString("N"));
+            var script = $$"""
+                open({{JsonSerializer.Serialize(markerFile)}}, 'w').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "v2_no_sv",
+                    format: "v2");
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sv_emb.npy"));
+                Assert.DoesNotContain(events, e => e.Type == "success");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("error", events[^1].Status);
+                Assert.False(File.Exists(markerFile), "Python converter should not be started when speaker embedding options are missing.");
+            }
+            finally
+            {
+                try { File.Delete(markerFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2BothRefAudioAndSvEmb_EmitsErrorBeforeStartingPython()
+        {
+            var markerFile = Path.Combine(Path.GetTempPath(), "astratts-v2-both-sv-" + Guid.NewGuid().ToString("N"));
+            var script = $$"""
+                open({{JsonSerializer.Serialize(markerFile)}}, 'w').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "v2_both_sv",
+                    format: "v2",
+                    refAudio: fixture.RefAudioPath,
+                    svEmb: fixture.SvEmbPath);
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("refAudio") && e.Data.Contains("svEmb"));
+                Assert.DoesNotContain(events, e => e.Type == "success");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("error", events[^1].Status);
+                Assert.False(File.Exists(markerFile), "Python converter should not be started when both refAudio and svEmb are provided.");
+            }
+            finally
+            {
+                try { File.Delete(markerFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2WithRefAudio_ForwardsRefAudioFlagAndSucceeds()
+        {
+            var argsFile = Path.Combine(Path.GetTempPath(), "astratts-v2-args-ref-" + Guid.NewGuid().ToString("N") + ".json");
+            var filesJson = JsonSerializer.Serialize(V2RequiredSafetensors.Append("sv_emb.npy").ToArray());
+            var script = $$"""
+                import json, os, sys
+                with open({{JsonSerializer.Serialize(argsFile)}}, 'w') as fh:
+                    json.dump(sys.argv[1:], fh)
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "v2_ref_audio",
+                    format: "v2",
+                    refAudio: fixture.RefAudioPath);
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "success");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("success", events[^1].Status);
+
+                var argv = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsFile))!;
+                int idx = argv.IndexOf("--ref_audio");
+                Assert.True(idx >= 0 && idx + 1 < argv.Count, "Expected --ref_audio flag.");
+                Assert.Equal(fixture.RefAudioPath, argv[idx + 1]);
+                Assert.DoesNotContain("--sv_emb", argv);
+                Assert.DoesNotContain("--allow_template_sv_emb", argv);
+            }
+            finally
+            {
+                try { File.Delete(argsFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2WithSvEmb_ForwardsSvEmbFlagAndSucceeds()
+        {
+            var argsFile = Path.Combine(Path.GetTempPath(), "astratts-v2-args-sv-" + Guid.NewGuid().ToString("N") + ".json");
+            var filesJson = JsonSerializer.Serialize(V2RequiredSafetensors.Append("sv_emb.npy").ToArray());
+            var script = $$"""
+                import json, os, sys
+                with open({{JsonSerializer.Serialize(argsFile)}}, 'w') as fh:
+                    json.dump(sys.argv[1:], fh)
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "v2_sv_emb",
+                    format: "v2",
+                    svEmb: fixture.SvEmbPath);
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "success");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("success", events[^1].Status);
+
+                var argv = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsFile))!;
+                int idx = argv.IndexOf("--sv_emb");
+                Assert.True(idx >= 0 && idx + 1 < argv.Count, "Expected --sv_emb flag.");
+                Assert.Equal(fixture.SvEmbPath, argv[idx + 1]);
+                Assert.DoesNotContain("--ref_audio", argv);
+                Assert.DoesNotContain("--allow_template_sv_emb", argv);
+            }
+            finally
+            {
+                try { File.Delete(argsFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2WithAllowTemplateSvEmb_ForwardsFlagAndSucceeds()
+        {
+            var argsFile = Path.Combine(Path.GetTempPath(), "astratts-v2-args-tmpl-" + Guid.NewGuid().ToString("N") + ".json");
+            var filesJson = JsonSerializer.Serialize(V2RequiredSafetensors.Append("sv_emb.npy").ToArray());
+            var script = $$"""
+                import json, os, sys
+                with open({{JsonSerializer.Serialize(argsFile)}}, 'w') as fh:
+                    json.dump(sys.argv[1:], fh)
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: fixture.CkptPath,
+                    pth: fixture.PthPath,
+                    avatarId: "v2_allow_tmpl",
+                    format: "v2",
+                    allowTemplateSvEmb: true);
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "success");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("success", events[^1].Status);
+
+                var argv = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsFile))!;
+                Assert.Contains("--allow_template_sv_emb", argv);
+                Assert.DoesNotContain("--ref_audio", argv);
+                Assert.DoesNotContain("--sv_emb", argv);
+            }
+            finally
+            {
+                try { File.Delete(argsFile); } catch { /* ignore */ }
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V2MissingSvEmbOutput_EmitsErrorWithoutSuccessOrRefsDir()
+        {
+            var filesJson = JsonSerializer.Serialize(V2RequiredSafetensors);
             var script = $$"""
                 import json, os, sys
                 out_dir = sys.argv[sys.argv.index('--out') + 1]
@@ -489,12 +704,11 @@ namespace AstraTTS.Web.Tests
             var (controller, body) = CreateController(sdk);
 
             await controller.ConverterRun(
-                ckpt: null,
+                ckpt: fixture.CkptPath,
                 pth: fixture.PthPath,
-                avatarId: "missing_sv_emb_v5",
-                format: "v5",
-                vocoder: fixture.VocoderPath,
-                modelVersion: "v5turbo");
+                avatarId: "missing_sv_emb_v2",
+                format: "v2",
+                allowTemplateSvEmb: true);
 
             var events = ParseSseEvents(body.ReadAllUtf8());
             Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sv_emb.npy"));
@@ -503,8 +717,58 @@ namespace AstraTTS.Web.Tests
             Assert.Equal("done", events[^1].Type);
             Assert.Equal("error", events[^1].Status);
 
-            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "missing_sv_emb_v5", "references");
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "missing_sv_emb_v2", "references");
             Assert.False(Directory.Exists(refsDir));
+        }
+
+        [Fact]
+        public async Task ConverterRun_V5MissingSvEmb_LogsOptionalInfoAndSucceeds()
+        {
+            // Exit 0 with all ten required v5 safetensors and no sv_emb.npy
+            var filesJson = JsonSerializer.Serialize(V5RequiredSafetensors);
+            var script = $$"""
+                import json, os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for f in json.loads({{JsonSerializer.Serialize(filesJson)}}):
+                    open(os.path.join(out_dir, f), 'wb').close()
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
+            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+                new ModelCatalogEntry("sentinel", "v5", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
+                DateTimeOffset.UtcNow.AddMinutes(5));
+
+            try
+            {
+                await controller.ConverterRun(
+                    ckpt: null,
+                    pth: fixture.PthPath,
+                    avatarId: "missing_sv_emb_v5",
+                    format: "v5",
+                    vocoder: fixture.VocoderPath,
+                    modelVersion: "v5turbo");
+
+                var events = ParseSseEvents(body.ReadAllUtf8());
+                Assert.Contains(events, e => e.Type == "info" && e.Data.Contains("sv_emb.npy"));
+                Assert.DoesNotContain(events, e => e.Type == "error");
+                Assert.Contains(events, e => e.Type == "success");
+                Assert.Contains(events, e => e.Type == "refs_dir");
+                Assert.Equal("done", events[^1].Type);
+                Assert.Equal("success", events[^1].Status);
+
+                var refsDir = Path.Combine(fixture.Config.AvatarsDir, "missing_sv_emb_v5", "references");
+                Assert.True(Directory.Exists(refsDir));
+                Assert.False(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
+            }
+            finally
+            {
+                ModelCatalogService.SharedCache.Entries.TryRemove(sentinelKey, out _);
+            }
         }
 
         [Fact]
