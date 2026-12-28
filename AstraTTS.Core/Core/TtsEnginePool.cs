@@ -112,28 +112,32 @@ namespace AstraTTS.Core.Core
         /// <summary>
         /// 初始化池。加载第一个引擎作为模板。
         /// </summary>
-        public async Task InitializeAsync()
+        public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
             if (_isInitialized) return;
+            cancellationToken.ThrowIfCancellationRequested();
 
-            await _initLock.WaitAsync().ConfigureAwait(false);
+            await _initLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 ThrowIfDisposed();
                 if (_isInitialized) return;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 var engines = new List<ITtsEngine>(_capacity);
                 try
                 {
-                    // 创建并加载第一个引擎（模板）；先加入清理列表，LoadAsync 失败时也能释放。
+                    // 创建并加载第一个引擎（模板）；先加入清理列表，LoadAsync 失败或取消时也能释放。
                     var template = _engineFactory(_config);
                     engines.Add(template);
-                    await template.LoadAsync(_config).ConfigureAwait(false);
+                    await template.LoadAsync(_config, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
 
                     // 如果容量 > 1，创建更多实例
                     for (int i = 1; i < _capacity; i++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var engine = _engineFactory(_config);
                         engines.Add(engine);
                         if (_config.ReuseMemory)
@@ -144,7 +148,8 @@ namespace AstraTTS.Core.Core
                         else
                         {
                             // 独立模式：独立加载（消耗更多内存）
-                            await engine.LoadAsync(_config).ConfigureAwait(false);
+                            await engine.LoadAsync(_config, cancellationToken).ConfigureAwait(false);
+                            cancellationToken.ThrowIfCancellationRequested();
                         }
                     }
 
@@ -152,6 +157,7 @@ namespace AstraTTS.Core.Core
                     {
                         if (_disposed)
                             throw new ObjectDisposedException(nameof(TtsEnginePool));
+                        cancellationToken.ThrowIfCancellationRequested();
 
                         _templateEngine = template;
                         foreach (var engine in engines)
@@ -208,7 +214,7 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
-            if (!_isInitialized) await InitializeAsync().ConfigureAwait(false);
+            if (!_isInitialized) await InitializeAsync(cancellationToken).ConfigureAwait(false);
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
 

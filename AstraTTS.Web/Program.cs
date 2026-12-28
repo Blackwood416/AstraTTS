@@ -75,6 +75,9 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.WriteIndented = true;
     });
 
+// Register ShutdownCoordinator and bind HostOptions.ShutdownTimeout
+builder.Services.AddAstraGracefulShutdown(builder.Configuration);
+
 // Register StreamSessionManager as Singleton
 builder.Services.AddSingleton<StreamSessionManager>();
 

@@ -487,7 +487,7 @@ namespace AstraTTS.Core.Core
 
                 try
                 {
-                    await slot.Pool.InitializeAsync().ConfigureAwait(false);
+                    await slot.Pool.InitializeAsync(cancellationToken).ConfigureAwait(false);
                     slot.Initialized = true;
                 }
                 catch (Exception ex)
