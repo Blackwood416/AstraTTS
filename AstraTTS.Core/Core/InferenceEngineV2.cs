@@ -1041,9 +1041,19 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // Top-K 采样
         // ============================================================
-        private long SampleTopK(float[] topkValues, long[] topkIndices, float temperature = 1.0f)
+        internal long SampleTopK(float[] topkValues, long[] topkIndices, float temperature = 1.0f, int topK = 15)
         {
-            int k = topkValues.Length;
+            int available = Math.Min(topkValues.Length, topkIndices.Length);
+            if (available == 0)
+            {
+                return 1024;
+            }
+
+            int k = topK > 0 ? Math.Clamp(topK, 1, available) : available;
+            if (k == 1 || temperature <= 0f)
+            {
+                return topkIndices[0];
+            }
 
             // 应用温度
             if (Math.Abs(temperature - 1.0f) > 0.001f)
@@ -1054,8 +1064,16 @@ namespace AstraTTS.Core.Core
                 }
             }
 
-            // Softmax
-            float maxVal = topkValues.Max();
+            // Softmax (仅在 0..k-1 范围内求 maxVal，避免被截断的候选影响缩放)
+            float maxVal = topkValues[0];
+            for (int i = 1; i < k; i++)
+            {
+                if (topkValues[i] > maxVal)
+                {
+                    maxVal = topkValues[i];
+                }
+            }
+
             float sum = 0;
             for (int i = 0; i < k; i++)
             {
@@ -1245,7 +1263,7 @@ namespace AstraTTS.Core.Core
                         if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
                             threadedSovits.MaxThreads = sovitsOverlapThreads;
 
-                        long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature);
+                        long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature, topK);
                         generatedTokens.Add(currentToken);
                         if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
@@ -1253,24 +1271,26 @@ namespace AstraTTS.Core.Core
                         int lastAudioLength = 0;
                         int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
 
-                        float[] attemptK = kCache, attemptV = vCache;
-                        bool cacheOwnsBuffers = kvBuffersOwned;
-                        if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
+                        if (currentToken < EOS_TOKEN)
                         {
-                            attemptK = (float[])pristineKCache.Clone();
-                            attemptV = (float[])pristineVCache.Clone();
-                            cacheOwnsBuffers = false;
-                        }
-                        gptKvCache = new GptStepCache(this, attemptK, attemptV, topkValues.Length, ownsBuffers: cacheOwnsBuffers);
-                        if (cacheOwnsBuffers) kvBuffersOwned = false;
+                            float[] attemptK = kCache, attemptV = vCache;
+                            bool cacheOwnsBuffers = kvBuffersOwned;
+                            if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
+                            {
+                                attemptK = (float[])pristineKCache.Clone();
+                                attemptV = (float[])pristineVCache.Clone();
+                                cacheOwnsBuffers = false;
+                            }
+                            gptKvCache = new GptStepCache(this, attemptK, attemptV, topkValues.Length, ownsBuffers: cacheOwnsBuffers);
+                            if (cacheOwnsBuffers) kvBuffersOwned = false;
 
-                    for (int step = 0; step < maxSteps; step++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
+                            for (int step = 0; step < maxSteps; step++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
+                                var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
 
-                        currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
+                                currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
                         generatedTokens.Add(currentToken);
                         if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
@@ -1448,9 +1468,10 @@ namespace AstraTTS.Core.Core
                         if (isEOS) break;
                     }
 
-                    // 解码循环结束即注销活跃会话，避免同批其他请求在后续声学收尾期间空转等待
-                    gptKvCache.Dispose();
-                    gptKvCache = null;
+                            // 解码循环结束即注销活跃会话，避免同批其他请求在后续声学收尾期间空转等待
+                            gptKvCache.Dispose();
+                            gptKvCache = null;
+                        }
 
                     if (generatedTokens.Count + 1 >= maxSteps && !generatedTokens.Any(t => t >= 1024))
                     {
@@ -1668,23 +1689,27 @@ namespace AstraTTS.Core.Core
                 while (retryCount < maxRetries)
                 {
                     retryCount++;
+                    const long EOS_TOKEN = 1024;
                     var generatedTokens = new List<long>();
-                    long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature);
-                    generatedTokens.Add(currentToken);
-
-                    using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length, ownsBuffers: false);
+                    long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature, topK);
 
                     int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
-                    const long EOS_TOKEN = 1024;
 
-                    for (int step = 0; step < maxSteps; step++)
+                    if (currentToken < EOS_TOKEN)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
-
-                        currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
-                        if (currentToken >= EOS_TOKEN) break;
                         generatedTokens.Add(currentToken);
+
+                        using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length, ownsBuffers: false);
+
+                        for (int step = 0; step < maxSteps; step++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
+
+                            currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
+                            if (currentToken >= EOS_TOKEN) break;
+                            generatedTokens.Add(currentToken);
+                        }
                     }
 
                     if (generatedTokens.Count + 1 >= maxSteps)
@@ -1717,8 +1742,6 @@ namespace AstraTTS.Core.Core
                 throw new Exception($"推理失败：在 {options.MaxRetries} 次重试后仍未能生成有效的语义序列。");
             }
 
-            // 设置最后一个 token 为 0
-            if (finalResult.Length > 0) finalResult[finalResult.Length - 1] = 0;
             return finalResult;
         }
 
