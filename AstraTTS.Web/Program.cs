@@ -97,6 +97,9 @@ builder.Services.AddSingleton<AstraTtsSdk>(sp =>
 // OpenAI Audio ffmpeg 并发限流器
 builder.Services.AddSingleton<FfmpegProcessLimiter>();
 
+// 模型目录校验缓存（供 TtsController 与 ModelsController 共享）
+builder.Services.AddSingleton<ModelCatalogCache>();
+
 // 使用 BackgroundService 进行后台预热初始化，并注册为单例供健康检查读取启动错误状态
 builder.Services.AddSingleton<TtsWarmupService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TtsWarmupService>());

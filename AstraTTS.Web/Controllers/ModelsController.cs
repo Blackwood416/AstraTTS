@@ -23,8 +23,11 @@ namespace AstraTTS.Web.Controllers
         private readonly ModelCatalogService _catalog;
 
         [ActivatorUtilitiesConstructor]
-        public ModelsController(AstraTtsSdk sdk, ILogger<ModelsController> logger)
-            : this(sdk, new ModelCatalogService(sdk.Config, logger, cache: ModelCatalogService.SharedCache))
+        public ModelsController(
+            AstraTtsSdk sdk,
+            ILogger<ModelsController> logger,
+            ModelCatalogCache? catalogCache = null)
+            : this(sdk, new ModelCatalogService(sdk.Config, logger, cache: catalogCache ?? ModelCatalogService.SharedCache))
         {
         }
 

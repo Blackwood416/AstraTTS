@@ -204,7 +204,8 @@ namespace AstraTTS.Web.Tests
 
         private static (TtsController Controller, ContentionDetectingStream Body) CreateController(
             AstraTtsSdk sdk,
-            CancellationToken requestAborted = default)
+            CancellationToken requestAborted = default,
+            ModelCatalogCache? catalogCache = null)
         {
             var body = new ContentionDetectingStream();
             var httpContext = new DefaultHttpContext
@@ -213,7 +214,10 @@ namespace AstraTTS.Web.Tests
             };
             httpContext.Response.Body = body;
 
-            var controller = new TtsController(sdk, new StreamSessionManager())
+            var controller = new TtsController(
+                sdk,
+                new StreamSessionManager(),
+                catalogCache: catalogCache ?? new ModelCatalogCache())
             {
                 ControllerContext = new ControllerContext { HttpContext = httpContext }
             };
@@ -439,36 +443,30 @@ namespace AstraTTS.Web.Tests
 
             using var fixture = new ConverterTestFixture(script);
             using var sdk = new AstraTtsSdk(fixture.Config);
-            var (controller, body) = CreateController(sdk);
+            var catalogCache = new ModelCatalogCache();
+            var (controller, body) = CreateController(sdk, catalogCache: catalogCache);
 
             var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
-            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+            catalogCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
                 new ModelCatalogEntry("sentinel", "v2", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
                 DateTimeOffset.UtcNow.AddMinutes(5));
 
-            try
-            {
-                await controller.ConverterRun(
-                    ckpt: fixture.CkptPath,
-                    pth: fixture.PthPath,
-                    avatarId: "incomplete_v2",
-                    format: "v2");
+            await controller.ConverterRun(
+                ckpt: fixture.CkptPath,
+                pth: fixture.PthPath,
+                avatarId: "incomplete_v2",
+                format: "v2");
 
-                var events = ParseSseEvents(body.ReadAllUtf8());
-                Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sovits.safetensors"));
-                Assert.DoesNotContain(events, e => e.Type == "success");
-                Assert.DoesNotContain(events, e => e.Type == "refs_dir");
-                Assert.Equal("done", events[^1].Type);
-                Assert.Equal("error", events[^1].Status);
+            var events = ParseSseEvents(body.ReadAllUtf8());
+            Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sovits.safetensors"));
+            Assert.DoesNotContain(events, e => e.Type == "success");
+            Assert.DoesNotContain(events, e => e.Type == "refs_dir");
+            Assert.Equal("done", events[^1].Type);
+            Assert.Equal("error", events[^1].Status);
 
-                var refsDir = Path.Combine(fixture.Config.AvatarsDir, "incomplete_v2", "references");
-                Assert.False(Directory.Exists(refsDir));
-                Assert.True(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
-            }
-            finally
-            {
-                ModelCatalogService.SharedCache.Entries.TryRemove(sentinelKey, out _);
-            }
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "incomplete_v2", "references");
+            Assert.False(Directory.Exists(refsDir));
+            Assert.True(catalogCache.Entries.ContainsKey(sentinelKey));
         }
 
         [Fact]
@@ -521,10 +519,11 @@ namespace AstraTTS.Web.Tests
 
             using var fixture = new ConverterTestFixture(script);
             using var sdk = new AstraTtsSdk(fixture.Config);
-            var (controller, body) = CreateController(sdk);
+            var catalogCache = new ModelCatalogCache();
+            var (controller, body) = CreateController(sdk, catalogCache: catalogCache);
 
             var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
-            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+            catalogCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
                 new ModelCatalogEntry("sentinel", "v5", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
                 DateTimeOffset.UtcNow.AddMinutes(5));
 
@@ -550,7 +549,7 @@ namespace AstraTTS.Web.Tests
 
             var refsDir = Path.Combine(fixture.Config.AvatarsDir, "complete_v5", "references");
             Assert.True(Directory.Exists(refsDir));
-            Assert.False(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
+            Assert.False(catalogCache.Entries.ContainsKey(sentinelKey));
         }
 
         [Fact]

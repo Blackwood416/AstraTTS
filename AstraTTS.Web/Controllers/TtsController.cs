@@ -33,17 +33,20 @@ namespace AstraTTS.Web.Controllers
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
         private readonly AdminEndpointGuard? _adminGuard;
+        private readonly ModelCatalogCache? _catalogCache;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
 
         public TtsController(
             AstraTtsSdk sdk,
             StreamSessionManager sessionManager,
-            AdminEndpointGuard? adminGuard = null)
+            AdminEndpointGuard? adminGuard = null,
+            ModelCatalogCache? catalogCache = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
             _adminGuard = adminGuard;
+            _catalogCache = catalogCache;
         }
 
         private AdminEndpointGuard ResolveAdminGuard()
@@ -51,6 +54,13 @@ namespace AstraTTS.Web.Controllers
             return _adminGuard
                 ?? HttpContext?.RequestServices?.GetService<AdminEndpointGuard>()
                 ?? new AdminEndpointGuard(_sdk, NullLogger<AdminEndpointGuard>.Instance);
+        }
+
+        private ModelCatalogCache ResolveCatalogCache()
+        {
+            return _catalogCache
+                ?? HttpContext?.RequestServices?.GetService<ModelCatalogCache>()
+                ?? ModelCatalogService.SharedCache;
         }
 
         private static List<string> ExtractStreamTokens(HttpRequest request)
@@ -899,7 +909,7 @@ namespace AstraTTS.Web.Controllers
             try
             {
                 await _sdk.ReloadConfigAsync();
-                ModelCatalogService.InvalidateSharedCache();
+                ResolveCatalogCache().Clear();
                 ClearConverterDepCache();
                 return Ok(new { success = true, message = "Configuration reloaded successfully." });
             }
@@ -1015,7 +1025,7 @@ namespace AstraTTS.Web.Controllers
                 var updatedConfig = newConfig.Clone();
                 updatedConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ApplyConfigAsync(updatedConfig);
-                ModelCatalogService.InvalidateSharedCache();
+                ResolveCatalogCache().Clear();
                 ClearConverterDepCache();
                 return Ok(new { success = true, message = "Configuration updated and saved successfully." });
             }
@@ -1074,7 +1084,7 @@ namespace AstraTTS.Web.Controllers
                 PreserveFrozenConfigFields(resetConfig, _sdk.Config);
                 resetConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ReloadConfigAsync();
-                ModelCatalogService.InvalidateSharedCache();
+                ResolveCatalogCache().Clear();
                 ClearConverterDepCache();
 
                 return Ok(new { success = true, message = "Configuration reset to default successfully." });
@@ -1495,7 +1505,7 @@ namespace AstraTTS.Web.Controllers
 
                 updatedConfig.Save(TTSConfig.LoadedPath);
                 await _sdk.ApplyConfigAsync(updatedConfig);
-                ModelCatalogService.InvalidateSharedCache();
+                ResolveCatalogCache().Clear();
                 ClearConverterDepCache();
                 return Ok(new { success = true, message = "Changes saved and reloaded." });
             }
@@ -2325,10 +2335,10 @@ namespace AstraTTS.Web.Controllers
                         await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
                     }
 
-                    // Auto-create references directory and invalidate shared model catalog cache only after verification succeeds
+                    // Auto-create references directory and invalidate model catalog cache only after verification succeeds
                     var refsDir = Path.Combine(_sdk.Config.AvatarsDir, avatarId, "references");
                     Directory.CreateDirectory(refsDir);
-                    ModelCatalogService.InvalidateSharedCache();
+                    ResolveCatalogCache().Clear();
 
                     await SendEvent("success", $"Conversion completed successfully! Exit code: {process.ExitCode}");
                     await SendEvent("refs_dir", refsDir);
