@@ -112,12 +112,10 @@ namespace AstraTTS.Web.Tests
                     AdminApiKey = adminApiKey,
                     Avatars = avatars
                 };
-<<<<<<< HEAD
                 var engine = new FakeEngine();
-                var sdk = new AstraTtsSdk(config, _ => engine);
-=======
-                var sdk = new AstraTtsSdk(config, engineFactory ?? (_ => new FakeEngine()));
->>>>>>> origin/pr/59
+                var sdk = engineFactory is null
+                    ? new AstraTtsSdk(config, _ => engine)
+                    : new AstraTtsSdk(config, engineFactory);
                 await sdk.InitializeAsync();
                 return new TestFixture(root, config, sdk, engine, new StreamSessionManager(maxSessions));
             }
@@ -377,7 +375,6 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
-<<<<<<< HEAD
         public async Task Predict_EnforcesMaxSynthesisTextLengthBoundary()
         {
             Assert.Equal(20000, TtsController.MaxSynthesisTextLength);
@@ -427,7 +424,8 @@ namespace AstraTTS.Web.Tests
             Assert.Equal("audio/pcm", httpAtLimit.Response.ContentType);
             Assert.True(bodyAtLimit.Length > 0);
             Assert.Equal(1, fixture.Engine.PredictStreamCalls);
-=======
+
+        [Fact]
         public async Task GetStream_WhenGetSamplingRateThrowsInvalidOperation_RethrowsAndReleasesSessionAndCts()
         {
             using var fixture = await TestFixture.CreateAsync(
@@ -512,7 +510,6 @@ namespace AstraTTS.Web.Tests
             var (nextController, _, _) = fixture.CreateController();
             var nextResult = await nextController.CreateStreamSession(new TtsRequest { Text = "recovered after cancel" });
             Assert.IsType<OkObjectResult>(nextResult);
->>>>>>> origin/pr/59
         }
     }
 }
