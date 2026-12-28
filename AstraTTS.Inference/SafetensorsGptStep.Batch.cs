@@ -102,10 +102,35 @@ public sealed partial class SafetensorsGptStep
     private int _batchDisposed;
     private BatchWorkspace? _batchWorkspace;
     private int _activeStepCalls;
+    private int _activeSessions;
     private int _leader;
     private double _batchWaitMs = 1.0;
-    private long _lastMultiBatchTicks;
     private bool _batchDebug;
+    private int _lastLeaderTarget;
+    private long _batchWaitSpins;
+
+    internal double BatchWaitMs
+    {
+        get => _batchWaitMs;
+        set => _batchWaitMs = Math.Clamp(value, 0.0, 50.0);
+    }
+
+    internal int ActiveSessions => Volatile.Read(ref _activeSessions);
+    internal int LastLeaderTarget => Volatile.Read(ref _lastLeaderTarget);
+    internal long BatchWaitSpins => Volatile.Read(ref _batchWaitSpins);
+
+    public void BeginDecodeSession() => Interlocked.Increment(ref _activeSessions);
+
+    public void EndDecodeSession()
+    {
+        int current, next;
+        do
+        {
+            current = Volatile.Read(ref _activeSessions);
+            if (current <= 0) return;
+            next = current - 1;
+        } while (Interlocked.CompareExchange(ref _activeSessions, next, current) != current);
+    }
 
     private void InitBatch(int? batchSize)
     {
@@ -213,25 +238,27 @@ public sealed partial class SafetensorsGptStep
 
         int active;
         lock (_batchLock) active = _activeStepCalls;
-        double freq = System.Diagnostics.Stopwatch.Frequency;
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool recentlyMulti = Volatile.Read(ref _lastMultiBatchTicks) != 0 &&
-                             (nowTicks - Volatile.Read(ref _lastMultiBatchTicks)) * 1000.0 / freq < 20.0;
-        int target = recentlyMulti
-            ? _maxBatchSize
-            : Math.Min(_maxBatchSize, Math.Max(1, active));
+        int activeSessions = Volatile.Read(ref _activeSessions);
+        int target = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, activeSessions)));
+        Volatile.Write(ref _lastLeaderTarget, target);
         if (batch.Count < target && _batchWaitMs > 0)
         {
-            long start = nowTicks;
+            double freq = System.Diagnostics.Stopwatch.Frequency;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
             while (batch.Count < target && Volatile.Read(ref _batchDisposed) == 0)
             {
                 if (_pendingSteps.TryDequeue(out var extra)) batch.Add(extra);
-                else if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
-                else Thread.SpinWait(64);
+                else
+                {
+                    int liveSessions = Volatile.Read(ref _activeSessions);
+                    int liveTarget = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, liveSessions)));
+                    if (batch.Count >= liveTarget) break;
+                    if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
+                    Interlocked.Increment(ref _batchWaitSpins);
+                    Thread.SpinWait(64);
+                }
             }
         }
-        if (batch.Count > 1)
-            Volatile.Write(ref _lastMultiBatchTicks, System.Diagnostics.Stopwatch.GetTimestamp());
         bool dbg = _batchDebug;
         long execStart = dbg ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try
@@ -253,7 +280,7 @@ public sealed partial class SafetensorsGptStep
             if (dbg)
             {
                 double execMs = (System.Diagnostics.Stopwatch.GetTimestamp() - execStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Console.WriteLine($"[gpt_batch] count={batch.Count} active={active} target={target} recent={recentlyMulti} execMs={execMs:F2}");
+                Console.WriteLine($"[gpt_batch] count={batch.Count} active={active} sessions={activeSessions} target={target} execMs={execMs:F2}");
             }
         }
         catch (Exception ex)
@@ -810,9 +837,8 @@ public sealed partial class SafetensorsGptStep
 
     /// <summary>
     /// Fused multi-slot multi-head attention across all B * Heads in a single spin-barrier dispatch.
-    /// Eliminates up to 168 per-layer dispatches, partialMax/partialCtx reductions, and serial softmax.
-    /// Preserves bit-exact parity with single-request Step by reproducing the exact segment accumulation
-    /// order for writePos &gt;= 64 while executing everything per-(b,h) in registers with L1-local scores.
+    /// Shares SoftmaxInPlace and AccumulatePvHead with single-request ForwardAttention so B=1 and
+    /// StepBatch stay bit-exact while executing per-(b,h) in registers with L1-local scores.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private unsafe void ForwardAttentionBatch(int layerIndex, int B, int newBase, BatchWorkspace ws)
@@ -823,7 +849,6 @@ public sealed partial class SafetensorsGptStep
 
         void HeadChunk(int tid)
         {
-            float* segBuf = stackalloc float[HeadDim];
             fixed (float* qkvAll = ws.QkvBuf, attnAll = ws.AttnBuf, scoresAll = ws.ScoresPerThread)
             {
                 float* row = scoresAll + tid * CacheSeq;
@@ -859,137 +884,11 @@ public sealed partial class SafetensorsGptStep
                             if (s > max) max = s;
                         }
 
-                        // 2. Softmax (bit-exact MathF.Exp + double sum, parallel across all B * Heads)
-                        double sum = 0.0;
-                        for (int j = 0; j < validLen; j++)
-                        {
-                            float e = MathF.Exp(row[j] - max);
-                            row[j] = e;
-                            sum += e;
-                        }
-                        float inv = sum > 0.0 ? (float)(1.0 / sum) : 0f;
-                        int jj = 0;
-                        if (Avx.IsSupported)
-                        {
-                            var invV = Vector256.Create(inv);
-                            for (; jj + 8 <= validLen; jj += 8)
-                                Avx.Store(row + jj, Avx.Multiply(Avx.LoadVector256(row + jj), invV));
-                        }
-                        for (; jj < validLen; jj++) row[jj] *= inv;
+                        // 2. Vectorized softmax (matches B=1 ForwardAttention bit-for-bit)
+                        SoftmaxInPlace(row, validLen, max);
 
-                        // 3. PV in registers (reproduces exact segment reduction order when writePos >= 64).
-                        if (Avx2.IsSupported && Fma.IsSupported)
-                        {
-                            if (writePos >= 64)
-                            {
-                                var tot0 = Vector256<float>.Zero;
-                                var tot1 = Vector256<float>.Zero;
-                                var tot2 = Vector256<float>.Zero;
-                                var tot3 = Vector256<float>.Zero;
-                                for (int seg = 0; seg < threads; seg++)
-                                {
-                                    int j0 = seg * writePos / threads;
-                                    int j1 = (seg + 1) * writePos / threads;
-                                    var c0 = Vector256<float>.Zero;
-                                    var c1 = Vector256<float>.Zero;
-                                    var c2 = Vector256<float>.Zero;
-                                    var c3 = Vector256<float>.Zero;
-                                    for (int j = j0; j < j1; j++)
-                                    {
-                                        var pv = Avx.BroadcastScalarToVector256(row + j);
-                                        float* vr = vLayer + (long)j * Hidden;
-                                        c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), c0);
-                                        c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), c1);
-                                        c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), c2);
-                                        c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), c3);
-                                    }
-                                    if (seg == 0)
-                                    {
-                                        var pv = Avx.BroadcastScalarToVector256(row + writePos);
-                                        c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 0), c0);
-                                        c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 8), c1);
-                                        c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 16), c2);
-                                        c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vNewHead + 24), c3);
-                                        tot0 = c0; tot1 = c1; tot2 = c2; tot3 = c3;
-                                    }
-                                    else
-                                    {
-                                        tot0 = Avx.Add(tot0, c0);
-                                        tot1 = Avx.Add(tot1, c1);
-                                        tot2 = Avx.Add(tot2, c2);
-                                        tot3 = Avx.Add(tot3, c3);
-                                    }
-                                }
-                                Avx.Store(dst + 0, tot0);
-                                Avx.Store(dst + 8, tot1);
-                                Avx.Store(dst + 16, tot2);
-                                Avx.Store(dst + 24, tot3);
-                            }
-                            else
-                            {
-                                var c0 = Vector256<float>.Zero;
-                                var c1 = Vector256<float>.Zero;
-                                var c2 = Vector256<float>.Zero;
-                                var c3 = Vector256<float>.Zero;
-                                for (int j = 0; j < writePos; j++)
-                                {
-                                    var pv = Avx.BroadcastScalarToVector256(row + j);
-                                    float* vr = vLayer + (long)j * Hidden;
-                                    c0 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 0), c0);
-                                    c1 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 8), c1);
-                                    c2 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 16), c2);
-                                    c3 = Fma.MultiplyAdd(pv, Avx.LoadVector256(vr + 24), c3);
-                                }
-                                var pvn = Avx.BroadcastScalarToVector256(row + writePos);
-                                c0 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 0), c0);
-                                c1 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 8), c1);
-                                c2 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 16), c2);
-                                c3 = Fma.MultiplyAdd(pvn, Avx.LoadVector256(vNewHead + 24), c3);
-                                Avx.Store(dst + 0, c0);
-                                Avx.Store(dst + 8, c1);
-                                Avx.Store(dst + 16, c2);
-                                Avx.Store(dst + 24, c3);
-                            }
-                        }
-                        else
-                        {
-                            for (int d = 0; d < HeadDim; d++) dst[d] = 0f;
-                            if (writePos >= 64)
-                            {
-                                for (int seg = 0; seg < threads; seg++)
-                                {
-                                    int j0 = seg * writePos / threads;
-                                    int j1 = (seg + 1) * writePos / threads;
-                                    for (int d = 0; d < HeadDim; d++) segBuf[d] = 0f;
-                                    for (int j = j0; j < j1; j++)
-                                    {
-                                        float p = row[j];
-                                        float* vr = vLayer + (long)j * Hidden;
-                                        for (int d = 0; d < HeadDim; d++) segBuf[d] += p * vr[d];
-                                    }
-                                    if (seg == 0)
-                                    {
-                                        float p = row[writePos];
-                                        for (int d = 0; d < HeadDim; d++) dst[d] = segBuf[d] + p * vNewHead[d];
-                                    }
-                                    else
-                                    {
-                                        for (int d = 0; d < HeadDim; d++) dst[d] += segBuf[d];
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                for (int j = 0; j < writePos; j++)
-                                {
-                                    float p = row[j];
-                                    float* vr = vLayer + (long)j * Hidden;
-                                    for (int d = 0; d < HeadDim; d++) dst[d] += p * vr[d];
-                                }
-                                float pn = row[writePos];
-                                for (int d = 0; d < HeadDim; d++) dst[d] += pn * vNewHead[d];
-                            }
-                        }
+                        // 3. PV accumulation in registers (matches B=1 ForwardAttention bit-for-bit)
+                        AccumulatePvHead(row, vLayer, vNewHead, writePos, dst);
                     }
                 }
             }

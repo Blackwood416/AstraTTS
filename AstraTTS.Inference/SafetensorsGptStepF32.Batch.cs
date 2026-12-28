@@ -87,10 +87,35 @@ public sealed partial class SafetensorsGptStepF32
     private int _batchDisposed;
     private BatchWorkspace? _batchWorkspace;
     private int _activeStepCalls;
+    private int _activeSessions;
     private int _leader;
     private double _batchWaitMs = 1.0;
-    private long _lastMultiBatchTicks;
     private bool _batchDebug;
+    private int _lastLeaderTarget;
+    private long _batchWaitSpins;
+
+    internal double BatchWaitMs
+    {
+        get => _batchWaitMs;
+        set => _batchWaitMs = Math.Clamp(value, 0.0, 50.0);
+    }
+
+    internal int ActiveSessions => Volatile.Read(ref _activeSessions);
+    internal int LastLeaderTarget => Volatile.Read(ref _lastLeaderTarget);
+    internal long BatchWaitSpins => Volatile.Read(ref _batchWaitSpins);
+
+    public void BeginDecodeSession() => Interlocked.Increment(ref _activeSessions);
+
+    public void EndDecodeSession()
+    {
+        int current, next;
+        do
+        {
+            current = Volatile.Read(ref _activeSessions);
+            if (current <= 0) return;
+            next = current - 1;
+        } while (Interlocked.CompareExchange(ref _activeSessions, next, current) != current);
+    }
 
     private void InitBatch(int? batchSize)
     {
@@ -197,25 +222,27 @@ public sealed partial class SafetensorsGptStepF32
 
         int active;
         lock (_batchLock) active = _activeStepCalls;
-        double freq = System.Diagnostics.Stopwatch.Frequency;
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool recentlyMulti = Volatile.Read(ref _lastMultiBatchTicks) != 0 &&
-                             (nowTicks - Volatile.Read(ref _lastMultiBatchTicks)) * 1000.0 / freq < 20.0;
-        int target = recentlyMulti
-            ? _maxBatchSize
-            : Math.Min(_maxBatchSize, Math.Max(1, active));
+        int activeSessions = Volatile.Read(ref _activeSessions);
+        int target = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, activeSessions)));
+        Volatile.Write(ref _lastLeaderTarget, target);
         if (batch.Count < target && _batchWaitMs > 0)
         {
-            long start = nowTicks;
+            double freq = System.Diagnostics.Stopwatch.Frequency;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
             while (batch.Count < target && Volatile.Read(ref _batchDisposed) == 0)
             {
                 if (_pendingSteps.TryDequeue(out var extra)) batch.Add(extra);
-                else if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
-                else Thread.SpinWait(64);
+                else
+                {
+                    int liveSessions = Volatile.Read(ref _activeSessions);
+                    int liveTarget = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, liveSessions)));
+                    if (batch.Count >= liveTarget) break;
+                    if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
+                    Interlocked.Increment(ref _batchWaitSpins);
+                    Thread.SpinWait(64);
+                }
             }
         }
-        if (batch.Count > 1)
-            Volatile.Write(ref _lastMultiBatchTicks, System.Diagnostics.Stopwatch.GetTimestamp());
         bool dbg = _batchDebug;
         long execStart = dbg ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try
@@ -237,7 +264,7 @@ public sealed partial class SafetensorsGptStepF32
             if (dbg)
             {
                 double execMs = (System.Diagnostics.Stopwatch.GetTimestamp() - execStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Console.WriteLine($"[gpt_batch_f32] count={batch.Count} active={active} target={target} recent={recentlyMulti} execMs={execMs:F2}");
+                Console.WriteLine($"[gpt_batch_f32] count={batch.Count} active={active} sessions={activeSessions} target={target} execMs={execMs:F2}");
             }
         }
         catch (Exception ex)
