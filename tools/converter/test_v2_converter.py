@@ -688,6 +688,122 @@ class V2ConverterStrictTests(unittest.TestCase):
             self.assertEqual(meta["sv_emb_source"], "ref_audio")
             self.assertEqual(meta["sv_emb_sha256"], prov["sv_emb"]["sha256"])
 
+    def test_3d_codebook_checkpoint_injected_into_sovits_and_vq_encoder(self) -> None:
+        import v2_converter
+
+        codebook_2d = self.sovits_sd["quantizer.vq.layers.0._codebook.embed"]
+        codebook_3d = codebook_2d.unsqueeze(0).clone()  # (1, 1024, 768)
+        sd_3d = dict(self.sovits_sd)
+        sd_3d["quantizer.vq.layers.0._codebook.embed"] = codebook_3d
+
+        # 1. sovits.onnx with prefixed vq_model.quantizer.vq.layers.0._codebook.embed
+        sovits_model, sovits_stats = v2_converter.inject_weights_into_model(
+            str(self.templates / "sovits.onnx"),
+            sd_3d,
+            key_prefixes=["vq_model", "model"],
+            graph_kind="sovits",
+        )
+        self.assertEqual(sovits_stats["matched"], sovits_stats["total"])
+        self.assertEqual(sovits_stats["anonymous_matched"], 9)
+        self.assertEqual(sovits_stats["non_trainable_skipped"], 0)
+        sovits_inits = {i.name: numpy_helper.to_array(i) for i in sovits_model.graph.initializer}
+        self.assertEqual(sovits_inits["vq_model.quantizer.vq.layers.0._codebook.embed"].shape, (1024, 768))
+        np.testing.assert_allclose(
+            sovits_inits["vq_model.quantizer.vq.layers.0._codebook.embed"],
+            codebook_2d.numpy(),
+            atol=1e-6,
+        )
+
+        # 2. sovits.onnx with unprefixed quantizer.vq.layers.0._codebook.embed
+        unprefixed_sovits_path = self.root / "sovits_unprefixed_codebook.onnx"
+        unprefixed_model = onnx.load(str(self.templates / "sovits.onnx"))
+        for init in unprefixed_model.graph.initializer:
+            if init.name == "vq_model.quantizer.vq.layers.0._codebook.embed":
+                init.name = "quantizer.vq.layers.0._codebook.embed"
+                break
+        onnx.save(unprefixed_model, str(unprefixed_sovits_path))
+        sovits_unprefixed_out, unprefixed_stats = v2_converter.inject_weights_into_model(
+            str(unprefixed_sovits_path),
+            sd_3d,
+            key_prefixes=["vq_model", "model"],
+            graph_kind="sovits",
+        )
+        self.assertEqual(unprefixed_stats["matched"], unprefixed_stats["total"])
+        unprefixed_inits = {i.name: numpy_helper.to_array(i) for i in sovits_unprefixed_out.graph.initializer}
+        np.testing.assert_allclose(
+            unprefixed_inits["quantizer.vq.layers.0._codebook.embed"],
+            codebook_2d.numpy(),
+            atol=1e-6,
+        )
+
+        # 3. vq_encoder.onnx with the same 3D codebook tensor
+        vq_model, vq_stats = v2_converter.inject_weights_into_model(
+            str(self.templates / "vq_encoder.onnx"),
+            sd_3d,
+            key_prefixes=["vq_model", "vq_model.enc_p"],
+            graph_kind="vq_encoder",
+        )
+        self.assertEqual(vq_stats["matched"], 3)
+        self.assertEqual(vq_stats["total"], 3)
+        self.assertEqual(vq_stats["anonymous_matched"], 1)
+        vq_inits = {i.name: numpy_helper.to_array(i) for i in vq_model.graph.initializer}
+        np.testing.assert_allclose(vq_inits["onnx::MatMul_4001"], codebook_2d.numpy().T, atol=1e-6)
+
+        # 4. Invalid 3D codebook shapes must still be rejected
+        for bad_shape in ((2, 1024, 768), (1, 512, 768)):
+            bad_sd = dict(self.sovits_sd)
+            bad_sd["quantizer.vq.layers.0._codebook.embed"] = torch.zeros(bad_shape, dtype=torch.float32)
+            with self.assertRaises(ValueError):
+                v2_converter.inject_weights_into_model(
+                    str(self.templates / "sovits.onnx"),
+                    bad_sd,
+                    key_prefixes=["vq_model", "model"],
+                    graph_kind="sovits",
+                )
+
+    def test_non_trainable_int64_constant_excluded_from_total_and_passes_verify_model_dir(self) -> None:
+        import shutil
+        import v2_converter
+        import verify_model_dir
+
+        tmpl_with_const = self.root / "templates_with_int64_const"
+        shutil.copytree(self.templates, tmpl_with_const)
+
+        # Append an INT64 shape constant initializer to sovits.onnx template
+        sovits_path = tmpl_with_const / "sovits.onnx"
+        sovits_model = onnx.load(str(sovits_path))
+        orig_init_count = len(sovits_model.graph.initializer)
+        const_val = np.array([1, 1024, 768], dtype=np.int64)
+        sovits_model.graph.initializer.append(numpy_helper.from_array(const_val, name="shape_const_int64"))
+        onnx.save(sovits_model, str(sovits_path))
+
+        out_dir = self.root / "out_with_int64_const"
+        provenance = v2_converter.convert_v2(
+            str(self.gpt_ckpt),
+            str(self.sovits_ckpt),
+            str(out_dir),
+            str(tmpl_with_const),
+            ref_audio=str(self.ref_wav),
+        )
+
+        sovits_stats = provenance["injected_tensors"]["sovits"]
+        self.assertEqual(sovits_stats["non_trainable_skipped"], 1)
+        self.assertEqual(sovits_stats["total"], orig_init_count)
+        self.assertEqual(sovits_stats["matched"], sovits_stats["total"])
+        self.assertEqual(sovits_stats["unmatched"], 0)
+
+        # Constant initializer must remain untouched in the saved ONNX
+        out_sovits = onnx.load(str(out_dir / "sovits.onnx"))
+        out_inits = {i.name: numpy_helper.to_array(i) for i in out_sovits.graph.initializer}
+        np.testing.assert_array_equal(out_inits["shape_const_int64"], const_val)
+
+        # Verify provenance validation in verify_model_dir.py accepts matched == total > 0
+        cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+        report: dict = {"files": {}, "errors": [], "warnings": []}
+        verify_model_dir._validate_v2_provenance(cfg, out_dir, report)
+        self.assertEqual(report["errors"], [], f"Unexpected provenance errors: {report['errors']}")
+        self.assertTrue(report["provenance"]["verified"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

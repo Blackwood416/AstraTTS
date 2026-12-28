@@ -368,6 +368,18 @@ def _build_graph_node_specs(
             raise ValueError(f"sovits.onnx node {PRELU_NODE_NAME}: slope input is not an initializer")
         anonymous_specs[prelu_node.input[1]] = (PRELU_WEIGHT_KEY, None, False, "prelu")
 
+        for codebook_init in (
+            "vq_model.quantizer.vq.layers.0._codebook.embed",
+            "quantizer.vq.layers.0._codebook.embed",
+        ):
+            if codebook_init in initializers:
+                explicit_named_specs[codebook_init] = (
+                    "quantizer.vq.layers.0._codebook.embed",
+                    (1024, 768),
+                    False,
+                    "codebook",
+                )
+
     elif graph_kind == "vq_encoder":
         from vq_encoder_safetensors import resolve_vq_encoder_initializers
 
@@ -473,6 +485,7 @@ def inject_weights_into_model(
 
     # 3. Remaining named initializers.
     unmatched_trainable: list[str] = []
+    non_trainable_skipped = 0
     for init in graph.initializer:
         init_name = init.name
         if init_name in handled:
@@ -483,6 +496,8 @@ def inject_weights_into_model(
             is_trainable = init.data_type in _TRAINABLE_DTYPES or init_name.startswith("onnx::")
             if is_trainable:
                 unmatched_trainable.append(init_name)
+            else:
+                non_trainable_skipped += 1
             continue
 
         target_dtype = np.float16 if init.data_type == TensorProto.FLOAT16 else np.float32
@@ -508,11 +523,12 @@ def inject_weights_into_model(
             f"{unmatched_trainable[:10]}"
         )
 
-    total_inits = len(graph.initializer)
+    total_inits = len(graph.initializer) - non_trainable_skipped
     stats = {
         "matched": matched,
         "anonymous_matched": anonymous_matched,
         "quantized_matched": quantized_matched,
+        "non_trainable_skipped": non_trainable_skipped,
         "total": total_inits,
         "unmatched": 0,
     }
