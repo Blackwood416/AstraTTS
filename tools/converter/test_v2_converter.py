@@ -4,6 +4,7 @@ symmetric per-channel int8 re-quantization, sv_emb.npy handling, and provenance.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import wave
+import zlib
 from pathlib import Path
 
 _CONVERTER_DIR = str(Path(__file__).resolve().parent)
@@ -19,13 +21,66 @@ if _CONVERTER_DIR not in sys.path:
 
 try:
     import numpy as np
+
+    HAS_NUMPY = True
+except ImportError:  # pragma: no cover - stdlib-only environment
+    HAS_NUMPY = False
+
+try:
     import onnx
     from onnx import TensorProto, helper, numpy_helper
     import torch
 
-    HAS_ML_DEPS = True
-except ImportError:  # pragma: no cover - stdlib-only environment
+    HAS_ML_DEPS = HAS_NUMPY
+except ImportError:  # pragma: no cover - lightweight environment without torch
     HAS_ML_DEPS = False
+
+# Golden Kaldi FBank + per-utterance CMVN reference output (shape [6, 80], float32 little-endian,
+# zlib + base64) generated with torchaudio.compliance.kaldi.fbank(sample_frequency=16000,
+# num_mel_bins=80, frame_length=25.0, frame_shift=10.0, dither=0.0, preemphasis_coefficient=0.97,
+# remove_dc_offset=True, window_type="povey", low_freq=20.0, high_freq=0.0).
+_KALDI_GOLDEN_FBANK_B64 = (
+    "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"
+)
+
+
+def _make_kaldi_golden_signal(sample_rate: int = 16000, num_samples: int = 1200) -> "np.ndarray":
+    t = np.arange(num_samples, dtype=np.float64) / sample_rate
+    sig = (
+        0.30 * np.sin(2.0 * np.pi * (160.0 * t + 120.0 * t * t))
+        + 0.22 * np.sin(2.0 * np.pi * (480.0 * t + 350.0 * t * t) + 0.5)
+        + 0.18 * np.sin(2.0 * np.pi * (1250.0 * t + 900.0 * t * t) + 1.2)
+        + 0.14 * np.sin(2.0 * np.pi * (2800.0 * t + 1600.0 * t * t) + 2.1)
+        + 0.10 * np.sin(2.0 * np.pi * (5100.0 * t + 2400.0 * t * t) + 0.3)
+        + 0.05 * np.cos(2.0 * np.pi * 65.0 * t)
+    )
+    return sig.astype(np.float32)
 
 
 def _make_dummy_wav(path: Path, sample_rate: int = 32000, duration_s: float = 0.25) -> None:
@@ -530,6 +585,8 @@ class V2ConverterStrictTests(unittest.TestCase):
         cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["model"]["version"], "v2ProPlus")
         self.assertEqual(cfg["provenance"]["sv_emb"]["source"], "ref_audio")
+        self.assertEqual(cfg["provenance"]["sv_emb"]["feature_pipeline"], v2_converter.SV_EMB_FEATURE_PIPELINE)
+        self.assertEqual(cfg["provenance"]["sv_emb"]["resampler"], v2_converter.SV_EMB_RESAMPLER)
         self.assertEqual(
             cfg["provenance"]["sv_emb"]["sha256"],
             hashlib.sha256((out_dir / "sv_emb.npy").read_bytes()).hexdigest(),
@@ -687,6 +744,190 @@ class V2ConverterStrictTests(unittest.TestCase):
             self.assertEqual(meta["anonymous_injected_tensors"], str(prov["injected_tensors"][comp]["anonymous_matched"]))
             self.assertEqual(meta["sv_emb_source"], "ref_audio")
             self.assertEqual(meta["sv_emb_sha256"], prov["sv_emb"]["sha256"])
+
+
+@unittest.skipUnless(HAS_NUMPY, "requires numpy")
+class V2AudioFBankAndProvenanceTests(unittest.TestCase):
+    """Pure-NumPy Kaldi FBank, bandlimited resampling, and provenance verification tests.
+
+    Runs without torch, torchaudio, or scipy.
+    """
+
+    def test_mel_filterbank_80_distinct_channels_no_duplicates(self) -> None:
+        import v2_converter
+
+        filters = v2_converter._kaldi_mel_filterbank(
+            num_mel_bins=80,
+            n_fft=512,
+            sample_rate=16000,
+            low_freq=20.0,
+            high_freq=0.0,
+        )
+        self.assertEqual(filters.shape, (80, 257))
+        self.assertTrue(np.all(np.linalg.norm(filters, axis=1) > 0.0))
+
+        # Verify zero duplicate channel pairs across all 80 Mel filters
+        for i in range(80):
+            for j in range(i + 1, 80):
+                self.assertFalse(
+                    np.allclose(filters[i], filters[j], atol=1e-7),
+                    f"Mel filter channels {i} and {j} collapsed to identical weights",
+                )
+        self.assertGreater(float(np.linalg.norm(filters[1] - filters[2])), 0.1)
+        self.assertGreater(float(np.linalg.norm(filters[7] - filters[8])), 0.1)
+
+        # Verify compute_fbank_80 output channels are also distinct (including (1, 2) and (7, 8))
+        sig = _make_kaldi_golden_signal(num_samples=3200)
+        fbank = v2_converter.compute_fbank_80(sig, sample_rate=16000)
+        self.assertEqual(fbank.dtype, np.float32)
+        self.assertEqual(fbank.shape[0], 1)
+        self.assertEqual(fbank.shape[2], 80)
+        self.assertTrue(np.isfinite(fbank).all())
+        self.assertGreater(float(np.max(np.abs(fbank[0, :, 1] - fbank[0, :, 2]))), 1e-3)
+        self.assertGreater(float(np.max(np.abs(fbank[0, :, 7] - fbank[0, :, 8]))), 1e-3)
+
+    def test_compute_fbank_80_matches_kaldi_golden_and_live_torchaudio(self) -> None:
+        import v2_converter
+
+        sig = _make_kaldi_golden_signal()
+        ours = v2_converter.compute_fbank_80(sig, sample_rate=16000)[0]
+
+        golden_bytes = zlib.decompress(base64.b64decode(_KALDI_GOLDEN_FBANK_B64))
+        golden = np.frombuffer(golden_bytes, dtype="<f4").reshape(6, 80)
+
+        self.assertEqual(ours.shape, golden.shape)
+        mae = float(np.mean(np.abs(ours - golden)))
+        cos_sim = float(
+            np.dot(ours.ravel(), golden.ravel())
+            / (np.linalg.norm(ours) * np.linalg.norm(golden))
+        )
+        self.assertLess(mae, 1e-4, f"MAE vs Kaldi golden too large: {mae}")
+        self.assertGreater(cos_sim, 0.9999, f"Cosine similarity vs Kaldi golden too low: {cos_sim}")
+
+        # Also validate against live torchaudio.compliance.kaldi.fbank when installed
+        try:
+            import torch as _torch
+            import torchaudio.compliance.kaldi as _kaldi
+        except ImportError:
+            return
+
+        rng = np.random.default_rng(42)
+        for label, wav in (
+            ("golden_chirp", sig),
+            ("broadband_noise", (rng.standard_normal(4800) * 0.2).astype(np.float32)),
+        ):
+            actual = v2_converter.compute_fbank_80(wav, sample_rate=16000)[0]
+            ref_raw = _kaldi.fbank(
+                _torch.from_numpy(wav).unsqueeze(0),
+                num_mel_bins=80,
+                frame_length=25.0,
+                frame_shift=10.0,
+                dither=0.0,
+                preemphasis_coefficient=0.97,
+                remove_dc_offset=True,
+                window_type="povey",
+                low_freq=20.0,
+                high_freq=0.0,
+                sample_frequency=16000.0,
+            )
+            ref = (ref_raw - ref_raw.mean(dim=0, keepdim=True)).numpy()
+            self.assertEqual(actual.shape, ref.shape, label)
+            live_mae = float(np.mean(np.abs(actual - ref)))
+            live_cos = float(
+                np.dot(actual.ravel(), ref.ravel())
+                / (np.linalg.norm(actual) * np.linalg.norm(ref))
+            )
+            self.assertLess(live_mae, 1e-4, f"{label}: MAE={live_mae}")
+            self.assertGreater(live_cos, 0.9999, f"{label}: CosSim={live_cos}")
+
+    def test_load_audio_16k_anti_aliasing_suppresses_12khz_tone_at_48khz(self) -> None:
+        import v2_converter
+
+        sr = 48000
+        dur = 1.0
+        t = np.arange(int(sr * dur), dtype=np.float64) / sr
+        tone_12k = 0.8 * np.sin(2.0 * np.pi * 12000.0 * t)
+        in_rms = float(np.sqrt(np.mean(tone_12k ** 2)))
+
+        # 1. Explicitly test pure-NumPy polyphase resampler
+        resampled_np = v2_converter._resample_poly_numpy(tone_12k.astype(np.float32), sr, 16000)
+        self.assertEqual(resampled_np.dtype, np.float32)
+        self.assertEqual(resampled_np.size, 16000)
+        full_db_np = 20.0 * np.log10(float(np.sqrt(np.mean(resampled_np.astype(np.float64) ** 2))) / in_rms)
+        mid_db_np = 20.0 * np.log10(
+            float(np.sqrt(np.mean(resampled_np[64:-64].astype(np.float64) ** 2))) / in_rms
+        )
+        self.assertLess(full_db_np, -50.0, f"Pure-NumPy full attenuation {full_db_np:.2f} dB not < -50 dB")
+        self.assertLess(mid_db_np, -60.0, f"Pure-NumPy interior attenuation {mid_db_np:.2f} dB not < -60 dB")
+
+        # 2. Test end-to-end WAV loading via load_audio_16k
+        with tempfile.TemporaryDirectory(prefix="astratts_resample_test_") as td:
+            wav_path = Path(td) / "tone12k_48k.wav"
+            pcm = np.clip(np.round(tone_12k * 32767.0), -32768, 32767).astype("<i2")
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+            loaded = v2_converter.load_audio_16k(wav_path)
+            self.assertEqual(loaded.dtype, np.float32)
+            self.assertEqual(loaded.size, 16000)
+            loaded_db = 20.0 * np.log10(float(np.sqrt(np.mean(loaded.astype(np.float64) ** 2))) / in_rms)
+            self.assertLess(loaded_db, -50.0, f"load_audio_16k attenuation {loaded_db:.2f} dB not < -50 dB")
+
+        # 3. Verify passband preservation across 48 kHz, 44.1 kHz, and 32 kHz
+        for in_sr in (48000, 44100, 32000):
+            t_in = np.arange(int(in_sr * 0.5), dtype=np.float64) / in_sr
+            sig_1k = (0.5 * np.sin(2.0 * np.pi * 1000.0 * t_in)).astype(np.float32)
+            out = v2_converter._resample_poly_numpy(sig_1k, in_sr, 16000)
+            t_out = np.arange(out.size, dtype=np.float64) / 16000.0
+            expected = 0.5 * np.sin(2.0 * np.pi * 1000.0 * t_out)
+            max_err = float(np.max(np.abs(out[64:-64] - expected[64:-64])))
+            self.assertLess(max_err, 1e-4, f"Passband error too large for {in_sr} Hz -> 16000 Hz: {max_err}")
+
+    def test_verifier_warns_on_legacy_ref_audio_missing_feature_pipeline(self) -> None:
+        import test_verify_model_dir as tvmd
+        import verify_model_dir as verifier
+
+        with tempfile.TemporaryDirectory(prefix="astratts_prov_warn_test_") as td:
+            root = Path(td)
+            shared_bert = root / "shared_bert.safetensors"
+            tvmd.build_component(shared_bert, "bert")
+
+            # 1. Kaldi-stamped ref_audio bundle -> valid, zero warnings
+            kaldi_dir = tvmd.make_model_dir(root / "kaldi_v2", "v2", include_bert=True)
+            kaldi_report = verifier.verify_model_dir(kaldi_dir, shared_bert=shared_bert)
+            self.assertTrue(kaldi_report["valid"], kaldi_report["errors"])
+            self.assertEqual(kaldi_report["warnings"], [])
+
+            # 2. Legacy ref_audio bundle missing feature_pipeline -> valid, warning emitted
+            legacy_dir = tvmd.make_model_dir(root / "legacy_v2", "v2", include_bert=True)
+            cfg_path = legacy_dir / "config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["provenance"]["sv_emb"].pop("feature_pipeline", None)
+            cfg["provenance"]["sv_emb"].pop("resampler", None)
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            legacy_report = verifier.verify_model_dir(legacy_dir, shared_bert=shared_bert)
+            self.assertTrue(legacy_report["valid"], legacy_report["errors"])
+            self.assertTrue(
+                any("feature_pipeline" in w and "reconvert" in w for w in legacy_report["warnings"]),
+                legacy_report["warnings"],
+            )
+
+            # 3. explicit_sv_emb bundle without feature_pipeline -> valid, zero warnings
+            explicit_dir = tvmd.make_model_dir(root / "explicit_v2", "v2", include_bert=True)
+            ecfg_path = explicit_dir / "config.json"
+            ecfg = json.loads(ecfg_path.read_text(encoding="utf-8"))
+            ecfg["provenance"]["sv_emb"]["source"] = "explicit_sv_emb"
+            ecfg["provenance"]["sv_emb"].pop("feature_pipeline", None)
+            ecfg["provenance"]["sv_emb"].pop("resampler", None)
+            ecfg_path.write_text(json.dumps(ecfg, indent=2), encoding="utf-8")
+
+            explicit_report = verifier.verify_model_dir(explicit_dir, shared_bert=shared_bert)
+            self.assertTrue(explicit_report["valid"], explicit_report["errors"])
+            self.assertEqual(explicit_report["warnings"], [])
 
 
 if __name__ == "__main__":

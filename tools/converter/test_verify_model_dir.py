@@ -175,6 +175,8 @@ def make_v2_config(sv_emb_sha256: str | None = None, *, include_provenance: bool
             },
             "sv_emb": {
                 "source": "ref_audio",
+                "feature_pipeline": verifier.EXPECTED_SV_EMB_FEATURE_PIPELINE,
+                "resampler": "bandlimited_sinc_16k",
                 "sha256": sv_emb_sha256 or ("c" * 64),
                 "elements": 20480,
                 "dtype": "float32",
@@ -713,6 +715,65 @@ class VerifyModelDirTests(unittest.TestCase):
         report = self._verify(model_dir)
         self.assertFalse(report["valid"])
         self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+    def test_v2_ref_audio_feature_pipeline_provenance_warnings(self) -> None:
+        # 1. Valid Kaldi-stamped ref_audio passes with zero warnings
+        valid_dir = make_model_dir(self.root / "v2_kaldi_ok", "v2", include_bert=True)
+        valid_report = self._verify(valid_dir)
+        self.assertTrue(valid_report["valid"], valid_report["errors"])
+        self.assertEqual(valid_report["warnings"], [])
+
+        # 2. Legacy ref_audio missing feature_pipeline warns (does not fail)
+        legacy_dir = make_model_dir(self.root / "v2_legacy_ref_audio", "v2", include_bert=True)
+        cfg_path = legacy_dir / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["provenance"]["sv_emb"].pop("feature_pipeline", None)
+        cfg["provenance"]["sv_emb"].pop("resampler", None)
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        legacy_report = self._verify(legacy_dir)
+        self.assertTrue(legacy_report["valid"], legacy_report["errors"])
+        self.assertTrue(
+            any("feature_pipeline" in w and "reconvert" in w for w in legacy_report["warnings"]),
+            legacy_report["warnings"],
+        )
+
+        # 3. Mismatched feature_pipeline on ref_audio warns (does not fail)
+        mismatch_dir = make_model_dir(self.root / "v2_mismatch_ref_audio", "v2", include_bert=True)
+        mcfg_path = mismatch_dir / "config.json"
+        mcfg = json.loads(mcfg_path.read_text(encoding="utf-8"))
+        mcfg["provenance"]["sv_emb"]["feature_pipeline"] = "legacy_hann_v0"
+        mcfg_path.write_text(json.dumps(mcfg, indent=2), encoding="utf-8")
+        mismatch_report = self._verify(mismatch_dir)
+        self.assertTrue(mismatch_report["valid"], mismatch_report["errors"])
+        self.assertTrue(
+            any("legacy_hann_v0" in w and "reconvert" in w for w in mismatch_report["warnings"]),
+            mismatch_report["warnings"],
+        )
+
+        # 4. explicit_sv_emb without feature_pipeline produces zero warnings
+        explicit_dir = make_model_dir(self.root / "v2_explicit_sv", "v2", include_bert=True)
+        ecfg_path = explicit_dir / "config.json"
+        ecfg = json.loads(ecfg_path.read_text(encoding="utf-8"))
+        ecfg["provenance"]["sv_emb"]["source"] = "explicit_sv_emb"
+        ecfg["provenance"]["sv_emb"].pop("feature_pipeline", None)
+        ecfg["provenance"]["sv_emb"].pop("resampler", None)
+        ecfg_path.write_text(json.dumps(ecfg, indent=2), encoding="utf-8")
+        explicit_report = self._verify(explicit_dir)
+        self.assertTrue(explicit_report["valid"], explicit_report["errors"])
+        self.assertEqual(explicit_report["warnings"], [])
+
+        # 5. template_fallback without feature_pipeline only emits template_fallback warning
+        fb_dir = make_model_dir(self.root / "v2_template_fb", "v2", include_bert=True)
+        fcfg_path = fb_dir / "config.json"
+        fcfg = json.loads(fcfg_path.read_text(encoding="utf-8"))
+        fcfg["provenance"]["sv_emb"]["source"] = "template_fallback"
+        fcfg["provenance"]["sv_emb"].pop("feature_pipeline", None)
+        fcfg["provenance"]["sv_emb"].pop("resampler", None)
+        fcfg_path.write_text(json.dumps(fcfg, indent=2), encoding="utf-8")
+        fb_report = self._verify(fb_dir)
+        self.assertTrue(fb_report["valid"], fb_report["errors"])
+        self.assertTrue(any("template_fallback" in w for w in fb_report["warnings"]), fb_report["warnings"])
+        self.assertFalse(any("feature_pipeline" in w for w in fb_report["warnings"]), fb_report["warnings"])
 
     def test_v2_mismatched_sv_emb_sha256_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_sv_sha", "v2")
