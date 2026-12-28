@@ -79,10 +79,8 @@ def _make_test_onnx(path: Path) -> None:
 
 
 class ShrinkWeightsToFp16Tests(unittest.TestCase):
-    @unittest.skipUnless(HAS_ONNXRUNTIME, "requires onnxruntime")
     def test_guards_keep_unsafe_initializers_fp32_and_convert_normal_weights(self) -> None:
         import onnx
-        import onnxruntime as ort
         from onnx import TensorProto, numpy_helper
 
         with tempfile.TemporaryDirectory(prefix="v5_fp16_guard_") as tmp:
@@ -120,8 +118,18 @@ class ShrinkWeightsToFp16Tests(unittest.TestCase):
             self.assertIn("int_indices", inits)
             self.assertEqual(inits["int_indices"].data_type, TensorProto.INT64)
 
-            # Graph remains valid and runnable in ORT with optimizations disabled
+            # Graph remains valid ONNX
             onnx.checker.check_model(model)
+
+    @unittest.skipUnless(HAS_ONNXRUNTIME, "requires onnxruntime")
+    def test_shrunk_graph_runs_in_onnxruntime(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_fp16_guard_ort_") as tmp:
+            model_path = Path(tmp) / "test.onnx"
+            _make_test_onnx(model_path)
+
+            V.shrink_weights_to_fp16(str(model_path))
+
+            # Graph remains runnable in ORT with optimizations disabled
             sess = V._ort_session(str(model_path))
             x = np.ones((1, 16), dtype=np.float32) * 0.1
             y, idx = sess.run(None, {"x": x})

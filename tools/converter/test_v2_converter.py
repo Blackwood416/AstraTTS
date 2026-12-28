@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pickle
 import subprocess
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 _CONVERTER_DIR = str(Path(__file__).resolve().parent)
 if _CONVERTER_DIR not in sys.path:
@@ -21,11 +23,20 @@ try:
     import numpy as np
     import onnx
     from onnx import TensorProto, helper, numpy_helper
-    import torch
 
     HAS_ML_DEPS = True
 except ImportError:  # pragma: no cover - stdlib-only environment
     HAS_ML_DEPS = False
+
+
+def _save_mock_checkpoint(payload: dict, path: Path) -> None:
+    with path.open("wb") as fh:
+        pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _load_mock_checkpoint(path: str, _desc: str = "Model") -> dict:
+    with open(path, "rb") as fh:
+        return pickle.load(fh)
 
 
 def _make_dummy_wav(path: Path, sample_rate: int = 32000, duration_s: float = 0.25) -> None:
@@ -58,13 +69,13 @@ def _make_synthetic_sv_onnx(path: Path) -> None:
     onnx.save(model, str(path))
 
 
-def _build_gpt_state_dict(seed: int = 7) -> dict[str, torch.Tensor]:
+def _build_gpt_state_dict(seed: int = 7) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
 
-    def t(shape: tuple[int, ...]) -> torch.Tensor:
-        return torch.from_numpy(rng.standard_normal(shape).astype(np.float32) * 0.1)
+    def t(shape: tuple[int, ...]) -> np.ndarray:
+        return (rng.standard_normal(shape).astype(np.float32) * 0.1)
 
-    sd: dict[str, torch.Tensor] = {
+    sd: dict[str, np.ndarray] = {
         "t2s_model.model.ar_text_position.alpha": t((1,)),
         "t2s_model.model.ar_audio_position.alpha": t((1,)),
         "t2s_model.model.ar_text_embedding.word_embeddings.weight": t((732, 512)),
@@ -215,14 +226,14 @@ def _build_gpt_step_template(path: Path, *, quantized: bool = False) -> None:
     onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), str(path))
 
 
-def _build_sovits_state_dict_and_templates(sovits_onnx_path: Path, vq_onnx_path: Path, seed: int = 11) -> dict[str, torch.Tensor]:
+def _build_sovits_state_dict_and_templates(sovits_onnx_path: Path, vq_onnx_path: Path, seed: int = 11) -> dict[str, np.ndarray]:
     """Build a minimal-but-complete V2ProPlus SoVITS state_dict plus matching sovits.onnx & vq_encoder.onnx."""
     from sovits_safetensors import MATMUL_MAP, PRELU_NODE_NAME
 
     rng = np.random.default_rng(seed)
 
-    def t(shape: tuple[int, ...]) -> torch.Tensor:
-        return torch.from_numpy(rng.standard_normal(shape).astype(np.float32) * 0.1)
+    def t(shape: tuple[int, ...]) -> np.ndarray:
+        return (rng.standard_normal(shape).astype(np.float32) * 0.1)
 
     # PyTorch linear shapes [out, in] for the 8 anonymous MatMul weights
     matmul_pt_shapes = {
@@ -236,7 +247,7 @@ def _build_sovits_state_dict_and_templates(sovits_onnx_path: Path, vq_onnx_path:
         "ge_to512.weight": (512, 1024),
     }
 
-    sd: dict[str, torch.Tensor] = {
+    sd: dict[str, np.ndarray] = {
         "ssl_proj.weight": t((768, 768, 2)),
         "ssl_proj.bias": t((768,)),
         "quantizer.vq.layers.0._codebook.embed": t((1024, 768)),
@@ -317,10 +328,12 @@ def _build_sovits_state_dict_and_templates(sovits_onnx_path: Path, vq_onnx_path:
     return sd
 
 
-@unittest.skipUnless(HAS_ML_DEPS, "requires numpy, onnx, and torch")
+@unittest.skipUnless(HAS_ML_DEPS, "requires numpy and onnx")
 class V2ConverterStrictTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        import v2_converter
+
         cls._tmp = tempfile.TemporaryDirectory(prefix="astratts_v2_conv_test_")
         cls.root = Path(cls._tmp.name)
         cls.templates = cls.root / "templates"
@@ -345,60 +358,66 @@ class V2ConverterStrictTests(unittest.TestCase):
 
         cls.gpt_ckpt = cls.root / "user_gpt.ckpt"
         cls.sovits_ckpt = cls.root / "user_sovits.pth"
-        torch.save({"weight": cls.gpt_sd}, str(cls.gpt_ckpt))
-        torch.save(
+        _save_mock_checkpoint({"weight": cls.gpt_sd}, cls.gpt_ckpt)
+        _save_mock_checkpoint(
             {"weight": cls.sovits_sd, "config": {"data": {"sampling_rate": 32000}}},
-            str(cls.sovits_ckpt),
+            cls.sovits_ckpt,
         )
         cls.ref_wav = cls.root / "ref.wav"
         _make_dummy_wav(cls.ref_wav)
 
+        cls._load_ckpt_patcher = mock.patch.object(
+            v2_converter, "load_checkpoint", side_effect=_load_mock_checkpoint
+        )
+        cls._load_ckpt_patcher.start()
+
     @classmethod
     def tearDownClass(cls) -> None:
+        cls._load_ckpt_patcher.stop()
         cls._tmp.cleanup()
 
     def test_v3v4_checkpoint_rejected_by_detect_version_and_cli(self) -> None:
+        import v2_converter
         import v5_export
 
         v3v4_ckpt = self.root / "s2Gv4.pth"
-        torch.save(
+        _save_mock_checkpoint(
             {
                 "weight": {
-                    "cfm.estimator.proj_out.weight": torch.zeros((100, 1024)),
-                    "ssl_proj.weight": torch.zeros((768, 768, 2)),
-                    "cfm.estimator.d_embed.0.weight": torch.zeros((512, 512)),
+                    "cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+                    "ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+                    "cfm.estimator.d_embed.0.weight": np.zeros((512, 512), dtype=np.float32),
                 },
                 "config": {},
             },
-            str(v3v4_ckpt),
+            v3v4_ckpt,
         )
-        loaded = v5_export.load_checkpoint(str(v3v4_ckpt))
-        with self.assertRaises(v5_export.UnsupportedCheckpointVersionError) as ctx:
-            v5_export.detect_version(loaded, None)
-        self.assertIn("cfm.estimator.d_embed.*", str(ctx.exception))
-        self.assertIn("v3/v4", str(ctx.exception))
+        with mock.patch.object(v5_export, "load_checkpoint", side_effect=_load_mock_checkpoint):
+            loaded = v5_export.load_checkpoint(str(v3v4_ckpt))
+            with self.assertRaises(v5_export.UnsupportedCheckpointVersionError) as ctx:
+                v5_export.detect_version(loaded, None)
+            self.assertIn("cfm.estimator.d_embed.*", str(ctx.exception))
+            self.assertIn("v3/v4", str(ctx.exception))
 
-        out_dir = self.root / "should_not_exist_v4"
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(Path(_CONVERTER_DIR) / "v2_converter.py"),
-                "--sovits",
-                str(v3v4_ckpt),
-                "--out",
-                str(out_dir),
-                "--templates",
-                str(self.templates),
-                "--no_native",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        combined = proc.stdout + proc.stderr
-        self.assertIn("v3/v4", combined)
-        self.assertIn("cfm.estimator.d_embed.*", combined)
-        self.assertFalse(out_dir.exists())
+            out_dir = self.root / "should_not_exist_v4"
+            with self.assertLogs(v2_converter.logger, level="ERROR") as logs:
+                with self.assertRaises(SystemExit) as exit_ctx:
+                    v2_converter.main(
+                        [
+                            "--sovits",
+                            str(v3v4_ckpt),
+                            "--out",
+                            str(out_dir),
+                            "--templates",
+                            str(self.templates),
+                            "--no_native",
+                        ]
+                    )
+            self.assertNotEqual(exit_ctx.exception.code, 0)
+            combined = "\n".join(logs.output)
+            self.assertIn("v3/v4", combined)
+            self.assertIn("cfm.estimator.d_embed.*", combined)
+            self.assertFalse(out_dir.exists())
 
     def test_missing_required_v2_key_fails_before_writing_dir(self) -> None:
         import v2_converter
@@ -406,7 +425,7 @@ class V2ConverterStrictTests(unittest.TestCase):
         bad_sovits = dict(self.sovits_sd)
         del bad_sovits["prelu.weight"]
         bad_path = self.root / "bad_sovits.pth"
-        torch.save({"weight": bad_sovits}, str(bad_path))
+        _save_mock_checkpoint({"weight": bad_sovits}, bad_path)
 
         out_dir = self.root / "out_missing_key"
         with self.assertRaises(ValueError) as ctx:
@@ -424,9 +443,9 @@ class V2ConverterStrictTests(unittest.TestCase):
         import v2_converter
 
         bad_gpt = dict(self.gpt_sd)
-        bad_gpt["t2s_model.model.h.layers.0.linear1.weight"] = torch.zeros((1024, 512))  # wrong shape
+        bad_gpt["t2s_model.model.h.layers.0.linear1.weight"] = np.zeros((1024, 512), dtype=np.float32)  # wrong shape
         bad_gpt_path = self.root / "bad_gpt_shape.ckpt"
-        torch.save({"weight": bad_gpt}, str(bad_gpt_path))
+        _save_mock_checkpoint({"weight": bad_gpt}, bad_gpt_path)
 
         out_dir = self.root / "out_shape_mismatch"
         with self.assertRaises(ValueError) as ctx:
@@ -490,7 +509,7 @@ class V2ConverterStrictTests(unittest.TestCase):
         enc_nodes = {(n.op_type, n.name): n for n in enc_model.graph.node}
         for node_name, _out_name, pt_key, _shape in get_matmul_mappings():
             w_init_name = enc_nodes[("MatMul", node_name)].input[1]
-            expected = self.gpt_sd[f"t2s_model.model.{pt_key}"].numpy().T
+            expected = self.gpt_sd[f"t2s_model.model.{pt_key}"].T
             np.testing.assert_allclose(enc_inits[w_init_name], expected, atol=1e-6)
 
         sovits_model = onnx.load(str(out_dir / "sovits.onnx"))
@@ -498,12 +517,12 @@ class V2ConverterStrictTests(unittest.TestCase):
         sovits_nodes = {(n.op_type, n.name): n for n in sovits_model.graph.node}
         for node_name, pt_key in MATMUL_MAP.items():
             w_init_name = sovits_nodes[("MatMul", node_name)].input[1]
-            expected = self.sovits_sd[pt_key].numpy().T
+            expected = self.sovits_sd[pt_key].T
             np.testing.assert_allclose(sovits_inits[w_init_name], expected, atol=1e-6)
         prelu_init = sovits_nodes[("PRelu", PRELU_NODE_NAME)].input[1]
         np.testing.assert_allclose(
             sovits_inits[prelu_init],
-            self.sovits_sd["prelu.weight"].numpy().reshape(1024, 1),
+            self.sovits_sd["prelu.weight"].reshape(1024, 1),
             atol=1e-6,
         )
 
@@ -511,7 +530,7 @@ class V2ConverterStrictTests(unittest.TestCase):
         vq_inits = {i.name: numpy_helper.to_array(i) for i in vq_model.graph.initializer}
         np.testing.assert_allclose(
             vq_inits["onnx::MatMul_4001"],
-            self.sovits_sd["quantizer.vq.layers.0._codebook.embed"].numpy().T,
+            self.sovits_sd["quantizer.vq.layers.0._codebook.embed"].T,
             atol=1e-6,
         )
 
@@ -576,7 +595,7 @@ class V2ConverterStrictTests(unittest.TestCase):
             self.assertEqual(q.dtype, np.int8)
             self.assertEqual(scale.dtype, np.float32)
             self.assertTrue(np.all(zp == 0))
-            expected = self.gpt_sd[f"t2s_model.model.{pt_key}"].numpy().T
+            expected = self.gpt_sd[f"t2s_model.model.{pt_key}"].T
             reconstructed = q.astype(np.float32) * scale[None, :]
             max_err = np.max(np.abs(reconstructed - expected))
             self.assertLessEqual(max_err, float(np.max(scale)) * 0.5001 + 1e-6)

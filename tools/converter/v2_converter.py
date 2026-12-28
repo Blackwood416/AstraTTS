@@ -47,7 +47,6 @@ if _CONVERTER_DIR not in sys.path:
 import numpy as np
 import onnx
 from onnx import TensorProto, numpy_helper
-import torch
 
 from v5_export import UnsupportedCheckpointVersionError
 
@@ -122,7 +121,7 @@ def load_checkpoint(path: str, desc: str = "Model", *, allow_unsafe_pickle: bool
     return ckpt
 
 
-def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
+def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, Any]:
     if isinstance(ckpt, dict):
         if "weight" in ckpt:
             weights = ckpt["weight"]
@@ -133,15 +132,22 @@ def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
     else:
         weights = ckpt
 
-    cleaned: dict[str, torch.Tensor] = {}
+    torch_mod = sys.modules.get("torch")
+    tensor_type = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    cleaned: dict[str, Any] = {}
     for k, v in weights.items():
-        if isinstance(v, torch.Tensor):
-            clean_k = k
-            if clean_k.startswith("module."):
-                clean_k = clean_k[7:]
-            if clean_k.startswith("_orig_mod."):
-                clean_k = clean_k[10:]
-            cleaned[clean_k] = v.detach().cpu()
+        if isinstance(v, np.ndarray):
+            arr: Any = v
+        elif tensor_type is not None and isinstance(v, tensor_type):
+            arr = v.detach().cpu()
+        else:
+            continue
+        clean_k = k
+        if clean_k.startswith("module."):
+            clean_k = clean_k[7:]
+        if clean_k.startswith("_orig_mod."):
+            clean_k = clean_k[10:]
+        cleaned[clean_k] = arr
     return cleaned
 
 
