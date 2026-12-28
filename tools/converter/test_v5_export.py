@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import tempfile
@@ -20,6 +21,9 @@ for _p in (_CONVERTER_DIR, _TOOLS_DIR):
 
 import v5_export as V  # noqa: E402
 import verify_v5_streaming as S  # noqa: E402
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_ONNXRUNTIME = importlib.util.find_spec("onnxruntime") is not None
 
 
 def _make_test_onnx(path: Path) -> None:
@@ -74,6 +78,7 @@ def _make_test_onnx(path: Path) -> None:
 
 
 class ShrinkWeightsToFp16Tests(unittest.TestCase):
+    @unittest.skipUnless(HAS_ONNXRUNTIME, "requires onnxruntime")
     def test_guards_keep_unsafe_initializers_fp32_and_convert_normal_weights(self) -> None:
         import onnx
         import onnxruntime as ort
@@ -307,6 +312,7 @@ def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
     return vits, gen, wrappers
 
 
+@unittest.skipUnless(HAS_TORCH and HAS_ONNXRUNTIME, "requires torch and onnxruntime")
 class ExportV5IntegrationTests(unittest.TestCase):
     def _run_synthetic_export(self, tmp_dir: Path, precision: str, cancel_perturbation: bool = False):
         vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
