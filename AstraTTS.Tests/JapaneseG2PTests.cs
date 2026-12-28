@@ -242,6 +242,13 @@ namespace AstraTTS.Tests
         [InlineData("10:30:45:99", "10:30:45:99")]
         [InlineData("1,23", "1,23")]
         [InlineData("GPT-4", "GPT-4")]
+        [InlineData("03-1234-5678", "03-1234-5678")]
+        [InlineData("v1-2", "v1-2")]
+        [InlineData("2024/13/45", "2024/13/45")]
+        [InlineData("2024/00/10", "2024/00/10")]
+        [InlineData("2024/02/32", "2024/02/32")]
+        [InlineData("1/0", "1/0")]
+        [InlineData("3/00", "3/00")]
         public void Normalize_VersionStringsMalformedColonsAndDigitPunctuation_PreservedWithoutFullWidthPauses(string input, string expected)
         {
             var result = JapaneseTextNormalizer.Normalize(input);
@@ -249,6 +256,71 @@ namespace AstraTTS.Tests
             Assert.DoesNotContain("。", result);
             Assert.DoesNotContain("、", result);
             Assert.DoesNotContain("：", result);
+        }
+
+        [Theory]
+        [InlineData("10:00-12:00", "10時から12時")]
+        [InlineData("10:30-12:45", "10時30分から12時45分")]
+        [InlineData("10℃-20℃", "10度から20度")]
+        [InlineData("-5℃-10℃", "マイナス5度から10度")]
+        [InlineData("-5.5℃-10.5℃", "マイナス5点5度から10点5度")]
+        [InlineData("32℉-68℉", "華氏32度から華氏68度")]
+        [InlineData("-4℉-32℉", "華氏マイナス4度から華氏32度")]
+        [InlineData("¥100-¥500", "100円から500円")]
+        [InlineData("￥1,000-￥5,000", "1000円から5000円")]
+        [InlineData("$10-$20", "10ドルから20ドル")]
+        [InlineData("10%-20%", "10パーセントから20パーセント")]
+        [InlineData("10％-20％", "10パーセントから20パーセント")]
+        [InlineData("10月-12月", "10月から12月")]
+        [InlineData("10-20", "10から20")]
+        [InlineData("10−20", "10から20")]
+        [InlineData("10－20", "10から20")]
+        [InlineData("-5-10", "マイナス5から10")]
+        [InlineData("2024/01/01-2024/01/31", "2024年1月1日から2024年1月31日")]
+        [InlineData("2024/01-2024/03", "2024年1月から2024年3月")]
+        [InlineData("1/2-3/4", "2分の1から4分の3")]
+        public void Normalize_NumericAndUnitRanges_ConvertsHyphenToKaraWithoutMinus(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("32℉", "華氏32度")]
+        [InlineData("98.6°F", "華氏98点6度")]
+        [InlineData("-4℉", "華氏マイナス4度")]
+        [InlineData("-4.5°f", "華氏マイナス4点5度")]
+        [InlineData("気温は-4℉です。", "気温は華氏マイナス4度です。")]
+        public void Normalize_Fahrenheit_FormatsJapaneseWordOrder(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("2024/10/01", "2024年10月1日")]
+        [InlineData("2024/01/05", "2024年1月5日")]
+        [InlineData("2024/05", "2024年5月")]
+        [InlineData("2024/12", "2024年12月")]
+        [InlineData("1/2", "2分の1")]
+        [InlineData("-3/4", "マイナス4分の3")]
+        [InlineData("答えは-3/4です。", "答えはマイナス4分の3です。")]
+        public void Normalize_SlashDatesAndFractions_FormatsCorrectly(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("-5℃", "マイナス5度")]
+        [InlineData("気温は-3.5℃です。", "気温はマイナス3点5度です。")]
+        [InlineData("3日は-2℃でした。", "3日はマイナス2度でした。")]
+        [InlineData("1月の気温は-3.5℃です。", "1月の気温はマイナス3点5度です。")]
+        [InlineData("(-10)", "(マイナス10)")]
+        public void Normalize_NegativeNumbersAfterParticlesAndBoundaries_Preserved(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
         }
     }
 
