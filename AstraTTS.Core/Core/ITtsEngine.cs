@@ -150,6 +150,18 @@ namespace AstraTTS.Core.Core
         public float? CfgRate { get; set; }
 
         /// <summary>
+        /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
+        /// 如果不设置，则使用全局配置、Vulkan 自动策略（160）或模型 config.json 默认值。
+        /// </summary>
+        public int? V5StreamCoreFrames { get; set; }
+
+        /// <summary>
+        /// V5 流式合成首窗后的核心窗口帧数上限（100 Hz 帧网格）。
+        /// 如果不设置，则使用全局配置、Vulkan 自动策略（568）或模型 config.json 默认值。
+        /// </summary>
+        public int? V5StreamCoreFramesMax { get; set; }
+
+        /// <summary>
         /// 默认配置。
         /// </summary>
         public static TtsOptions Default => new TtsOptions();

@@ -592,6 +592,18 @@ namespace AstraTTS.Core.Config
             /// V5 条件流匹配 (CFM) CFG 系数 (默认 0.0)。
             /// </summary>
             public float CfgRate { get; set; } = 0.0f;
+
+            /// <summary>
+            /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
+            /// 留空时：启用 Vulkan V5 声学模块自动选 160，纯 CPU 保持模型 config.json 默认值。
+            /// </summary>
+            public int? V5StreamCoreFrames { get; set; }
+
+            /// <summary>
+            /// V5 流式合成首窗后的核心窗口帧数上限（100 Hz 帧网格）。
+            /// 留空时：启用 Vulkan V5 声学模块自动选 568，纯 CPU 保持模型 config.json 默认值。
+            /// </summary>
+            public int? V5StreamCoreFramesMax { get; set; }
         }
 
         // ============================================================

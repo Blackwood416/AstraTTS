@@ -168,12 +168,14 @@ Inference:
   # 无分类器引导系数：合法范围 [0, 2]。v5turbo 建议 0.0，v5dev 建议 1.3。
   # 大于 1e-5 时每步会额外跑一次负条件（全零 prompt）分支，耗时约翻倍。
   CfgRate: 0.0
-  # 注：v5 的流式窗口（核心窗口 / 前视 / 交叉淡化 / 提前量）在模型 config.json 的
-  # v5.stream_* 字段里，默认 200/12/4/50 帧，与上游 TTS.py 一致。
-  # 可选 v5.stream_core_frames_max（如 568）使首窗仍为小窗、后窗放大。
-  # A770 Vulkan 实测推荐：v5.stream_core_frames=160 + v5.stream_core_frames_max=568，
-  # 短句首块 ~1.0-1.1 s（原 568 为 ~1.5 s），长句首块 ~1.1 s（原 ~2.0-2.3 s），
-  # 短/长句 RTF 0.32-0.35 / 0.26-0.30，ASR CER 0.000（短 3/3、长 7/7）；需同步模型 config.json。
+  # V5 流式核心窗口覆盖（100 Hz 帧网格，必须 > 0；留空由引擎自动选择）：
+  # - V5StreamCoreFrames：首窗核心帧数；V5StreamCoreFramesMax：首窗后的最大核心窗口帧数。
+  # - 启用 Vulkan V5 声学模块且留空时，引擎自动选择 160 / 568（首块 ~1.0-1.1 s，ASR CER 0.000），
+  #   无需手动修改模型 config.json；纯 CPU 运行留空时保持模型 config.json 的 v5.stream_* 默认值。
+  # - 优先级（从高到低）：显式 V5StreamOptions > 单次请求 TtsOptions > 此处配置 > Vulkan 自动 160/568 > 模型 config.json。
+  # - 实际生效值会自动按模型上下文上限（TotalChunkFrames - ref - future）截断，且 Max >= Core。
+  # V5StreamCoreFrames: 160
+  # V5StreamCoreFramesMax: 568
 
 # --- Web 管理端点安全 ---
 # EnableAdminEndpoints: 是否启用管理/写操作端点（/api/tts/config、avatars 写操作、fs/*、converter/*）。

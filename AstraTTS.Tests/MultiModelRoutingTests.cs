@@ -559,6 +559,8 @@ namespace AstraTTS.Tests
             config.G2P.Languages = new List<string> { "zh", "ja" };
             config.Inference.SampleSteps = 8;
             config.Inference.CfgRate = 1.3f;
+            config.Inference.V5StreamCoreFrames = 160;
+            config.Inference.V5StreamCoreFramesMax = 568;
             config.Avatars[0].References.Add(new ReferenceAudio { Id = "ref0", AudioPath = "ref0.wav", Text = "hi" });
 
             var loaded = new List<TTSConfig>();
@@ -578,6 +580,8 @@ namespace AstraTTS.Tests
             config.G2P.Languages!.Add("en");
             config.VulkanModules!.Add("sovits");
             config.AllowedBrowseRoots!.Add("elsewhere");
+            config.Inference.V5StreamCoreFrames = 320;
+            config.Inference.V5StreamCoreFramesMax = 400;
 
             Assert.Equal(res.Root, poolConfig.ResourcesDir);
             Assert.Equal(3, poolConfig.PoolCapacity);
@@ -588,6 +592,8 @@ namespace AstraTTS.Tests
             Assert.Equal(new[] { "zh", "ja" }, poolConfig.G2P.Languages);
             Assert.Equal(8, poolConfig.Inference.SampleSteps);
             Assert.Equal(1.3f, poolConfig.Inference.CfgRate);
+            Assert.Equal(160, poolConfig.Inference.V5StreamCoreFrames);
+            Assert.Equal(568, poolConfig.Inference.V5StreamCoreFramesMax);
             Assert.Equal(new[] { "cfm", "vocoder" }, poolConfig.VulkanModules);
             Assert.Equal(new[] { res.Root }, poolConfig.AllowedBrowseRoots);
             Assert.Equal("default", poolConfig.Avatars.Single().Id);
