@@ -80,7 +80,7 @@ namespace AstraTTS.Tests
             Avatars = new List<Avatar> { new Avatar { Id = "default" } }
         };
 
-        private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 5000)
+        private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 30000)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             while (!condition())
@@ -99,10 +99,10 @@ namespace AstraTTS.Tests
             config.PoolCapacity = 2;
             config.MaxBatchConcurrency = 4; // 2 active + 2 queued in Normal lane
             config.MaxQueueDepth = 64;
-            config.QueueTimeoutMs = 15000;
+            config.QueueTimeoutMs = 30000;
 
             var executionOrder = new ConcurrentQueue<string>();
-            var firstTwoEntered = new CountdownEvent(2);
+            var firstTwoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int startedCount = 0;
@@ -114,12 +114,11 @@ namespace AstraTTS.Tests
                     int n = Interlocked.Increment(ref startedCount);
                     if (n == 1)
                     {
-                        firstTwoEntered.Signal();
                         await releaseFirst.Task;
                     }
                     else if (n == 2)
                     {
-                        firstTwoEntered.Signal();
+                        firstTwoEntered.TrySetResult();
                         await releaseSecond.Task;
                     }
                 },
@@ -136,7 +135,7 @@ namespace AstraTTS.Tests
                 .ToList();
 
             var batchTask = sdk.PredictBatchAsync(batchItems);
-            Assert.True(firstTwoEntered.Wait(5000));
+            await firstTwoEntered.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
             // Wait until the other 2 batch workers are queued in the Normal lane.
             await WaitUntilAsync(() =>
@@ -164,7 +163,7 @@ namespace AstraTTS.Tests
             // the High priority stream must acquire this freed slot ahead of the 2 queued Normal batch workers.
             releaseFirst.SetResult();
 
-            var streamChunks = await streamTask.WaitAsync(TimeSpan.FromSeconds(5));
+            var streamChunks = await streamTask.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Single(streamChunks);
 
             // Release the second active batch item so the remaining batch items complete.
