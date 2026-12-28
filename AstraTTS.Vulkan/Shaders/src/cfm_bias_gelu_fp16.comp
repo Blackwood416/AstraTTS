@@ -1,0 +1,36 @@
+#version 460
+// Vectorized F32 bias + tanh-GELU for CFM DiT FFN (cols = 2048, 512 vec4/row) -> padded FP16.
+// Keeps all internal arithmetic in F32, clamps to [-65504, 65504], packs via packHalf2x16,
+// and zero-fills padding rows [rows, mPadded).
+// Dispatch: (mPadded, 1, 1), local_size_x = 256 (each thread handles 2 vec4s -> 2 uvec2s).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 xVec[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { vec4 bVec[]; };
+layout(set = 0, binding = 2) buffer Out { uvec2 outVec[]; };
+layout(push_constant) uniform PC { uint rows; } pc;
+vec4 geluTanh(vec4 v) {
+    const float C = 0.044715;
+    const float K = 0.7978845608;
+    vec4 u = K * (v + C * v * v * v);
+    vec4 uc = clamp(u, vec4(-20.0), vec4(20.0));
+    vec4 e = exp(uc);
+    vec4 e2 = e * e;
+    vec4 t = (e2 - 1.0) / (e2 + 1.0);
+    return 0.5 * v * (1.0 + t);
+}
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * 512u;
+    uint i0 = tid;
+    uint i1 = tid + 256u;
+    if (row >= pc.rows) {
+        outVec[base + i0] = uvec2(0u);
+        outVec[base + i1] = uvec2(0u);
+        return;
+    }
+    vec4 y0 = clamp(geluTanh(xVec[base + i0] + bVec[i0]), vec4(-65504.0), vec4(65504.0));
+    vec4 y1 = clamp(geluTanh(xVec[base + i1] + bVec[i1]), vec4(-65504.0), vec4(65504.0));
+    outVec[base + i0] = uvec2(packHalf2x16(y0.xy), packHalf2x16(y0.zw));
+    outVec[base + i1] = uvec2(packHalf2x16(y1.xy), packHalf2x16(y1.zw));
+}

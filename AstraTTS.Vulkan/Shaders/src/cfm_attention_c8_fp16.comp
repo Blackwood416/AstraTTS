@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : enable
+// Single-request V5 CFM DiT self-attention (16 heads x 64, hidden 1024, scale = 0.125) -> padded FP16.
+// Requires subgroupSize == 32 (or multiple of 8) and VK_SUBGROUP_FEATURE_CLUSTERED_BIT.
+// 8 subgroups/WG (256 threads), 4 clusters/SG (8 lanes x 2 vec4 = 64 dims), 2 queries/cluster (64 Q/WG),
+// BK=32 SLM K/V tile with sub-tile=8 online softmax in F32.
+// Clamps output to [-65504, 65504], packs via packHalf2x16, and zero-fills padding rows [T, mPadded).
+// Dispatch: (mPadded / 64, 16, 1).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec4 qBuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec4 kBuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec4 vBuf[]; };
+layout(set = 0, binding = 3) buffer Out { uvec2 outBuf[]; };
+layout(push_constant) uniform PC { uint T; } pc;
+shared vec4 sK[32][16];
+shared vec4 sV[32][16];
+void main() {
+    uint lenT = pc.T;
+    uint wgQ0 = gl_WorkGroupID.x * 64u;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = tid & 7u;
+    uint clWg = tid >> 3u;
+    uint head = gl_WorkGroupID.y;
+    uint qb = wgQ0 + clWg * 2u;
+    uint hOff = head * 16u;
+    if (wgQ0 >= lenT) {
+        for (uint i = 0u; i < 2u; i++) {
+            uint oBase = (qb + i) * 256u + hOff + d;
+            outBuf[oBase] = uvec2(0u);
+            outBuf[oBase + 8u] = uvec2(0u);
+        }
+        return;
+    }
+
+    uint dl = tid & 15u;
+    uint rl = tid >> 4u;
+    const float scale = 0.125 * 1.4426950408889634;
+
+    vec4 q0[2];
+    vec4 q1[2];
+    vec4 acc0[2];
+    vec4 acc1[2];
+    float m[2];
+    float s[2];
+    for (uint i = 0u; i < 2u; i++) {
+        uint qi = qb + i;
+        if (qi < lenT) {
+            uint qiBase = qi * 256u + hOff + d;
+            q0[i] = qBuf[qiBase] * scale;
+            q1[i] = qBuf[qiBase + 8u] * scale;
+        } else {
+            q0[i] = vec4(0.0);
+            q1[i] = vec4(0.0);
+        }
+        acc0[i] = vec4(0.0);
+        acc1[i] = vec4(0.0);
+        m[i] = -3.4e38;
+        s[i] = 0.0;
+    }
+
+    for (uint j0 = 0u; j0 < lenT; j0 += 32u) {
+        {
+            uint j = j0 + rl;
+            if (j < lenT) {
+                uint kvIdx = j * 256u + hOff + dl;
+                sK[rl][dl] = kBuf[kvIdx];
+                sV[rl][dl] = vBuf[kvIdx];
+            }
+        }
+        {
+            uint rr = rl + 16u;
+            uint j = j0 + rr;
+            if (j < lenT) {
+                uint kvIdx = j * 256u + hOff + dl;
+                sK[rr][dl] = kBuf[kvIdx];
+                sV[rr][dl] = vBuf[kvIdx];
+            }
+        }
+        barrier();
+        uint tileLen = min(32u, lenT - j0);
+        for (uint r0 = 0u; r0 < tileLen; r0 += 8u) {
+            uint sLen = min(8u, tileLen - r0);
+            float sc[2][8];
+            float tmax0 = -3.4e38;
+            float tmax1 = -3.4e38;
+            for (uint r = 0u; r < sLen; r++) {
+                vec4 k0 = sK[r0 + r][d];
+                vec4 k1 = sK[r0 + r][d + 8u];
+                float p0 = subgroupClusteredAdd(
+                    fma(q0[0].x, k0.x, fma(q0[0].y, k0.y, fma(q0[0].z, k0.z, fma(q0[0].w, k0.w,
+                    fma(q1[0].x, k1.x, fma(q1[0].y, k1.y, fma(q1[0].z, k1.z, q1[0].w * k1.w))))))), 8u);
+                float p1 = subgroupClusteredAdd(
+                    fma(q0[1].x, k0.x, fma(q0[1].y, k0.y, fma(q0[1].z, k0.z, fma(q0[1].w, k0.w,
+                    fma(q1[1].x, k1.x, fma(q1[1].y, k1.y, fma(q1[1].z, k1.z, q1[1].w * k1.w))))))), 8u);
+                sc[0][r] = p0;
+                sc[1][r] = p1;
+                tmax0 = max(tmax0, p0);
+                tmax1 = max(tmax1, p1);
+            }
+            {
+                float nm0 = max(m[0], tmax0);
+                float a0 = exp2(m[0] - nm0);
+                s[0] *= a0; acc0[0] *= vec4(a0); acc1[0] *= vec4(a0); m[0] = nm0;
+                float nm1 = max(m[1], tmax1);
+                float a1 = exp2(m[1] - nm1);
+                s[1] *= a1; acc0[1] *= vec4(a1); acc1[1] *= vec4(a1); m[1] = nm1;
+            }
+            for (uint r = 0u; r < sLen; r++) {
+                vec4 v0 = sV[r0 + r][d];
+                vec4 v1 = sV[r0 + r][d + 8u];
+                float e0 = exp2(sc[0][r] - m[0]);
+                s[0] += e0;
+                acc0[0] = fma(vec4(e0), v0, acc0[0]);
+                acc1[0] = fma(vec4(e0), v1, acc1[0]);
+                float e1 = exp2(sc[1][r] - m[1]);
+                s[1] += e1;
+                acc0[1] = fma(vec4(e1), v0, acc0[1]);
+                acc1[1] = fma(vec4(e1), v1, acc1[1]);
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0u; i < 2u; i++) {
+        uint qi = qb + i;
+        uint oBase = qi * 256u + hOff + d;
+        if (qi < lenT) {
+            float inv = 1.0 / s[i];
+            vec4 o0 = clamp(acc0[i] * inv, vec4(-65504.0), vec4(65504.0));
+            vec4 o1 = clamp(acc1[i] * inv, vec4(-65504.0), vec4(65504.0));
+            outBuf[oBase] = uvec2(packHalf2x16(o0.xy), packHalf2x16(o0.zw));
+            outBuf[oBase + 8u] = uvec2(packHalf2x16(o1.xy), packHalf2x16(o1.zw));
+        } else {
+            outBuf[oBase] = uvec2(0u);
+            outBuf[oBase + 8u] = uvec2(0u);
+        }
+    }
+}
