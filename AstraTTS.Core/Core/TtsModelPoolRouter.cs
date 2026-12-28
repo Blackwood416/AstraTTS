@@ -182,14 +182,15 @@ namespace AstraTTS.Core.Core
         /// 初始化默认音色对应的模型池（保持启动预热语义）。
         /// 其它模型池在首次 <see cref="LeaseAsync"/> 时惰性初始化。
         /// </summary>
-        public async Task InitializeAsync()
+        public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
             var route = ResolveRoute(null);
             var slot = AcquireSlot(route);
             try
             {
-                await EnsureInitializedAsync(slot, CancellationToken.None).ConfigureAwait(false);
+                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
             }
             finally
             {

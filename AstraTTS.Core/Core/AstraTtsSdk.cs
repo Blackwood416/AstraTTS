@@ -181,7 +181,7 @@ namespace AstraTTS.Core.Core
         /// <summary>
         /// 异步初始化引擎。可重复调用；并发调用只会初始化一次。
         /// </summary>
-        public async Task InitializeAsync()
+        public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             TtsModelPoolRouter router;
             lock (_lock)
@@ -189,7 +189,7 @@ namespace AstraTTS.Core.Core
                 ThrowIfDisposed();
                 router = _router!;
             }
-            await router.InitializeAsync().ConfigureAwait(false);
+            await router.InitializeAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>

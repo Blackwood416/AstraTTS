@@ -78,8 +78,9 @@ builder.Services.AddSingleton<AstraTtsSdk>(sp =>
     return sdk;
 });
 
-// 使用 HostedService 进行预热初始化
-builder.Services.AddHostedService<TtsWarmupService>();
+// 使用 BackgroundService 进行后台预热初始化，并注册为单例供健康检查读取启动错误状态
+builder.Services.AddSingleton<TtsWarmupService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<TtsWarmupService>());
 builder.Services.AddHostedService<StreamBackgroundService>();
 
 // 合成端点按客户端 IP 限流（/healthz 与 /readyz 豁免）
