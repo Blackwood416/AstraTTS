@@ -407,7 +407,7 @@ public sealed class SafetensorsSovits : ISovits
         return result;
     }
 
-    private sealed class DecodeWorkspace : IDisposable
+    internal sealed class DecodeWorkspace : IDisposable
     {
         public float[] BufIn = Array.Empty<float>();
         public float[] BufSum = Array.Empty<float>();
@@ -419,20 +419,36 @@ public sealed class SafetensorsSovits : ISovits
         {
             if (needed <= Capacity) return;
             ReturnBuffers();
-            BufIn = ArrayPool<float>.Shared.Rent(needed);
-            BufSum = ArrayPool<float>.Shared.Rent(needed);
-            BufX = ArrayPool<float>.Shared.Rent(needed);
-            BufH = ArrayPool<float>.Shared.Rent(needed);
-            Capacity = needed;
+            float[]? bufIn = null, bufSum = null, bufX = null, bufH = null;
+            try
+            {
+                bufIn = LargeFloatPool.Rent(needed);
+                bufSum = LargeFloatPool.Rent(needed);
+                bufX = LargeFloatPool.Rent(needed);
+                bufH = LargeFloatPool.Rent(needed);
+            }
+            catch
+            {
+                LargeFloatPool.Return(bufIn);
+                LargeFloatPool.Return(bufSum);
+                LargeFloatPool.Return(bufX);
+                LargeFloatPool.Return(bufH);
+                throw;
+            }
+            BufIn = bufIn;
+            BufSum = bufSum;
+            BufX = bufX;
+            BufH = bufH;
+            Capacity = Math.Min(Math.Min(bufIn.Length, bufSum.Length), Math.Min(bufX.Length, bufH.Length));
         }
 
         private void ReturnBuffers()
         {
             if (Capacity == 0) return;
-            ArrayPool<float>.Shared.Return(BufIn);
-            ArrayPool<float>.Shared.Return(BufSum);
-            ArrayPool<float>.Shared.Return(BufX);
-            ArrayPool<float>.Shared.Return(BufH);
+            LargeFloatPool.Return(BufIn);
+            LargeFloatPool.Return(BufSum);
+            LargeFloatPool.Return(BufX);
+            LargeFloatPool.Return(BufH);
             BufIn = BufSum = BufX = BufH = Array.Empty<float>();
             Capacity = 0;
         }
