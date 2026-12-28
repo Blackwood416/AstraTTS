@@ -172,10 +172,12 @@ Inference:
 # 设为 false 时这些端点返回 403；/api/tts/predict、predict-stream、avatars 查询、info/status 与 OpenAI 端点不受影响。
 # EnableAdminEndpoints: true
 # AdminApiKey: 管理端点 API Key。非空时要求 Authorization: Bearer <key> 或 X-Admin-Key: <key>；
-# 留空表示不鉴权（本地开发默认）。公网部署建议设置强随机值。
+# 留空时仅放行本机直连回环请求（127.0.0.1 / ::1 且无代理转发头），Docker 网桥、局域网或反代转发流量会返回 HTTP 403。
+# 可通过环境变量 ASTRATTS_ADMIN_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）；公网/Docker/局域网部署请设置强随机值。
 # AdminApiKey: ""
 # OpenAIApiKey: OpenAI 兼容端点 (/v1/audio/speech、/v1/models) API Key。非空时要求
 # Authorization: Bearer <key> 或 X-Api-Key: <key>；留空表示不鉴权（本地开发默认）。
+# 可通过环境变量 ASTRATTS_OPENAI_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）。
 # OpenAIApiKey: ""
 # AllowedBrowseRoots: fs/browse 允许浏览的根目录白名单（留空/不配置 = 不限制）。
 # AllowedBrowseRoots: []
