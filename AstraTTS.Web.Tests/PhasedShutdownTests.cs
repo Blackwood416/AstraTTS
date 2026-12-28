@@ -739,7 +739,7 @@ namespace AstraTTS.Web.Tests
         }
     }
 
-    [Collection("ConverterRun")]
+    [Collection(nameof(ConfigStateCollection))]
     public class PhasedShutdownConverterTests
     {
         private sealed class FakeHostApplicationLifetime : IHostApplicationLifetime, IDisposable
