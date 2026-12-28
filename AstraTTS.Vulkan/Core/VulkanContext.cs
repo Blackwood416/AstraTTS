@@ -426,6 +426,11 @@ public sealed unsafe class VulkanContext : IDisposable
     public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
     {
         var mem = GetMemoryProperties();
+        return FindMemoryType(in mem, typeBits, required, preferred);
+    }
+
+    internal static uint FindMemoryType(in VkPhysicalDeviceMemoryProperties mem, uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
+    {
         uint fallback = uint.MaxValue;
         for (int i = 0; i < mem.memoryTypeCount; i++)
         {

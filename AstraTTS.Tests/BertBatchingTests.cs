@@ -252,7 +252,7 @@ namespace AstraTTS.Tests
                 if (Interlocked.Increment(ref _callCount) == 1 && FirstCallEntered != null)
                 {
                     FirstCallEntered.Set();
-                    ReleaseFirstCall?.Wait(TimeSpan.FromSeconds(5));
+                    ReleaseFirstCall?.Wait(TimeSpan.FromSeconds(30));
                 }
             }
         }
@@ -294,9 +294,15 @@ namespace AstraTTS.Tests
             var tasks = queuedInputs.Select(x => Task.Run(() =>
                 batcher.EncodePhoneFeatures(x.InputIds, x.AttentionMask, x.Repeats))).ToArray();
 
-            // Wait deterministically for all 4 tasks to enqueue.
-            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(15)));
-            fake.ReleaseFirstCall.Set();
+            try
+            {
+                // Wait deterministically for all 4 tasks to enqueue.
+                Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(15)));
+            }
+            finally
+            {
+                fake.ReleaseFirstCall.Set();
+            }
 
             Task.WaitAll(new[] { blockerTask }.Concat(tasks).ToArray());
 

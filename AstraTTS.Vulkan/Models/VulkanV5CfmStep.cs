@@ -422,7 +422,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             }
             ulong cap = Math.Max(dlNeed, 1UL << 20);
             _downloadStaging = _runtime.Context.CreateBuffer(cap, VkBufferUsageFlags.TransferDst,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostCached);
             _downloadPtr = _downloadStaging.Map();
         }
     }
@@ -495,7 +496,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             }
             ulong cap = Math.Max(dlNeed, 1UL << 20);
             _downloadStaging = _runtime.Context.CreateBuffer(cap, VkBufferUsageFlags.TransferDst,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostCached);
             _downloadPtr = _downloadStaging.Map();
         }
     }
