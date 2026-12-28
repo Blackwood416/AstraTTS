@@ -34,9 +34,24 @@ namespace AstraTTS.Tests
         private static string? ResolveDir(string envName, string fallback)
         {
             var env = Environment.GetEnvironmentVariable(envName);
-            if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(env)) return Directory.Exists(env) ? env : null;
             var path = Path.Combine(ProjectDir, fallback);
             return Directory.Exists(path) ? path : null;
+        }
+
+        private static bool IsStrictParity()
+        {
+            var value = Environment.GetEnvironmentVariable("ASTRATTS_STRICT_PARITY");
+            return string.Equals(value, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void SkipOrFailIf(bool condition, string message)
+        {
+            if (!condition) return;
+            if (IsStrictParity())
+                Assert.Fail($"[ASTRATTS_STRICT_PARITY] {message}");
+            Skip.If(true, message);
         }
 
         private static float[] ReadF32(string path)
@@ -77,9 +92,9 @@ namespace AstraTTS.Tests
         {
             var modelsDir = ResolveDir("ASTRATTS_V5_MODELS", Path.Combine("resources", "models_v2", "v5turbo"));
             var fixtureDir = ResolveDir("ASTRATTS_V5_FIXTURE", Path.Combine("test_models", "v5_fixture"));
-            Skip.If(modelsDir == null, "未找到 V5 模型目录，跳过真实权重数值对齐测试");
-            Skip.If(fixtureDir == null, "未找到 V5 fixture，先运行 tools/v5_make_fixture.py");
-            Skip.If(!File.Exists(Path.Combine(modelsDir!, "vocoder.safetensors")) ||
+            SkipOrFailIf(modelsDir == null, "未找到 V5 模型目录，跳过真实权重数值对齐测试");
+            SkipOrFailIf(fixtureDir == null, "未找到 V5 fixture，先运行 tools/v5_make_fixture.py");
+            SkipOrFailIf(!File.Exists(Path.Combine(modelsDir!, "vocoder.safetensors")) ||
                 !File.Exists(Path.Combine(modelsDir!, "v5_encp.safetensors")) ||
                 !File.Exists(Path.Combine(modelsDir!, "cfm_step.safetensors")) ||
                 !File.Exists(Path.Combine(modelsDir!, "cfm_cond.safetensors")) ||
@@ -87,12 +102,12 @@ namespace AstraTTS.Tests
                 "V5 模型目录缺少 native safetensors 权重（V2 引擎已移除 ONNX Runtime 路径）");
 
             var manifestPath = Path.Combine(fixtureDir!, "manifest.json");
-            Skip.If(!File.Exists(manifestPath), "fixture manifest 缺失");
+            SkipOrFailIf(!File.Exists(manifestPath), "fixture manifest 缺失");
 
             using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
             var scenario = doc.RootElement.GetProperty("scenarios").EnumerateArray()
                 .FirstOrDefault(s => s.GetProperty("name").GetString() == scenarioName);
-            Skip.If(scenario.ValueKind != JsonValueKind.Object, $"manifest 中没有场景 {scenarioName}");
+            SkipOrFailIf(scenario.ValueKind != JsonValueKind.Object, $"manifest 中没有场景 {scenarioName}");
 
             int steps = scenario.GetProperty("steps").GetInt32();
             float cfg = scenario.GetProperty("cfg").GetSingle();
@@ -118,10 +133,13 @@ namespace AstraTTS.Tests
                 noises.Add(ReadF32(Path.Combine(sdir, $"noise_{i}.f32")));
 
             var config = new TTSConfig { IntraOpNumThreads = 0, InterOpNumThreads = 0, GraphOptimizationLevel = 1 };
+            string sharedDir = Environment.GetEnvironmentVariable("ASTRATTS_SHARED_DIR") is { Length: > 0 } sd
+                ? sd
+                : Path.Combine(ProjectDir, "resources", "shared");
             string bertPath = File.Exists(Path.Combine(modelsDir!, "bert.safetensors"))
                 ? Path.Combine(modelsDir!, "bert.safetensors")
-                : Path.Combine(ProjectDir, "resources", "shared", "v1_extra", "bert", "bert.safetensors");
-            Skip.If(!File.Exists(bertPath), "缺少 BERT safetensors 权重，跳过 V5 数值对齐测试");
+                : Path.Combine(sharedDir, "v1_extra", "bert", "bert.safetensors");
+            SkipOrFailIf(!File.Exists(bertPath), "缺少 BERT safetensors 权重，跳过 V5 数值对齐测试");
             var sharedBert = SafetensorsBertEncoder.Load(bertPath);
             var engine = new InferenceEngineV2();
             try
