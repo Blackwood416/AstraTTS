@@ -76,14 +76,8 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
     private readonly ConvW[] _wnIn = new ConvW[WnLayers];
     private readonly ConvW[] _wnResSkip = new ConvW[WnLayers];
 
-    // Content cache matching the CPU backend (refer spec -> ge; prompt tokens -> feaRef).
-    private readonly object _cacheLock = new();
-    private float[]? _cachedRefSpec;
-    private int _cachedRefSpecLen;
-    private float[]? _cachedGe;
-    private long[]? _cachedPromptSem;
-    private long[]? _cachedPromptPhones;
-    private float[]? _cachedFeaRef;
+    // Shared bounded LRU cache matching the CPU backend (refer spec -> ge; prompt tokens -> feaRef).
+    private readonly V5EncpCache _cache = new();
 
     private bool _disposed;
 
@@ -534,6 +528,68 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen)
+        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null);
+
+    public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey)
+    {
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+
+        int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
+        int maxPhones = Math.Max(promptPhones.Length, targetPhones.Length);
+
+        V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen);
+        _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
+        bool refHit = ge != null;
+        bool feaRefHit = feaRef != null;
+        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
+        if (!refHit || !feaRefHit)
+            _cache.SetPrompt(promptKey, ge, feaRef);
+
+        bool targetMatchesPrompt = TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones);
+        var feaTodo = targetMatchesPrompt
+            ? (float[])feaRef.Clone()
+            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
+        return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
+    }
+
+    public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+
+        int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
+        int maxPhones = Math.Max(promptPhones.Length, targetPhones.Length);
+
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        if (!_cache.TryGetGe(refKey, out var ge) || ge == null)
+        {
+            ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+            _cache.SetGe(refKey, ge);
+        }
+
+        if (TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones))
+        {
+            V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen, refKey);
+            if (_cache.TryGetFeaRef(promptKey, out var cachedFeaRef) && cachedFeaRef != null)
+                return ((float[])cachedFeaRef.Clone(), targetSemantic.Length * 4);
+        }
+
+        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
+        return (feaTodo, targetSemantic.Length * 4);
+    }
+
+    private void ValidateInputs(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Encp));
         if (promptSemantic.Length == 0) throw new ArgumentException("prompt semantic codes empty");
@@ -542,58 +598,37 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive");
         if (referSpec.Length < 1025 * referSpecLen)
             throw new ArgumentException("referSpec too short for 1025 channels");
-
-        int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
-        int maxPhones = Math.Max(promptPhones.Length, targetPhones.Length);
-
-        float[]? ge = null;
-        float[]? feaRef = null;
-        int specElems = checked(1025 * referSpecLen);
-        lock (_cacheLock)
-        {
-            if (_cachedRefSpec != null && _cachedRefSpecLen == referSpecLen &&
-                _cachedRefSpec.AsSpan(0, specElems).SequenceEqual(referSpec.AsSpan(0, specElems)))
-            {
-                ge = _cachedGe;
-                if (_cachedFeaRef != null && _cachedPromptSem != null && _cachedPromptPhones != null &&
-                    _cachedPromptSem.AsSpan().SequenceEqual(promptSemantic.AsSpan()) &&
-                    _cachedPromptPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()))
-                {
-                    feaRef = _cachedFeaRef;
-                }
-            }
-        }
-        bool refHit = ge != null;
-        bool feaRefHit = feaRef != null;
-        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
-        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
-        if (!refHit || !feaRefHit)
-        {
-            lock (_cacheLock)
-            {
-                if (!refHit)
-                {
-                    _cachedRefSpec = referSpec.AsSpan(0, specElems).ToArray();
-                    _cachedRefSpecLen = referSpecLen;
-                    _cachedGe = ge;
-                    _cachedFeaRef = null;
-                }
-                if (!feaRefHit)
-                {
-                    _cachedPromptSem = (long[])promptSemantic.Clone();
-                    _cachedPromptPhones = (long[])promptPhones.Clone();
-                    _cachedFeaRef = feaRef;
-                }
-            }
-        }
-        bool targetMatchesPrompt =
-            (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
-            (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
-        var feaTodo = targetMatchesPrompt
-            ? (float[])feaRef.Clone()
-            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
-        return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
+
+    private static V5RefSpecKey ResolveRefSpecKey(V5PromptKey? cacheKey, float[] referSpec, int referSpecLen)
+    {
+        if (cacheKey is { } k && k.RefSpecKey.ReferSpecLen == referSpecLen)
+            return k.RefSpecKey;
+        return V5RefSpecKey.Compute(referSpec, referSpecLen);
+    }
+
+    private static V5PromptKey ResolvePromptKey(
+        V5PromptKey? cacheKey,
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5RefSpecKey? precomputedRefKey = null)
+    {
+        if (cacheKey is { } k &&
+            k.RefSpecKey.ReferSpecLen == referSpecLen &&
+            k.PromptSemanticLen == promptSemantic.Length &&
+            k.PromptPhonesLen == promptPhones.Length)
+        {
+            return k;
+        }
+        var refKey = precomputedRefKey ?? V5RefSpecKey.Compute(referSpec, referSpecLen);
+        return V5PromptKey.Compute(refKey, promptSemantic, promptPhones);
+    }
+
+    private static bool TargetMatchesPrompt(
+        long[] targetSemantic, long[] targetPhones,
+        long[] promptSemantic, long[] promptPhones)
+        => (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
+           (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
 
     public void Dispose()
     {
