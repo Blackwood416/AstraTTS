@@ -646,6 +646,7 @@ class VerifyModelDirTests(unittest.TestCase):
                 return _Arr([v < other for v in self._vals])
 
         fake_np = types.ModuleType("numpy")
+        fake_np.ndarray = _Arr
         fake_np.isfinite = lambda a: _Arr([math.isfinite(x) for x in (a._vals if isinstance(a, _Arr) else [v for row in a for v in row])])
         fake_np.diff = lambda a: _Arr([a._vals[i + 1] - a._vals[i] for i in range(len(a._vals) - 1)])
         fake_np.all = lambda seq: all(seq._vals if isinstance(seq, _Arr) else seq)
@@ -655,7 +656,21 @@ class VerifyModelDirTests(unittest.TestCase):
         fake_onnx = types.ModuleType("onnx")
         fake_onnx.numpy_helper = types.SimpleNamespace()
 
-        with mock.patch.dict(sys.modules, {"numpy": fake_np, "onnx": fake_onnx, "onnx.numpy_helper": fake_onnx.numpy_helper}):
+        fake_safetensors = types.ModuleType("safetensors")
+        fake_safetensors_np = types.ModuleType("safetensors.numpy")
+        fake_safetensors_np.save_file = lambda *args, **kwargs: None
+        fake_safetensors.numpy = fake_safetensors_np
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "numpy": fake_np,
+                "onnx": fake_onnx,
+                "onnx.numpy_helper": fake_onnx.numpy_helper,
+                "safetensors": fake_safetensors,
+                "safetensors.numpy": fake_safetensors_np,
+            },
+        ):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
             cfm_mod = importlib.import_module("cfm_step_safetensors")
