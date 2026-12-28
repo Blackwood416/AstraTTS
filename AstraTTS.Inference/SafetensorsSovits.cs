@@ -36,6 +36,16 @@ public interface IVitsStream : IDisposable
     /// Set <paramref name="isFinal"/> on the last call to flush the held overlap tail.
     /// </summary>
     float[] Push(long[] newCodes, bool isFinal);
+
+    /// <summary>
+    /// Append newly generated semantic codes and return newly available 32 kHz PCM,
+    /// observing cooperative cancellation between decode phases.
+    /// </summary>
+    float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Push(newCodes, isFinal);
+    }
 }
 
 /// <summary>
@@ -326,44 +336,55 @@ public sealed class SafetensorsSovits : ISovits
         var stats = _proj.Forward(y, frames, maxThreads: maxThreads); // [384, T] = m (0..191), logs (192..383)
         int statsLen = Hidden * frames;
         var z = ArrayPool<float>.Shared.Rent(statsLen);
-        if (noiseScale != 0f)
-        {
-            var noise = perFrameNoise
-                ? GaussianNoiseFrames(frameOffset, frames, Hidden)
-                : GaussianNoise(statsLen, 0x5EED1234UL);
-            for (int i = 0; i < statsLen; i++)
-            {
-                float logVar = stats[statsLen + i];
-                z[i] = stats[i] + noise[i] * MathF.Exp(logVar) * noiseScale;
-            }
-        }
-        else
-        {
-            Array.Copy(stats, 0, z, 0, statsLen);
-        }
-        tEncP = sw?.Elapsed.TotalMilliseconds ?? 0;
-        sw?.Restart();
-
-        // flow reverse: for i = 3..0: Flip; ResidualCouplingLayer reverse
-        var x0Buf = ArrayPool<float>.Shared.Rent((Hidden / 2) * frames);
-        var flowOutBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
-        var flowActsBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
         try
         {
-            for (int i = 3; i >= 0; i--)
+            if (noiseScale != 0f)
             {
-                FlipChannels(z, Hidden, frames);
-                FlowReverse(_flows[i], z, frames, ge, po, maxThreads, x0Buf, flowOutBuf, flowActsBuf);
+                var noise = perFrameNoise
+                    ? GaussianNoiseFrames(frameOffset, frames, Hidden)
+                    : GaussianNoise(statsLen, 0x5EED1234UL);
+                for (int i = 0; i < statsLen; i++)
+                {
+                    float logVar = stats[statsLen + i];
+                    z[i] = stats[i] + noise[i] * MathF.Exp(logVar) * noiseScale;
+                }
             }
+            else
+            {
+                Array.Copy(stats, 0, z, 0, statsLen);
+            }
+            tEncP = sw?.Elapsed.TotalMilliseconds ?? 0;
+            sw?.Restart();
+
+            po.CancellationToken.ThrowIfCancellationRequested();
+
+            // flow reverse: for i = 3..0: Flip; ResidualCouplingLayer reverse
+            var x0Buf = ArrayPool<float>.Shared.Rent((Hidden / 2) * frames);
+            var flowOutBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
+            var flowActsBuf = ArrayPool<float>.Shared.Rent(FlowHidden * frames);
+            try
+            {
+                for (int i = 3; i >= 0; i--)
+                {
+                    po.CancellationToken.ThrowIfCancellationRequested();
+                    FlipChannels(z, Hidden, frames);
+                    FlowReverse(_flows[i], z, frames, ge, po, maxThreads, x0Buf, flowOutBuf, flowActsBuf);
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(x0Buf);
+                ArrayPool<float>.Shared.Return(flowOutBuf);
+                ArrayPool<float>.Shared.Return(flowActsBuf);
+            }
+            tFlow = sw?.Elapsed.TotalMilliseconds ?? 0;
+            return z;
         }
-        finally
+        catch
         {
-            ArrayPool<float>.Shared.Return(x0Buf);
-            ArrayPool<float>.Shared.Return(flowOutBuf);
-            ArrayPool<float>.Shared.Return(flowActsBuf);
+            ArrayPool<float>.Shared.Return(z);
+            throw;
         }
-        tFlow = sw?.Elapsed.TotalMilliseconds ?? 0;
-        return z;
     }
 
     private unsafe float[] SynthesizeCore(long[] codes, float[] textEnc, int phoneFrames,
@@ -510,9 +531,12 @@ public sealed class SafetensorsSovits : ISovits
             return int.TryParse(s, out int v) ? Math.Clamp(v, min, max) : def;
         }
 
-        public float[] Push(long[] newCodes, bool isFinal)
+        public float[] Push(long[] newCodes, bool isFinal) => Push(newCodes, isFinal, CancellationToken.None);
+
+        public float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
+            cancellationToken.ThrowIfCancellationRequested();
             int newLen = newCodes?.Length ?? 0;
             if (newLen > 0)
             {
@@ -540,25 +564,32 @@ public sealed class SafetensorsSovits : ISovits
 
             int hw = Math.Max(1, NativeBlas.Threads);
             int maxT = _maxThreads > 0 ? Math.Min(hw, _maxThreads) : hw;
-            var po = new ParallelOptions { MaxDegreeOfParallelism = maxT };
+            var po = new ParallelOptions { MaxDegreeOfParallelism = maxT, CancellationToken = cancellationToken };
 
+            cancellationToken.ThrowIfCancellationRequested();
             long t0 = _timing ? Stopwatch.GetTimestamp() : 0;
             // Full-prefix enc_p + flow keeps Conformer/MRTE self-attention identical to the
             // non-streaming path; only the dominant convolutional decoder is windowed.
             var zFull = _owner.EncodeZ(CollectionsMarshal.AsSpan(_allCodes), _textEnc, _phoneFrames, _ge, _ge512,
                 _noiseScale, perFrameNoise: true, frameOffset: 0, po, maxT, _timing,
                 out double tEncP, out double tFlow, out int totalFrames);
-            int winStartFrame = winStart * 2;
-            int winFrames = winLen * 2;
-            int zNeed = Hidden * winFrames;
-            if (_zSlice.Length < zNeed)
-            {
-                if (_zSlice.Length > 0) ArrayPool<float>.Shared.Return(_zSlice);
-                _zSlice = ArrayPool<float>.Shared.Rent(zNeed);
-            }
             float[] audioWin;
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                int winStartFrame = winStart * 2;
+                int winFrames = winLen * 2;
+                int zNeed = Hidden * winFrames;
+                if (_zSlice.Length < zNeed)
+                {
+                    if (_zSlice.Length > 0)
+                    {
+                        var oldSlice = _zSlice;
+                        _zSlice = Array.Empty<float>();
+                        ArrayPool<float>.Shared.Return(oldSlice);
+                    }
+                    _zSlice = ArrayPool<float>.Shared.Rent(zNeed);
+                }
                 for (int c = 0; c < Hidden; c++)
                     Array.Copy(zFull, c * totalFrames + winStartFrame, _zSlice, c * winFrames, winFrames);
                 long td0 = _timing ? Stopwatch.GetTimestamp() : 0;
@@ -1164,6 +1195,7 @@ public sealed class SafetensorsSovits : ISovits
             int workFrames = frames;
             for (int stage = 0; stage < 5; stage++)
             {
+                po.CancellationToken.ThrowIfCancellationRequested();
                 LeakyInPlaceAvx(bufIn, curLen, 0.1f, po);
                 long s0 = timing ? Stopwatch.GetTimestamp() : 0;
                 int nextFrames = checked((workFrames - 1) * Rates[stage] - 2 * _upPaddings[stage] + _upKernels[stage]);
