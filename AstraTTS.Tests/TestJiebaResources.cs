@@ -17,6 +17,7 @@ namespace AstraTTS.Tests
         private static string? _resolvedDir;
 
         public static string ResolveDictDir() => ResolveJiebaDir();
+        public static string ResolveDir() => ResolveJiebaDir();
 
         public static string ResolveJiebaDir()
         {

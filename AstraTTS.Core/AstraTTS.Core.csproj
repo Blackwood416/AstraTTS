@@ -7,6 +7,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AstraTTS.Tests" />
+  </ItemGroup>
+
   <!--
     ONNX Runtime 版本选择：
       默认 1.31.1（纯 CPU，最好性能）。

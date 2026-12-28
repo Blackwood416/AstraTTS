@@ -40,12 +40,15 @@ public sealed class VulkanRuntime : IDisposable
         }
     }
 
+    internal static VulkanRuntime CreateForTest(VulkanDeviceInfo deviceInfo)
+        => new VulkanRuntime(VulkanContext.CreateForTest(deviceInfo), null!, null!);
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        try { Ops.Dispose(); } catch { }
-        try { PipelineCache.Dispose(); } catch { }
-        try { Context.Dispose(); } catch { }
+        try { Ops?.Dispose(); } catch { }
+        try { PipelineCache?.Dispose(); } catch { }
+        try { Context?.Dispose(); } catch { }
     }
 }

@@ -14,10 +14,13 @@ internal static unsafe class VulkanLoader
     public const string PortabilityEnumerationExtension = "VK_KHR_portability_enumeration";
 
     public static string[] CandidateLoaders()
+        => CandidateLoaders(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
+
+    internal static string[] CandidateLoaders(bool isWindows, bool isMacOS)
     {
-        if (OperatingSystem.IsWindows())
+        if (isWindows)
             return new[] { "vulkan-1.dll" };
-        if (OperatingSystem.IsMacOS())
+        if (isMacOS)
             return new[]
             {
                 "libvulkan.1.dylib",
@@ -31,13 +34,20 @@ internal static unsafe class VulkanLoader
     }
 
     public static bool TryInitialize(out string loader, out VkResult result)
+        => TryInitialize(CandidateLoaders(), VorticeVk.vkInitialize, out loader, out result);
+
+    internal static bool TryInitialize(
+        IReadOnlyList<string> candidates,
+        Func<string, VkResult> initializeFn,
+        out string loader,
+        out VkResult result)
     {
         result = VkResult.ErrorInitializationFailed;
-        foreach (var candidate in CandidateLoaders())
+        foreach (var candidate in candidates)
         {
             try
             {
-                var r = VorticeVk.vkInitialize(candidate);
+                var r = initializeFn(candidate);
                 if (r == VkResult.Success)
                 {
                     loader = candidate;
@@ -51,7 +61,7 @@ internal static unsafe class VulkanLoader
                 // Try the next candidate (e.g. Homebrew path on macOS).
             }
         }
-        loader = CandidateLoaders()[0];
+        loader = candidates.Count > 0 ? candidates[0] : "";
         return false;
     }
 

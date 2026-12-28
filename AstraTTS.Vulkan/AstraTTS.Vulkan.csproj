@@ -10,6 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AstraTTS.Tests" />
+    <InternalsVisibleTo Include="AstraTTS.Core" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Vortice.Vulkan" Version="3.4.0" />
