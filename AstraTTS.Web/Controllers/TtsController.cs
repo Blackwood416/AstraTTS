@@ -25,7 +25,8 @@ namespace AstraTTS.Web.Controllers
     public class TtsController : ControllerBase
     {
         private static readonly SemaphoreSlim _configMutationLock = new(1, 1);
-        public const int MaxStreamTextLength = 20000;
+        public const int MaxSynthesisTextLength = 20000;
+        public const int MaxStreamTextLength = MaxSynthesisTextLength;
         private const string StreamRetryAfterSeconds = "5";
         private static readonly SemaphoreSlim ConverterRunLock = new(1, 1);
         internal static readonly TimeSpan DefaultConverterTimeout = TimeSpan.FromMinutes(30);
@@ -85,6 +86,9 @@ namespace AstraTTS.Web.Controllers
         {
             if (string.IsNullOrWhiteSpace(request.Text))
                 return BadRequest("Text cannot be empty");
+
+            if (request.Text.Length > MaxSynthesisTextLength)
+                return BadRequest($"Text length too large (max {MaxSynthesisTextLength} characters)");
 
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(validationError);
@@ -146,8 +150,8 @@ namespace AstraTTS.Web.Controllers
             if (request.Items.Count > 32)
                 return BadRequest(new { error = "too many items (max 32)" });
             int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
-            if (totalChars > 20000)
-                return BadRequest(new { error = "total text length too large (max 20000 characters)" });
+            if (totalChars > MaxSynthesisTextLength)
+                return BadRequest(new { error = $"total text length too large (max {MaxSynthesisTextLength} characters)" });
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             int count = request.Items.Count;
@@ -384,8 +388,8 @@ namespace AstraTTS.Web.Controllers
             if (request.Items.Count > 32)
                 return "too many items (max 32)";
             int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
-            if (totalChars > 20000)
-                return "total text length too large (max 20000 characters)";
+            if (totalChars > MaxSynthesisTextLength)
+                return $"total text length too large (max {MaxSynthesisTextLength} characters)";
             return null;
         }
 
@@ -494,6 +498,13 @@ namespace AstraTTS.Web.Controllers
             {
                 Response.StatusCode = 400;
                 await Response.WriteAsync("text parameter is required");
+                return;
+            }
+
+            if (text.Length > MaxSynthesisTextLength)
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync($"Text length too large (max {MaxSynthesisTextLength} characters)");
                 return;
             }
 
