@@ -218,9 +218,18 @@ namespace AstraTTS.Tests
             pool.Dispose();
 
             var timeout = Task.Delay(TimeSpan.FromSeconds(10));
-            var completed = await Task.WhenAny(Task.WhenAll(waiter1, waiter2), timeout);
-            Assert.NotSame(timeout, completed);
+            var allWaiters = Task.WhenAll(waiter1, waiter2);
+            var completed = await Task.WhenAny(allWaiters, timeout);
+            Assert.Same(allWaiters, completed);
 
+            // Observe the WhenAll task too; otherwise its AggregateException (with two
+            // ObjectDisposedExceptions) can surface later via TaskScheduler.UnobservedTaskException
+            // during GC in an unrelated test.
+            Assert.True(allWaiters.IsFaulted);
+            var allEx = allWaiters.Exception;
+            Assert.NotNull(allEx);
+            Assert.Equal(2, allEx!.InnerExceptions.Count);
+            Assert.All(allEx.InnerExceptions, ex => Assert.IsType<ObjectDisposedException>(ex));
             await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter1);
             await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter2);
 
