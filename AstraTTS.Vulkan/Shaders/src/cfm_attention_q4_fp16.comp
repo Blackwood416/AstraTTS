@@ -1,0 +1,80 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// V5 CFM DiT self-attention (16 heads x 64, hidden 1024, bidirectional, scale = 0.125) -> padded FP16.
+// Optimized for subgroupSize == 32 & maxWorkGroupInvocations >= 512 (T > 256 path):
+// 16 subgroups/workgroup (512 threads), 4 queries/subgroup (64 queries/WG), BK=16 SLM K/V tile,
+// subgroup-uniform lazy-max online softmax in F32.
+// Clamps output to [-65504, 65504], packs via packHalf2x16, and zero-fills padding rows [T, mPadded).
+// Dispatch: (mPadded / 64, 16, 1).
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec2 qBuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec2 kBuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec2 vBuf[]; };
+layout(set = 0, binding = 3) buffer Out { uint outBuf[]; };
+layout(push_constant) uniform PC { uint T; } pc;
+shared vec2 sK[16][32];
+shared vec2 sV[16][32];
+void main() {
+    uint d = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint head = gl_WorkGroupID.y;
+    uint wgQ0 = gl_WorkGroupID.x * 64u;
+    uint qb = wgQ0 + sg * 4u;
+    uint hOff = head * 32u;
+    if (wgQ0 >= pc.T) {
+        for (uint i = 0u; i < 4u; i++) {
+            outBuf[(qb + i) * 512u + hOff + d] = 0u;
+        }
+        return;
+    }
+    vec2 q[4];
+    vec2 acc[4];
+    float m[4];
+    float s[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint qi = qb + i;
+        q[i] = (qi < pc.T) ? qBuf[qi * 512u + hOff + d] * (0.125 * 1.4426950408889634) : vec2(0.0);
+        acc[i] = vec2(0.0);
+        m[i] = -3.4e38;
+        s[i] = 0.0;
+    }
+    for (uint j0 = 0u; j0 < pc.T; j0 += 16u) {
+        uint j = j0 + sg;
+        if (j < pc.T) {
+            uint kvIdx = j * 512u + hOff + d;
+            sK[sg][d] = kBuf[kvIdx];
+            sV[sg][d] = vBuf[kvIdx];
+        }
+        barrier();
+        uint tileLen = min(16u, pc.T - j0);
+        if (qb < pc.T) {
+            for (uint r = 0u; r < tileLen; r++) {
+                vec2 kv = sK[r][d];
+                vec2 vv = sV[r][d];
+                for (uint i = 0u; i < 4u; i++) {
+                    float dot = subgroupAdd(fma(q[i].x, kv.x, q[i].y * kv.y));
+                    if (dot > m[i]) {
+                        float alpha = exp2(m[i] - dot);
+                        m[i] = dot;
+                        s[i] = s[i] * alpha + 1.0;
+                        acc[i] = fma(acc[i], vec2(alpha), vv);
+                    } else {
+                        float e = exp2(dot - m[i]);
+                        s[i] += e;
+                        acc[i] = fma(vec2(e), vv, acc[i]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 4u; i++) {
+        uint qi = qb + i;
+        if (qi < pc.T) {
+            vec2 o = clamp(acc[i] * (1.0 / s[i]), vec2(-65504.0), vec2(65504.0));
+            outBuf[qi * 512u + hOff + d] = packHalf2x16(o);
+        } else {
+            outBuf[qi * 512u + hOff + d] = 0u;
+        }
+    }
+}

@@ -42,9 +42,20 @@ const Playground = {
         document.getElementById('run-stress-btn')?.addEventListener('click', () => this.runStressTest());
     },
 
+    isGlobalEngineV2() {
+        const configV2 = App.getProp(App.state.config, 'useEngineV2');
+        if (typeof configV2 === 'boolean') return configV2;
+        const engineText = App.getProp(App.state.info, 'engine')
+            || App.getProp(App.state.status, 'engine')
+            || '';
+        return /^v2\b/i.test(String(engineText).trim());
+    },
+
     updateAvatars() {
         const select = document.getElementById('pg-avatar-select');
-        const defaultId = App.getProp(App.state.config, 'defaultAvatarId');
+        const defaultId = App.getProp(App.state.config, 'defaultAvatarId')
+            || App.getProp(App.state.info, 'defaultAvatarId')
+            || App.getProp(App.state.status, 'defaultAvatarId');
         
         const avatarOpts = App.state.avatars.map(a => {
             const id = App.getProp(a, 'id') ?? '';
@@ -54,21 +65,38 @@ const Playground = {
         });
         select.replaceChildren(...avatarOpts);
 
-        const updateRefs = () => {
-            const avatarId = select.value;
-            const avatar = App.state.avatars.find(a => App.getProp(a, 'id') === avatarId);
-            const refSelect = document.getElementById('pg-ref-id');
-            const refs = App.getProp(avatar, 'references') || [];
+        const renderRefOptions = (refSelect, refs) => {
             const refOpts = [new Option('使用默认', '')];
-            refs.forEach(r => {
+            (refs || []).forEach(r => {
                 const rid = App.getProp(r, 'id') ?? '';
                 const rname = App.getProp(r, 'name');
                 refOpts.push(new Option(rname || rid, rid));
             });
             refSelect.replaceChildren(...refOpts);
+        };
+
+        const updateRefs = () => {
+            const avatarId = select.value;
+            const avatar = App.state.avatars.find(a => App.getProp(a, 'id') === avatarId);
+            const refSelect = document.getElementById('pg-ref-id');
+            const rawRefs = App.getProp(avatar, 'references');
+            renderRefOptions(refSelect, Array.isArray(rawRefs) ? rawRefs : []);
+
+            if (avatar && rawRefs === undefined && avatarId) {
+                fetch(`/api/tts/avatars/${encodeURIComponent(avatarId)}/refs`, { cache: 'no-cache' })
+                    .then(resp => (resp && resp.ok ? resp.json() : null))
+                    .then(fetchedRefs => {
+                        if (!Array.isArray(fetchedRefs)) return;
+                        avatar.references = fetchedRefs;
+                        if (select.value === avatarId) {
+                            renderRefOptions(refSelect, fetchedRefs);
+                        }
+                    })
+                    .catch(() => { /* keep default reference option */ });
+            }
 
             // Update V2 params visibility
-            const globalV2 = !!App.getProp(App.state.config, 'useEngineV2');
+            const globalV2 = this.isGlobalEngineV2();
             const isV2 = avatar ? (App.getProp(avatar, 'useEngineV2') ?? globalV2) : globalV2;
             document.getElementById('v2-params').style.display = isV2 ? 'block' : 'none';
         };
@@ -80,7 +108,7 @@ const Playground = {
     getParams() {
         const avatarId = document.getElementById('pg-avatar-select').value;
         const avatar = App.state.avatars.find(a => App.getProp(a, 'id') === avatarId);
-        const globalV2 = !!App.getProp(App.state.config, 'useEngineV2');
+        const globalV2 = this.isGlobalEngineV2();
         const isV2 = avatar ? (App.getProp(avatar, 'useEngineV2') ?? globalV2) : globalV2;
         const selectedLangs = Array.from(document.querySelectorAll('#pg-langs input:checked')).map(i => i.value);
 

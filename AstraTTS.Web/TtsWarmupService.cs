@@ -8,6 +8,7 @@ namespace AstraTTS.Web
     {
         private readonly AstraTtsSdk _sdk;
         private readonly ILogger<TtsWarmupService> _logger;
+        private readonly TaskCompletionSource _warmupStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private string? _startupError;
 
         public TtsWarmupService(AstraTtsSdk sdk, ILogger<TtsWarmupService> logger)
@@ -21,6 +22,11 @@ namespace AstraTTS.Web
         /// </summary>
         public string? StartupError => Volatile.Read(ref _startupError);
 
+        /// <summary>
+        /// 在后台预热任务完成初始让出并进入预热执行体时完成。
+        /// </summary>
+        internal Task WarmupStarted => _warmupStarted.Task;
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             // 立即让出执行权，确保 StartAsync 快速返回，不阻塞 Kestrel 启动。
@@ -28,6 +34,7 @@ namespace AstraTTS.Web
 
             try
             {
+                _warmupStarted.TrySetResult();
                 _logger.LogInformation("[AstraTTS] Starting SDK warmup initialization...");
                 await _sdk.InitializeAsync(stoppingToken).ConfigureAwait(false);
                 Volatile.Write(ref _startupError, null);

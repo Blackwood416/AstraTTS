@@ -23,6 +23,11 @@ namespace AstraTTS.Core.Core
         private bool _disposed;
 
         /// <summary>
+        /// 配置通过 <see cref="ReloadConfigAsync"/> 或 <see cref="ApplyConfigAsync"/> 热更新成功后触发。
+        /// </summary>
+        public event Action<TTSConfig>? ConfigChanged;
+
+        /// <summary>
         /// 获取采样率。
         /// </summary>
         public int SamplingRate
@@ -299,6 +304,7 @@ namespace AstraTTS.Core.Core
 
             // 旧路由器立即标记 disposed；已租出的旧引擎在租约归还时释放，避免打断在途请求。
             oldRouter.Dispose();
+            ConfigChanged?.Invoke(targetConfig);
         }
 
         /// <summary>

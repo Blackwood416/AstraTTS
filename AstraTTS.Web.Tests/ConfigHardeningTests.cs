@@ -11,10 +11,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Tests
 {
-    [CollectionDefinition(nameof(ConfigHardeningCollection), DisableParallelization = true)]
-    public class ConfigHardeningCollection { }
-
-    [Collection(nameof(ConfigHardeningCollection))]
+    [Collection(nameof(WebSharedStateCollection))]
     public class ConfigHardeningTests
     {
         private static readonly JsonSerializerOptions CamelCaseOptions = new()
@@ -245,6 +242,7 @@ namespace AstraTTS.Web.Tests
             {
                 ResourcesDir = ws.ResourcesDir,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AllowedBrowseRoots = new List<string> { allowedRoot },
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -277,6 +275,7 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(2, sdk.Config.G2P.PriorityMode);
             Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
             Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal("/opt/gpt-sovits-upstream", sdk.Config.ConverterUpstream);
             Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
             Assert.Equal("env-admin-roundtrip", sdk.Config.AdminApiKey);
             Assert.Equal("env-openai-roundtrip", sdk.Config.OpenAIApiKey);
@@ -289,6 +288,7 @@ namespace AstraTTS.Web.Tests
 
         [Theory]
         [InlineData("converterPython", "/bin/sh")]
+        [InlineData("converterUpstream", "/tmp/evil-upstream")]
         [InlineData("resourcesDir", "/etc")]
         [InlineData("adminApiKey", "attacker-key")]
         [InlineData("openAIApiKey", "attacker-openai-key")]
@@ -299,6 +299,7 @@ namespace AstraTTS.Web.Tests
             {
                 ResourcesDir = ws.ResourcesDir,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AdminApiKey = "real-admin-key",
                 OpenAIApiKey = "real-openai-key"
             }.Save(ws.ConfigPath);
@@ -390,6 +391,7 @@ namespace AstraTTS.Web.Tests
                 Speed = 1.0f,
                 TopK = 15,
                 ConverterPython = null,
+                ConverterUpstream = null,
                 AllowedBrowseRoots = null,
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -404,6 +406,7 @@ namespace AstraTTS.Web.Tests
                 Speed = 1.8f,
                 TopK = 42,
                 ConverterPython = "/opt/venv/bin/python3",
+                ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AllowedBrowseRoots = new List<string> { allowedRoot },
                 EnableAdminEndpoints = true,
                 AdminApiKey = null,
@@ -426,6 +429,7 @@ namespace AstraTTS.Web.Tests
             // Security-critical fields and env overrides preserved
             Assert.Equal(ws.ResourcesDir, sdk.Config.ResourcesDir);
             Assert.Equal("/opt/venv/bin/python3", sdk.Config.ConverterPython);
+            Assert.Equal("/opt/gpt-sovits-upstream", sdk.Config.ConverterUpstream);
             Assert.Equal(new[] { allowedRoot }, sdk.Config.AllowedBrowseRoots);
             Assert.True(sdk.Config.EnableAdminEndpoints);
             Assert.Equal("env-admin-reset", sdk.Config.AdminApiKey);
@@ -506,6 +510,189 @@ namespace AstraTTS.Web.Tests
 
             var result = Assert.IsType<ObjectResult>(controller.CopyFile(sourceFile, targetDir));
             Assert.Equal(StatusCodes.Status403Forbidden, result.StatusCode);
+        }
+
+        [Fact]
+        public void Save_UsesAtomicWriteInWritableDirectory_WithNoBomOrTempFiles()
+        {
+            using var ws = new TempWorkspace();
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                Speed = 1.0f,
+                TopK = 15
+            };
+
+            // Target does not exist yet: must succeed via primary temp-file + File.Move path
+            initial.Save(ws.ConfigPath);
+            Assert.True(File.Exists(ws.ConfigPath));
+
+            // Update existing file in writable directory
+            initial.Speed = 1.45f;
+            initial.TopK = 30;
+            initial.Save(ws.ConfigPath);
+
+            var bytes = File.ReadAllBytes(ws.ConfigPath);
+            Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+            Assert.Empty(Directory.GetFiles(ws.Root, ".*.tmp"));
+
+            var reloaded = TTSConfig.DeserializeFile(ws.ConfigPath);
+            Assert.Equal(1.45f, reloaded.Speed);
+            Assert.Equal(30, reloaded.TopK);
+        }
+
+        [Fact]
+        public void Save_FallsBackToInPlaceOverwrite_WhenParentDirectoryIsReadOnlyAndTargetIsWritable()
+        {
+            if (OperatingSystem.IsWindows())
+                return;
+
+            using var ws = new TempWorkspace();
+            var lockedDir = Path.Combine(ws.Root, "locked-dir");
+            Directory.CreateDirectory(lockedDir);
+            var configPath = Path.Combine(lockedDir, "config.yaml");
+
+            // Write an initially larger config so truncation is exercised when overwritten with a shorter one
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                Speed = 1.1f,
+                AllowedBrowseRoots = new List<string>
+                {
+                    "/very/long/path/entry/one/for/truncation/verification",
+                    "/very/long/path/entry/two/for/truncation/verification",
+                    "/very/long/path/entry/three/for/truncation/verification"
+                }
+            };
+            initial.Save(configPath);
+
+            var readOnlyDirMode = UnixFileMode.UserRead | UnixFileMode.UserExecute
+                                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                                | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            var writableDirMode = readOnlyDirMode | UnixFileMode.UserWrite;
+            var writableFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                                 | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+
+            try
+            {
+                File.SetUnixFileMode(configPath, writableFileMode);
+                File.SetUnixFileMode(lockedDir, readOnlyDirMode);
+
+                // If running as root (UID 0), POSIX chmod 0555 does not block temp-file creation.
+                var probePath = Path.Combine(lockedDir, ".probe-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    using (new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                    File.Delete(probePath);
+                    return;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Expected for non-root users
+                }
+
+                var updated = new TTSConfig
+                {
+                    ResourcesDir = ws.ResourcesDir,
+                    Speed = 1.75f,
+                    TopK = 22
+                };
+                updated.Save(configPath);
+
+                var bytes = File.ReadAllBytes(configPath);
+                Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+                Assert.Empty(Directory.GetFiles(lockedDir, ".*.tmp"));
+
+                var reloaded = TTSConfig.DeserializeFile(configPath);
+                Assert.Equal(1.75f, reloaded.Speed);
+                Assert.Equal(22, reloaded.TopK);
+                Assert.Null(reloaded.AllowedBrowseRoots);
+            }
+            finally
+            {
+                File.SetUnixFileMode(lockedDir, writableDirMode);
+                if (File.Exists(configPath))
+                    File.SetUnixFileMode(configPath, writableFileMode);
+            }
+        }
+
+        [Fact]
+        public void Save_ThrowsUnauthorizedAccess_WhenTargetFileIsReadOnly()
+        {
+            using var ws = new TempWorkspace();
+            var lockedDir = Path.Combine(ws.Root, "ro-target-dir");
+            Directory.CreateDirectory(lockedDir);
+            var configPath = Path.Combine(lockedDir, "config.yaml");
+
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                Speed = 1.0f
+            };
+            initial.Save(configPath);
+            var originalContent = File.ReadAllText(configPath);
+
+            var updated = new TTSConfig
+            {
+                ResourcesDir = ws.ResourcesDir,
+                Speed = 1.9f
+            };
+
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetAttributes(configPath, File.GetAttributes(configPath) | FileAttributes.ReadOnly);
+                    Assert.Throws<UnauthorizedAccessException>(() => updated.Save(configPath));
+                    Assert.Equal(originalContent, File.ReadAllText(configPath));
+                }
+                finally
+                {
+                    if (File.Exists(configPath))
+                        File.SetAttributes(configPath, File.GetAttributes(configPath) & ~FileAttributes.ReadOnly);
+                }
+                return;
+            }
+
+            var readOnlyDirMode = UnixFileMode.UserRead | UnixFileMode.UserExecute
+                                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                                | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            var writableDirMode = readOnlyDirMode | UnixFileMode.UserWrite;
+            var readOnlyFileMode = UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+            var writableFileMode = readOnlyFileMode | UnixFileMode.UserWrite;
+
+            try
+            {
+                File.SetUnixFileMode(configPath, readOnlyFileMode);
+                File.SetUnixFileMode(lockedDir, readOnlyDirMode);
+
+                var probePath = Path.Combine(lockedDir, ".probe-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    using (new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                    File.Delete(probePath);
+                    return;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Expected for non-root users
+                }
+
+                Assert.Throws<UnauthorizedAccessException>(() => updated.Save(configPath));
+                Assert.Equal(originalContent, File.ReadAllText(configPath));
+                Assert.Empty(Directory.GetFiles(lockedDir, ".*.tmp"));
+
+                // Also verify read-only directory with non-existent target throws rather than silently succeeding
+                var missingPath = Path.Combine(lockedDir, "missing.yaml");
+                Assert.Throws<UnauthorizedAccessException>(() => updated.Save(missingPath));
+                Assert.False(File.Exists(missingPath));
+            }
+            finally
+            {
+                File.SetUnixFileMode(lockedDir, writableDirMode);
+                if (File.Exists(configPath))
+                    File.SetUnixFileMode(configPath, writableFileMode);
+            }
         }
     }
 }

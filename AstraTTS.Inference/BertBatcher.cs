@@ -72,6 +72,7 @@ public sealed class BertBatcher : IDisposable
 
     private int _activeCalls;
     private int _activeFrontendCalls;
+    private readonly AsyncLocal<int> _frontendScopeDepth = new();
     private int _leader;
     private int _disposed;
 
@@ -123,26 +124,42 @@ public sealed class BertBatcher : IDisposable
     public long CoalescedBatches => Interlocked.Read(ref _coalescedBatches);
     public long CancelledBeforeRun => Interlocked.Read(ref _cancelledBeforeRun);
     internal int QueuedCount { get { lock (_batchLock) return _queue.Count; } }
+    internal int ActiveFrontendCalls { get { lock (_batchLock) return _activeFrontendCalls; } }
 
     /// <summary>
     /// Signals that a frontend request has entered tokenization/G2P ahead of BERT submission.
     /// Allows the leader to wait briefly for peers currently serialized behind the frontend lock,
-    /// while keeping idle single-request latency at 0 ms wait.
+    /// while keeping idle single-request latency at 0 ms wait. Re-entrant calls on the same async
+    /// execution flow are tracked via <see cref="_frontendScopeDepth"/> so only the outermost
+    /// entry increments <see cref="_activeFrontendCalls"/>.
     /// </summary>
     public void EnterFrontendScope()
     {
-        lock (_batchLock)
+        int prevDepth = _frontendScopeDepth.Value;
+        _frontendScopeDepth.Value = prevDepth + 1;
+        if (prevDepth == 0)
         {
-            _activeFrontendCalls++;
+            lock (_batchLock)
+            {
+                _activeFrontendCalls++;
+            }
         }
     }
 
     public void ExitFrontendScope()
     {
-        lock (_batchLock)
+        int depth = _frontendScopeDepth.Value;
+        if (depth <= 0) return;
+
+        int newDepth = depth - 1;
+        _frontendScopeDepth.Value = newDepth;
+        if (newDepth == 0)
         {
-            if (_activeFrontendCalls > 0) _activeFrontendCalls--;
-            Monitor.PulseAll(_batchLock);
+            lock (_batchLock)
+            {
+                if (_activeFrontendCalls > 0) _activeFrontendCalls--;
+                Monitor.PulseAll(_batchLock);
+            }
         }
     }
 

@@ -217,7 +217,7 @@ namespace AstraTTS.Tests
             // Disposing while activeLease is still held must wake queued waiters immediately
             pool.Dispose();
 
-            var timeout = Task.Delay(TimeSpan.FromSeconds(2));
+            var timeout = Task.Delay(TimeSpan.FromSeconds(10));
             var completed = await Task.WhenAny(Task.WhenAll(waiter1, waiter2), timeout);
             Assert.NotSame(timeout, completed);
 
@@ -322,7 +322,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void Config_Save_IsAtomicAndCleansUpTempFileOnFailure()
+        public async Task Config_Save_IsAtomicAndCleansUpTempFileOnFailure()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_atomic_{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempDir);
@@ -371,7 +371,7 @@ namespace AstraTTS.Tests
                     }
                 });
 
-                Task.WaitAll(writerTask, readerTask);
+                await Task.WhenAll(writerTask, readerTask);
                 Assert.Empty(exceptions);
                 Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
 

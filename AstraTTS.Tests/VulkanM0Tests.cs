@@ -63,6 +63,75 @@ namespace AstraTTS.Tests
             Assert.Empty(ctors);
         }
 
+        [Fact]
+        public void VulkanContext_FindMemoryType_PrefersHostCachedWhenAvailable()
+        {
+            VkPhysicalDeviceMemoryProperties mem = default;
+            mem.memoryTypeCount = 3;
+            mem.memoryTypes[0] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.DeviceLocal };
+            mem.memoryTypes[1] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent };
+            mem.memoryTypes[2] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached };
+
+            uint selected = VulkanContext.FindMemoryType(
+                in mem,
+                typeBits: 0b111u,
+                required: VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                preferred: VkMemoryPropertyFlags.HostCached);
+
+            Assert.Equal(2u, selected);
+        }
+
+        [Fact]
+        public void VulkanContext_FindMemoryType_FallsBackToUncachedCoherentWhenHostCachedAbsent()
+        {
+            VkPhysicalDeviceMemoryProperties mem = default;
+            mem.memoryTypeCount = 3;
+            mem.memoryTypes[0] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.DeviceLocal };
+            mem.memoryTypes[1] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent };
+            mem.memoryTypes[2] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCached };
+
+            uint selected = VulkanContext.FindMemoryType(
+                in mem,
+                typeBits: 0b111u,
+                required: VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                preferred: VkMemoryPropertyFlags.HostCached);
+
+            Assert.Equal(1u, selected);
+
+            // Also falls back when a cached-coherent heap exists but is excluded by typeBits.
+            mem.memoryTypes[2] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached };
+            uint maskedSelected = VulkanContext.FindMemoryType(
+                in mem,
+                typeBits: 0b011u,
+                required: VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                preferred: VkMemoryPropertyFlags.HostCached);
+
+            Assert.Equal(1u, maskedSelected);
+        }
+
+        [Fact]
+        public void VulkanContext_FindMemoryType_ThrowsWhenRequiredFlagsUnavailable()
+        {
+            VkPhysicalDeviceMemoryProperties mem = default;
+            mem.memoryTypeCount = 2;
+            mem.memoryTypes[0] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.DeviceLocal };
+            mem.memoryTypes[1] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCached };
+
+            Assert.Throws<VulkanException>(() => VulkanContext.FindMemoryType(
+                in mem,
+                typeBits: 0b11u,
+                required: VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                preferred: VkMemoryPropertyFlags.HostCached));
+
+            // Also throws when the only matching type is excluded by typeBits.
+            mem.memoryTypes[1] = new VkMemoryType { propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent };
+            Assert.Throws<VulkanException>(() => VulkanContext.FindMemoryType(
+                in mem,
+                typeBits: 0b01u,
+                required: VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                preferred: VkMemoryPropertyFlags.HostCached));
+        }
+
         [SkippableFact]
         public void VulkanBuffer_Download_RoundTripsData()
         {

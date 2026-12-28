@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.Intrinsics;
@@ -19,25 +19,30 @@ public sealed record GptStepInput(
 
 public sealed partial class SafetensorsGptStep
 {
+    public const int DefaultMaxConsecutiveHighBatches = 4;
+
+    private enum PendingState
+    {
+        Queued = 0,
+        Running = 1,
+        Completed = 2,
+        Cancelled = 3,
+    }
+
     private sealed class PendingStep
     {
-        public PendingStep(GptStepInput input) => Input = input;
+        public PendingStep(GptStepInput input, BatchPriority priority)
+        {
+            Input = input;
+            Priority = priority;
+        }
+
         public GptStepInput Input { get; }
-        public volatile bool Done;
+        public BatchPriority Priority { get; }
+        public LinkedListNode<PendingStep>? Node;
+        public PendingState State = PendingState.Queued;
         public GptStepOutput? Result;
         public Exception? Error;
-
-        public void Complete(GptStepOutput output)
-        {
-            Result = output;
-            Done = true;
-        }
-
-        public void Fail(Exception error)
-        {
-            Error = error;
-            Done = true;
-        }
     }
 
     private sealed class BatchWorkspace
@@ -98,8 +103,11 @@ public sealed partial class SafetensorsGptStep
     }
 
     private readonly object _batchLock = new();
-    private readonly ConcurrentQueue<PendingStep> _pendingSteps = new();
+    private readonly LinkedList<PendingStep> _highQueue = new();
+    private readonly LinkedList<PendingStep> _normalQueue = new();
     private int _maxBatchSize = 1;
+    private int _maxConsecutiveHighBatches = DefaultMaxConsecutiveHighBatches;
+    private int _consecutiveHighBatches;
     private bool _batchEnabled;
     private int _batchDisposed;
     private BatchWorkspace? _batchWorkspace;
@@ -108,8 +116,13 @@ public sealed partial class SafetensorsGptStep
     private int _leader;
     private double _batchWaitMs = 1.0;
     private bool _batchDebug;
+    private long _cancelledBeforeRun;
     private int _lastLeaderTarget;
-    private long _batchWaitSpins;
+    private int _lastLeaderWaitCount;
+
+    internal Action<IReadOnlyList<GptStepInput>>? OnBatchExecutingForTest { get; set; }
+
+    public long CancelledBeforeRun => Interlocked.Read(ref _cancelledBeforeRun);
 
     internal double BatchWaitMs
     {
@@ -117,21 +130,47 @@ public sealed partial class SafetensorsGptStep
         set => _batchWaitMs = Math.Clamp(value, 0.0, 50.0);
     }
 
-    internal int ActiveSessions => Volatile.Read(ref _activeSessions);
-    internal int LastLeaderTarget => Volatile.Read(ref _lastLeaderTarget);
-    internal long BatchWaitSpins => Volatile.Read(ref _batchWaitSpins);
+    internal int MaxConsecutiveHighBatches
+    {
+        get => _maxConsecutiveHighBatches;
+        set => _maxConsecutiveHighBatches = Math.Max(1, value);
+    }
 
-    public void BeginDecodeSession() => Interlocked.Increment(ref _activeSessions);
+    internal int ActiveSessions
+    {
+        get
+        {
+            lock (_batchLock) return _activeSessions;
+        }
+    }
+
+    internal int QueuedCount
+    {
+        get
+        {
+            lock (_batchLock) return _highQueue.Count + _normalQueue.Count;
+        }
+    }
+
+    internal int LastLeaderTarget => Volatile.Read(ref _lastLeaderTarget);
+    internal int LastLeaderWaitCount => Volatile.Read(ref _lastLeaderWaitCount);
+    internal long BatchWaitSpins => 0;
+
+    public void BeginDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            _activeSessions++;
+        }
+    }
 
     public void EndDecodeSession()
     {
-        int current, next;
-        do
+        lock (_batchLock)
         {
-            current = Volatile.Read(ref _activeSessions);
-            if (current <= 0) return;
-            next = current - 1;
-        } while (Interlocked.CompareExchange(ref _activeSessions, next, current) != current);
+            if (_activeSessions > 0) _activeSessions--;
+            Monitor.PulseAll(_batchLock);
+        }
     }
 
     public bool IsActive => Volatile.Read(ref _activeStepCalls) > 0 || _pool.IsActive;
@@ -152,11 +191,39 @@ public sealed partial class SafetensorsGptStep
     private void DisposeBatch()
     {
         if (Interlocked.Exchange(ref _batchDisposed, 1) != 0) return;
+        var disposedEx = new ObjectDisposedException(nameof(SafetensorsGptStep));
         lock (_batchLock)
         {
-            while (_pendingSteps.TryDequeue(out var pending))
-                pending.Fail(new ObjectDisposedException(nameof(SafetensorsGptStep)));
+            FailQueueLocked(_highQueue, disposedEx);
+            FailQueueLocked(_normalQueue, disposedEx);
             Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    private static void FailQueueLocked(LinkedList<PendingStep> queue, Exception ex)
+    {
+        while (queue.First != null)
+        {
+            var pending = queue.First.Value;
+            queue.RemoveFirst();
+            pending.Node = null;
+            pending.Error = ex;
+            pending.State = PendingState.Completed;
+        }
+    }
+
+    private void CancelQueuedItemLocked(PendingStep pending)
+    {
+        if (pending.State == PendingState.Queued)
+        {
+            if (pending.Node != null)
+            {
+                var q = pending.Priority == BatchPriority.High ? _highQueue : _normalQueue;
+                q.Remove(pending.Node);
+                pending.Node = null;
+            }
+            pending.State = PendingState.Cancelled;
+            Interlocked.Increment(ref _cancelledBeforeRun);
         }
     }
 
@@ -167,23 +234,50 @@ public sealed partial class SafetensorsGptStep
     /// the leader and executes the batch directly (no dedicated coordinator thread).
     /// </summary>
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
-        => Step(token, kCache, vCache, xLen, yLen, idx, null, null);
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, default, BatchPriority.Normal);
 
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest)
+        => Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, default, BatchPriority.Normal);
+
+    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, cancellationToken, priority);
+
+    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest, float[]? vNewDest,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
         ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, out _, out _, out _);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!_batchEnabled)
             return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest);
 
         if (Volatile.Read(ref _batchDisposed) != 0)
             throw new ObjectDisposedException(nameof(SafetensorsGptStep));
-        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest));
-        _pendingSteps.Enqueue(pending);
+
+        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest), priority);
         lock (_batchLock)
         {
+            if (Volatile.Read(ref _batchDisposed) != 0)
+                throw new ObjectDisposedException(nameof(SafetensorsGptStep));
             _activeStepCalls++;
+            var queue = priority == BatchPriority.High ? _highQueue : _normalQueue;
+            pending.Node = queue.AddLast(pending);
             Monitor.PulseAll(_batchLock);
+        }
+
+        CancellationTokenRegistration registration = default;
+        if (cancellationToken.CanBeCanceled)
+        {
+            registration = cancellationToken.Register(() =>
+            {
+                lock (_batchLock)
+                {
+                    CancelQueuedItemLocked(pending);
+                    Monitor.PulseAll(_batchLock);
+                }
+            });
         }
 
         try
@@ -193,10 +287,21 @@ public sealed partial class SafetensorsGptStep
                 bool lead = false;
                 lock (_batchLock)
                 {
-                    if (pending.Done) break;
-                    if (Volatile.Read(ref _batchDisposed) != 0)
+                    if (pending.State == PendingState.Completed) break;
+                    if (pending.State == PendingState.Cancelled)
+                        throw new OperationCanceledException(cancellationToken);
+
+                    if (cancellationToken.IsCancellationRequested && pending.State == PendingState.Queued)
+                    {
+                        CancelQueuedItemLocked(pending);
+                        Monitor.PulseAll(_batchLock);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    if (Volatile.Read(ref _batchDisposed) != 0 && pending.State == PendingState.Queued)
                         throw new ObjectDisposedException(nameof(SafetensorsGptStep));
-                    if (_leader == 0)
+
+                    if (_leader == 0 && (_highQueue.Count > 0 || _normalQueue.Count > 0))
                     {
                         _leader = 1;
                         lead = true;
@@ -212,7 +317,7 @@ public sealed partial class SafetensorsGptStep
                 {
                     try
                     {
-                        ProcessAsLeader();
+                        ProcessAsLeader(pending, cancellationToken);
                     }
                     finally
                     {
@@ -227,9 +332,12 @@ public sealed partial class SafetensorsGptStep
         }
         finally
         {
+            registration.Dispose();
             lock (_batchLock)
             {
+                CancelQueuedItemLocked(pending);
                 if (_activeStepCalls > 0) _activeStepCalls--;
+                Monitor.PulseAll(_batchLock);
             }
         }
 
@@ -238,65 +346,154 @@ public sealed partial class SafetensorsGptStep
         return pending.Result!;
     }
 
-    private void ProcessAsLeader()
+    private void ProcessAsLeader(PendingStep leaderPending, CancellationToken leaderCt)
     {
-        var batch = new List<PendingStep>(_maxBatchSize);
-        while (batch.Count < _maxBatchSize && _pendingSteps.TryDequeue(out var pending))
-            batch.Add(pending);
+        List<PendingStep> batch;
+        int activeSnapshot;
+        int sessionsSnapshot;
+        int target = 1;
+        int waitCount = 0;
+        double freq = Stopwatch.Frequency;
+
+        lock (_batchLock)
+        {
+            if (_highQueue.Count == 0 && _normalQueue.Count == 0) return;
+
+            long waitStart = Stopwatch.GetTimestamp();
+
+            while ((_highQueue.Count > 0 || _normalQueue.Count > 0) && Volatile.Read(ref _batchDisposed) == 0)
+            {
+                if (leaderCt.IsCancellationRequested && leaderPending.State == PendingState.Queued)
+                {
+                    CancelQueuedItemLocked(leaderPending);
+                    return;
+                }
+
+                int eligibleCount = Math.Min(_maxBatchSize, _highQueue.Count + _normalQueue.Count);
+                int expectedCallers = Math.Max(_activeStepCalls, _activeSessions);
+                target = Math.Min(_maxBatchSize, Math.Max(eligibleCount, expectedCallers));
+
+                if (eligibleCount >= target || _batchWaitMs <= 0.0)
+                    break;
+
+                double elapsedMs = (Stopwatch.GetTimestamp() - waitStart) * 1000.0 / freq;
+                double remainingMs = _batchWaitMs - elapsedMs;
+                if (remainingMs <= 0.0) break;
+
+                int sleepMs = Math.Max(1, (int)Math.Ceiling(remainingMs));
+                waitCount++;
+                Monitor.Wait(_batchLock, sleepMs);
+            }
+
+            if (leaderCt.IsCancellationRequested && leaderPending.State == PendingState.Queued)
+            {
+                CancelQueuedItemLocked(leaderPending);
+                return;
+            }
+
+            if ((_highQueue.Count == 0 && _normalQueue.Count == 0) || Volatile.Read(ref _batchDisposed) != 0)
+                return;
+
+            activeSnapshot = _activeStepCalls;
+            sessionsSnapshot = _activeSessions;
+            Volatile.Write(ref _lastLeaderTarget, target);
+            Volatile.Write(ref _lastLeaderWaitCount, waitCount);
+
+            bool claimPreferNormal = _consecutiveHighBatches >= _maxConsecutiveHighBatches && _normalQueue.Count > 0;
+            bool hadNormal = _normalQueue.Count > 0;
+            var firstQ = claimPreferNormal ? _normalQueue : _highQueue;
+            var secondQ = claimPreferNormal ? _highQueue : _normalQueue;
+
+            batch = new List<PendingStep>(_maxBatchSize);
+            bool tookHigh = false;
+            bool tookNormal = false;
+
+            DrainQueueIntoBatchLocked(firstQ, batch, ref tookHigh, ref tookNormal);
+            if (batch.Count < _maxBatchSize)
+                DrainQueueIntoBatchLocked(secondQ, batch, ref tookHigh, ref tookNormal);
+
+            if (claimPreferNormal || tookNormal || !hadNormal)
+                _consecutiveHighBatches = 0;
+            else if (tookHigh)
+                _consecutiveHighBatches++;
+        }
+
         if (batch.Count == 0) return;
 
-        int active;
-        lock (_batchLock) active = _activeStepCalls;
-        int activeSessions = Volatile.Read(ref _activeSessions);
-        int target = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, activeSessions)));
-        Volatile.Write(ref _lastLeaderTarget, target);
-        if (batch.Count < target && _batchWaitMs > 0)
-        {
-            double freq = System.Diagnostics.Stopwatch.Frequency;
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            while (batch.Count < target && Volatile.Read(ref _batchDisposed) == 0)
-            {
-                if (_pendingSteps.TryDequeue(out var extra)) batch.Add(extra);
-                else
-                {
-                    int liveSessions = Volatile.Read(ref _activeSessions);
-                    int liveTarget = Math.Min(_maxBatchSize, Math.Max(1, Math.Max(active, liveSessions)));
-                    if (batch.Count >= liveTarget) break;
-                    if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _batchWaitMs) break;
-                    Interlocked.Increment(ref _batchWaitSpins);
-                    Thread.SpinWait(64);
-                }
-            }
-        }
         bool dbg = _batchDebug;
-        long execStart = dbg ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        long execStart = dbg ? Stopwatch.GetTimestamp() : 0;
         try
         {
+            if (OnBatchExecutingForTest != null)
+            {
+                var hookInputs = new GptStepInput[batch.Count];
+                for (int i = 0; i < batch.Count; i++) hookInputs[i] = batch[i].Input;
+                OnBatchExecutingForTest(hookInputs);
+            }
+
             if (batch.Count == 1)
             {
                 var p = batch[0];
                 var input = p.Input;
-                p.Complete(StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                    input.KNewDest, input.VNewDest));
+                var output = StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
+                    input.KNewDest, input.VNewDest);
+                lock (_batchLock)
+                {
+                    p.Result = output;
+                    p.State = PendingState.Completed;
+                    Monitor.PulseAll(_batchLock);
+                }
             }
             else
             {
                 var inputs = new GptStepInput[batch.Count];
                 for (int i = 0; i < batch.Count; i++) inputs[i] = batch[i].Input;
                 var outputs = StepBatchCore(inputs);
-                for (int i = 0; i < batch.Count; i++)
-                    batch[i].Complete(outputs[i]);
+                lock (_batchLock)
+                {
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        batch[i].Result = outputs[i];
+                        batch[i].State = PendingState.Completed;
+                    }
+                    Monitor.PulseAll(_batchLock);
+                }
             }
             if (dbg)
             {
-                double execMs = (System.Diagnostics.Stopwatch.GetTimestamp() - execStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Console.WriteLine($"[gpt_batch] count={batch.Count} active={active} sessions={activeSessions} target={target} execMs={execMs:F2}");
+                double execMs = (Stopwatch.GetTimestamp() - execStart) * 1000.0 / freq;
+                Console.WriteLine($"[gpt_batch] count={batch.Count} active={activeSnapshot} sessions={sessionsSnapshot} target={target} execMs={execMs:F2}");
             }
         }
         catch (Exception ex)
         {
-            foreach (var pending in batch)
-                pending.Fail(ex);
+            lock (_batchLock)
+            {
+                foreach (var pending in batch)
+                {
+                    pending.Error = ex;
+                    pending.State = PendingState.Completed;
+                }
+                Monitor.PulseAll(_batchLock);
+            }
+        }
+    }
+
+    private void DrainQueueIntoBatchLocked(
+        LinkedList<PendingStep> queue,
+        List<PendingStep> batch,
+        ref bool tookHigh,
+        ref bool tookNormal)
+    {
+        while (batch.Count < _maxBatchSize && queue.First != null)
+        {
+            var item = queue.First.Value;
+            queue.RemoveFirst();
+            item.Node = null;
+            item.State = PendingState.Running;
+            batch.Add(item);
+            if (item.Priority == BatchPriority.High) tookHigh = true;
+            else tookNormal = true;
         }
     }
 

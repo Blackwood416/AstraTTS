@@ -2,6 +2,7 @@ using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AstraTTS.Web.Services
 {
@@ -120,7 +121,7 @@ namespace AstraTTS.Web.Services
         }
     }
 
-    public class StreamSessionManager
+    public class StreamSessionManager : IDisposable
     {
         public const int DefaultMaxSessions = 256;
 
@@ -128,16 +129,30 @@ namespace AstraTTS.Web.Services
         private readonly object _sync = new();
         private readonly int _maxSessions;
         private readonly TimeProvider _timeProvider;
+        private readonly ShutdownCoordinator? _shutdownCoordinator;
+        private readonly CancellationTokenRegistration _drainExpiredRegistration;
 
-        public StreamSessionManager() : this(DefaultMaxSessions, null)
+        [ActivatorUtilitiesConstructor]
+        public StreamSessionManager(ShutdownCoordinator? shutdownCoordinator = null)
+            : this(DefaultMaxSessions, null, shutdownCoordinator)
         {
         }
 
-        public StreamSessionManager(int maxSessions, TimeProvider? timeProvider = null)
+        public StreamSessionManager(int maxSessions, TimeProvider? timeProvider = null, ShutdownCoordinator? shutdownCoordinator = null)
         {
             _maxSessions = maxSessions > 0 ? maxSessions : DefaultMaxSessions;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _shutdownCoordinator = shutdownCoordinator;
+
+            if (_shutdownCoordinator != null)
+            {
+                _drainExpiredRegistration = _shutdownCoordinator.DrainExpiredToken.Register(
+                    static state => ((StreamSessionManager)state!).CancelAllSessions(),
+                    this);
+            }
         }
+
+        public bool IsShuttingDown => _shutdownCoordinator?.IsShuttingDown ?? false;
 
         private DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
 
@@ -146,9 +161,18 @@ namespace AstraTTS.Web.Services
             int streamingChunkSize, int? priorityMode, List<string>? languages,
             int? sampleSteps = null, float? cfgRate = null)
         {
+            if (IsShuttingDown)
+            {
+                throw new InvalidOperationException("Server is shutting down.");
+            }
+
             if (!TryCreateSession(text, avatarId, referenceId, speed, noiseScale, temperature, topK,
                     streamingChunkSize, priorityMode, languages, out var created, sampleSteps, cfgRate))
             {
+                if (IsShuttingDown)
+                {
+                    throw new InvalidOperationException("Server is shutting down.");
+                }
                 throw new StreamSessionCapacityException("Maximum number of active stream sessions reached.");
             }
 
@@ -161,13 +185,18 @@ namespace AstraTTS.Web.Services
             out CreatedStreamSession created,
             int? sampleSteps = null, float? cfgRate = null)
         {
+            created = default;
+            if (IsShuttingDown)
+                return false;
+
             var now = UtcNow;
             var evictedDisposable = new List<StreamSession>();
             bool accepted = false;
-            created = default;
 
             lock (_sync)
             {
+                if (IsShuttingDown)
+                    return false;
                 // 达到上限时仅清理已完成或未开始的会话（优先清理已完成，再清理最久未开始的），绝不驱逐活跃流。
                 while (_sessions.Count >= _maxSessions)
                 {
@@ -473,9 +502,47 @@ namespace AstraTTS.Web.Services
             return toCancelWithoutDispose.Count + toDispose.Count;
         }
 
+        /// <summary>
+        /// 取消所有会话（用于停机摘流宽限期到期时协同中止剩余活跃流）。
+        /// 活跃流只发出取消信号，由 GetStream 的 finally 负责移除并释放 CTS；
+        /// 未启动或已完成的会话立即移除并释放。
+        /// </summary>
+        public int CancelAllSessions()
+        {
+            var toCancelWithoutDispose = new List<StreamSession>();
+            var toDispose = new List<StreamSession>();
+
+            lock (_sync)
+            {
+                foreach (var pair in _sessions)
+                {
+                    var session = pair.Value;
+                    if (session.IsStreaming)
+                    {
+                        toCancelWithoutDispose.Add(session);
+                    }
+                    else if (_sessions.TryRemove(pair.Key, out var removed))
+                    {
+                        removed.IsCompleted = true;
+                        removed.IsStarted = true;
+                        toDispose.Add(removed);
+                    }
+                }
+            }
+
+            foreach (var session in toCancelWithoutDispose) session.CancelSafely();
+            foreach (var session in toDispose) session.DisposeCancellationTokenSource();
+            return toCancelWithoutDispose.Count + toDispose.Count;
+        }
+
         public IEnumerable<StreamSession> GetAllSessions()
         {
             return _sessions.Values.ToArray();
+        }
+
+        public void Dispose()
+        {
+            _drainExpiredRegistration.Dispose();
         }
     }
 }

@@ -47,15 +47,9 @@ public sealed class SafetensorsV5Encp : IV5Encp
     private readonly float[] _refWq, _refBq, _refWk, _refBk, _refWv, _refBv, _refWfc, _refBfc;
     private readonly float[] _refWout, _refBout;
 
-    // Exact-content single-slot cache for reference style (ge) and prompt features (feaRef).
-    // Streaming calls Compute multiple times with identical prompt/reference inputs.
-    private readonly object _cacheLock = new();
-    private float[]? _cachedRefSpec;
-    private int _cachedRefSpecLen;
-    private float[]? _cachedGe;
-    private long[]? _cachedPromptSem;
-    private long[]? _cachedPromptPhones;
-    private float[]? _cachedFeaRef;
+    // Bounded LRU cache for reference style (ge) and prompt features (feaRef).
+    // Streaming and concurrent multi-reference calls hit by compact digest key without 2 MB scans.
+    private readonly V5EncpCache _cache = new();
 
     public string ComputeBackend => NativeBlas.BackendName;
 
@@ -144,36 +138,23 @@ public sealed class SafetensorsV5Encp : IV5Encp
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen)
+        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null);
+
+    public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey)
     {
-        if (promptSemantic.Length == 0) throw new ArgumentException("prompt semantic codes empty");
-        if (targetSemantic.Length == 0) throw new ArgumentException("target semantic codes empty");
-        if (promptPhones.Length == 0 || targetPhones.Length == 0) throw new ArgumentException("phones empty");
-        if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive");
-        if (referSpec.Length < 1025 * referSpecLen)
-            throw new ArgumentException("referSpec too short for 1025 channels");
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
 
         int threads = Math.Max(1, NativeBlas.Threads);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         var sw = timing ? Stopwatch.StartNew() : null;
 
-        float[]? ge = null;
-        float[]? feaRef = null;
-        int specElems = checked(1025 * referSpecLen);
-        lock (_cacheLock)
-        {
-            if (_cachedRefSpec != null && _cachedRefSpecLen == referSpecLen &&
-                _cachedRefSpec.AsSpan(0, specElems).SequenceEqual(referSpec.AsSpan(0, specElems)))
-            {
-                ge = _cachedGe;
-                if (_cachedFeaRef != null && _cachedPromptSem != null && _cachedPromptPhones != null &&
-                    _cachedPromptSem.AsSpan().SequenceEqual(promptSemantic.AsSpan()) &&
-                    _cachedPromptPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()))
-                {
-                    feaRef = _cachedFeaRef;
-                }
-            }
-        }
+        V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen);
+        _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
         bool refHit = ge != null;
         bool feaRefHit = feaRef != null;
         if (ge == null)
@@ -184,28 +165,9 @@ public sealed class SafetensorsV5Encp : IV5Encp
             feaRef = DecodeEncp(promptSemantic, promptPhones, ge, po, timing, "ref");
         double tRefDec = sw?.Elapsed.TotalMilliseconds ?? 0;
         if (!refHit || !feaRefHit)
-        {
-            lock (_cacheLock)
-            {
-                if (!refHit)
-                {
-                    _cachedRefSpec = referSpec.AsSpan(0, specElems).ToArray();
-                    _cachedRefSpecLen = referSpecLen;
-                    _cachedGe = ge;
-                    _cachedFeaRef = null;
-                }
-                if (!feaRefHit)
-                {
-                    _cachedPromptSem = (long[])promptSemantic.Clone();
-                    _cachedPromptPhones = (long[])promptPhones.Clone();
-                    _cachedFeaRef = feaRef;
-                }
-            }
-        }
+            _cache.SetPrompt(promptKey, ge, feaRef);
         sw?.Restart();
-        bool targetMatchesPrompt =
-            (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
-            (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
+        bool targetMatchesPrompt = TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones);
         var feaTodo = targetMatchesPrompt
             ? (float[])feaRef.Clone()
             : DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
@@ -213,6 +175,91 @@ public sealed class SafetensorsV5Encp : IV5Encp
             Console.WriteLine($"[encp] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} refDec={tRefDec:F1}ms{(feaRefHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms{(targetMatchesPrompt ? "(alias)" : "")}");
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
+
+    public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
+        var sw = timing ? Stopwatch.StartNew() : null;
+
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        bool refHit = _cache.TryGetGe(refKey, out var ge);
+        if (ge == null)
+        {
+            ge = RefEncode(referSpec, referSpecLen, po);
+            _cache.SetGe(refKey, ge);
+        }
+        double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
+        sw?.Restart();
+
+        bool targetMatchesPrompt = TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones);
+        float[]? feaTodo = null;
+        bool aliasHit = false;
+        if (targetMatchesPrompt)
+        {
+            V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen, refKey);
+            if (_cache.TryGetFeaRef(promptKey, out var cachedFeaRef) && cachedFeaRef != null)
+            {
+                feaTodo = (float[])cachedFeaRef.Clone();
+                aliasHit = true;
+            }
+        }
+        feaTodo ??= DecodeEncp(targetSemantic, targetPhones, ge, po, timing, "todo");
+
+        if (sw != null)
+            Console.WriteLine($"[encp:target] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms{(aliasHit ? "(alias)" : "")}");
+        return (feaTodo, targetSemantic.Length * 4);
+    }
+
+    private static void ValidateInputs(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen)
+    {
+        if (promptSemantic.Length == 0) throw new ArgumentException("prompt semantic codes empty");
+        if (targetSemantic.Length == 0) throw new ArgumentException("target semantic codes empty");
+        if (promptPhones.Length == 0 || targetPhones.Length == 0) throw new ArgumentException("phones empty");
+        if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive");
+        if (referSpec.Length < 1025 * referSpecLen)
+            throw new ArgumentException("referSpec too short for 1025 channels");
+    }
+
+    private static V5RefSpecKey ResolveRefSpecKey(V5PromptKey? cacheKey, float[] referSpec, int referSpecLen)
+    {
+        if (cacheKey is { } k && k.RefSpecKey.ReferSpecLen == referSpecLen)
+            return k.RefSpecKey;
+        return V5RefSpecKey.Compute(referSpec, referSpecLen);
+    }
+
+    private static V5PromptKey ResolvePromptKey(
+        V5PromptKey? cacheKey,
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5RefSpecKey? precomputedRefKey = null)
+    {
+        if (cacheKey is { } k &&
+            k.RefSpecKey.ReferSpecLen == referSpecLen &&
+            k.PromptSemanticLen == promptSemantic.Length &&
+            k.PromptPhonesLen == promptPhones.Length)
+        {
+            return k;
+        }
+        var refKey = precomputedRefKey ?? V5RefSpecKey.Compute(referSpec, referSpecLen);
+        return V5PromptKey.Compute(refKey, promptSemantic, promptPhones);
+    }
+
+    private static bool TargetMatchesPrompt(
+        long[] targetSemantic, long[] targetPhones,
+        long[] promptSemantic, long[] promptPhones)
+        => (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
+           (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
 
     // ---------------------------------------------------------------- reference style encoder
 

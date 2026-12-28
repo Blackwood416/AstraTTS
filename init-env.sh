@@ -5,6 +5,8 @@
 # 用于模型转换器必备的 Python 环境部署
 # ==========================================
 
+set -eo pipefail
+
 echo "🚀 开始初始化 AstraTTS 模型转换器 Python 环境..."
 
 # 1. 检查 python3 及其模块
@@ -19,8 +21,7 @@ echo "✅ 找到 python3: $(python3 --version)"
 VENV_DIR="tools/converter/.venv"
 if [ ! -d "$VENV_DIR" ]; then
     echo "📦 正在创建 Python 虚拟环境 ($VENV_DIR)..."
-    python3 -m venv "$VENV_DIR"
-    if [ $? -ne 0 ]; then
+    if ! python3 -m venv "$VENV_DIR"; then
         echo "❌ 错误: 无法创建虚拟环境。你可能需要安装 'python3-venv' 包。"
         exit 1
     fi

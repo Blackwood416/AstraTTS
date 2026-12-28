@@ -13,9 +13,21 @@ public sealed class VulkanGraphRecorder
     public bool IsRecording => _recording;
     private bool _recording;
 
+    internal delegate void DispatchSpanCallback(
+        string shader,
+        uint pushConstantSize,
+        int bindingCount,
+        ReadOnlySpan<VulkanBufferSlice> slices,
+        ReadOnlySpan<byte> pushConstants,
+        uint gx,
+        uint gy,
+        uint gz,
+        bool barrierAfter);
+
     private readonly Func<bool>? _supportsPushDescriptors;
     private readonly Action? _onBegin;
     private readonly Action<string, uint, int, VulkanBufferSlice[], byte[], uint, uint, uint, bool>? _onDispatch;
+    private readonly DispatchSpanCallback? _onDispatchSpan;
     private readonly Action? _onEndAndWait;
 
     public VulkanGraphRecorder(VulkanContext context, VulkanOperatorLibrary ops)
@@ -28,13 +40,15 @@ public sealed class VulkanGraphRecorder
         Func<bool> supportsPushDescriptors,
         Action? onBegin = null,
         Action<string, uint, int, VulkanBufferSlice[], byte[], uint, uint, uint, bool>? onDispatch = null,
-        Action? onEndAndWait = null)
+        Action? onEndAndWait = null,
+        DispatchSpanCallback? onDispatchSpan = null)
     {
         Context = null!;
         Ops = null!;
         _supportsPushDescriptors = supportsPushDescriptors;
         _onBegin = onBegin;
         _onDispatch = onDispatch;
+        _onDispatchSpan = onDispatchSpan;
         _onEndAndWait = onEndAndWait;
     }
 
@@ -55,7 +69,7 @@ public sealed class VulkanGraphRecorder
     }
 
     public void Dispatch(string shader, uint pushConstantSize, int bindingCount,
-        VulkanBufferSlice[] slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1, bool barrierAfter = true)
+        ReadOnlySpan<VulkanBufferSlice> slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1, bool barrierAfter = true)
     {
         if (!_recording) throw new InvalidOperationException("Call Begin first");
         try
@@ -67,18 +81,21 @@ public sealed class VulkanGraphRecorder
                 throw new NotSupportedException($"Multi-dispatch graph requires {VulkanContext.PushDescriptorExtension}");
             if (pushConstants.Length != pushConstantSize)
                 throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
-            var pc = pushConstants.ToArray();
-            if (_onDispatch != null)
+            if (_onDispatchSpan != null)
             {
-                _onDispatch(shader, pushConstantSize, bindingCount, slices, pc, gx, gy, gz, barrierAfter);
+                _onDispatchSpan(shader, pushConstantSize, bindingCount, slices, pushConstants, gx, gy, gz, barrierAfter);
+            }
+            else if (_onDispatch != null)
+            {
+                _onDispatch(shader, pushConstantSize, bindingCount, slices.ToArray(), pushConstants.ToArray(), gx, gy, gz, barrierAfter);
             }
             else
             {
                 var pipe = Ops.GetPipeline(shader, pushConstantSize, bindingCount);
-                pipe.RecordWithSlices(Context.CommandBuffer, slices, pc, gx, gy, gz);
+                pipe.RecordWithSlices(Context.CommandBuffer, slices, pushConstants, gx, gy, gz);
             }
             DispatchCount++;
-            if (barrierAfter && _onDispatch == null) Context.ComputeBarrier();
+            if (barrierAfter && _onDispatch == null && _onDispatchSpan == null) Context.ComputeBarrier();
         }
         catch
         {

@@ -242,6 +242,13 @@ namespace AstraTTS.Tests
         [InlineData("10:30:45:99", "10:30:45:99")]
         [InlineData("1,23", "1,23")]
         [InlineData("GPT-4", "GPT-4")]
+        [InlineData("03-1234-5678", "03-1234-5678")]
+        [InlineData("v1-2", "v1-2")]
+        [InlineData("2024/13/45", "2024/13/45")]
+        [InlineData("2024/00/10", "2024/00/10")]
+        [InlineData("2024/02/32", "2024/02/32")]
+        [InlineData("1/0", "1/0")]
+        [InlineData("3/00", "3/00")]
         public void Normalize_VersionStringsMalformedColonsAndDigitPunctuation_PreservedWithoutFullWidthPauses(string input, string expected)
         {
             var result = JapaneseTextNormalizer.Normalize(input);
@@ -249,6 +256,71 @@ namespace AstraTTS.Tests
             Assert.DoesNotContain("。", result);
             Assert.DoesNotContain("、", result);
             Assert.DoesNotContain("：", result);
+        }
+
+        [Theory]
+        [InlineData("10:00-12:00", "10時から12時")]
+        [InlineData("10:30-12:45", "10時30分から12時45分")]
+        [InlineData("10℃-20℃", "10度から20度")]
+        [InlineData("-5℃-10℃", "マイナス5度から10度")]
+        [InlineData("-5.5℃-10.5℃", "マイナス5点5度から10点5度")]
+        [InlineData("32℉-68℉", "華氏32度から華氏68度")]
+        [InlineData("-4℉-32℉", "華氏マイナス4度から華氏32度")]
+        [InlineData("¥100-¥500", "100円から500円")]
+        [InlineData("￥1,000-￥5,000", "1000円から5000円")]
+        [InlineData("$10-$20", "10ドルから20ドル")]
+        [InlineData("10%-20%", "10パーセントから20パーセント")]
+        [InlineData("10％-20％", "10パーセントから20パーセント")]
+        [InlineData("10月-12月", "10月から12月")]
+        [InlineData("10-20", "10から20")]
+        [InlineData("10−20", "10から20")]
+        [InlineData("10－20", "10から20")]
+        [InlineData("-5-10", "マイナス5から10")]
+        [InlineData("2024/01/01-2024/01/31", "2024年1月1日から2024年1月31日")]
+        [InlineData("2024/01-2024/03", "2024年1月から2024年3月")]
+        [InlineData("1/2-3/4", "2分の1から4分の3")]
+        public void Normalize_NumericAndUnitRanges_ConvertsHyphenToKaraWithoutMinus(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("32℉", "華氏32度")]
+        [InlineData("98.6°F", "華氏98点6度")]
+        [InlineData("-4℉", "華氏マイナス4度")]
+        [InlineData("-4.5°f", "華氏マイナス4点5度")]
+        [InlineData("気温は-4℉です。", "気温は華氏マイナス4度です。")]
+        public void Normalize_Fahrenheit_FormatsJapaneseWordOrder(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("2024/10/01", "2024年10月1日")]
+        [InlineData("2024/01/05", "2024年1月5日")]
+        [InlineData("2024/05", "2024年5月")]
+        [InlineData("2024/12", "2024年12月")]
+        [InlineData("1/2", "2分の1")]
+        [InlineData("-3/4", "マイナス4分の3")]
+        [InlineData("答えは-3/4です。", "答えはマイナス4分の3です。")]
+        public void Normalize_SlashDatesAndFractions_FormatsCorrectly(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("-5℃", "マイナス5度")]
+        [InlineData("気温は-3.5℃です。", "気温はマイナス3点5度です。")]
+        [InlineData("3日は-2℃でした。", "3日はマイナス2度でした。")]
+        [InlineData("1月の気温は-3.5℃です。", "1月の気温はマイナス3点5度です。")]
+        [InlineData("(-10)", "(マイナス10)")]
+        public void Normalize_NegativeNumbersAfterParticlesAndBoundaries_Preserved(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
         }
     }
 
@@ -407,6 +479,201 @@ namespace AstraTTS.Tests
             g2p.Dispose();
             var afterDispose = g2p.Process("こん");
             Assert.Equal(new[] { "SP" }, afterDispose.Phones);
+        }
+
+        [Fact]
+        public void Process_SharedCustomDict_SkipsNonJapaneseEntries_ZeroUnk_AndEnforcesAsciiWordBoundaries()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_shared_{Guid.NewGuid():N}.txt");
+            try
+            {
+                // Shared custom_dict.txt containing Chinese Pinyin (for shared kanji), English ARPAbet, and Japanese entries
+                File.WriteAllText(tempDict, string.Join("\n", new[]
+                {
+                    "今日\tjin1 ri4",
+                    "单县\tshan4 xian4",
+                    "会稽山\tkuai4 ji1 shan1",
+                    "AI\tEY1 AY1",
+                    "アストラ\ta s u",
+                }));
+
+                var observedClauses = new System.Collections.Generic.List<string>();
+                using var g2p = new JapaneseG2P(clause =>
+                {
+                    observedClauses.Add(clause);
+                    return clause switch
+                    {
+                        "今日" => MakeLabels("k", "y", "o", "o"),
+                        "mailを送る" => MakeLabels("m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u"),
+                        _ => MakeLabels("a")
+                    };
+                }, tempDict);
+
+                long unkId = Symbols.GetId("UNK");
+
+                // Chinese Pinyin entry for shared kanji "今日" must be skipped; OpenJTalk produces valid Japanese phones
+                var kanjiResult = g2p.Process("今日");
+                Assert.Equal(new[] { "k", "y", "o", "o" }, kanjiResult.Phones);
+                Assert.All(kanjiResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+                // English ARPAbet entry "AI" must be skipped; "mailを送る" is never sliced
+                var mailResult = g2p.Process("mailを送る");
+                Assert.Contains("mailを送る", observedClauses);
+                Assert.All(mailResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+                // Valid Japanese custom entry still works
+                var jpCustomResult = g2p.Process("アストラ");
+                Assert.Equal(new[] { "a", "s", "u" }, jpCustomResult.Phones);
+                Assert.All(jpCustomResult.PhoneIds, id => Assert.NotEqual(unkId, id));
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Process_AsciiCustomKey_RequiresAlphanumericWordBoundaries()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_boundary_{Guid.NewGuid():N}.txt");
+            try
+            {
+                // Even when "AI" has valid Japanese phonemes, it must not slice "mail"
+                File.WriteAllText(tempDict, "AI\te e a i\n");
+
+                var observedClauses = new System.Collections.Generic.List<string>();
+                using var g2p = new JapaneseG2P(clause =>
+                {
+                    observedClauses.Add(clause);
+                    return clause switch
+                    {
+                        "mailを送る" => MakeLabels("m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u"),
+                        "を使う" => MakeLabels("o", "ts", "u", "k", "a", "u"),
+                        "生成" => MakeLabels("s", "e", "e", "s", "e", "e"),
+                        "です" => MakeLabels("d", "e", "s", "u"),
+                        _ => MakeLabels("a")
+                    };
+                }, tempDict);
+
+                // "mailを送る" must not be sliced by "AI"
+                var mailResult = g2p.Process("mailを送る");
+                Assert.Contains("mailを送る", observedClauses);
+                Assert.Equal(new[] { "m", "e", "e", "r", "u", "o", "o", "k", "u", "r", "u" }, mailResult.Phones);
+
+                // Standalone "AIを使う" and kanji-bounded "生成AIです" must match "AI"
+                var standaloneResult = g2p.Process("AIを使う");
+                Assert.Equal(new[] { "e", "e", "a", "i", "o", "ts", "u", "k", "a", "u" }, standaloneResult.Phones);
+
+                var kanjiBoundedResult = g2p.Process("生成AIです");
+                Assert.Equal(new[] { "s", "e", "e", "s", "e", "e", "e", "e", "a", "i", "d", "e", "s", "u" }, kanjiBoundedResult.Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Process_CustomDict_SupportsExplicitLanguagePrefixAndSectionMarkers()
+        {
+            string tempDict = Path.Combine(Path.GetTempPath(), $"astratts_jp_langtag_{Guid.NewGuid():N}.txt");
+            try
+            {
+                File.WriteAllText(tempDict, string.Join("\n", new[]
+                {
+                    "ja\tアストラ\ta s u",
+                    "zh\t青\ta o",
+                    "# [en]",
+                    "AI\te e a i",
+                    "# [ja]",
+                    "桜\ts a k u r a",
+                }));
+
+                using var g2p = new JapaneseG2P(clause => clause switch
+                {
+                    "青" => MakeLabels("a", "o", "i"),
+                    "AI" => MakeLabels("a", "i"),
+                    _ => MakeLabels("a")
+                }, tempDict);
+
+                Assert.Equal(new[] { "a", "s", "u" }, g2p.Process("アストラ").Phones);
+                Assert.Equal(new[] { "s", "a", "k", "u", "r", "a" }, g2p.Process("桜").Phones);
+                // Explicitly tagged zh / en entries must be ignored even if tokens happen to look like Japanese phonemes
+                Assert.Equal(new[] { "a", "o", "i" }, g2p.Process("青").Phones);
+                Assert.Equal(new[] { "a", "i" }, g2p.Process("AI").Phones);
+            }
+            finally
+            {
+                try { File.Delete(tempDict); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Constructor_MissingDictionary_SkipsNativeInitializerAndReturnsFallbackSP()
+        {
+            string missingDir = Path.Combine(Path.GetTempPath(), $"nonexistent_dic_{Guid.NewGuid():N}");
+            int initializerCalls = 0;
+
+            using var g2p = new JapaneseG2P(
+                missingDir,
+                customDictPath: null,
+                openJTalkInitializer: _ =>
+                {
+                    initializerCalls++;
+                    throw new DllNotFoundException("Should not be called when dictionary is missing");
+                });
+
+            Assert.Equal(0, initializerCalls);
+            Assert.Equal(new[] { "SP" }, g2p.Process("こんにちは").Phones);
+            g2p.Dispose();
+            Assert.Equal(new[] { "SP" }, g2p.Process("こんにちは").Phones);
+        }
+
+        [Theory]
+        [InlineData("DllNotFoundException")]
+        [InlineData("BadImageFormatException")]
+        [InlineData("EntryPointNotFoundException")]
+        [InlineData("TypeInitializationException_DllNotFound")]
+        [InlineData("TypeInitializationException_BadImageFormat")]
+        public void Constructor_NativeLoadException_DegradesToFallbackSPAndDisposesSafely(string exceptionKind)
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_jp_dict_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                Exception toThrow = exceptionKind switch
+                {
+                    "DllNotFoundException" => new DllNotFoundException("Unable to load shared library 'openjtalk-lang'"),
+                    "BadImageFormatException" => new BadImageFormatException("An attempt was made to load a program with an incorrect format."),
+                    "EntryPointNotFoundException" => new EntryPointNotFoundException("Unable to find an entry point named 'OpenJTalk_initialize'."),
+                    "TypeInitializationException_DllNotFound" => new TypeInitializationException(
+                        "SharpOpenJTalk.Lang.OpenJTalkAPI",
+                        new DllNotFoundException("Unable to load shared library 'openjtalk-lang'")),
+                    "TypeInitializationException_BadImageFormat" => new TypeInitializationException(
+                        "SharpOpenJTalk.Lang.OpenJTalkAPI",
+                        new BadImageFormatException("Wrong architecture")),
+                    _ => throw new ArgumentOutOfRangeException(nameof(exceptionKind))
+                };
+
+                var g2p = new JapaneseG2P(
+                    tempDir,
+                    customDictPath: null,
+                    openJTalkInitializer: _ => throw toThrow);
+
+                var result = g2p.Process("こんにちは");
+                Assert.Equal(new[] { "SP" }, result.Phones);
+
+                // Ensure repeated disposal is safe when native API was never initialized
+                g2p.Dispose();
+                g2p.Dispose();
+
+                var afterDispose = g2p.Process("こんにちは");
+                Assert.Equal(new[] { "SP" }, afterDispose.Phones);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
     }
 

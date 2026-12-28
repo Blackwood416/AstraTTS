@@ -134,12 +134,14 @@ namespace AstraTTS.Tests
             await router.InitializeAsync();
             using (var lease = await router.LeaseAsync("alice")) { }
 
-            var defaultCfg = loaded.Single(x => x.Config.DefaultAvatarId == "default").Config;
-            var aliceCfg = loaded.Single(x => x.Config.DefaultAvatarId == "alice_model").Config;
+            var defaultCfg = loaded.Single(x => x.Config.RuntimeModelId == "default").Config;
+            var aliceCfg = loaded.Single(x => x.Config.RuntimeModelId == "alice_model").Config;
 
             Assert.True(defaultCfg.UseEngineV2);
+            Assert.Equal("default", defaultCfg.DefaultAvatarId);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "default"), defaultCfg.ModelsV2Dir);
             Assert.True(aliceCfg.UseEngineV2);
+            Assert.Equal("default", aliceCfg.DefaultAvatarId);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "alice_model"), aliceCfg.ModelsV2Dir);
 
             // 原始配置不能被克隆过程修改。
@@ -169,10 +171,11 @@ namespace AstraTTS.Tests
             await router.InitializeAsync();
             using (var lease = await router.LeaseAsync("alice")) { }
             using (var lease = await router.LeaseAsync("bob")) { }
-            using (var lease = await router.LeaseAsync("ghost")) { } // 未知音色 -> 默认模型，由引擎报错
+            await Assert.ThrowsAsync<TtsValidationException>(() => router.LeaseAsync("ghost"));
 
             Assert.Contains(loadedConfigs, c =>
-                c.DefaultAvatarId == "alice" &&
+                c.RuntimeModelId == "alice" &&
+                c.DefaultAvatarId == "default" &&
                 c.ModelsV2Dir == Path.Combine(res.Root, "models_v2", "alice"));
             Assert.Equal(2, router.PoolCount);
             Assert.Equal(2, loadedConfigs.Count);
@@ -204,13 +207,15 @@ namespace AstraTTS.Tests
             using (var lease = await router.LeaseAsync("legacy")) { }
             using (var lease = await router.LeaseAsync("v2explicit")) { }
 
-            var legacyCfg = loaded.Single(c => c.DefaultAvatarId == "legacy");
+            var legacyCfg = loaded.Single(c => c.RuntimeModelId == "legacy");
             Assert.False(legacyCfg.UseEngineV2);
+            Assert.Equal("default", legacyCfg.DefaultAvatarId);
             Assert.Equal(Path.Combine(res.Root, "models_v1", "legacy"), legacyCfg.ModelsV1Dir);
             Assert.Equal(legacyCfg.ModelsV1Dir, legacyCfg.V1TtsDir);
 
-            var v2Cfg = loaded.Single(c => c.DefaultAvatarId == "custom_v2");
+            var v2Cfg = loaded.Single(c => c.RuntimeModelId == "custom_v2");
             Assert.True(v2Cfg.UseEngineV2);
+            Assert.Equal("default", v2Cfg.DefaultAvatarId);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "custom_v2"), v2Cfg.ModelsV2Dir);
 
             Assert.Contains("v1:legacy", router.ModelKeys);
@@ -233,12 +238,12 @@ namespace AstraTTS.Tests
             });
 
             await router.InitializeAsync();
-            var defaultCfg = loaded.Single(c => c.DefaultAvatarId == "default");
+            var defaultCfg = loaded.Single(c => c.RuntimeModelId == "default");
             Assert.False(defaultCfg.UseEngineV2);
             Assert.Equal(Path.Combine(res.Root, "models_v1", "default"), defaultCfg.ModelsV1Dir);
 
             using (var lease = await router.LeaseAsync("modern")) { }
-            var modernCfg = loaded.Single(c => c.DefaultAvatarId == "modern_v2");
+            var modernCfg = loaded.Single(c => c.RuntimeModelId == "modern_v2");
             Assert.True(modernCfg.UseEngineV2);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "modern_v2"), modernCfg.ModelsV2Dir);
             Assert.Contains("v1:default", router.ModelKeys);
@@ -272,16 +277,16 @@ namespace AstraTTS.Tests
             Assert.Equal(1, router.PoolCount);
             Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
             Assert.Single(factoryCalls);
-            Assert.Equal("default", factoryCalls[0].DefaultAvatarId);
+            Assert.Equal("default", factoryCalls[0].RuntimeModelId);
 
             using (var lease = await router.LeaseAsync("alice")) { }
             using (var lease = await router.LeaseAsync("alice")) { }
 
             Assert.Equal(2, router.PoolCount);
             Assert.Equal(2, factoryCalls.Count);
-            Assert.Equal(1, factoryCalls.Count(c => c.DefaultAvatarId == "alice_model"));
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "alice_model").LoadCount);
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "default").LoadCount);
+            Assert.Equal(1, factoryCalls.Count(c => c.RuntimeModelId == "alice_model"));
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "alice_model").LoadCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "default").LoadCount);
         }
 
         [Fact]
@@ -297,12 +302,12 @@ namespace AstraTTS.Tests
             var loadCalls = new ConcurrentDictionary<string, int>();
             using var router = new TtsModelPoolRouter(config, cfg =>
             {
-                factoryCalls.AddOrUpdate(cfg.DefaultAvatarId, 1, (_, v) => v + 1);
+                factoryCalls.AddOrUpdate(cfg.RuntimeModelId!, 1, (_, v) => v + 1);
                 return new FakeEngine
                 {
                     OnLoad = async c =>
                     {
-                        loadCalls.AddOrUpdate(c.DefaultAvatarId, 1, (_, v) => v + 1);
+                        loadCalls.AddOrUpdate(c.RuntimeModelId!, 1, (_, v) => v + 1);
                         await Task.Delay(40).ConfigureAwait(false);
                     }
                 };
@@ -342,7 +347,7 @@ namespace AstraTTS.Tests
             using var router = new TtsModelPoolRouter(config, cfg =>
             {
                 var engine = new FakeEngine();
-                if (cfg.DefaultAvatarId == "alice_model")
+                if (cfg.RuntimeModelId == "alice_model")
                 {
                     engine.OnLoad = _ =>
                     {
@@ -359,14 +364,14 @@ namespace AstraTTS.Tests
             await Assert.ThrowsAsync<InvalidOperationException>(() => router.LeaseAsync("alice"));
 
             Assert.Equal(1, router.PoolCount); // 失败的池已移除
-            var failedEngine = engines.Single(e => e.Config?.DefaultAvatarId == "alice_model");
+            var failedEngine = engines.Single(e => e.Config?.RuntimeModelId == "alice_model");
             Assert.Equal(1, failedEngine.DisposeCount);
 
             using (var lease = await router.LeaseAsync("alice")) { }
 
             Assert.Equal(2, router.PoolCount);
             Assert.Equal(2, aliceAttempts);
-            var aliceEngines = engines.Where(e => e.Config?.DefaultAvatarId == "alice_model").ToList();
+            var aliceEngines = engines.Where(e => e.Config?.RuntimeModelId == "alice_model").ToList();
             Assert.Equal(2, aliceEngines.Count);
             Assert.Equal(1, aliceEngines.Count(e => e.DisposeCount == 1));
             Assert.Equal(1, aliceEngines.Count(e => e.DisposeCount == 0));
@@ -447,7 +452,7 @@ namespace AstraTTS.Tests
 
             using var router = new TtsModelPoolRouter(config, cfg => new FakeEngine
             {
-                SamplingRate = cfg.DefaultAvatarId == "alice_model" ? 48000 : 32000
+                SamplingRate = cfg.RuntimeModelId == "alice_model" ? 48000 : 32000
             });
 
             Assert.Equal(2, router.Capacity);
@@ -512,7 +517,7 @@ namespace AstraTTS.Tests
             var options = new TtsOptions { AvatarId = "alice", ReferenceId = "ref2" };
             await sdk.PredictAsync("hello", options);
 
-            var aliceEngine = engines.Single(e => e.Config?.DefaultAvatarId == "alice_model");
+            var aliceEngine = engines.Single(e => e.Config?.RuntimeModelId == "alice_model");
             Assert.Equal("alice", aliceEngine.LastOptions!.AvatarId);
             Assert.Equal("ref2", aliceEngine.LastOptions.ReferenceId);
             Assert.Equal("alice", options.AvatarId); // 不修改调用方 options
@@ -534,7 +539,7 @@ namespace AstraTTS.Tests
                 new TtsOptions { AvatarId = "alice", ReferenceId = "ref2" },
                 avatarId: "default",
                 referenceId: "ref9");
-            var defaultEngine = engines.Single(e => e.Config?.DefaultAvatarId == "default");
+            var defaultEngine = engines.Single(e => e.Config?.RuntimeModelId == "default");
             Assert.Equal("default", defaultEngine.LastOptions!.AvatarId);
             Assert.Equal("ref9", defaultEngine.LastOptions.ReferenceId);
 
@@ -626,7 +631,7 @@ namespace AstraTTS.Tests
             Assert.Equal(1, oldDefaultEngine.DisposeCount);
 
             await sdk.PredictAsync("hello", new TtsOptions { AvatarId = "alice", ReferenceId = "ref" });
-            var aliceEngine = engines.Single(e => e.Config?.DefaultAvatarId == "alice_model");
+            var aliceEngine = engines.Single(e => e.Config?.RuntimeModelId == "alice_model");
             Assert.Equal("alice", aliceEngine.LastOptions!.AvatarId);
             Assert.Equal("ref", aliceEngine.LastOptions.ReferenceId);
             Assert.Equal(Path.Combine(res.Root, "models_v2", "alice_model"), aliceEngine.Config!.ModelsV2Dir);
@@ -646,7 +651,7 @@ namespace AstraTTS.Tests
             {
                 var engine = new FakeEngine
                 {
-                    SamplingRate = cfg.DefaultAvatarId == "v5model" ? 48000 : 32000
+                    SamplingRate = cfg.RuntimeModelId == "v5model" ? 48000 : 32000
                 };
                 lock (loaded) loaded.Add(engine);
                 return engine;
@@ -684,7 +689,7 @@ namespace AstraTTS.Tests
             {
                 var engine = new FakeEngine
                 {
-                    SamplingRate = cfg.DefaultAvatarId == "v5model" ? 48000 : 32000
+                    SamplingRate = cfg.RuntimeModelId == "v5model" ? 48000 : 32000
                 };
                 lock (engines) engines.Add(engine);
                 return engine;
@@ -711,13 +716,14 @@ namespace AstraTTS.Tests
             lease.Dispose();
             now = now.AddSeconds(61);
             Assert.Equal(1, router.EvictIdlePools(now));
+            await router.DrainBackgroundDisposalsAsync();
             Assert.Equal(1, router.PoolCount);
             Assert.True(router.IsInitialized);
             Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
 
-            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "idlemodel").DisposeCount);
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "v5model").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.RuntimeModelId == "default").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "idlemodel").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "v5model").DisposeCount);
         }
 
         [Fact]
@@ -757,6 +763,7 @@ namespace AstraTTS.Tests
             // Loading model3 at capacity (3) must evict model2, keeping default (pinned) and model1 (MRU).
             now = now.AddSeconds(10);
             using (await router.LeaseAsync("m3")) { }
+            await router.DrainBackgroundDisposalsAsync();
 
             Assert.Equal(3, router.PoolCount);
             Assert.True(router.IsInitialized);
@@ -764,10 +771,10 @@ namespace AstraTTS.Tests
                 new[] { "v2:default", "v2:model1", "v2:model3" },
                 router.ModelKeys.OrderBy(k => k).ToArray());
 
-            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
-            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "model1").DisposeCount);
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "model2").DisposeCount);
-            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "model3").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.RuntimeModelId == "default").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.RuntimeModelId == "model1").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "model2").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.RuntimeModelId == "model3").DisposeCount);
         }
 
         [Fact]
@@ -852,10 +859,11 @@ namespace AstraTTS.Tests
             // 61 seconds after lease return (T=151): now idle past timeout, must be evicted while default stays.
             now = now.AddSeconds(31);
             Assert.Equal(1, router.EvictIdlePools(now));
+            await router.DrainBackgroundDisposalsAsync();
             Assert.Equal(1, router.PoolCount);
             Assert.True(router.IsInitialized);
-            Assert.Equal(0, engines.Single(e => e.Config?.DefaultAvatarId == "default").DisposeCount);
-            Assert.Equal(1, engines.Single(e => e.Config?.DefaultAvatarId == "model1").DisposeCount);
+            Assert.Equal(0, engines.Single(e => e.Config?.RuntimeModelId == "default").DisposeCount);
+            Assert.Equal(1, engines.Single(e => e.Config?.RuntimeModelId == "model1").DisposeCount);
         }
 
         [Fact]
@@ -948,6 +956,172 @@ namespace AstraTTS.Tests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => sdk.PredictAsync("hello", cancellationToken: cts.Token));
             Assert.Equal(0, factoryCalls);
+        }
+
+        [Fact]
+        public async Task Router_LeaseAsync_UnknownAvatar_ThrowsValidationExceptionBeforeAcquireSlot_WithZeroEvictions()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "shared_v2");
+            res.CreateModelDir("models_v2", "model1");
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = false,
+                MaxLoadedModels = 2,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar { Id = "chenxing", ModelId = "shared_v2", UseEngineV2 = true },
+                    new Avatar { Id = "m1", ModelId = "model1", UseEngineV2 = true },
+                }
+            };
+
+            var engines = new List<FakeEngine>();
+            using var router = new TtsModelPoolRouter(config, _ =>
+            {
+                var engine = new FakeEngine();
+                lock (engines) engines.Add(engine);
+                return engine;
+            });
+
+            await router.InitializeAsync();
+            using (await router.LeaseAsync("m1")) { }
+
+            Assert.Equal(2, router.PoolCount);
+            Assert.Equal(0, router.ActiveLeases);
+            Assert.Equal(2, router.Available);
+
+            await Assert.ThrowsAsync<TtsValidationException>(() => router.LeaseAsync("nonexistent"));
+            await Assert.ThrowsAsync<TtsValidationException>(() => router.GetSamplingRateAsync("nonexistent"));
+
+            Assert.Equal(2, router.PoolCount);
+            Assert.Equal(2, engines.Count);
+            Assert.Equal(0, router.ActiveLeases);
+            Assert.Equal(2, router.Available);
+            Assert.Equal(
+                new[] { "v2:model1", "v2:shared_v2" },
+                router.ModelKeys.OrderBy(k => k).ToArray());
+            Assert.All(engines, e => Assert.Equal(0, e.DisposeCount));
+        }
+
+        [Fact]
+        public void Router_ResolveRoute_SecondaryAvatarWithoutModelDir_InheritsDefaultCustomModelIdAndUseEngineV2()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "shared_v2");
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = false,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar { Id = "default", ModelId = "shared_v2", UseEngineV2 = true },
+                    new Avatar { Id = "secondary" },
+                }
+            };
+
+            using var router = new TtsModelPoolRouter(config, _ => new FakeEngine());
+
+            var defaultRoute = router.ResolveRoute(null);
+            var secondaryRoute = router.ResolveRoute("secondary");
+
+            Assert.Equal(("v2:shared_v2", "shared_v2", true), defaultRoute);
+            Assert.Equal(defaultRoute, secondaryRoute);
+        }
+
+        [Fact]
+        public void Router_CreatePoolConfig_PreservesDefaultAvatarId_DirectsModelDirs_AndIgnoresOverrideOnSave()
+        {
+            using var res = new TempResources();
+            var source = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = false,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar { Id = "chenxing", ModelId = "shared_v2" }
+                }
+            };
+
+            var poolConfig = TtsModelPoolRouter.CreatePoolConfig(source, "shared_v2", useEngineV2: true);
+
+            Assert.Equal("default", poolConfig.DefaultAvatarId);
+            Assert.Equal("shared_v2", poolConfig.RuntimeModelId);
+            Assert.True(poolConfig.UseEngineV2);
+            Assert.Equal(Path.Combine(res.Root, "models_v1", "shared_v2"), poolConfig.ModelsV1Dir);
+            Assert.Equal(Path.Combine(res.Root, "models_v2", "shared_v2"), poolConfig.ModelsV2Dir);
+
+            // 原始配置未受影响
+            Assert.Null(source.RuntimeModelId);
+            Assert.Equal(Path.Combine(res.Root, "models_v2", "default"), source.ModelsV2Dir);
+
+            // 持久化 JSON/YAML 不应包含 RuntimeModelId 字段
+            string jsonPath = Path.Combine(res.Root, "pool.json");
+            string yamlPath = Path.Combine(res.Root, "pool.yaml");
+            poolConfig.Save(jsonPath);
+            poolConfig.Save(yamlPath);
+            Assert.DoesNotContain("RuntimeModelId", File.ReadAllText(jsonPath), StringComparison.Ordinal);
+            Assert.DoesNotContain("RuntimeModelId", File.ReadAllText(yamlPath), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task Sdk_LegacyConfig_DefaultSynthesisAndResolveReference_SucceedWhenDefaultAvatarIdNotInAvatars()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "chenxing");
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar
+                    {
+                        Id = "chenxing",
+                        References = new List<ReferenceAudio>
+                        {
+                            new ReferenceAudio { Id = "ref1", AudioPath = "ref1.wav", Text = "你好" }
+                        }
+                    }
+                }
+            };
+
+            (Avatar Avatar, ReferenceAudio Reference)? initResolved = null;
+            (Avatar Avatar, ReferenceAudio Reference)? predictResolved = null;
+            TTSConfig? loadedPoolConfig = null;
+
+            using var sdk = new AstraTtsSdk(config, _ =>
+            {
+                var engine = new FakeEngine();
+                engine.OnLoad = cfg =>
+                {
+                    loadedPoolConfig = cfg;
+                    // 模拟 TtsEngineV2.PrepareDefaultReference -> EnsureReference(null, null)
+                    initResolved = TtsEngineV2.ResolveReference(cfg, null, null);
+                    return Task.CompletedTask;
+                };
+                return engine;
+            });
+
+            await sdk.InitializeAsync();
+            Assert.NotNull(loadedPoolConfig);
+            Assert.Equal("default", loadedPoolConfig!.DefaultAvatarId);
+            Assert.Equal(Path.Combine(res.Root, "models_v2", "chenxing"), loadedPoolConfig.ModelsV2Dir);
+            Assert.NotNull(initResolved);
+            Assert.Equal("chenxing", initResolved!.Value.Avatar.Id);
+            Assert.Equal("ref1", initResolved.Value.Reference.Id);
+
+            // 模拟默认合成：PrepareOptions 会填充 opt.AvatarId = config.DefaultAvatarId ("default")
+            var result = await sdk.PredictAsync("今天天气不错");
+            Assert.NotNull(result);
+            predictResolved = TtsEngineV2.ResolveReference(loadedPoolConfig, config.DefaultAvatarId, null);
+            Assert.Equal("chenxing", predictResolved.Value.Avatar.Id);
+            Assert.Equal("ref1", predictResolved.Value.Reference.Id);
         }
     }
 }

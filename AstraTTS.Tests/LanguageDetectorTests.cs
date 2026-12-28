@@ -75,5 +75,37 @@ namespace AstraTTS.Tests
         {
             Assert.Empty(LanguageDetector.SplitSentences(input));
         }
+
+        [Fact]
+        public void SplitSentences_KeepsClosingQuotesAndGroupsEllipsesWithoutPunctuationOnlyChunks()
+        {
+            Assert.Equal(
+                new[] { "他说：“你好！”" },
+                LanguageDetector.SplitSentences("他说：“你好！”"));
+
+            Assert.Equal(
+                new[] { "他说:\"你好!\"" },
+                LanguageDetector.SplitSentences(LanguageDetector.NormalizePunctuation("他说：“你好！”")));
+
+            Assert.Equal(
+                new[] { "Wait...", "what?" },
+                LanguageDetector.SplitSentences("Wait... what?"));
+
+            Assert.Equal(
+                new[] { "Really?!" },
+                LanguageDetector.SplitSentences("Really?!"));
+
+            Assert.Equal(
+                new[] { "等等……", "真的吗？" },
+                LanguageDetector.SplitSentences("等等……真的吗？"));
+
+            Assert.Equal(
+                new[] { "他说：「你好！」", "(真的吗？！)", "下一句。" },
+                LanguageDetector.SplitSentences("他说：「你好！」(真的吗？！) 下一句。"));
+
+            Assert.Equal(
+                new[] { "第一行", "\"第二行\"" },
+                LanguageDetector.SplitSentences("第一行\n\"第二行\""));
+        }
     }
 }

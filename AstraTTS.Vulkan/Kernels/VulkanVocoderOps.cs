@@ -5,7 +5,8 @@ public static class VulkanVocoderOps
 {
     public static void Copy(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst, uint count)
     {
-        r.Dispatch("copy_f32", 4, 2, new[] { src, dst }, VulkanCfmOps.Push(count), (count + 255) / 256);
+        r.Dispatch("copy_f32", 4, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (count + 255) / 256);
     }
 
     public static void PadTime(VulkanGraphRecorder r, VulkanBufferSlice src, VulkanBufferSlice dst,
@@ -13,17 +14,18 @@ public static class VulkanVocoderOps
     {
         uint rows = frames + 2 * pad;
         uint total = checked(rows * channels);
-        r.Dispatch("pad_time_f32", 16, 2, new[] { src, dst },
-            VulkanCfmOps.Push(frames, channels, pad, VulkanCfmOps.F32Bits(slope)), (total + 255) / 256);
+        r.Dispatch("pad_time_f32", 16, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, channels, pad, VulkanCfmOps.F32Bits(slope) }),
+            (total + 255) / 256);
     }
 
     public static void ConvSmall(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice weight, VulkanBufferSlice bias,
         VulkanBufferSlice residual, VulkanBufferSlice y, uint frames, uint inC, uint outC, uint kernel, uint dilation, uint pad,
         uint tapStrideFloats, bool addResidual, float slope)
     {
-        r.Dispatch("conv1d_small_f32", 36, 5, new[] { x, weight, bias, residual, y },
-            VulkanCfmOps.Push(frames, inC, outC, kernel, dilation, pad, tapStrideFloats,
-                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope)),
+        r.Dispatch("conv1d_small_f32", 36, 5, [x, weight, bias, residual, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, inC, outC, kernel, dilation, pad, tapStrideFloats,
+                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope) }),
             1, (frames + 63) / 64, 1);
     }
 
@@ -31,9 +33,9 @@ public static class VulkanVocoderOps
         VulkanBufferSlice residual, VulkanBufferSlice y, uint frames, uint inC, uint outC, uint kernel, uint dilation, uint pad,
         uint tapStrideFloats, bool addResidual, float slope)
     {
-        r.Dispatch("conv1d_med_f32", 36, 5, new[] { x, weight, bias, residual, y },
-            VulkanCfmOps.Push(frames, inC, outC, kernel, dilation, pad, tapStrideFloats,
-                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope)),
+        r.Dispatch("conv1d_med_f32", 36, 5, [x, weight, bias, residual, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, inC, outC, kernel, dilation, pad, tapStrideFloats,
+                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope) }),
             1, (frames + 63) / 64, 1);
     }
 
@@ -41,9 +43,9 @@ public static class VulkanVocoderOps
         VulkanBufferSlice y, uint frames, uint inC, uint kernel, uint dilation, uint pad, uint tapStrideFloats,
         uint actType, float slope)
     {
-        r.Dispatch("conv1d_out1_f32", 32, 4, new[] { x, weight, bias, y },
-            VulkanCfmOps.Push(frames, inC, kernel, dilation, pad, tapStrideFloats, actType,
-                VulkanCfmOps.F32Bits(slope)),
+        r.Dispatch("conv1d_out1_f32", 32, 4, [x, weight, bias, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, inC, kernel, dilation, pad, tapStrideFloats, actType,
+                VulkanCfmOps.F32Bits(slope) }),
             (frames + 127) / 128, 1, 1);
     }
 
@@ -54,17 +56,17 @@ public static class VulkanVocoderOps
         if ((inC & 15u) != 0u || (outC & 3u) != 0u || (tapStrideFloats & 3u) != 0u)
             throw new ArgumentException($"conv1d_gemm_f32 requires inC%16==0, outC%4==0, tapStrideFloats%4==0, got inC={inC}, outC={outC}, tapStrideFloats={tapStrideFloats}");
         uint k = checked(kernel * inC);
-        r.Dispatch("conv1d_gemm_f32", 40, 5, new[] { x, weight, bias, residual, y },
-            VulkanCfmOps.Push(frames, outC, k, inC, kernel, dilation, pad, tapStrideFloats,
-                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope)),
+        r.Dispatch("conv1d_gemm_f32", 40, 5, [x, weight, bias, residual, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, outC, k, inC, kernel, dilation, pad, tapStrideFloats,
+                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope) }),
             (outC + 63) / 64, (frames + 63) / 64, 1);
     }
 
     public static void GemmOffsetAcc(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b,
         VulkanBufferSlice c, uint m, uint n, uint k, uint aRowOffset, bool accumulate)
     {
-        r.Dispatch("gemm_f32_offset_acc", 20, 3, new[] { a, b, c },
-            VulkanCfmOps.Push(m, n, k, aRowOffset, accumulate ? 1u : 0u),
+        r.Dispatch("gemm_f32_offset_acc", 20, 3, [a, b, c],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { m, n, k, aRowOffset, accumulate ? 1u : 0u }),
             (n + 63) / 64, (m + 63) / 64);
     }
 
@@ -76,24 +78,25 @@ public static class VulkanVocoderOps
         if (tOut != tIn * stride || !vec4Aligned)
         {
             uint total = checked(tOut * cOut);
-            r.Dispatch("vocoder_convt_f32", 32, 4, new[] { x, w, bias, y },
-                VulkanCfmOps.Push(tIn, tOut, cIn, cOut, stride, padding, taps, VulkanCfmOps.F32Bits(slope)),
+            r.Dispatch("vocoder_convt_f32", 32, 4, [x, w, bias, y],
+                VulkanCfmOps.AsPushBytes(stackalloc uint[] { tIn, tOut, cIn, cOut, stride, padding, taps, VulkanCfmOps.F32Bits(slope) }),
                 (total + 255) / 256);
             return;
         }
-        r.Dispatch("convt_gemm_f32", 28, 4, new[] { x, w, bias, y },
-            VulkanCfmOps.Push(tIn, cOut, cIn, stride, padding, taps, VulkanCfmOps.F32Bits(slope)),
+        r.Dispatch("convt_gemm_f32", 28, 4, [x, w, bias, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { tIn, cOut, cIn, stride, padding, taps, VulkanCfmOps.F32Bits(slope) }),
             (cOut + 63) / 64, (tIn + 63) / 64, stride);
     }
 
     public static void AddInPlace(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, uint count)
     {
-        r.Dispatch("add_inplace_f32", 4, 2, new[] { a, b }, VulkanCfmOps.Push(count), (count + 255) / 256);
+        r.Dispatch("add_inplace_f32", 4, 2, [a, b],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (count + 255) / 256);
     }
 
     public static void AddScaleInPlace(VulkanGraphRecorder r, VulkanBufferSlice a, VulkanBufferSlice b, uint count, float scale)
     {
-        r.Dispatch("add_scale_inplace_f32", 8, 2, new[] { a, b },
-            VulkanCfmOps.Push(count, VulkanCfmOps.F32Bits(scale)), (count + 255) / 256);
+        r.Dispatch("add_scale_inplace_f32", 8, 2, [a, b],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count, VulkanCfmOps.F32Bits(scale) }), (count + 255) / 256);
     }
 }

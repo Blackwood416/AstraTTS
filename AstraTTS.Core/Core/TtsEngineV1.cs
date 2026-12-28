@@ -50,8 +50,12 @@ namespace AstraTTS.Core.Core
         public bool IsVulkanActive => false;
         public string ActiveDevice => "ONNX Runtime";
 
-        public async Task LoadAsync(TTSConfig config)
+        public Task LoadAsync(TTSConfig config)
+            => LoadAsync(config, CancellationToken.None);
+
+        public async Task LoadAsync(TTSConfig config, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
 
             // 验证 V1 模型目录
@@ -64,19 +68,36 @@ namespace AstraTTS.Core.Core
             // 异步并发加载资源
             await Task.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var opt = _engine.GetSessionOptions(config);
+                var parallelOptions = new ParallelOptions { CancellationToken = cancellationToken };
                 Parallel.Invoke(
-                    () => _engine.LoadModels(config.V1TtsDir, config, config.HubertPath, config.SpeakerEncoderPath),
+                    parallelOptions,
                     () =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _engine.LoadModels(config.V1TtsDir, config, config.HubertPath, config.SpeakerEncoderPath);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (File.Exists(config.BertModelPath) && File.Exists(config.TokenizerJsonPath))
                             _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, opt);
                     },
-                    () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
-                    () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
-                        config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
                     () =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
+                            config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
                         // 日语 G2P (可选 - 词典目录存在时加载)
                         if (Directory.Exists(config.JapaneseDictDir))
                         {
@@ -88,8 +109,9 @@ namespace AstraTTS.Core.Core
                         }
                     }
                 );
-            });
+            }, cancellationToken).ConfigureAwait(false);
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (_chineseG2p == null || _englishG2p == null)
                 throw new Exception("G2P 核心初始化失败");
 
@@ -101,7 +123,11 @@ namespace AstraTTS.Core.Core
             _mixedG2p.DebugMode = config.DebugMode;
 
             // 预处理参考音频 (可能包含模型推理，保持在 Task.Run 里或之后执行)
-            await Task.Run(PrepareReference);
+            await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PrepareReference();
+            }, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -155,16 +181,7 @@ namespace AstraTTS.Core.Core
             }
 
             // 自动补全语言标签
-            if (string.IsNullOrEmpty(refLanguage))
-            {
-                bool hasJaHints = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) || c == 0x30FC || c == 0x300C || c == 0x300D || c == 0x30FB || c == 0x3005);
-                if (hasJaHints) refLanguage = "ja";
-                else
-                {
-                    var mode = LanguageDetector.DetectMode(refText);
-                    if (mode == LanguageDetector.LanguageMode.Japanese) refLanguage = "ja";
-                }
-            }
+            refLanguage = DetectReferenceLanguage(refText, refLanguage);
 
             if (!File.Exists(refPath))
             {
@@ -181,39 +198,7 @@ namespace AstraTTS.Core.Core
             _geAdvanced = geAdvanced;
 
             // 使用参考音频配置的语言进行 G2P 处理
-            // 如果参考音频的语种不在全局允许列表中，创建临时 G2P 以纳入该语种
-            MixedLanguageG2P refG2p = _mixedG2p!;
-            if (!string.IsNullOrEmpty(refLanguage))
-            {
-                var refLangs = new List<string>(_config.G2P.Languages ?? new List<string> { "zh", "en" });
-                var lower = refLanguage.ToLowerInvariant();
-                if (!refLangs.Contains(lower) && (lower == "ja" || lower == "jp"))
-                {
-                    refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config.DebugMode;
-                }
-                else if (!refLangs.Contains(lower) && lower == "en")
-                {
-                    refLangs.Add("en");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config.DebugMode;
-                }
-            }
-            else
-            {
-                // 参考音频未设置语种 → 自动检测：如果文本包含假名，临时允许日语
-                bool hasKana = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF));
-                if (hasKana)
-                {
-                    refLanguage = "ja"; // 自动推断并赋值，用于后续 BERT 判断
-                    var refLangs = new List<string>(_config.G2P.Languages ?? new List<string> { "zh", "en" });
-                    if (!refLangs.Contains("ja")) refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config.DebugMode;
-                }
-            }
-            var res = refG2p.Process(refText, refLanguage);
+            var res = ProcessReferenceG2P(refText, refLanguage);
             _refPhoneIds = res.PhoneIds;
 
             if (_bert != null)
@@ -319,16 +304,7 @@ namespace AstraTTS.Core.Core
             string? refLanguage = reference?.Language;
 
             // 如果未显式指定语言，尝试根据文本特征判定（解决纯汉字日语参考文本识别为中文的问题）
-            if (string.IsNullOrEmpty(refLanguage))
-            {
-                bool hasJaHints = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) || c == 0x30FC || c == 0x300C || c == 0x300D || c == 0x3005);
-                if (hasJaHints) refLanguage = "ja";
-                else
-                {
-                    var mode = LanguageDetector.DetectMode(refText);
-                    if (mode == LanguageDetector.LanguageMode.Japanese) refLanguage = "ja";
-                }
-            }
+            refLanguage = DetectReferenceLanguage(refText, refLanguage);
 
             // 检查是否需要重新加载
             if (avatarId == _currentAvatarId && effectiveRefId == _currentReferenceId)
@@ -538,7 +514,64 @@ namespace AstraTTS.Core.Core
         }
 
 
-        private float[] ExtractMixedBertOptimal(G2PResult res)
+        internal G2PResult ProcessReferenceG2P(string refText, string? explicitLanguage)
+        {
+            string? refLanguage = DetectReferenceLanguage(refText, explicitLanguage);
+
+            // 如果参考音频的语种不在全局允许列表中，创建临时 G2P 以纳入该语种
+            MixedLanguageG2P refG2p = _mixedG2p!;
+            if (!string.IsNullOrEmpty(refLanguage))
+            {
+                var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
+                var lower = refLanguage.ToLowerInvariant();
+                if (!refLangs.Contains(lower) && (lower == "ja" || lower == "jp"))
+                {
+                    refLangs.Add("ja");
+                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
+                    refG2p.DebugMode = _config?.DebugMode ?? false;
+                }
+                else if (!refLangs.Contains(lower) && lower == "en")
+                {
+                    refLangs.Add("en");
+                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
+                    refG2p.DebugMode = _config?.DebugMode ?? false;
+                }
+            }
+            else
+            {
+                // 参考音频未设置语种 → 自动检测：如果文本包含假名，临时允许日语
+                bool hasKana = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF));
+                if (hasKana)
+                {
+                    refLanguage = "ja"; // 自动推断并赋值，用于后续 BERT 判断
+                    var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
+                    if (!refLangs.Contains("ja")) refLangs.Add("ja");
+                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
+                    refG2p.DebugMode = _config?.DebugMode ?? false;
+                }
+            }
+
+            return refG2p.Process(refText, refLanguage, priorityMode: null, padShortInput: false);
+        }
+
+        internal static string? DetectReferenceLanguage(string? refText, string? explicitLanguage)
+        {
+            if (!string.IsNullOrEmpty(explicitLanguage) || string.IsNullOrEmpty(refText))
+                return explicitLanguage;
+
+            bool hasJaHints = refText.Any(c =>
+                (c >= 0x3040 && c <= 0x309F) ||
+                (c >= 0x30A0 && c <= 0x30FF) ||
+                c == 0x30FC ||
+                c == 0x30FB ||
+                c == 0x3005);
+            if (hasJaHints || LanguageDetector.DetectMode(refText) == LanguageDetector.LanguageMode.Japanese)
+                return "ja";
+
+            return explicitLanguage;
+        }
+
+        internal float[] ExtractMixedBertOptimal(G2PResult res)
         {
             float[] final = ArrayPool<float>.Shared.Rent(res.PhoneIds.Length * 1024);
             Array.Clear(final, 0, final.Length);
@@ -552,45 +585,15 @@ namespace AstraTTS.Core.Core
                 {
                     try
                     {
-                        // 对齐修复: BERT 分词器忽略空格，但 ChineseG2P 为空格生成了 SP 音素 (word2ph=1)
-                        // 需要剔除空格对应的 word2ph 条目，并去除文本中的空格，以保证维度一致
-                        string bertText = seg.Text;
-                        int[] bertWord2Ph = seg.Word2Ph;
+                        var feat = _bert.Extract(seg.Text, seg.Word2Ph, seg.PhoneSpans);
+                        int rows = Math.Min(feat.GetLength(0), seg.PhoneCount);
+                        // 防御性检查
+                        rows = Math.Min(rows, res.PhoneIds.Length - seg.StartPhoneIndex);
 
-                        // 逐字符匹配: word2ph 与归一化文本的字符一一对应
-                        // 空格字符对应的 word2ph 条目需要移除
-                        var cleanChars = new List<char>();
-                        var cleanW2P = new List<int>();
-                        int charIdx = 0;
-                        for (int w = 0; w < bertWord2Ph.Length && charIdx < bertText.Length; w++)
+                        if (rows > 0)
                         {
-                            char c = bertText[charIdx];
-                            if (char.IsWhiteSpace(c))
-                            {
-                                // 跳过空格及其 word2ph 条目
-                                charIdx++;
-                                continue;
-                            }
-                            cleanChars.Add(c);
-                            cleanW2P.Add(bertWord2Ph[w]);
-                            charIdx++;
-                        }
-
-                        bertText = new string(cleanChars.ToArray());
-                        bertWord2Ph = cleanW2P.ToArray();
-
-                        if (bertWord2Ph.Length > 0 && !string.IsNullOrEmpty(bertText))
-                        {
-                            var feat = _bert.Extract(bertText, bertWord2Ph);
-                            int rows = Math.Min(feat.GetLength(0), seg.PhoneCount);
-                            // 防御性检查
-                            rows = Math.Min(rows, res.PhoneIds.Length - seg.StartPhoneIndex);
-
-                            if (rows > 0)
-                            {
-                                int offset = seg.StartPhoneIndex * 1024;
-                                Buffer.BlockCopy(feat, 0, final, offset * sizeof(float), rows * 1024 * sizeof(float));
-                            }
+                            int offset = seg.StartPhoneIndex * 1024;
+                            Buffer.BlockCopy(feat, 0, final, offset * sizeof(float), rows * 1024 * sizeof(float));
                         }
                     }
                     catch (Exception ex)

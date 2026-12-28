@@ -23,6 +23,7 @@
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
     <ProjectReference Include="..\AstraTTS.Inference\AstraTTS.Inference.csproj" />
     <ProjectReference Include="..\AstraTTS.Vulkan\AstraTTS.Vulkan.csproj" />
+    <ProjectReference Include="..\tools\seed_eval\seed_eval.csproj" />
   </ItemGroup>
 
 </Project>

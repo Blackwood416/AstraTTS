@@ -269,6 +269,15 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
 SV_EMB_ELEMENTS = 20480
 SUPPORTED_EXPORT_PRECISIONS = ("fp32", "fp16-weights")
 NUMERIC_CHECK_MAX_TOL = 5e-3
+V5_REQUIRED_ORT_PARITY_SUBGRAPHS: tuple[tuple[str, str], ...] = (
+    ("v5_frontend", "v5_frontend_"),
+    ("vq_encoder", "vq_encoder_"),
+    ("encp", "encp_"),
+    ("cfm_cond", "cfm_cond_"),
+    ("cfm_step", "cfm_step_"),
+    ("cfm_step_masked", "cfm_step_masked_"),
+    ("vocoder", "vocoder_"),
+)
 VALUE_CHECK_CHUNK_BYTES = 1024 * 1024
 FLOAT_DTYPES = frozenset({"F32", "F16", "BF16", "F64"})
 
@@ -279,6 +288,7 @@ V2_PROVENANCE_COMPONENTS: dict[str, dict[str, Any]] = {
     "vq_encoder": {"checkpoint": "sovits", "min_anonymous": 1},
 }
 VALID_SV_EMB_SOURCES = {"ref_audio", "explicit_sv_emb", "template_fallback"}
+EXPECTED_SV_EMB_FEATURE_PIPELINE = "kaldi_fbank_80_v1"
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -550,6 +560,19 @@ def _validate_v5_block(v5: dict[str, Any], report: dict[str, Any]) -> None:
             _err(report, "config.json", f"v5.spec_min ({spec_min}) must be < v5.spec_max ({spec_max})")
 
 
+def _match_v5_ort_parity_subgraph(key: str) -> str | None:
+    if key.startswith("cfm_step_masked_"):
+        return "cfm_step_masked"
+    if key.startswith("cfm_step_"):
+        return "cfm_step"
+    for name, prefix in V5_REQUIRED_ORT_PARITY_SUBGRAPHS:
+        if name in ("cfm_step", "cfm_step_masked"):
+            continue
+        if key.startswith(prefix):
+            return name
+    return None
+
+
 def _validate_numeric_check(
     export_options: dict[str, Any],
     fmt: str,
@@ -558,6 +581,23 @@ def _validate_numeric_check(
     *,
     strict: bool = False,
 ) -> None:
+    if "verified" in export_options:
+        verified = export_options["verified"]
+        if not isinstance(verified, bool):
+            _err(
+                report,
+                "config.json",
+                f"export_options.verified must be a boolean, got {type(verified).__name__}",
+            )
+        else:
+            entry["verified"] = verified
+            if not verified:
+                _err(
+                    report,
+                    "config.json",
+                    "export_options.verified is false (model was exported without numeric verification)",
+                )
+
     if "numeric_check" not in export_options or export_options["numeric_check"] is None:
         if fmt == "v5":
             msg = "export_options.numeric_check is missing (export parity was not recorded)"
@@ -600,6 +640,34 @@ def _validate_numeric_check(
     entry["numeric_check_count"] = len(numeric_check)
     if valid_count > 0:
         entry["numeric_check_max"] = max_err
+
+    if fmt == "v5":
+        matched_subgraphs: set[str] = set()
+        for check_name in numeric_check:
+            if isinstance(check_name, str):
+                subgraph = _match_v5_ort_parity_subgraph(check_name)
+                if subgraph is not None:
+                    matched_subgraphs.add(subgraph)
+        entry["ort_parity_subgraphs"] = sorted(matched_subgraphs)
+        missing_subgraphs = [
+            name for name, _ in V5_REQUIRED_ORT_PARITY_SUBGRAPHS if name not in matched_subgraphs
+        ]
+        if not matched_subgraphs:
+            _err(
+                report,
+                "config.json",
+                "export_options.numeric_check contains no V5 ONNX Runtime parity keys "
+                f"(missing all required subgraphs: {', '.join(missing_subgraphs)})",
+            )
+        elif missing_subgraphs:
+            msg = (
+                "export_options.numeric_check is missing V5 ONNX Runtime parity keys for subgraph(s): "
+                + ", ".join(missing_subgraphs)
+            )
+            if strict:
+                _err(report, "config.json", msg)
+            else:
+                _warn(report, "config.json", msg)
 
 
 def _find_non_finite_in_chunk(chunk: bytes, dtype: str, base_index: int) -> tuple[int, str] | None:
@@ -1027,17 +1095,25 @@ def _validate_v2_provenance(
     config: Any,
     model_dir: Path,
     report: dict[str, Any],
+    *,
+    strict: bool = False,
 ) -> None:
     """Validate V2ProPlus checkpoint, injected tensor, and sv_emb.npy provenance."""
     if not isinstance(config, dict):
         return
-    prov = config.get("provenance")
-    if not isinstance(prov, dict):
-        _err(
-            report,
-            "config.json",
-            "missing required V2ProPlus 'provenance' block (verified checkpoint hashes, injected tensor counts, and sv_emb provenance)",
+    if "provenance" not in config or config["provenance"] is None:
+        msg = (
+            "missing V2ProPlus 'provenance' block "
+            "(verified checkpoint hashes, injected tensor counts, and sv_emb provenance)"
         )
+        if strict:
+            _err(report, "config.json", msg)
+        else:
+            _warn(report, "config.json", msg)
+        return
+    prov = config["provenance"]
+    if not isinstance(prov, dict):
+        _err(report, "config.json", f"provenance must be an object, got {type(prov).__name__}")
         return
 
     report["provenance"] = {"verified": False}
@@ -1105,6 +1181,25 @@ def _validate_v2_provenance(
             )
         elif sv_source == "template_fallback":
             _warn(report, "sv_emb.npy", "provenance indicates explicit template_fallback speaker embedding")
+        elif sv_source == "ref_audio":
+            feat_pipeline = sv_prov.get("feature_pipeline")
+            if feat_pipeline != EXPECTED_SV_EMB_FEATURE_PIPELINE:
+                if feat_pipeline is None:
+                    _warn(
+                        report,
+                        "sv_emb.npy",
+                        f"provenance.sv_emb is missing 'feature_pipeline' (expected {EXPECTED_SV_EMB_FEATURE_PIPELINE!r}); "
+                        "sv_emb.npy may have been generated with legacy non-Kaldi FBank/resampling — "
+                        "reconvert with updated v2_converter.py --ref_audio",
+                    )
+                else:
+                    _warn(
+                        report,
+                        "sv_emb.npy",
+                        f"provenance.sv_emb.feature_pipeline is {feat_pipeline!r} "
+                        f"(expected {EXPECTED_SV_EMB_FEATURE_PIPELINE!r}); "
+                        "reconvert with updated v2_converter.py --ref_audio",
+                    )
         sv_sha = sv_prov.get("sha256")
         if not _is_sha256_hex(sv_sha):
             _err(
@@ -1178,6 +1273,7 @@ def _check_sources_impl(
     report: dict[str, Any],
     model_dir: Path,
     shared_bert_path: Path | None,
+    source_overrides: dict[str, Path] | None = None,
 ) -> None:
     cache: dict[Path, str] = {}
     for filename, entry in report["files"].items():
@@ -1195,9 +1291,19 @@ def _check_sources_impl(
             continue
 
         names = SOURCE_FILES.get(component, ())
-        if component == "vocoder" and metadata.get("format") == "onnx" and "vocoder_48k.onnx" in names:
-            names = ("vocoder_48k.onnx",) + tuple(n for n in names if n != "vocoder_48k.onnx")
+        if component == "vocoder":
+            vocoder_format = metadata.get("format")
+            if vocoder_format == "pt":
+                names = ("vocoder.pth", "vocoder.pt")
+            elif vocoder_format == "onnx":
+                names = ("vocoder_48k.onnx",)
         candidates: list[Path] = []
+        if source_overrides:
+            override = source_overrides.get(component)
+            if override is None:
+                override = source_overrides.get(filename)
+            if override is not None:
+                candidates.append(Path(override).expanduser())
         if component == "bert" and entry.get("shared") and shared_bert_path is not None:
             for name in ("roberta.onnx", "bert.onnx"):
                 candidates.append(shared_bert_path.parent / name)
@@ -1261,6 +1367,7 @@ def verify_model_dir(
     check_sources: bool = False,
     check_values: bool = False,
     strict: bool = False,
+    source_overrides: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Verify ``model_dir`` and return a structured report (never raises for invalid dirs)."""
     model_path = Path(model_dir).expanduser()
@@ -1351,10 +1458,10 @@ def verify_model_dir(
         validate_sv_emb(sv_path, report, sv_entry, check_values=check_values)
 
     if resolved_format == "v2":
-        _validate_v2_provenance(config_data, model_path, report)
+        _validate_v2_provenance(config_data, model_path, report, strict=strict)
 
     if check_sources:
-        _check_sources_impl(report, model_path, shared_bert_path)
+        _check_sources_impl(report, model_path, shared_bert_path, source_overrides=source_overrides)
 
     report["valid"] = len(report["errors"]) == 0
     return report
@@ -1429,7 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="treat missing V5 export_options.numeric_check as an error instead of a warning",
+        help="treat missing V5 export_options.numeric_check or missing V2 provenance metadata as an error instead of a warning",
     )
     parser.add_argument(
         "--shared-bert",

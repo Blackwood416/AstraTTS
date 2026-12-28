@@ -7,6 +7,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Trait("Category", "PortableCpu")]
     public class NativeInferenceKernelTests
     {
         private static float[] RandomArray(int count, int seed)

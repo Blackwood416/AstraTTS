@@ -47,12 +47,12 @@ public sealed unsafe class VulkanContext : IDisposable
         };
     }
 
-    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false)
+    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false, bool allowSoftwareDevice = false)
     {
         var ctx = new VulkanContext();
         try
         {
-            ctx.Initialize(deviceIndex, enableValidation, requirePushDescriptors);
+            ctx.Initialize(deviceIndex, enableValidation, requirePushDescriptors, allowSoftwareDevice);
             return ctx;
         }
         catch
@@ -71,7 +71,7 @@ public sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    private void Initialize(int deviceIndex, bool enableValidation, bool requirePushDescriptors)
+    private void Initialize(int deviceIndex, bool enableValidation, bool requirePushDescriptors, bool allowSoftwareDevice)
     {
         if (!VulkanLoader.TryInitialize(out string loader, out VkResult init))
             throw new VulkanException(
@@ -185,7 +185,7 @@ public sealed unsafe class VulkanContext : IDisposable
         var physical = new VkPhysicalDevice[deviceCount];
         Check(InstanceApi.vkEnumeratePhysicalDevices(physical.AsSpan()), "vkEnumeratePhysicalDevices");
 
-        int chosen = SelectDevice(InstanceApi, physical, deviceIndex, appApiVersion);
+        int chosen = SelectDevice(InstanceApi, physical, deviceIndex, appApiVersion, allowSoftwareDevice);
         PhysicalDevice = physical[chosen];
         DeviceInfo = VulkanDeviceQuery.Describe(InstanceApi, PhysicalDevice, chosen, appApiVersion);
         if (requirePushDescriptors)
@@ -250,21 +250,7 @@ public sealed unsafe class VulkanContext : IDisposable
             VkVersion effectiveVersion = VulkanLoader.MinVersion(DeviceInfo.ApiVersion, appApiVersion);
             bool api12 = effectiveVersion >= new VkVersion(1, 2, 0);
             bool api13 = effectiveVersion >= new VkVersion(1, 3, 0);
-            VkPhysicalDeviceVulkan11Features f11 = new()
-            {
-                sType = VkStructureType.PhysicalDeviceVulkan11Features,
-                storageBuffer16BitAccess = api12 && DeviceInfo.HasStorageBuffer16Bit,
-                uniformAndStorageBuffer16BitAccess = api12 && DeviceInfo.HasStorageBuffer16Bit,
-            };
-            VkPhysicalDeviceVulkan12Features f12 = new()
-            {
-                sType = VkStructureType.PhysicalDeviceVulkan12Features,
-                storageBuffer8BitAccess = api12 && DeviceInfo.HasStorageBuffer8Bit,
-                uniformAndStorageBuffer8BitAccess = api12 && DeviceInfo.HasStorageBuffer8Bit,
-                shaderFloat16 = api12 && DeviceInfo.HasShaderFloat16,
-                shaderInt8 = api12 && DeviceInfo.HasShaderInt8,
-                vulkanMemoryModel = api12 && DeviceInfo.HasVulkanMemoryModel,
-            };
+            var (f11, f12) = BuildVulkan11And12Features(DeviceInfo, api12);
             VkPhysicalDeviceVulkan13Features f13 = new()
             {
                 sType = VkStructureType.PhysicalDeviceVulkan13Features,
@@ -363,7 +349,28 @@ public sealed unsafe class VulkanContext : IDisposable
         Fence = fence;
     }
 
-    private static int SelectDevice(VkInstanceApi api, VkPhysicalDevice[] devices, int requested, VkVersion instanceApiVersion)
+    internal static (VkPhysicalDeviceVulkan11Features Vulkan11, VkPhysicalDeviceVulkan12Features Vulkan12)
+        BuildVulkan11And12Features(VulkanDeviceInfo deviceInfo, bool api12)
+    {
+        var f11 = new VkPhysicalDeviceVulkan11Features
+        {
+            sType = VkStructureType.PhysicalDeviceVulkan11Features,
+            storageBuffer16BitAccess = api12 && deviceInfo.HasStorageBuffer16Bit,
+            uniformAndStorageBuffer16BitAccess = api12 && deviceInfo.HasUniformAndStorageBuffer16Bit,
+        };
+        var f12 = new VkPhysicalDeviceVulkan12Features
+        {
+            sType = VkStructureType.PhysicalDeviceVulkan12Features,
+            storageBuffer8BitAccess = api12 && deviceInfo.HasStorageBuffer8Bit,
+            uniformAndStorageBuffer8BitAccess = api12 && deviceInfo.HasUniformAndStorageBuffer8Bit,
+            shaderFloat16 = api12 && deviceInfo.HasShaderFloat16,
+            shaderInt8 = api12 && deviceInfo.HasShaderInt8,
+            vulkanMemoryModel = api12 && deviceInfo.HasVulkanMemoryModel,
+        };
+        return (f11, f12);
+    }
+
+    private static int SelectDevice(VkInstanceApi api, VkPhysicalDevice[] devices, int requested, VkVersion instanceApiVersion, bool allowSoftwareDevice)
     {
         if (requested >= 0)
         {
@@ -373,10 +380,10 @@ public sealed unsafe class VulkanContext : IDisposable
         var infos = new VulkanDeviceInfo[devices.Length];
         for (int i = 0; i < devices.Length; i++)
             infos[i] = VulkanDeviceQuery.Describe(api, devices[i], i, instanceApiVersion);
-        return SelectDeviceIndex(infos, requested);
+        return SelectDeviceIndex(infos, requested, allowSoftwareDevice);
     }
 
-    internal static int SelectDeviceIndex(IReadOnlyList<VulkanDeviceInfo> devices, int requested)
+    internal static int SelectDeviceIndex(IReadOnlyList<VulkanDeviceInfo> devices, int requested, bool allowSoftwareDevice = false)
     {
         if (devices.Count == 0) throw new VulkanException("No Vulkan physical devices");
         if (requested >= 0)
@@ -387,10 +394,18 @@ public sealed unsafe class VulkanContext : IDisposable
         int best = -1;
         bool bestHasPushDescriptors = false;
         int bestScore = int.MinValue;
+        List<string>? skippedSoftware = null;
         for (int i = 0; i < devices.Count; i++)
         {
             var info = devices[i];
             if (!info.QueueFamilies.Any(q => (q.Flags & VkQueueFlags.Compute) != 0)) continue;
+            if (info.DeviceType == VkPhysicalDeviceType.Cpu && !allowSoftwareDevice)
+            {
+                skippedSoftware ??= new List<string>();
+                string label = string.IsNullOrWhiteSpace(info.Name) ? $"device[{i}]" : $"{info.Name} (index {i})";
+                skippedSoftware.Add(label);
+                continue;
+            }
             bool hasPushDescriptors = info.Extensions.Contains(PushDescriptorExtension);
             int score = info.DeviceType switch
             {
@@ -412,7 +427,15 @@ public sealed unsafe class VulkanContext : IDisposable
                 bestScore = score;
             }
         }
-        if (best < 0) throw new VulkanException("No suitable Vulkan compute device");
+        if (best < 0)
+        {
+            if (skippedSoftware != null && skippedSoftware.Count > 0)
+            {
+                throw new VulkanException(
+                    $"No suitable hardware Vulkan compute device found (skipped software CPU device(s): {string.Join(", ", skippedSoftware)}; set VulkanAllowSoftwareDevice=true, ASTRATTS_VK_ALLOW_SOFTWARE=1, or an explicit VulkanDeviceIndex to opt in).");
+            }
+            throw new VulkanException("No suitable Vulkan compute device");
+        }
         return best;
     }
 
@@ -426,6 +449,11 @@ public sealed unsafe class VulkanContext : IDisposable
     public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
     {
         var mem = GetMemoryProperties();
+        return FindMemoryType(in mem, typeBits, required, preferred);
+    }
+
+    internal static uint FindMemoryType(in VkPhysicalDeviceMemoryProperties mem, uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = VkMemoryPropertyFlags.None)
+    {
         uint fallback = uint.MaxValue;
         for (int i = 0; i < mem.memoryTypeCount; i++)
         {

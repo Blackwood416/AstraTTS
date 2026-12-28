@@ -12,4 +12,29 @@ public interface IV5Encp
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen);
+
+    /// <summary>
+    /// Computes <c>FeaRef</c>, <c>FeaTodo</c>, and <c>Ge</c> using an optional precomputed cache key
+    /// to avoid rescanning <paramref name="referSpec"/> on cache hits.
+    /// </summary>
+    (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey)
+        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+
+    /// <summary>
+    /// Computes only <c>FeaTodo</c> (for streaming windows) without cloning or returning <c>FeaRef</c> or <c>Ge</c>.
+    /// </summary>
+    (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        var (_, _, feaTodo, feaTodoFrames, _) = Compute(
+            promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+        return (feaTodo, feaTodoFrames);
+    }
 }

@@ -1,4 +1,5 @@
 using AstraTTS.Core.Core;
+using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -14,14 +15,19 @@ namespace AstraTTS.Web.Controllers
     {
         private readonly AstraTtsSdk _sdk;
         private readonly TtsWarmupService? _warmupService;
+        private readonly ShutdownCoordinator? _shutdownCoordinator;
 
-        public HealthController(AstraTtsSdk sdk, TtsWarmupService? warmupService = null)
+        public HealthController(
+            AstraTtsSdk sdk,
+            TtsWarmupService? warmupService = null,
+            ShutdownCoordinator? shutdownCoordinator = null)
         {
             _sdk = sdk;
             _warmupService = warmupService;
+            _shutdownCoordinator = shutdownCoordinator;
         }
 
-        /// <summary>存活探针：进程可响应即返回 200，SDK 未初始化时也正常工作。</summary>
+        /// <summary>存活探针：进程可响应即返回 200，SDK 未初始化或停机摘流期间也正常工作。</summary>
         [HttpGet("/healthz")]
         public IActionResult GetHealth()
         {
@@ -33,7 +39,7 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
-        /// <summary>就绪探针：SDK 已初始化且至少有一个可用或租出中的引擎时返回 200，否则 503。</summary>
+        /// <summary>就绪探针：未进入停机摘流、SDK 已初始化且至少有一个可用或租出中的引擎时返回 200，否则 503。</summary>
         [HttpGet("/readyz")]
         public IActionResult GetReady()
         {
@@ -41,15 +47,32 @@ namespace AstraTTS.Web.Controllers
                 _sdk.IsInitialized,
                 _sdk.AvailableEngines,
                 _sdk.ActiveLeases,
-                _warmupService?.StartupError);
+                _warmupService?.StartupError,
+                _shutdownCoordinator?.IsShuttingDown ?? false);
         }
 
         public static IActionResult EvaluateReadiness(
             bool initialized,
             int availableEngines,
             int activeLeases,
-            string? startupError = null)
+            string? startupError = null,
+            bool isShuttingDown = false)
         {
+            if (isShuttingDown)
+            {
+                return new ObjectResult(new
+                {
+                    status = "not_ready",
+                    initialized,
+                    availableEngines,
+                    activeLeases,
+                    reason = "server is shutting down"
+                })
+                {
+                    StatusCode = StatusCodes.Status503ServiceUnavailable
+                };
+            }
+
             if (initialized && availableEngines + activeLeases > 0)
             {
                 return new OkObjectResult(new

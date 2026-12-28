@@ -67,8 +67,8 @@ namespace AstraTTS.Web.Services
     public sealed record ModelVerifierStatus(bool Available, string? Error);
 
     /// <summary>
-    /// 模型目录清单与校验缓存。实例本身不注册到 DI：控制器按请求创建，
-    /// 共享静态 <see cref="ModelCatalogService.SharedCache"/> 以避免重复运行验证脚本。
+    /// 模型目录清单与校验缓存。在 DI 中注册为单例供控制器共享，
+    /// 未注入时回退到静态 <see cref="ModelCatalogService.SharedCache"/> 以避免重复运行验证脚本。
     /// </summary>
     public sealed class ModelCatalogCache
     {
@@ -86,6 +86,9 @@ namespace AstraTTS.Web.Services
             ConcurrencyGate = new SemaphoreSlim(Math.Max(1, maxConcurrency), Math.Max(1, maxConcurrency));
         }
 
+        /// <summary>清空模型目录校验缓存条目。</summary>
+        public void Clear() => Entries.Clear();
+
         internal sealed record CacheEntry(ModelCatalogEntry Entry, DateTimeOffset ExpiresAt);
     }
 
@@ -99,7 +102,7 @@ namespace AstraTTS.Web.Services
         public static ModelCatalogCache SharedCache { get; } = new();
 
         /// <summary>清空共享模型目录校验缓存（配置热重载后调用）。</summary>
-        public static void InvalidateSharedCache() => SharedCache.Entries.Clear();
+        public static void InvalidateSharedCache() => SharedCache.Clear();
 
         private static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan DefaultVerifyTimeout = TimeSpan.FromSeconds(30);

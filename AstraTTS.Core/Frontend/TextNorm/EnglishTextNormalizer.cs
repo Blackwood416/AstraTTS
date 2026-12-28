@@ -16,7 +16,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                                                   "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
                                                   "seventeen", "eighteen", "nineteen" };
         private static readonly string[] Tens = { "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety" };
-        private static readonly string[] Thousands = { "", "thousand", "million", "billion", "trillion" };
+        private static readonly string[] Thousands = { "", "thousand", "million", "billion", "trillion", "quadrillion", "quintillion" };
 
         private static readonly Dictionary<string, (string singular, string plural)> MeasurementMap = new Dictionary<string, (string, string)>
         {
@@ -109,11 +109,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = ExpandScores(text); // 3-1
             text = ExpandDates(text); // 10/1/2023
             text = ExpandTimes(text); // 10:30pm
-            text = ExpandCommaNumbers(text); // 1,000
             text = ExpandCurrencies(text); // $5.20
             text = ExpandMeasurements(text); // 5km
             text = ExpandFractions(text); // 1/2
             text = ExpandDecimals(text); // 3.14
+            text = ExpandCommaNumbers(text); // 1,000
             text = ExpandOrdinals(text); // 1st, 2nd, 3rd, 12th
             text = ExpandAlphanumeric(text); // GPT4
             // text = ExpandAcronyms(text); // HTML - Deprecated, G2P handles this better
@@ -155,21 +155,23 @@ namespace AstraTTS.Core.Frontend.TextNorm
         {
             foreach (var kvp in AbbreviationMap)
             {
-                text = Regex.Replace(text, $@"\b{Regex.Escape(kvp.Key)}(?=[\s,.]|\b)", kvp.Value, RegexOptions.IgnoreCase);
+                text = Regex.Replace(text, $@"\b{Regex.Escape(kvp.Key)}(?!\w)", kvp.Value, RegexOptions.IgnoreCase);
             }
             return text;
         }
 
         private static string ExpandCurrencySuffix(string text)
         {
-            // ([£$€])([\d,.]*\d)\s*(million|billion|thousand)\b
-            return Regex.Replace(text, @"([£$€])([\d,.]*\d)\s*(million|billion|thousand)\b", m =>
+            // ((?<!\w)-)?([£$€])([\d,.]*\d)\s*(million|billion|thousand)\b
+            return Regex.Replace(text, @"((?<!\w)-)?([£$€])([\d,.]*\d)\s*(million|billion|thousand)\b", m =>
             {
-                string symbol = m.Groups[1].Value;
-                string amount = m.Groups[2].Value.Replace(",", "");
-                string suffix = m.Groups[3].Value;
+                bool isNeg = m.Groups[1].Success;
+                string symbol = m.Groups[2].Value;
+                string amount = m.Groups[3].Value.Replace(",", "");
+                string suffix = m.Groups[4].Value;
                 string major = symbol == "$" ? "dollars" : (symbol == "£" ? "pounds" : "euros");
-                return $"{ConvertNumber(amount)} {suffix} {major}";
+                string prefix = isNeg ? " minus " : "";
+                return $"{prefix}{ConvertNumber(amount)} {suffix} {major}";
             }, RegexOptions.IgnoreCase);
         }
 
@@ -245,13 +247,21 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandDecades(string text)
         {
-            // \b((?:1[89]|20)\d0)s\b
-            return Regex.Replace(text, @"\b((?:1[89]|20)\d0)s\b", m =>
+            // 4-digit decades: \b((?:1[89]|20)\d0)s\b
+            text = Regex.Replace(text, @"\b((?:1[89]|20)\d0)s\b", m =>
             {
                 string yearWords = ConvertYear(m.Groups[1].Value);
                 if (yearWords.EndsWith("ty")) return yearWords.Substring(0, yearWords.Length - 1) + "ies";
                 return yearWords + "s";
             });
+            // 2-digit decades: \b([2-9]0)s\b (e.g., 80s -> eighties, 20s -> twenties)
+            text = Regex.Replace(text, @"\b([2-9]0)s\b", m =>
+            {
+                string decadeWords = ConvertNumber(m.Groups[1].Value);
+                if (decadeWords.EndsWith("ty")) return decadeWords.Substring(0, decadeWords.Length - 1) + "ies";
+                return decadeWords + "s";
+            });
+            return text;
         }
 
         private static string ExpandScores(string text)
@@ -309,23 +319,31 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
                 string result = hWord + mWord;
                 if (m.Groups[3].Success) result += " and " + ConvertNumber(m.Groups[3].Value) + " seconds";
-                if (!string.IsNullOrEmpty(ampm)) result += (ampm.Contains("p") ? " pm" : " am");
+                if (!string.IsNullOrEmpty(ampm)) result += (ampm.Contains("p") ? " PM" : " AM");
                 return result;
             }, RegexOptions.IgnoreCase);
         }
 
         private static string ExpandCommaNumbers(string text)
         {
-            return Regex.Replace(text, @"(\d[\d,]+\d)", m => m.Value.Replace(",", ""));
+            return Regex.Replace(text, @"(?<!\w)(-?)(\d{1,3}(?:,\d{3})+)(?!\w)", m =>
+            {
+                bool isNeg = m.Groups[1].Value == "-";
+                string clean = m.Groups[2].Value.Replace(",", "");
+                string prefix = isNeg ? " minus " : "";
+                return prefix + ConvertNumber(clean);
+            });
         }
 
         private static string ExpandCurrencies(string text)
         {
-            // ([£$€])(\d*\.?\d+)|(\d*\.?\d+)\s*([£$€])
-            return Regex.Replace(text, @"([£$€])(\d*\.?\d+)|(\d*\.?\d+)\s*([£$€])", m =>
+            const string numPattern = @"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+";
+            string pattern = $@"((?<!\w)-)?([£$€])({numPattern})|(?<!\w)(-?)({numPattern})\s*([£$€])";
+            return Regex.Replace(text, pattern, m =>
             {
-                string symbol = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[4].Value;
-                string amountStr = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+                bool isNeg = m.Groups[1].Success || m.Groups[4].Value == "-";
+                string symbol = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[6].Value;
+                string amountStr = m.Groups[3].Success ? m.Groups[3].Value : m.Groups[5].Value;
                 amountStr = amountStr.Replace(",", "");
                 if (amountStr.StartsWith(".")) amountStr = "0" + amountStr;
 
@@ -334,42 +352,56 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
                 var (majorS, majorP) = majorMap.GetValueOrDefault(symbol, ("", ""));
                 string[] parts = amountStr.Split('.');
-                long majorVal = long.Parse(parts[0]);
-                long minorVal = parts.Length > 1 ? long.Parse(parts[1].PadRight(2, '0').Substring(0, 2)) : 0;
+                bool hasMajorLong = long.TryParse(parts[0], out long majorVal);
+                long minorVal = parts.Length > 1 && long.TryParse(parts[1].PadRight(2, '0').Substring(0, 2), out long parsedMinor) ? parsedMinor : 0;
 
                 List<string> result = new List<string>();
-                if (majorVal > 0) result.Add($"{ConvertNumber(majorVal.ToString())} {(majorVal == 1 ? majorS : majorP)}");
+                if (!hasMajorLong)
+                {
+                    result.Add($"{ConvertNumber(parts[0])} {majorP}");
+                }
+                else if (majorVal > 0)
+                {
+                    result.Add($"{ConvertNumber(majorVal.ToString())} {(majorVal == 1 ? majorS : majorP)}");
+                }
                 if (minorVal > 0)
                 {
                     var (minorS, minorP) = minorMap.GetValueOrDefault(symbol, ("", ""));
                     result.Add($"{ConvertNumber(minorVal.ToString())} {(minorVal == 1 ? minorS : minorP)}");
                 }
-                return string.Join(" and ", result) == "" ? $"zero {majorP}" : string.Join(" and ", result);
+                string body = result.Count == 0 ? $"zero {majorP}" : string.Join(" and ", result);
+                return isNeg ? " minus " + body : body;
             });
         }
 
         private static string ExpandMeasurements(string text)
         {
-            // (?<!\w)(-?(?:\d+/\d+|\d+(?:\.\d+)?))\s*({units})\b
-            string pattern = $@"(?<!\w)(-?(?:\d+/\d+|\d+(?:\.\d+)?))\s*({MeasurementUnitsRegexPart})\b";
+            // (?<!\w)(-?(?:\d+/\d+|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?))(\s*)({units})\b
+            string pattern = $@"(?<!\w)(-?(?:\d+/\d+|(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d+)?))(\s*)({MeasurementUnitsRegexPart})\b";
             return Regex.Replace(text, pattern, m =>
             {
                 string numStr = m.Groups[1].Value;
-                string unit = m.Groups[2].Value;
+                string whitespace = m.Groups[2].Value;
+                string unit = m.Groups[3].Value;
+
+                // Require whitespace before bare "s" so tokens like "iPhone 5s" or "80s" do not become seconds.
+                if (unit == "s" && whitespace.Length == 0) return m.Value;
+
                 bool isNeg = numStr.StartsWith("-");
                 if (isNeg) numStr = numStr.Substring(1);
+                string cleanNum = numStr.Replace(",", "");
 
                 string numWord;
                 bool isPlural;
-                if (numStr.Contains("/"))
+                if (cleanNum.Contains("/"))
                 {
-                    numWord = ExpandSingleFraction(numStr);
+                    numWord = ExpandSingleFraction(cleanNum);
                     isPlural = true;
                 }
                 else
                 {
-                    numWord = ConvertNumber(numStr);
-                    isPlural = double.Parse(numStr) != 1.0;
+                    numWord = ConvertNumber(cleanNum);
+                    isPlural = !double.TryParse(cleanNum, NumberStyles.Float, CultureInfo.InvariantCulture, out double dVal) || dVal != 1.0;
                 }
 
                 var (singular, plural) = MeasurementMap[unit];
@@ -380,15 +412,20 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandFractions(string text)
         {
-            return Regex.Replace(text, @"\b(\d+)/(\d+)\b", m => ExpandSingleFraction(m.Value));
+            return Regex.Replace(text, @"(?<!\w)(-?)(\d+)/(\d+)\b", m =>
+            {
+                bool isNeg = m.Groups[1].Value == "-";
+                string frac = $"{m.Groups[2].Value}/{m.Groups[3].Value}";
+                string expanded = ExpandSingleFraction(frac);
+                if (expanded == frac) return m.Value;
+                return isNeg ? " minus " + expanded : expanded;
+            });
         }
 
         private static string ExpandSingleFraction(string frac)
         {
             var parts = frac.Split('/');
-            int n = int.Parse(parts[0]);
-            int d = int.Parse(parts[1]);
-            if (d == 0) return frac;
+            if (!long.TryParse(parts[0], out long n) || !long.TryParse(parts[1], out long d) || d == 0) return frac;
             if (n == 1 && d == 2) return "one half";
             if (n == 1 && d == 4) return "one quarter";
             if (n == 3 && d == 4) return "three quarters";
@@ -397,13 +434,15 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandDecimals(string text)
         {
-            return Regex.Replace(text, @"(\d+\.\d+)", m =>
+            return Regex.Replace(text, @"(?<!\w)(-?)((?:\d{1,3}(?:,\d{3})+|\d+)\.\d+)", m =>
             {
-                var parts = m.Value.Split('.');
-                string intPart = ConvertNumber(parts[0]);
+                bool isNeg = m.Groups[1].Value == "-";
+                var parts = m.Groups[2].Value.Split('.');
+                string intPart = ConvertNumber(parts[0].Replace(",", ""));
                 StringBuilder decPart = new StringBuilder();
                 foreach (char c in parts[1]) decPart.Append(" " + (c == '0' ? "zero" : Ones[c - '0']));
-                return $"{intPart} point{decPart}";
+                string result = $"{intPart} point{decPart}";
+                return isNeg ? " minus " + result : result;
             });
         }
 
@@ -457,24 +496,71 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ConvertNumber(string numStr)
         {
-            if (!long.TryParse(numStr, out long num)) return numStr;
+            if (string.IsNullOrEmpty(numStr)) return numStr;
+
+            if (!long.TryParse(numStr, out long num))
+            {
+                // Fall back to digit words if this is an integer that overflowed long.
+                bool isNegOverflow = numStr[0] == '-' && numStr.Length > 1;
+                string digits = isNegOverflow ? numStr.Substring(1) : numStr;
+                if (IsAsciiDigits(digits))
+                {
+                    string digitWords = ConvertDigitsToWords(digits);
+                    return isNegOverflow ? "negative " + digitWords : digitWords;
+                }
+                return numStr;
+            }
+
             if (num == 0) return "zero";
-            if (num < 0) return "negative " + ConvertNumber((-num).ToString());
+
+            bool isNegative = num < 0;
+            ulong absNum = num == long.MinValue ? (ulong)long.MaxValue + 1UL : (ulong)(isNegative ? -num : num);
 
             string result = "";
             int groupIndex = 0;
-            while (num > 0)
+            while (absNum > 0)
             {
-                int group = (int)(num % 1000);
+                if (groupIndex >= Thousands.Length)
+                {
+                    string digits = isNegative ? numStr.Substring(1) : numStr;
+                    string digitWords = ConvertDigitsToWords(digits);
+                    return isNegative ? "negative " + digitWords : digitWords;
+                }
+
+                int group = (int)(absNum % 1000);
                 if (group > 0)
                 {
                     string groupStr = ConvertThreeDigits(group);
                     result = groupStr + (Thousands[groupIndex] == "" ? "" : " " + Thousands[groupIndex]) + (result == "" ? "" : " " + result);
                 }
-                num /= 1000;
+                absNum /= 1000;
                 groupIndex++;
             }
-            return result.Trim();
+
+            string words = result.Trim();
+            return isNegative ? "negative " + words : words;
+        }
+
+        private static bool IsAsciiDigits(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] < '0' || s[i] > '9') return false;
+            }
+            return true;
+        }
+
+        private static string ConvertDigitsToWords(string digits)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < digits.Length; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                char c = digits[i];
+                sb.Append(c == '0' ? "zero" : Ones[c - '0']);
+            }
+            return sb.ToString();
         }
 
         private static string ConvertThreeDigits(int n)
@@ -506,7 +592,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ConvertNumberPositive(string numStr)
         {
-            if (!long.TryParse(numStr, out long num)) return numStr;
+            if (!long.TryParse(numStr, out long num)) return ConvertNumber(numStr);
             // 处理年份等特殊规律
             if (num == 2000) return "two thousand";
             if (num > 2000 && num < 2010) return $"two thousand and {ConvertNumber((num % 100).ToString())}";

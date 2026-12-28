@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -47,7 +48,11 @@ if _CONVERTER_DIR not in sys.path:
 import numpy as np
 import onnx
 from onnx import TensorProto, numpy_helper
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional for pure-NumPy audio/FBank helpers
+    torch = None  # type: ignore[assignment]
 
 from v5_export import UnsupportedCheckpointVersionError
 
@@ -56,6 +61,8 @@ logger = logging.getLogger("v2_converter")
 
 SV_EMB_ELEMENTS = 20480
 PROVENANCE_SCHEMA = "astratts-v2-provenance-v1"
+SV_EMB_FEATURE_PIPELINE = "kaldi_fbank_80_v1"
+SV_EMB_RESAMPLER = "bandlimited_sinc_16k"
 
 _TRAINABLE_DTYPES = {
     TensorProto.FLOAT,
@@ -97,7 +104,9 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def load_checkpoint(path: str, desc: str = "Model") -> dict:
+def load_checkpoint(path: str, desc: str = "Model", *, allow_unsafe_pickle: bool = False) -> dict:
+    from _safe_torch_load import safe_torch_load
+
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{desc} file not found: {path}")
 
@@ -105,18 +114,14 @@ def load_checkpoint(path: str, desc: str = "Model") -> dict:
     logger.info(f"Loading {desc}: {os.path.basename(path)} ({size_mb:.2f} MB)...")
 
     try:
-        with open(path, "rb") as f:
-            header = f.read(2)
-        if header != b"PK":
-            logger.warning(f"  Missing 'PK' zip header in {desc}. Attempting memory patch...")
-            with open(path, "rb") as f:
-                data = b"PK" + f.read()
-            ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
-        else:
-            try:
-                ckpt = torch.load(path, map_location="cpu", weights_only=True)
-            except Exception:
-                ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        ckpt = safe_torch_load(
+            path,
+            map_location="cpu",
+            allow_unsafe_pickle=allow_unsafe_pickle,
+            patch_pk_header=True,
+            logger_obj=logger,
+            desc=desc,
+        )
     except Exception as e:
         logger.error(f"Failed to load checkpoint {path}: {e}")
         raise e
@@ -124,7 +129,7 @@ def load_checkpoint(path: str, desc: str = "Model") -> dict:
     return ckpt
 
 
-def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
+def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, Any]:
     if isinstance(ckpt, dict):
         if "weight" in ckpt:
             weights = ckpt["weight"]
@@ -135,15 +140,22 @@ def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
     else:
         weights = ckpt
 
-    cleaned: dict[str, torch.Tensor] = {}
+    torch_mod = sys.modules.get("torch")
+    tensor_type = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    cleaned: dict[str, Any] = {}
     for k, v in weights.items():
-        if isinstance(v, torch.Tensor):
-            clean_k = k
-            if clean_k.startswith("module."):
-                clean_k = clean_k[7:]
-            if clean_k.startswith("_orig_mod."):
-                clean_k = clean_k[10:]
-            cleaned[clean_k] = v.detach().cpu()
+        if isinstance(v, np.ndarray):
+            arr: Any = v
+        elif tensor_type is not None and isinstance(v, tensor_type):
+            arr = v.detach().cpu()
+        else:
+            continue
+        clean_k = k
+        if clean_k.startswith("module."):
+            clean_k = clean_k[7:]
+        if clean_k.startswith("_orig_mod."):
+            clean_k = clean_k[10:]
+        cleaned[clean_k] = arr
     return cleaned
 
 
@@ -368,6 +380,18 @@ def _build_graph_node_specs(
             raise ValueError(f"sovits.onnx node {PRELU_NODE_NAME}: slope input is not an initializer")
         anonymous_specs[prelu_node.input[1]] = (PRELU_WEIGHT_KEY, None, False, "prelu")
 
+        for codebook_init in (
+            "vq_model.quantizer.vq.layers.0._codebook.embed",
+            "quantizer.vq.layers.0._codebook.embed",
+        ):
+            if codebook_init in initializers:
+                explicit_named_specs[codebook_init] = (
+                    "quantizer.vq.layers.0._codebook.embed",
+                    (1024, 768),
+                    False,
+                    "codebook",
+                )
+
     elif graph_kind == "vq_encoder":
         from vq_encoder_safetensors import resolve_vq_encoder_initializers
 
@@ -473,6 +497,7 @@ def inject_weights_into_model(
 
     # 3. Remaining named initializers.
     unmatched_trainable: list[str] = []
+    non_trainable_skipped = 0
     for init in graph.initializer:
         init_name = init.name
         if init_name in handled:
@@ -483,6 +508,8 @@ def inject_weights_into_model(
             is_trainable = init.data_type in _TRAINABLE_DTYPES or init_name.startswith("onnx::")
             if is_trainable:
                 unmatched_trainable.append(init_name)
+            else:
+                non_trainable_skipped += 1
             continue
 
         target_dtype = np.float16 if init.data_type == TensorProto.FLOAT16 else np.float32
@@ -508,11 +535,12 @@ def inject_weights_into_model(
             f"{unmatched_trainable[:10]}"
         )
 
-    total_inits = len(graph.initializer)
+    total_inits = len(graph.initializer) - non_trainable_skipped
     stats = {
         "matched": matched,
         "anonymous_matched": anonymous_matched,
         "quantized_matched": quantized_matched,
+        "non_trainable_skipped": non_trainable_skipped,
         "total": total_inits,
         "unmatched": 0,
     }
@@ -543,6 +571,141 @@ def inject_weights_to_onnx(
         f"anonymous={stats['anonymous_matched']}, quantized={stats['quantized_matched']})."
     )
     return stats
+
+
+def _resample_poly_numpy(
+    samples: np.ndarray,
+    orig_sr: int,
+    target_sr: int,
+    *,
+    num_zeros: int = 16,
+    beta: float = 8.0,
+    rolloff: float = 0.945,
+) -> np.ndarray:
+    """Bandlimited Kaiser-windowed sinc polyphase resampler in pure NumPy."""
+    if orig_sr <= 0 or target_sr <= 0:
+        raise ValueError(f"Sample rates must be positive, got orig_sr={orig_sr}, target_sr={target_sr}")
+    x = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if x.size == 0 or orig_sr == target_sr:
+        return np.ascontiguousarray(x, dtype=np.float32)
+
+    g = math.gcd(int(orig_sr), int(target_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    target_len = max(1, int(math.ceil(x.size * up / down)))
+
+    scale = min(1.0, up / down)
+    cutoff = rolloff * scale
+    half_width = num_zeros / cutoff
+    half_taps = int(math.ceil(half_width))
+    j_offsets = np.arange(-half_taps + 1, half_taps + 1, dtype=np.int64)
+    num_taps = j_offsets.size
+
+    pad_left = half_taps - 1
+    pad_right = half_taps + 1
+    x_pad = np.pad(x, (pad_left, pad_right), mode="constant")
+
+    m = np.arange(target_len, dtype=np.int64)
+    m_down = m * down
+    n0 = m_down // up
+    phases = m_down % up
+    i0_beta = float(np.i0(beta))
+
+    if up <= 1024:
+        d = np.arange(up, dtype=np.float64)[:, None] / up
+        dt = d - j_offsets[None, :]
+        u = dt / half_width
+        mask = np.abs(u) <= 1.0
+        window = np.zeros_like(u)
+        window[mask] = np.i0(beta * np.sqrt(np.maximum(0.0, 1.0 - u[mask] ** 2))) / i0_beta
+        kernels = cutoff * np.sinc(cutoff * dt) * window
+        row_sums = kernels.sum(axis=1, keepdims=True)
+        kernels = np.where(row_sums != 0.0, kernels / row_sums, kernels)
+
+        out = np.zeros(target_len, dtype=np.float64)
+        base_idx = n0 + pad_left + j_offsets[0]
+        for tap_idx in range(num_taps):
+            out += x_pad[base_idx + tap_idx] * kernels[phases, tap_idx]
+    else:
+        out = np.empty(target_len, dtype=np.float64)
+        chunk_size = 4096
+        for start in range(0, target_len, chunk_size):
+            end = min(target_len, start + chunk_size)
+            d_chunk = (phases[start:end].astype(np.float64) / up)[:, None]
+            dt = d_chunk - j_offsets[None, :]
+            u = dt / half_width
+            mask = np.abs(u) <= 1.0
+            window = np.zeros_like(u)
+            window[mask] = np.i0(beta * np.sqrt(np.maximum(0.0, 1.0 - u[mask] ** 2))) / i0_beta
+            k_chunk = cutoff * np.sinc(cutoff * dt) * window
+            row_sums = k_chunk.sum(axis=1, keepdims=True)
+            k_chunk = np.where(row_sums != 0.0, k_chunk / row_sums, k_chunk)
+            idx = (n0[start:end] + pad_left)[:, None] + j_offsets[None, :]
+            out[start:end] = np.sum(x_pad[idx] * k_chunk, axis=1)
+
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def resample_audio(samples: np.ndarray, orig_sr: int, target_sr: int = 16000) -> np.ndarray:
+    """Resample mono audio from ``orig_sr`` to ``target_sr`` with anti-aliasing."""
+    if orig_sr == target_sr:
+        return np.ascontiguousarray(samples, dtype=np.float32)
+    try:
+        from scipy.signal import resample_poly as _scipy_resample_poly  # type: ignore[import-not-found]
+    except ImportError:
+        return _resample_poly_numpy(samples, orig_sr, target_sr)
+
+    g = math.gcd(int(orig_sr), int(target_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    resampled = _scipy_resample_poly(
+        np.asarray(samples, dtype=np.float64).reshape(-1),
+        up,
+        down,
+        window=("kaiser", 8.0),
+    )
+    return np.ascontiguousarray(resampled, dtype=np.float32)
+
+
+def _kaldi_mel_filterbank(
+    num_mel_bins: int = 80,
+    n_fft: int = 512,
+    sample_rate: int = 16000,
+    low_freq: float = 20.0,
+    high_freq: float = 0.0,
+) -> np.ndarray:
+    """Compute Kaldi-compatible triangular Mel filterbank in continuous Mel space.
+
+    Matches ``torchaudio.compliance.kaldi.get_mel_banks`` with zero-padded Nyquist bin,
+    returning shape ``(num_mel_bins, n_fft // 2 + 1)`` float64.
+    """
+    num_fft_bins = n_fft // 2
+    nyquist = 0.5 * sample_rate
+    resolved_high = nyquist + high_freq if high_freq <= 0.0 else high_freq
+    if low_freq < 0.0 or low_freq >= nyquist:
+        raise ValueError(f"Invalid low_freq={low_freq} for sample_rate={sample_rate}")
+    if resolved_high <= low_freq or resolved_high > nyquist:
+        raise ValueError(f"Invalid high_freq={high_freq} (resolved {resolved_high}) for sample_rate={sample_rate}")
+
+    fft_bin_width = sample_rate / float(n_fft)
+    mel_low = 1127.0 * np.log(1.0 + low_freq / 700.0)
+    mel_high = 1127.0 * np.log(1.0 + resolved_high / 700.0)
+    mel_delta = (mel_high - mel_low) / (num_mel_bins + 1)
+
+    bin_idx = np.arange(num_mel_bins, dtype=np.float64)[:, None]
+    left_mel = mel_low + bin_idx * mel_delta
+    center_mel = mel_low + (bin_idx + 1.0) * mel_delta
+    right_mel = mel_low + (bin_idx + 2.0) * mel_delta
+
+    fft_freqs = fft_bin_width * np.arange(num_fft_bins, dtype=np.float64)[None, :]
+    mel_freqs = 1127.0 * np.log(1.0 + fft_freqs / 700.0)
+
+    up_slope = (mel_freqs - left_mel) / (center_mel - left_mel)
+    down_slope = (right_mel - mel_freqs) / (right_mel - center_mel)
+    filters = np.maximum(0.0, np.minimum(up_slope, down_slope))
+
+    # Pad Nyquist bin (k = n_fft // 2) with zeros to match Kaldi / torchaudio.
+    return np.pad(filters, ((0, 0), (0, 1)), mode="constant")
 
 
 def load_audio_16k(audio_path: str | Path) -> np.ndarray:
@@ -601,52 +764,69 @@ def load_audio_16k(audio_path: str | Path) -> np.ndarray:
         raise ValueError(f"Reference audio is empty or has invalid sample rate: {path}")
 
     if sample_rate != 16000:
-        target_len = max(1, int(round(samples.size * 16000.0 / sample_rate)))
-        old_x = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
-        new_x = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
-        samples = np.interp(new_x, old_x, samples).astype(np.float32)
+        samples = resample_audio(samples, sample_rate, 16000)
 
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
-def compute_fbank_80(audio_16k: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
-    """Compute 80-bin log-Mel FBank features ``[1, T, 80]`` float32 for ERes2NetV2 ``sv.onnx``."""
-    num_mel_bins = 80
-    frame_length = int(sample_rate * 0.025)  # 400
-    frame_shift = int(sample_rate * 0.010)   # 160
-    n_fft = 512
+def compute_fbank_80(
+    audio_16k: np.ndarray,
+    sample_rate: int = 16000,
+    *,
+    num_mel_bins: int = 80,
+    frame_length_ms: float = 25.0,
+    frame_shift_ms: float = 10.0,
+    preemphasis_coefficient: float = 0.97,
+    low_freq: float = 20.0,
+    high_freq: float = 0.0,
+) -> np.ndarray:
+    """Compute Kaldi-compatible 80-bin log-Mel FBank features ``[1, T, 80]`` float32 for ERes2NetV2 ``sv.onnx``.
 
-    if audio_16k.size < frame_length:
-        audio_16k = np.pad(audio_16k, (0, frame_length - audio_16k.size))
+    Matches ``torchaudio.compliance.kaldi.fbank`` defaults
+    (``sample_frequency=16000``, ``num_mel_bins=80``, ``frame_length=25.0``, ``frame_shift=10.0``,
+    ``dither=0.0``, ``preemphasis_coefficient=0.97``, ``remove_dc_offset=True``,
+    ``window_type="povey"``, ``low_freq=20.0``, ``high_freq=0.0``) followed by per-utterance CMVN.
+    """
+    waveform = np.asarray(audio_16k, dtype=np.float64).reshape(-1)
+    frame_length = int(sample_rate * frame_length_ms * 0.001)  # 400
+    frame_shift = int(sample_rate * frame_shift_ms * 0.001)    # 160
+    n_fft = 1 << (frame_length - 1).bit_length()               # 512
 
-    num_frames = (audio_16k.size - frame_length) // frame_shift + 1
+    if waveform.size < frame_length:
+        waveform = np.pad(waveform, (0, frame_length - waveform.size))
+
+    num_frames = (waveform.size - frame_length) // frame_shift + 1
     indices = np.arange(frame_length)[None, :] + np.arange(num_frames)[:, None] * frame_shift
-    frames = audio_16k[indices].astype(np.float64, copy=False)
+    frames = waveform[indices]
 
-    # Hann window + power spectrum
-    window = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(frame_length) / (frame_length - 1)))
+    # Per-frame DC offset removal (Kaldi remove_dc_offset=True)
+    frames = frames - np.mean(frames, axis=1, keepdims=True)
+
+    # Kaldi pre-emphasis (0.97) with replicated first sample per frame
+    if preemphasis_coefficient != 0.0:
+        prev = np.concatenate([frames[:, :1], frames[:, :-1]], axis=1)
+        frames = frames - preemphasis_coefficient * prev
+
+    # Povey window: hann(L, periodic=False) ** 0.85
+    hann = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(frame_length, dtype=np.float64) / (frame_length - 1))
+    window = np.power(hann, 0.85)
     windowed = frames * window[None, :]
-    spec = np.abs(np.fft.rfft(windowed, n=n_fft, axis=1)) ** 2  # [T, 257]
 
-    # Triangular Mel filterbank (20 Hz .. Nyquist)
-    n_bins = n_fft // 2 + 1
-    mel_low = 1127.0 * np.log(1.0 + 20.0 / 700.0)
-    mel_high = 1127.0 * np.log(1.0 + (sample_rate / 2.0) / 700.0)
-    mel_points = np.linspace(mel_low, mel_high, num_mel_bins + 2)
-    hz_points = 700.0 * (np.exp(mel_points / 1127.0) - 1.0)
-    bin_points = np.floor((n_bins - 1) * 2.0 * hz_points / sample_rate).astype(np.int64)
+    # Power spectrum [T, n_fft // 2 + 1]
+    spec = np.abs(np.fft.rfft(windowed, n=n_fft, axis=1)) ** 2
 
-    filters = np.zeros((num_mel_bins, n_bins), dtype=np.float64)
-    for m in range(num_mel_bins):
-        left, center, right = int(bin_points[m]), int(bin_points[m + 1]), int(bin_points[m + 2])
-        if center > left:
-            for k in range(left, min(center + 1, n_bins)):
-                filters[m, k] = (k - left) / (center - left)
-        if right > center:
-            for k in range(center, min(right + 1, n_bins)):
-                filters[m, k] = (right - k) / (right - center)
+    # Continuous Mel-frequency triangular filterbank
+    filters = _kaldi_mel_filterbank(
+        num_mel_bins=num_mel_bins,
+        n_fft=n_fft,
+        sample_rate=sample_rate,
+        low_freq=low_freq,
+        high_freq=high_freq,
+    )
 
-    mel_energies = np.maximum(spec @ filters.T, 1e-10)
+    # Kaldi energy floor (float32 eps), natural log, and per-utterance CMVN
+    eps = float(np.finfo(np.float32).eps)
+    mel_energies = np.maximum(spec @ filters.T, eps)
     fbank = np.log(mel_energies).astype(np.float32)
     fbank = fbank - np.mean(fbank, axis=0, keepdims=True)
     return np.ascontiguousarray(fbank[None, :, :], dtype=np.float32)
@@ -724,6 +904,8 @@ def prepare_sv_emb(
             "source": "ref_audio",
             "ref_audio": os.path.basename(ref_audio),
             "ref_audio_sha256": sha256_file(ref_audio),
+            "feature_pipeline": SV_EMB_FEATURE_PIPELINE,
+            "resampler": SV_EMB_RESAMPLER,
             "elements": SV_EMB_ELEMENTS,
             "dtype": "float32",
         }
@@ -859,6 +1041,7 @@ def convert_v2(
     sv_emb_path: str | None = None,
     sv_model_path: str | None = None,
     allow_template_sv_emb: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> dict[str, Any]:
     ensure_output_not_templates_dir(out_dir, templates_dir)
     out = Path(out_dir)
@@ -868,8 +1051,8 @@ def convert_v2(
         raise FileNotFoundError(f"V2 ONNX templates directory not found: {tmpl}")
 
     # 1. Load and strictly validate checkpoints before touching out_dir.
-    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint")
-    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint")
+    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
+    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
 
     gpt_sd = extract_state_dict(gpt_raw)
     sovits_sd = extract_state_dict(sovits_raw)
@@ -997,6 +1180,10 @@ def main(argv: list[str] | None = None):
                         help="显式声明 v5 变体（v5 checkpoint 一般不声明 model.version）")
     parser.add_argument("--upstream", type=str, default=None,
                         help="GPT-SoVITS 上游 checkout 路径（默认自动探测 %%TEMP%%/GPT-SoVITS-upstream）")
+    parser.add_argument("--strict-upstream", action="store_true",
+                        help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
     parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
@@ -1018,7 +1205,11 @@ def main(argv: list[str] | None = None):
         from v5_export import detect_version, load_checkpoint as load_v5_checkpoint
 
         try:
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
             detect_version(preloaded, None)
             is_v5 = True
             logger.info("检测到 v5 SoVITS 结构，进入真实导出路径")
@@ -1049,7 +1240,11 @@ def main(argv: list[str] | None = None):
         if preloaded is None:
             from v5_export import load_checkpoint as load_v5_checkpoint
 
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
 
         export_v5(
             sovits_path=args.sovits,
@@ -1062,6 +1257,8 @@ def main(argv: list[str] | None = None):
             ckpt=preloaded,
             precision=args.precision or "fp16-weights",
             gpt_path=args.gpt,
+            strict_upstream=args.strict_upstream,
+            allow_unsafe_pickle=args.allow_unsafe_pickle,
         )
         if not args.no_native:
             from native_safetensors import convert_model as convert_native
@@ -1072,6 +1269,7 @@ def main(argv: list[str] | None = None):
                 fmt="v5",
                 vocoder=Path(args.vocoder),
                 verify=not args.skip_verify,
+                allow_unsafe_pickle=args.allow_unsafe_pickle,
             )
         return
 
@@ -1086,6 +1284,7 @@ def main(argv: list[str] | None = None):
         sv_emb_path=args.sv_emb,
         sv_model_path=args.sv_model,
         allow_template_sv_emb=args.allow_template_sv_emb,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
     )
     if not args.no_native:
         from native_safetensors import convert_model as convert_native
