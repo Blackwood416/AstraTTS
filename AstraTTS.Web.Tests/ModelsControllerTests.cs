@@ -104,7 +104,7 @@ namespace AstraTTS.Web.Tests
         {
             using var fixture = new ControllerFixture(errorCountForBeta: 7);
 
-            var result = await fixture.Controller.GetModels(false, CancellationToken.None);
+            var result = await fixture.Controller.GetModels(CancellationToken.None);
 
             var ok = Assert.IsType<OkObjectResult>(result);
             var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
@@ -148,14 +148,14 @@ namespace AstraTTS.Web.Tests
         {
             using var fixture = new ControllerFixture(errorCountForBeta: 7);
 
-            var alphaResult = await fixture.Controller.GetModel("alpha", false, CancellationToken.None);
+            var alphaResult = await fixture.Controller.GetModel("alpha", CancellationToken.None);
             var alphaOk = Assert.IsType<OkObjectResult>(alphaResult);
             var alpha = Assert.IsType<ModelCatalogEntry>(alphaOk.Value);
             Assert.Equal("alpha", alpha.Id);
             Assert.True(alpha.Files.ContainsKey("config.json"));
             Assert.Equal(42, alpha.Files["config.json"].Size);
 
-            var betaResult = await fixture.Controller.GetModel("beta", false, CancellationToken.None);
+            var betaResult = await fixture.Controller.GetModel("beta", CancellationToken.None);
             var betaOk = Assert.IsType<OkObjectResult>(betaResult);
             var beta = Assert.IsType<ModelCatalogEntry>(betaOk.Value);
             Assert.Equal(7, beta.Errors.Count);
@@ -174,7 +174,7 @@ namespace AstraTTS.Web.Tests
         {
             using var fixture = new ControllerFixture();
 
-            var result = await fixture.Controller.GetModel(modelId, false, CancellationToken.None);
+            var result = await fixture.Controller.GetModel(modelId, CancellationToken.None);
 
             Assert.IsType<BadRequestObjectResult>(result);
             Assert.Equal(0, fixture.VerifierCalls);
@@ -185,7 +185,7 @@ namespace AstraTTS.Web.Tests
         {
             using var fixture = new ControllerFixture();
 
-            var result = await fixture.Controller.GetModel("missing", false, CancellationToken.None);
+            var result = await fixture.Controller.GetModel("missing", CancellationToken.None);
 
             var notFound = Assert.IsType<NotFoundObjectResult>(result);
             Assert.Equal(404, notFound.StatusCode);
@@ -215,15 +215,15 @@ namespace AstraTTS.Web.Tests
         {
             using var fixture = new ControllerFixture();
 
-            await fixture.Controller.GetModel("alpha", false, CancellationToken.None);
-            await fixture.Controller.GetModel("alpha", false, CancellationToken.None);
+            await fixture.Controller.GetModel("alpha", CancellationToken.None);
+            await fixture.Controller.GetModel("alpha", CancellationToken.None);
             Assert.Equal(1, fixture.VerifierCalls);
 
             var verifyResult = await fixture.Controller.VerifyModel("alpha", CancellationToken.None);
             Assert.IsType<OkObjectResult>(verifyResult);
             Assert.Equal(2, fixture.VerifierCalls);
 
-            await fixture.Controller.GetModel("alpha", false, CancellationToken.None);
+            await fixture.Controller.GetModel("alpha", CancellationToken.None);
             Assert.Equal(2, fixture.VerifierCalls);
 
             var queryResult = await fixture.Controller.VerifyModelFromQuery("alpha", CancellationToken.None);
@@ -232,16 +232,23 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
-        public async Task GetModels_RefreshForcesReverification()
+        public async Task PublicGetEndpoints_AlwaysUseCache_AndDoNotExposeRefreshParameter()
         {
             using var fixture = new ControllerFixture();
 
-            await fixture.Controller.GetModels(false, CancellationToken.None);
-            await fixture.Controller.GetModels(false, CancellationToken.None);
+            await fixture.Controller.GetModels(CancellationToken.None);
+            await fixture.Controller.GetModels(CancellationToken.None);
+            await fixture.Controller.GetModel("alpha", CancellationToken.None);
+            await fixture.Controller.GetModel("beta", CancellationToken.None);
             Assert.Equal(2, fixture.VerifierCalls);
 
-            await fixture.Controller.GetModels(true, CancellationToken.None);
-            Assert.Equal(4, fixture.VerifierCalls);
+            // 公开 GET 动作不再接受 refresh 参数，避免 ?refresh=true 绕过缓存
+            var getModelsMethod = typeof(ModelsController).GetMethod(nameof(ModelsController.GetModels));
+            var getModelMethod = typeof(ModelsController).GetMethod(nameof(ModelsController.GetModel));
+            Assert.NotNull(getModelsMethod);
+            Assert.NotNull(getModelMethod);
+            Assert.DoesNotContain(getModelsMethod!.GetParameters(), p => string.Equals(p.Name, "refresh", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(getModelMethod!.GetParameters(), p => string.Equals(p.Name, "refresh", StringComparison.OrdinalIgnoreCase));
         }
 
         [Fact]

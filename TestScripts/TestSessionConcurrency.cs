@@ -56,14 +56,19 @@ for (int i = 0; i < concurrency; i++)
             }
 
             var createResultJson = await createResp.Content.ReadAsStringAsync();
-            // 手动解析 sessionId (简单处理，避免引用过多库)
+            // 手动解析 sessionId 与 sessionToken (简单处理，避免引用过多库；不打印令牌内容)
             string sessionId = ExtractJsonValue(createResultJson, "sessionId");
+            string sessionToken = ExtractJsonValue(createResultJson, "sessionToken");
             string streamUrl = $"{baseUrl}/stream/{sessionId}";
 
             Console.WriteLine($"[SessionCreated] {id} - ID: {sessionId}, Time: {sw.ElapsedMilliseconds}ms");
 
-            // 步骤 2: 拉取音频流 (GET /stream/{sessionId})
-            var streamResp = await httpClient.GetAsync(streamUrl, HttpCompletionOption.ResponseHeadersRead);
+            // 步骤 2: 拉取音频流 (GET /stream/{sessionId})，通过 X-Stream-Token 携带能力令牌
+            using var streamReq = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+            if (!string.IsNullOrEmpty(sessionToken))
+                streamReq.Headers.Add("X-Stream-Token", sessionToken);
+
+            using var streamResp = await httpClient.SendAsync(streamReq, HttpCompletionOption.ResponseHeadersRead);
             if (streamResp.IsSuccessStatusCode)
             {
                 using var stream = await streamResp.Content.ReadAsStreamAsync();
@@ -76,6 +81,10 @@ for (int i = 0; i < concurrency; i++)
                     if (totalBytes == read) Console.WriteLine($"[DataStarted] {id} - First Byte: {sw.ElapsedMilliseconds}ms");
                 }
                 Console.WriteLine($"[SessionFinished] {id} - Total: {sw.ElapsedMilliseconds}ms, Bytes: {totalBytes}");
+            }
+            else
+            {
+                Console.WriteLine($"[StreamFailed] {id} - Status: {streamResp.StatusCode}");
             }
         }
         catch (Exception ex) { Console.WriteLine($"[Error] {id}: {ex.Message}"); }

@@ -335,7 +335,7 @@ namespace AstraTTS.Web.Tests
             };
             try
             {
-                var sessionId = sessionManager.CreateSession(
+                var created = sessionManager.CreateSession(
                     text: "hello",
                     avatarId: "default",
                     referenceId: null,
@@ -349,7 +349,8 @@ namespace AstraTTS.Web.Tests
                     sampleSteps: null,
                     cfgRate: null);
 
-                await controller.GetStream(sessionId);
+                http.Request.Headers["X-Stream-Token"] = created.SessionToken;
+                await controller.GetStream(created.SessionId);
 
                 Assert.Equal("audio/pcm", http.Response.ContentType);
                 Assert.Equal("no-cache, no-transform", http.Response.Headers["Cache-Control"].ToString());

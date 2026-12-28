@@ -15,62 +15,135 @@ namespace AstraTTS.Web.Tests
             public void Advance(TimeSpan delta) => _now += delta;
         }
 
-        private static string CreateTestSession(StreamSessionManager manager, string text = "hello")
+        private static CreatedStreamSession CreateTestSession(StreamSessionManager manager, string text = "hello")
         {
             return manager.CreateSession(text, null, null, 1.0f, 0.35f, 1.0f, 15, 22, null, null);
+        }
+
+        [Fact]
+        public void CreateSession_GeneratesUniqueCapabilityToken_AndStoresOnlySha256Hash()
+        {
+            var manager = new StreamSessionManager();
+            var first = CreateTestSession(manager, "one");
+            var second = CreateTestSession(manager, "two");
+
+            Assert.False(string.IsNullOrWhiteSpace(first.SessionToken));
+            Assert.False(string.IsNullOrWhiteSpace(second.SessionToken));
+            Assert.NotEqual(first.SessionToken, second.SessionToken);
+            Assert.True(first.SessionToken.Length >= 32);
+
+            var session = manager.GetSession(first.SessionId)!;
+            Assert.True(session.VerifyToken(first.SessionToken));
+            Assert.False(session.VerifyToken(second.SessionToken));
+            Assert.False(session.VerifyToken(null));
+            Assert.False(session.VerifyToken(""));
+            Assert.False(session.VerifyToken("   "));
+
+            // StreamSession 不保留原始令牌，仅保留 32 字节 SHA-256 哈希。
+            var allStringValues = typeof(StreamSession)
+                .GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Where(p => p.PropertyType == typeof(string))
+                .Select(p => p.GetValue(session) as string);
+            Assert.DoesNotContain(first.SessionToken, allStringValues);
+            var tokenHashProp = typeof(StreamSession).GetProperty("TokenHash", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(tokenHashProp);
+            var storedHash = Assert.IsType<byte[]>(tokenHashProp!.GetValue(session));
+            Assert.Equal(System.Security.Cryptography.SHA256.HashSizeInBytes, storedHash.Length);
+            Assert.Equal(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(first.SessionToken)),
+                storedHash);
         }
 
         [Fact]
         public async Task TryStartSession_ConcurrentCallers_OnlyOneWins()
         {
             var manager = new StreamSessionManager();
-            var sessionId = CreateTestSession(manager);
+            var created = CreateTestSession(manager);
             using var startGate = new ManualResetEventSlim(false);
 
             var tasks = Enumerable.Range(0, 16)
                 .Select(_ => Task.Run(() =>
                 {
                     startGate.Wait();
-                    return manager.TryStartSession(sessionId);
+                    var result = manager.TryStartSession(created.SessionId, created.SessionToken, out var session);
+                    return (result, session);
                 }))
                 .ToArray();
 
             startGate.Set();
             var results = await Task.WhenAll(tasks);
-            var winners = results.Where(r => r != null).ToList();
+            var winners = results.Where(r => r.result == StreamSessionAccessResult.Success && r.session != null).ToList();
 
-            var winner = Assert.Single(winners);
-            Assert.True(winner!.IsStarted);
+            var winner = Assert.Single(winners).session!;
+            Assert.True(winner.IsStarted);
             Assert.True(winner.IsStreaming);
-            Assert.Null(manager.TryStartSession(sessionId));
+            Assert.Equal(StreamSessionAccessResult.AlreadyStarted, manager.TryStartSession(created.SessionId, created.SessionToken, out var second));
+            Assert.Null(second);
         }
 
         [Fact]
-        public void TryStartSession_UnknownSession_ReturnsNull()
+        public void TryStartSession_InvalidOrMissingToken_ReturnsUnauthorized_EvenAfterStarted()
         {
             var manager = new StreamSessionManager();
-            Assert.Null(manager.TryStartSession("does-not-exist"));
+            var created = CreateTestSession(manager);
+
+            Assert.Equal(StreamSessionAccessResult.Unauthorized, manager.TryStartSession(created.SessionId, (string?)null, out var s1));
+            Assert.Null(s1);
+            Assert.Equal(StreamSessionAccessResult.Unauthorized, manager.TryStartSession(created.SessionId, "wrong-token", out var s2));
+            Assert.Null(s2);
+
+            // 合法令牌仍可正常启动
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(created.SessionId, created.SessionToken, out var started));
+            Assert.NotNull(started);
+
+            // 已启动后错误令牌仍返回 Unauthorized，避免探测会话状态
+            Assert.Equal(StreamSessionAccessResult.Unauthorized, manager.TryStartSession(created.SessionId, "wrong-token", out var s3));
+            Assert.Null(s3);
+        }
+
+        [Fact]
+        public void TryStartSession_UnknownSession_ReturnsNotFound()
+        {
+            var manager = new StreamSessionManager();
+            Assert.Equal(StreamSessionAccessResult.NotFound, manager.TryStartSession("does-not-exist", "any-token", out var session));
+            Assert.Null(session);
+        }
+
+        [Fact]
+        public void TryCancelSession_RequiresValidToken()
+        {
+            var manager = new StreamSessionManager();
+            var created = CreateTestSession(manager);
+
+            Assert.Equal(StreamSessionAccessResult.Unauthorized, manager.TryCancelSession(created.SessionId, (string?)null));
+            Assert.Equal(StreamSessionAccessResult.Unauthorized, manager.TryCancelSession(created.SessionId, "wrong-token"));
+            Assert.NotNull(manager.GetSession(created.SessionId));
+
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryCancelSession(created.SessionId, created.SessionToken));
+            Assert.Null(manager.GetSession(created.SessionId));
+            Assert.Equal(StreamSessionAccessResult.NotFound, manager.TryCancelSession(created.SessionId, created.SessionToken));
         }
 
         [Fact]
         public void CancelSession_ActiveStream_SignalsCancelWithoutRemovingOrDisposing()
         {
             var manager = new StreamSessionManager();
-            var sessionId = CreateTestSession(manager);
-            var session = manager.TryStartSession(sessionId)!;
-            Assert.True(session.TryGetCancellationToken(out var token));
+            var created = CreateTestSession(manager);
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(created.SessionId, created.SessionToken, out var session));
+            Assert.NotNull(session);
+            Assert.True(session!.TryGetCancellationToken(out var token));
 
-            Assert.True(manager.CancelSession(sessionId));
+            Assert.True(manager.CancelSession(created.SessionId));
 
             Assert.True(token.IsCancellationRequested);
-            Assert.NotNull(manager.GetSession(sessionId));
+            Assert.NotNull(manager.GetSession(created.SessionId));
             Assert.True(session.IsStreaming);
             Assert.False(session.IsCompleted);
             Assert.True(session.TryGetCancellationToken(out var token2));
             Assert.True(token2.IsCancellationRequested);
 
-            manager.RemoveSession(sessionId);
-            Assert.Null(manager.GetSession(sessionId));
+            manager.RemoveSession(created.SessionId);
+            Assert.Null(manager.GetSession(created.SessionId));
             Assert.False(session.TryGetCancellationToken(out _));
         }
 
@@ -78,16 +151,16 @@ namespace AstraTTS.Web.Tests
         public void CancelSession_Unstarted_RemovesAndDisposes()
         {
             var manager = new StreamSessionManager();
-            var sessionId = CreateTestSession(manager);
-            var session = manager.GetSession(sessionId)!;
+            var created = CreateTestSession(manager);
+            var session = manager.GetSession(created.SessionId)!;
 
-            Assert.True(manager.CancelSession(sessionId));
+            Assert.True(manager.CancelSession(created.SessionId));
 
-            Assert.Null(manager.GetSession(sessionId));
+            Assert.Null(manager.GetSession(created.SessionId));
             Assert.True(session.IsCompleted);
             Assert.True(session.IsStarted);
             Assert.False(session.TryGetCancellationToken(out _));
-            Assert.False(manager.CancelSession(sessionId));
+            Assert.False(manager.CancelSession(created.SessionId));
         }
 
         [Fact]
@@ -96,29 +169,30 @@ namespace AstraTTS.Web.Tests
             var time = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
             var manager = new StreamSessionManager(10, time);
 
-            var activeId = CreateTestSession(manager, "active");
-            var active = manager.TryStartSession(activeId)!;
+            var activeCreated = CreateTestSession(manager, "active");
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(activeCreated.SessionId, activeCreated.SessionToken, out var active));
+            Assert.NotNull(active);
 
-            var completedId = CreateTestSession(manager, "completed");
-            var completed = manager.GetSession(completedId)!;
-            manager.CompleteSession(completedId);
+            var completedCreated = CreateTestSession(manager, "completed");
+            var completed = manager.GetSession(completedCreated.SessionId)!;
+            manager.CompleteSession(completedCreated.SessionId);
 
-            var staleId = CreateTestSession(manager, "stale");
-            var stale = manager.GetSession(staleId)!;
+            var staleCreated = CreateTestSession(manager, "stale");
+            var stale = manager.GetSession(staleCreated.SessionId)!;
 
             time.Advance(TimeSpan.FromMinutes(10));
-            manager.TouchSession(activeId);
+            manager.TouchSession(activeCreated.SessionId);
             time.Advance(TimeSpan.FromMinutes(1));
 
             var removed = manager.CleanupOldSessions(TimeSpan.FromMinutes(5));
 
             Assert.Equal(2, removed);
-            Assert.NotNull(manager.GetSession(activeId));
-            Assert.True(active.IsStreaming);
+            Assert.NotNull(manager.GetSession(activeCreated.SessionId));
+            Assert.True(active!.IsStreaming);
             Assert.False(active.IsCompleted);
-            Assert.Null(manager.GetSession(completedId));
+            Assert.Null(manager.GetSession(completedCreated.SessionId));
             Assert.False(completed.TryGetCancellationToken(out _));
-            Assert.Null(manager.GetSession(staleId));
+            Assert.Null(manager.GetSession(staleCreated.SessionId));
             Assert.False(stale.TryGetCancellationToken(out _));
         }
 
@@ -127,16 +201,17 @@ namespace AstraTTS.Web.Tests
         {
             var time = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
             var manager = new StreamSessionManager(10, time);
-            var sessionId = CreateTestSession(manager);
-            var session = manager.TryStartSession(sessionId)!;
+            var created = CreateTestSession(manager);
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(created.SessionId, created.SessionToken, out var session));
+            Assert.NotNull(session);
 
             time.Advance(TimeSpan.FromMinutes(10));
 
             var removed = manager.CleanupOldSessions(TimeSpan.FromMinutes(5));
 
             Assert.Equal(1, removed);
-            Assert.Null(manager.GetSession(sessionId));
-            Assert.True(session.IsCompleted);
+            Assert.Null(manager.GetSession(created.SessionId));
+            Assert.True(session!.IsCompleted);
             Assert.False(session.IsStreaming);
             Assert.True(session.TryGetCancellationToken(out var token));
             Assert.True(token.IsCancellationRequested);
@@ -151,60 +226,65 @@ namespace AstraTTS.Web.Tests
             var time = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
             var manager = new StreamSessionManager(3, time);
 
-            var activeId = CreateTestSession(manager, "active");
-            var active = manager.TryStartSession(activeId)!;
+            var activeCreated = CreateTestSession(manager, "active");
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(activeCreated.SessionId, activeCreated.SessionToken, out var active));
+            Assert.NotNull(active);
             time.Advance(TimeSpan.FromSeconds(1));
 
-            var completedId = CreateTestSession(manager, "completed");
-            var completed = manager.GetSession(completedId)!;
-            manager.CompleteSession(completedId);
+            var completedCreated = CreateTestSession(manager, "completed");
+            var completed = manager.GetSession(completedCreated.SessionId)!;
+            manager.CompleteSession(completedCreated.SessionId);
             time.Advance(TimeSpan.FromSeconds(1));
 
-            var oldestUnstartedId = CreateTestSession(manager, "old");
-            var oldestUnstarted = manager.GetSession(oldestUnstartedId)!;
+            var oldestUnstartedCreated = CreateTestSession(manager, "old");
+            var oldestUnstarted = manager.GetSession(oldestUnstartedCreated.SessionId)!;
             time.Advance(TimeSpan.FromSeconds(1));
 
             // 达到上限：创建新会话时先淘汰已完成会话。
-            var newestId = CreateTestSession(manager, "new");
-            Assert.Null(manager.GetSession(completedId));
+            var newest = CreateTestSession(manager, "new");
+            Assert.Null(manager.GetSession(completedCreated.SessionId));
             Assert.False(completed.TryGetCancellationToken(out _));
-            Assert.NotNull(manager.GetSession(activeId));
-            Assert.NotNull(manager.GetSession(oldestUnstartedId));
-            Assert.NotNull(manager.GetSession(newestId));
+            Assert.NotNull(manager.GetSession(activeCreated.SessionId));
+            Assert.NotNull(manager.GetSession(oldestUnstartedCreated.SessionId));
+            Assert.NotNull(manager.GetSession(newest.SessionId));
 
             time.Advance(TimeSpan.FromSeconds(1));
 
             // 已完成已清空：淘汰最久未开始的会话，活跃流保留。
-            var newest2Id = CreateTestSession(manager, "new2");
-            Assert.Null(manager.GetSession(oldestUnstartedId));
+            var newest2 = CreateTestSession(manager, "new2");
+            Assert.Null(manager.GetSession(oldestUnstartedCreated.SessionId));
             Assert.False(oldestUnstarted.TryGetCancellationToken(out _));
-            Assert.NotNull(manager.GetSession(activeId));
-            Assert.NotNull(manager.GetSession(newestId));
-            Assert.NotNull(manager.GetSession(newest2Id));
-            Assert.True(active.IsStreaming);
+            Assert.NotNull(manager.GetSession(activeCreated.SessionId));
+            Assert.NotNull(manager.GetSession(newest.SessionId));
+            Assert.NotNull(manager.GetSession(newest2.SessionId));
+            Assert.True(active!.IsStreaming);
         }
 
         [Fact]
-        public void MaxSessions_WhenAllActive_EvictsActiveStreamWithCancelOnly()
+        public void MaxSessions_WhenAllActive_RejectsNewSessionWithoutEvictingOrCancellingActiveStream()
         {
             var time = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
             var manager = new StreamSessionManager(1, time);
 
-            var activeId = CreateTestSession(manager, "active");
-            var active = manager.TryStartSession(activeId)!;
+            var activeCreated = CreateTestSession(manager, "active");
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(activeCreated.SessionId, activeCreated.SessionToken, out var active));
+            Assert.NotNull(active);
             time.Advance(TimeSpan.FromSeconds(1));
 
-            var newId = CreateTestSession(manager, "new");
+            bool created = manager.TryCreateSession(
+                "new", null, null, 1.0f, 0.35f, 1.0f, 15, 22, null, null, out var rejected);
 
-            Assert.Null(manager.GetSession(activeId));
-            Assert.NotNull(manager.GetSession(newId));
-            Assert.True(active.IsCompleted);
-            Assert.False(active.IsStreaming);
+            Assert.False(created);
+            Assert.Equal(default, rejected);
+            Assert.Throws<StreamSessionCapacityException>(() => CreateTestSession(manager, "new2"));
+
+            // 活跃流保持运行、未被取消、未被移除
+            Assert.NotNull(manager.GetSession(activeCreated.SessionId));
+            Assert.False(active!.IsCompleted);
+            Assert.True(active.IsStreaming);
+            Assert.True(active.IsActive);
             Assert.True(active.TryGetCancellationToken(out var token));
-            Assert.True(token.IsCancellationRequested);
-
-            active.DisposeCancellationTokenSource();
-            Assert.False(active.TryGetCancellationToken(out _));
+            Assert.False(token.IsCancellationRequested);
         }
 
         [Fact]
@@ -229,12 +309,13 @@ namespace AstraTTS.Web.Tests
         public void CompleteSession_MarksCompletedAndStreamingFalse()
         {
             var manager = new StreamSessionManager();
-            var sessionId = CreateTestSession(manager);
-            var session = manager.TryStartSession(sessionId)!;
+            var created = CreateTestSession(manager);
+            Assert.Equal(StreamSessionAccessResult.Success, manager.TryStartSession(created.SessionId, created.SessionToken, out var session));
+            Assert.NotNull(session);
 
-            manager.CompleteSession(sessionId);
+            manager.CompleteSession(created.SessionId);
 
-            Assert.True(session.IsCompleted);
+            Assert.True(session!.IsCompleted);
             Assert.False(session.IsStreaming);
             Assert.True(session.IsStarted);
         }

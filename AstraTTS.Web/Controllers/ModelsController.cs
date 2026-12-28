@@ -35,15 +35,14 @@ namespace AstraTTS.Web.Controllers
         }
 
         /// <summary>
-        /// 列出模型目录及校验摘要。refresh=true 时跳过 TTL 缓存重新校验。
+        /// 列出模型目录及校验摘要（始终使用 TTL 缓存；强制重新校验请使用管理员 POST verify 接口）。
         /// 不返回绝对路径；列表中的 errors/warnings 截断为前 5 条，完整内容见详情接口。
         /// </summary>
         [HttpGet]
         public async Task<IActionResult> GetModels(
-            [FromQuery] bool refresh = false,
             CancellationToken cancellationToken = default)
         {
-            var catalog = await _catalog.GetCatalogAsync(refresh, cancellationToken);
+            var catalog = await _catalog.GetCatalogAsync(refresh: false, cancellationToken);
             var models = catalog.Models.Select(entry => new
             {
                 entry.Id,
@@ -69,17 +68,16 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
-        /// <summary>获取单个模型的完整校验详情（含 files 摘要与完整 errors/warnings）。</summary>
+        /// <summary>获取单个模型的完整校验详情（始终使用 TTL 缓存；含 files 摘要与完整 errors/warnings）。</summary>
         [HttpGet("{modelId}")]
         public async Task<IActionResult> GetModel(
             string modelId,
-            [FromQuery] bool refresh = false,
             CancellationToken cancellationToken = default)
         {
             if (!ModelCatalogService.ValidateModelId(modelId))
                 return BadRequest(new { error = InvalidModelIdMessage, message = InvalidModelIdMessage });
 
-            var entry = await _catalog.GetModelAsync(modelId, refresh, cancellationToken);
+            var entry = await _catalog.GetModelAsync(modelId, refresh: false, cancellationToken);
             if (entry == null)
             {
                 var message = $"Model '{modelId}' not found.";

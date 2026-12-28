@@ -1,10 +1,31 @@
+using System.Buffers.Text;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace AstraTTS.Web.Services
 {
+    public readonly record struct CreatedStreamSession(string SessionId, string SessionToken);
+
+    public enum StreamSessionAccessResult
+    {
+        Success,
+        NotFound,
+        Unauthorized,
+        AlreadyStarted
+    }
+
+    public sealed class StreamSessionCapacityException : InvalidOperationException
+    {
+        public StreamSessionCapacityException(string message) : base(message)
+        {
+        }
+    }
+
     public class StreamSession
     {
         public string SessionId { get; set; } = string.Empty;
+        internal byte[] TokenHash { get; set; } = Array.Empty<byte>();
         public string Text { get; set; } = string.Empty;
         public string? AvatarId { get; set; }
         public string? ReferenceId { get; set; }
@@ -33,6 +54,16 @@ namespace AstraTTS.Web.Services
 
         /// <summary>活跃流式会话：已启动、尚未完成且仍在输出。</summary>
         public bool IsActive => IsStreaming && !IsCompleted;
+
+        /// <summary>使用 SHA-256 哈希与常量时间比较校验能力令牌。</summary>
+        public bool VerifyToken(string? providedToken)
+        {
+            if (string.IsNullOrWhiteSpace(providedToken) || TokenHash is not { Length: SHA256.HashSizeInBytes })
+                return false;
+
+            var providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(providedToken.Trim()));
+            return CryptographicOperations.FixedTimeEquals(providedHash, TokenHash);
+        }
 
         private CancellationTokenSource? _cts = new();
 
@@ -110,71 +141,106 @@ namespace AstraTTS.Web.Services
 
         private DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
 
-        public string CreateSession(string text, string? avatarId, string? referenceId,
+        public CreatedStreamSession CreateSession(string text, string? avatarId, string? referenceId,
             float speed, float noiseScale, float temperature, int topK,
             int streamingChunkSize, int? priorityMode, List<string>? languages,
             int? sampleSteps = null, float? cfgRate = null)
         {
-            var now = UtcNow;
-            var sessionId = Guid.NewGuid().ToString("N");
-            var session = new StreamSession
+            if (!TryCreateSession(text, avatarId, referenceId, speed, noiseScale, temperature, topK,
+                    streamingChunkSize, priorityMode, languages, out var created, sampleSteps, cfgRate))
             {
-                SessionId = sessionId,
-                Text = text,
-                AvatarId = avatarId,
-                ReferenceId = referenceId,
-                Speed = speed,
-                NoiseScale = noiseScale,
-                Temperature = temperature,
-                TopK = topK,
-                StreamingChunkSize = streamingChunkSize,
-                G2PPriorityMode = priorityMode,
-                Languages = languages,
-                SampleSteps = sampleSteps,
-                CfgRate = cfgRate,
-                CreatedAt = now,
-                LastActivityAt = now,
-                IsCompleted = false
-            };
+                throw new StreamSessionCapacityException("Maximum number of active stream sessions reached.");
+            }
 
+            return created;
+        }
+
+        public bool TryCreateSession(string text, string? avatarId, string? referenceId,
+            float speed, float noiseScale, float temperature, int topK,
+            int streamingChunkSize, int? priorityMode, List<string>? languages,
+            out CreatedStreamSession created,
+            int? sampleSteps = null, float? cfgRate = null)
+        {
+            var now = UtcNow;
             var evictedDisposable = new List<StreamSession>();
-            var evictedStreaming = new List<StreamSession>();
+            bool accepted = false;
+            created = default;
 
             lock (_sync)
             {
-                // 达到上限时优先清理已完成/未开始/空闲最久的会话，避免会话表无限增长。
+                // 达到上限时仅清理已完成或未开始的会话（优先清理已完成，再清理最久未开始的），绝不驱逐活跃流。
                 while (_sessions.Count >= _maxSessions)
                 {
                     var victim = _sessions.Values
-                        .OrderBy(s => s.IsCompleted ? 0 : (s.IsStreaming ? 2 : 1))
+                        .Where(s => s.IsCompleted || !s.IsStreaming)
+                        .OrderBy(s => s.IsCompleted ? 0 : 1)
                         .ThenBy(s => s.LastActivityAt == default ? s.CreatedAt : s.LastActivityAt)
                         .FirstOrDefault();
                     if (victim == null) break;
 
                     if (_sessions.TryRemove(victim.SessionId, out var removed))
                     {
-                        if (removed.IsStreaming && !removed.IsCompleted)
-                        {
-                            // 活跃流只取消不释放 CTS，由 GetStream 的 finally 释放。
-                            removed.IsCompleted = true;
-                            removed.IsStreaming = false;
-                            evictedStreaming.Add(removed);
-                        }
-                        else
-                        {
-                            removed.IsCompleted = true;
-                            evictedDisposable.Add(removed);
-                        }
+                        removed.IsCompleted = true;
+                        evictedDisposable.Add(removed);
                     }
                 }
 
-                _sessions[sessionId] = session;
+                if (_sessions.Count < _maxSessions)
+                {
+                    var sessionId = Guid.NewGuid().ToString("N");
+                    var sessionToken = GenerateCapabilityToken();
+                    var tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(sessionToken));
+                    var session = new StreamSession
+                    {
+                        SessionId = sessionId,
+                        TokenHash = tokenHash,
+                        Text = text,
+                        AvatarId = avatarId,
+                        ReferenceId = referenceId,
+                        Speed = speed,
+                        NoiseScale = noiseScale,
+                        Temperature = temperature,
+                        TopK = topK,
+                        StreamingChunkSize = streamingChunkSize,
+                        G2PPriorityMode = priorityMode,
+                        Languages = languages,
+                        SampleSteps = sampleSteps,
+                        CfgRate = cfgRate,
+                        CreatedAt = now,
+                        LastActivityAt = now,
+                        IsCompleted = false
+                    };
+
+                    _sessions[sessionId] = session;
+                    created = new CreatedStreamSession(sessionId, sessionToken);
+                    accepted = true;
+                }
             }
 
             foreach (var s in evictedDisposable) s.DisposeCancellationTokenSource();
-            foreach (var s in evictedStreaming) s.CancelSafely();
 
-            return sessionId;
+            return accepted;
+        }
+
+        private static string GenerateCapabilityToken()
+        {
+            Span<byte> randomBytes = stackalloc byte[32];
+            RandomNumberGenerator.Fill(randomBytes);
+            return Base64Url.EncodeToString(randomBytes);
+        }
+
+        private static bool HasMatchingToken(StreamSession session, IReadOnlyCollection<string>? providedTokens)
+        {
+            if (providedTokens == null || providedTokens.Count == 0)
+                return false;
+
+            foreach (var token in providedTokens)
+            {
+                if (session.VerifyToken(token))
+                    return true;
+            }
+
+            return false;
         }
 
         public StreamSession? GetSession(string sessionId)
@@ -184,21 +250,57 @@ namespace AstraTTS.Web.Services
         }
 
         /// <summary>
-        /// 原子地占用一个尚未启动的会话：返回会话并标记 Started/Streaming。
-        /// 已被启动、已完成或已移除时返回 null（并发 GET 只有一次成功）。
+        /// 校验能力令牌并原子地占用一个尚未启动的会话：返回 Success 并标记 Started/Streaming。
+        /// 令牌校验在状态检查之前执行，避免未授权调用方探测会话状态。
         /// </summary>
-        public StreamSession? TryStartSession(string sessionId)
+        public StreamSessionAccessResult TryStartSession(string sessionId, string? providedToken, out StreamSession? session)
+        {
+            var tokens = string.IsNullOrWhiteSpace(providedToken)
+                ? Array.Empty<string>()
+                : new[] { providedToken };
+            return TryStartSession(sessionId, tokens, out session);
+        }
+
+        /// <summary>
+        /// 校验能力令牌集合并原子地占用一个尚未启动的会话：返回 Success 并标记 Started/Streaming。
+        /// 已被启动、已完成或已移除时返回 AlreadyStarted（并发 GET 只有一次成功）。
+        /// </summary>
+        public StreamSessionAccessResult TryStartSession(
+            string sessionId,
+            IReadOnlyCollection<string>? providedTokens,
+            out StreamSession? session)
         {
             lock (_sync)
             {
-                if (!_sessions.TryGetValue(sessionId, out var session)) return null;
-                if (session.IsStarted || session.IsCompleted || session.IsStreaming) return null;
-                if (!session.TryGetCancellationToken(out _)) return null;
+                if (!_sessions.TryGetValue(sessionId, out var existing))
+                {
+                    session = null;
+                    return StreamSessionAccessResult.NotFound;
+                }
 
-                session.IsStarted = true;
-                session.IsStreaming = true;
-                session.LastActivityAt = UtcNow;
-                return session;
+                if (!HasMatchingToken(existing, providedTokens))
+                {
+                    session = null;
+                    return StreamSessionAccessResult.Unauthorized;
+                }
+
+                if (existing.IsStarted || existing.IsCompleted || existing.IsStreaming)
+                {
+                    session = null;
+                    return StreamSessionAccessResult.AlreadyStarted;
+                }
+
+                if (!existing.TryGetCancellationToken(out _))
+                {
+                    session = null;
+                    return StreamSessionAccessResult.AlreadyStarted;
+                }
+
+                existing.IsStarted = true;
+                existing.IsStreaming = true;
+                existing.LastActivityAt = UtcNow;
+                session = existing;
+                return StreamSessionAccessResult.Success;
             }
         }
 
@@ -228,7 +330,51 @@ namespace AstraTTS.Web.Services
         }
 
         /// <summary>
-        /// 取消会话。活跃流只发出取消信号，由 GetStream 的 finally 移除并释放 CTS；
+        /// 使用能力令牌取消会话。活跃流只发出取消信号，由 GetStream 的 finally 移除并释放 CTS；
+        /// 未启动或已完成的会话立即移除并释放。
+        /// </summary>
+        public StreamSessionAccessResult TryCancelSession(string sessionId, string? providedToken)
+        {
+            var tokens = string.IsNullOrWhiteSpace(providedToken)
+                ? Array.Empty<string>()
+                : new[] { providedToken };
+            return TryCancelSession(sessionId, tokens);
+        }
+
+        /// <summary>
+        /// 使用能力令牌集合取消会话。
+        /// </summary>
+        public StreamSessionAccessResult TryCancelSession(string sessionId, IReadOnlyCollection<string>? providedTokens)
+        {
+            StreamSession? session;
+            StreamSession? toDispose = null;
+
+            lock (_sync)
+            {
+                if (!_sessions.TryGetValue(sessionId, out session))
+                    return StreamSessionAccessResult.NotFound;
+
+                if (!HasMatchingToken(session, providedTokens))
+                    return StreamSessionAccessResult.Unauthorized;
+
+                if (!session.IsStreaming)
+                {
+                    if (_sessions.TryRemove(sessionId, out var removed))
+                    {
+                        removed.IsCompleted = true;
+                        removed.IsStarted = true;
+                        toDispose = removed;
+                    }
+                }
+            }
+
+            session.CancelSafely();
+            toDispose?.DisposeCancellationTokenSource();
+            return StreamSessionAccessResult.Success;
+        }
+
+        /// <summary>
+        /// 管理员取消会话（已由调用方完成管理员鉴权）。活跃流只发出取消信号，由 GetStream 的 finally 移除并释放 CTS；
         /// 未启动或已完成的会话立即移除并释放。
         /// </summary>
         public bool CancelSession(string sessionId)
