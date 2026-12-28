@@ -8,7 +8,7 @@
 #   ./publish-mac.sh x64            # 强制构建 osx-x64
 # ==========================================
 
-set -e
+set -euo pipefail
 
 # 解析架构参数
 ARCH_ARG="${1:-auto}"
@@ -70,6 +70,11 @@ if [ -f "config.template.yaml" ]; then
     cp "config.template.yaml" "$PublishDir/config.template.yaml"
     if [ -f "config.template.v1.yaml" ]; then
         cp "config.template.v1.yaml" "$PublishDir/config.template.v1.yaml"
+    fi
+    if [ "$RID" = "osx-x64" ]; then
+        cp "config.template.yaml" "$PublishDir/config.yaml"
+        echo "ℹ️  Intel Mac (osx-x64) 默认使用 V2 safetensors 引擎配置 (UseEngineV2: true)，因为 Microsoft.ML.OnnxRuntime 1.31.1 不包含 osx-x64 原生库。"
+    elif [ -f "config.template.v1.yaml" ]; then
         cp "config.template.v1.yaml" "$PublishDir/config.yaml"
     else
         cp "config.template.yaml" "$PublishDir/config.yaml"

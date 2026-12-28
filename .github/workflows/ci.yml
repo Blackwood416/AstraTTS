@@ -95,24 +95,97 @@ jobs:
           DOTNET_EnableFMA: '0'
         run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo
 
-      - name: Publish and smoke-test macOS arm64
+      - name: Publish and verify Linux (x64 + arm64)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./publish-linux.sh x64
+          ./publish-linux.sh arm64
+          for dir in publish-linux-x64 publish-linux-arm64; do
+            test -x "$dir/astra-server"
+            test -x "$dir/astra-cli"
+            test -f "$dir/config.yaml"
+            for lib in libopenjtalk-lang.so libtokenizers_proto.so libonnxruntime.so; do
+              if ! find "$dir" -name "$lib" -print -quit | grep -q .; then
+                echo "missing native library in $dir: $lib"
+                exit 1
+              fi
+            done
+          done
+          ./publish-linux-x64/astra-cli --help
+          for bin in publish-linux-arm64/astra-server publish-linux-arm64/astra-cli; do
+            info=$(file "$bin")
+            echo "$info"
+            echo "$info" | grep -Eqi 'ELF 64-bit.*(ARM aarch64|AArch64)'
+          done
+          ./pack-release.sh
+          for arch in x64 arm64; do
+            archive=$(ls releases/AstraTTS-*-linux-"$arch".tar.gz)
+            listing=$(tar -tzf "$archive")
+            for expected in astra-server astra-cli config.yaml init-env.sh; do
+              echo "$listing" | grep -Eq "(^|/)$expected$"
+            done
+          done
+
+      - name: Publish and verify Windows (x64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./publish.ps1 -Arch x64
+          foreach ($f in @('publish-win-x64/astra-server.exe', 'publish-win-x64/astra-cli.exe', 'publish-win-x64/config.yaml')) {
+            if (-not (Test-Path $f -PathType Leaf)) {
+              throw "missing published file: $f"
+            }
+          }
+          foreach ($lib in @('openjtalk-lang.dll', 'tokenizers_proto.dll', 'onnxruntime.dll')) {
+            $found = Get-ChildItem -Path 'publish-win-x64' -Filter $lib -Recurse -File | Select-Object -First 1
+            if (-not $found) {
+              throw "missing native library in publish-win-x64: $lib"
+            }
+          }
+          & './publish-win-x64/astra-cli.exe' --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "astra-cli.exe --help failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Publish and verify macOS (arm64 + x64)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-web /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-cli /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          test -x publish-mac-web/astra-server
-          test -x publish-mac-cli/astra-cli
+          ./publish-mac.sh arm64
+          ./publish-mac.sh x64
+
+          test -x publish-mac-arm64/astra-server
+          test -x publish-mac-arm64/astra-cli
+          test -f publish-mac-arm64/config.yaml
           for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib libonnxruntime.dylib; do
-            if ! find publish-mac-web publish-mac-cli -name "$lib" -print -quit | grep -q .; then
-              echo "missing native library: $lib"
+            if ! find publish-mac-arm64 -name "$lib" -print -quit | grep -q .; then
+              echo "missing native library in publish-mac-arm64: $lib"
               exit 1
             fi
           done
-          ./publish-mac-cli/astra-cli --help
+          ./publish-mac-arm64/astra-cli --help
+
+          test -x publish-mac-x64/astra-server
+          test -x publish-mac-x64/astra-cli
+          test -f publish-mac-x64/config.yaml
+          test -f publish-mac-x64/config.template.yaml
+          test -x publish-mac-x64/init-env-mac.sh
+          for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib; do
+            if ! find publish-mac-x64 -name "$lib" -print -quit | grep -q .; then
+              echo "missing native library in publish-mac-x64: $lib"
+              exit 1
+            fi
+          done
+          grep -Eq '^[[:space:]]*UseEngineV2:[[:space:]]*true([[:space:]]*#.*)?$' publish-mac-x64/config.yaml
+          for bin in publish-mac-x64/astra-server publish-mac-x64/astra-cli; do
+            info=$(file "$bin")
+            echo "$info"
+            echo "$info" | grep -Eq 'Mach-O 64-bit.*x86_64'
+          done
 
       - name: Upload test results on failure
         if: failure()
@@ -270,28 +343,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dotnet publish AstraTTS.Web/AstraTTS.Web.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-web /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          dotnet publish AstraTTS.CLI/AstraTTS.CLI.csproj -c Release -r osx-arm64 --self-contained true \
-            -o publish-mac-cli /p:PublishSingleFile=false /p:AllowMissingPrunePackageData=true --nologo
-          test -x publish-mac-web/astra-server
-          test -x publish-mac-cli/astra-cli
+          ./publish-mac.sh arm64
+          test -x publish-mac-arm64/astra-server
+          test -x publish-mac-arm64/astra-cli
+          test -f publish-mac-arm64/config.yaml
           for lib in libopenjtalk-lang.dylib libtokenizers_proto.dylib libonnxruntime.dylib; do
-            if ! find publish-mac-web publish-mac-cli -name "$lib" -print -quit | grep -q .; then
-              echo "missing native library: $lib"
+            if ! find publish-mac-arm64 -name "$lib" -print -quit | grep -q .; then
+              echo "missing native library in publish-mac-arm64: $lib"
               exit 1
             fi
           done
-          ln -sfn "$PWD/resources" publish-mac-cli/resources
-          ./publish-mac-cli/astra-cli --help
+          ln -sfn "$PWD/resources" publish-mac-arm64/resources
+          ./publish-mac-arm64/astra-cli --help
 
       - name: Real-model CLI synthesis (V5 + V2)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p test_outputs
-          ./publish-mac-cli/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
-          ./publish-mac-cli/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
+          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml -O test_outputs/ci_v5.wav "今天天气不错。"
+          ./publish-mac-arm64/astra-cli -c config.ci-v2.yaml -O test_outputs/ci_v2.wav "今天天气不错。"
           python3 tools/verify_wav.py test_outputs/ci_v5.wav --sample-rate 48000 --channels 1 --min-duration 0.8 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee test_outputs/wav_metrics.txt
           python3 tools/verify_wav.py test_outputs/ci_v2.wav --sample-rate 32000 --channels 1 --min-duration 0.8 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee -a test_outputs/wav_metrics.txt
 
@@ -299,7 +370,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./publish-mac-cli/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
+          ./publish-mac-arm64/astra-cli -c config.ci-v5.yaml --stream-file test_outputs/ci_v5_stream.wav "今天天气不错。"
           python3 tools/verify_wav.py test_outputs/ci_v5_stream.wav --sample-rate 48000 --channels 1 --min-duration 0.5 --max-duration 15 --min-rms 0.005 --min-peak 0.05 --max-peak 1.0 2>&1 | tee -a test_outputs/wav_metrics.txt
 
       - name: Real-model core tests (V5/V2)

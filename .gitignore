@@ -124,6 +124,9 @@ tools/converter/__pycache__/
 # Publish results
 publish/
 publish-linux/
+publish-linux-*/
+publish-win-*/
+publish-mac-*/
 venv/
 
 # Log files
