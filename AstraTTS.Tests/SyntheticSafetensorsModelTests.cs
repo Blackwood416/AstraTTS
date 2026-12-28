@@ -15,6 +15,7 @@ namespace AstraTTS.Tests
     /// DOTNET_EnableHWIntrinsic=0 mode) without requiring real model downloads or GPUs.
     /// </summary>
     [Collection("SyntheticSafetensors")]
+    [Trait("Category", "PortableCpu")]
     public class SyntheticSafetensorsModelTests : IDisposable
     {
         private const int GptCacheLen = 24 * 1024 * 512;

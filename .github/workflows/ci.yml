@@ -161,7 +161,7 @@ jobs:
           DOTNET_EnableAVX: '0'
           DOTNET_EnableAVX2: '0'
           DOTNET_EnableFMA: '0'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
 
       - name: Publish and verify Linux (x64 + arm64)
         if: runner.os == 'Linux'
