@@ -280,6 +280,77 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void Process_SlashJoinedWordsAndAcronyms_SplitIntoSeparateDictionaryTokens()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "and AE1 N D",
+                "or AO1 R",
+                "read R IY1 D",
+                "write R AY1 T",
+                "i AY1",
+                "o OW1",
+                "one W AH1 N",
+                "two T UW1",
+                "half HH AE1 F",
+                "hundred HH AH1 N D R AH0 D",
+                "to T UW1",
+                "kilometers K IH0 L AA1 M AH0 T ER0 Z",
+                "per P ER1",
+                "hour AW1 ER0",
+                "october AA0 K T OW1 B ER0",
+                "first F ER1 S T",
+                "twenty T W EH1 N T IY0",
+                "three TH R IY1"
+            }));
+            string specialPath = temp.WriteFile("en_special_words.txt", string.Join("\n", new[]
+            {
+                "tcp\tT IY1 S IY1 P IY1",
+                "ip\tAY1 P IY1",
+                "ci\tS IY1 AY1",
+                "cd\tS IY1 D IY1"
+            }));
+            string segDir = temp.CreateSubDir("wordsegment");
+            File.WriteAllText(Path.Combine(segDir, "unigrams.txt"), string.Join("\n", new[]
+            {
+                "and\t100000000",
+                "or\t100000000",
+                "io\t100000000",
+                "tcpip\t100000000",
+                "cicd\t100000000"
+            }));
+            File.WriteAllText(Path.Combine(segDir, "bigrams.txt"), string.Empty);
+
+            string posDir = temp.CreateSubDir("pos_slash");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.weights.json"), "{}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.tagdict.json"),
+                "{\"read\":\"VB\",\"write\":\"VB\",\"I\":\"PRP\",\"it\":\"PRP\",\"yesterday\":\"NN\"}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.classes.json"),
+                "[\"NN\",\"VB\",\"VBP\",\"VBD\"]");
+
+            var g2p = new EnglishG2P(cmuPath, posTaggerDir: posDir, wordSegmentDir: segDir, specialDictPath: specialPath);
+
+            // Slash-joined words split into dictionary tokens (ASCII and fullwidth slash)
+            Assert.Equal(new[] { "AE1", "N", "D", "AO1", "R" }, g2p.Process("and/or").Phones);
+            Assert.Equal(new[] { "AE1", "N", "D", "AO1", "R" }, g2p.Process("and／or").Phones);
+
+            // POS tagging runs on split tokens ("read" is tagged VB -> R IY1 D, "write" -> R AY1 T)
+            Assert.Equal(new[] { "R", "IY1", "D", "R", "AY1", "T" }, g2p.Process("read/write").Phones);
+
+            // Slash-joined acronyms resolve per token instead of fusing via word segmenter
+            Assert.Equal(new[] { "T", "IY1", "S", "IY1", "P", "IY1", "AY1", "P", "IY1" }, g2p.Process("TCP/IP").Phones);
+            Assert.Equal(new[] { "S", "IY1", "AY1", "S", "IY1", "D", "IY1" }, g2p.Process("CI/CD").Phones);
+            Assert.Equal(new[] { "AY1", "OW1", "SP" }, g2p.Process("I/O").Phones);
+
+            // Slash constructs handled by EnglishTextNormalizer still expand before slash splitting
+            Assert.Equal("one half", g2p.Process("1/2").NormalizedText);
+            Assert.Equal("one hundred kilometers per hour", g2p.Process("100km/h").NormalizedText);
+            Assert.Equal("one to two kilometers per hour", g2p.Process("1-2 km/h").NormalizedText);
+            Assert.Equal("October first, twenty twenty three", g2p.Process("10/1/2023").NormalizedText);
+        }
+
+        [Fact]
         public void PosTagger_RefineTags_ScopesToSentenceAndExcludesInfinitivesAndNonTimeLast()
         {
             using var temp = new TempTestDir();
