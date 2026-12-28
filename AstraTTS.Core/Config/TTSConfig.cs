@@ -785,15 +785,18 @@ namespace AstraTTS.Core.Config
         {
             var fullPath = Path.GetFullPath(path);
             var content = File.ReadAllText(fullPath);
-            var extension = Path.GetExtension(fullPath).ToLower();
+            if (string.IsNullOrWhiteSpace(content))
+                throw new InvalidDataException($"Config file '{fullPath}' is empty.");
 
+            var extension = Path.GetExtension(fullPath).ToLower();
+            TTSConfig? loaded;
             if (extension == ".yaml" || extension == ".yml")
             {
                 var deserializer = new DeserializerBuilder()
                     .WithNamingConvention(PascalCaseNamingConvention.Instance)
                     .IgnoreUnmatchedProperties()
                     .Build();
-                return deserializer.Deserialize<TTSConfig>(content) ?? new TTSConfig();
+                loaded = deserializer.Deserialize<TTSConfig>(content);
             }
             else
             {
@@ -803,31 +806,20 @@ namespace AstraTTS.Core.Config
                     PropertyNameCaseInsensitive = true,
                     ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip
                 };
-                return System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options) ?? new TTSConfig();
+                loaded = System.Text.Json.JsonSerializer.Deserialize<TTSConfig>(content, options);
             }
+
+            if (loaded is null)
+                throw new InvalidDataException($"Config file '{fullPath}' deserialized to null.");
+            return loaded;
         }
 
         public static TTSConfig Load(string path)
         {
             _loadedPath = Path.GetFullPath(path);
-            TTSConfig config;
-            if (!File.Exists(_loadedPath))
-            {
-                config = new TTSConfig();
-            }
-            else
-            {
-                try
-                {
-                    config = DeserializeFile(_loadedPath);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"Error loading config from {path}: {ex.Message}, using defaults.");
-                    config = new TTSConfig();
-                }
-            }
-
+            TTSConfig config = !File.Exists(_loadedPath)
+                ? new TTSConfig()
+                : DeserializeFile(_loadedPath);
             config.ApplyEnvironmentOverrides();
             return config;
         }

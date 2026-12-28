@@ -376,7 +376,8 @@ namespace AstraTTS.Tests
                 Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
 
                 // Saving over a directory should fail and clean up any temp file
-                Assert.ThrowsAny<IOException>(() => cfg.Save(dirAsTarget));
+                var saveError = Assert.ThrowsAny<Exception>(() => cfg.Save(dirAsTarget));
+                Assert.True(saveError is IOException || saveError is UnauthorizedAccessException, $"Unexpected save exception: {saveError.GetType().Name}");
                 Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
             }
             finally

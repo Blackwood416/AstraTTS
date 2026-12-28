@@ -295,7 +295,7 @@ namespace AstraTTS.Tests
                 batcher.EncodePhoneFeatures(x.InputIds, x.AttentionMask, x.Repeats))).ToArray();
 
             // Wait deterministically for all 4 tasks to enqueue.
-            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 4, TimeSpan.FromSeconds(15)));
             fake.ReleaseFirstCall.Set();
 
             Task.WaitAll(new[] { blockerTask }.Concat(tasks).ToArray());

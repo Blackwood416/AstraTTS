@@ -507,6 +507,8 @@ namespace AstraTTS.Core.Frontend.G2P
                         }
                         if (hasCurrencyPrefix)
                             context = Language.English;
+                        else if (hasYenCurrency && dominantLang == Language.Japanese && _allowedLanguages.Contains(Language.Japanese))
+                            context = Language.Japanese;
                         else if (hasYenCurrency && _allowedLanguages.Contains(Language.Chinese))
                             context = Language.Chinese;
                         else if (hasYenCurrency && _allowedLanguages.Contains(Language.Japanese))

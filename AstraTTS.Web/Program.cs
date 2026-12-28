@@ -54,7 +54,17 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
-var config = configPath != null ? TTSConfig.LoadOrCreate(configPath) : TTSConfig.Load();
+TTSConfig config;
+try
+{
+    config = configPath != null ? TTSConfig.LoadOrCreate(configPath) : TTSConfig.Load();
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"[AstraTTS.Web] Failed to load config: {ex.Message}");
+    Environment.ExitCode = 1;
+    return;
+}
 Console.WriteLine($"[AstraTTS.Web] Loading config from: {TTSConfig.LoadedPath}");
 
 // Add services to the container.

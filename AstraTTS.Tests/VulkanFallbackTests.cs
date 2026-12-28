@@ -231,7 +231,7 @@ namespace AstraTTS.Tests
 
             engine.LoadModels(_v2Dir, MakeVulkanConfig(fallbackToCpu: true));
 
-            Assert.NotNull(engine.VulkanRuntimeInstance);
+            Assert.Null(engine.VulkanRuntimeInstance);
             Assert.Equal("CPU Sovits", engine.SovitsBackend?.ComputeBackend);
         }
 

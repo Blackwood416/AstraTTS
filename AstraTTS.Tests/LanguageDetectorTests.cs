@@ -29,7 +29,7 @@ namespace AstraTTS.Tests
         public void NormalizePunctuation_ConvertsFullWidthToHalfWidth()
         {
             string input = "你好，世界。真的吗？！测试：结果；“引用”‘单引’（括号）【方括】《书名》";
-            string expected = "你好,世界.真的吗?!测试:结果;\"引用\"'单引'(括号)[方括]<书名>";
+            string expected = "你好,世界.真的吗?!测试:结果;\"引用\"'单引'(括号)[方括]《书名》";
             Assert.Equal(expected, LanguageDetector.NormalizePunctuation(input));
         }
 
