@@ -130,6 +130,11 @@ namespace AstraTTS.Web.Tests
         [InlineData("127.0.0.1", "X-Forwarded-For", "127.0.0.1")]
         [InlineData("::1", "Forwarded", "for=203.0.113.10")]
         [InlineData("127.0.0.1", "X-Real-IP", "203.0.113.10")]
+        [InlineData("127.0.0.1", "X-Original-For", "203.0.113.10:54321")]
+        [InlineData("127.0.0.1", "X-Original-For", "127.0.0.1:54321")]
+        [InlineData("::1", "X-Original-For", "[::1]:54321")]
+        [InlineData("127.0.0.1", "X-Original-Proto", "https")]
+        [InlineData("::ffff:127.0.0.1", "X-Original-Proto", "http")]
         public void EmptyKey_LoopbackWithProxyHeader_Returns403(string ipText, string headerName, string headerValue)
         {
             var (guard, sdk) = CreateGuard(enabled: true, key: null);
@@ -142,6 +147,80 @@ namespace AstraTTS.Web.Tests
 
             Assert.NotNull(failure);
             Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("203.0.113.10", "127.0.0.1")]
+        [InlineData("2001:db8::1", "::1")]
+        [InlineData("::ffff:192.168.1.10", "::ffff:127.0.0.1")]
+        public void EmptyKey_SnapshotNonLoopbackPeer_Returns403_EvenWhenConnectionIpRewrittenToLoopback(
+            string rawPeerIp,
+            string rewrittenIp)
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var context = CreateContext(remoteIp: IPAddress.Parse(rewrittenIp));
+            PreForwardingConnectionSnapshot.Set(
+                context,
+                new PreForwardingConnectionSnapshot(IPAddress.Parse(rawPeerIp), HasProxyForwardedHeaders: false));
+
+            var failure = guard.Authorize(context);
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Fact]
+        public void EmptyKey_SnapshotNullPeer_Returns403_EvenWhenConnectionIpIsLoopback()
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var context = CreateContext(remoteIp: IPAddress.Loopback);
+            PreForwardingConnectionSnapshot.Set(
+                context,
+                new PreForwardingConnectionSnapshot(RemoteIpAddress: null, HasProxyForwardedHeaders: false));
+
+            var failure = guard.Authorize(context);
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("127.0.0.1")]
+        [InlineData("::1")]
+        [InlineData("::ffff:127.0.0.1")]
+        public void EmptyKey_SnapshotWithProxyHeaders_Returns403_EvenWhenHeadersStripped(string ipText)
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var ip = IPAddress.Parse(ipText);
+            var context = CreateContext(remoteIp: ip);
+            PreForwardingConnectionSnapshot.Set(
+                context,
+                new PreForwardingConnectionSnapshot(ip, HasProxyForwardedHeaders: true));
+
+            var failure = guard.Authorize(context);
+
+            Assert.NotNull(failure);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure!.Value.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("127.0.0.1")]
+        [InlineData("::1")]
+        [InlineData("::ffff:127.0.0.1")]
+        public void EmptyKey_SnapshotDirectLoopbackWithoutProxyHeaders_AllowsRequest(string ipText)
+        {
+            var (guard, sdk) = CreateGuard(enabled: true, key: null);
+            using var _ = sdk;
+            var ip = IPAddress.Parse(ipText);
+            var context = CreateContext(remoteIp: ip);
+            PreForwardingConnectionSnapshot.Set(
+                context,
+                new PreForwardingConnectionSnapshot(ip, HasProxyForwardedHeaders: false));
+
+            Assert.Null(guard.Authorize(context));
         }
 
         [Fact]

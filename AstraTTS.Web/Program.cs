@@ -1,10 +1,8 @@
-using System.Net;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Config;
 using AstraTTS.Web;
 using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Services;
-using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -106,30 +104,7 @@ builder.Services.AddHostedService<StreamBackgroundService>();
 builder.Services.AddAstraRateLimiting(builder.Configuration);
 
 // 反向代理后部署时可选启用 X-Forwarded-For 解析，避免所有客户端共用代理 IP 限流桶。
-if (builder.Configuration.GetValue<bool>("RateLimiting:TrustForwardedHeaders"))
-{
-    builder.Services.Configure<ForwardedHeadersOptions>(options =>
-    {
-        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-        var knownProxies = builder.Configuration.GetSection("RateLimiting:KnownProxies").Get<string[]>() ?? Array.Empty<string>();
-        if (knownProxies.Length > 0)
-        {
-            options.KnownProxies.Clear();
-            options.KnownIPNetworks.Clear();
-            foreach (var proxy in knownProxies)
-            {
-                if (IPAddress.TryParse(proxy, out var address)) options.KnownProxies.Add(address);
-            }
-        }
-        else
-        {
-            // Explicit opt-in with no proxy list: trust all forwarding peers. Only use when the
-            // service is not directly reachable from untrusted networks.
-            options.KnownProxies.Clear();
-            options.KnownIPNetworks.Clear();
-        }
-    });
-}
+builder.Services.AddAstraForwardedHeaders(builder.Configuration);
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddAstraApiDocs(builder.Environment, builder.Configuration);
@@ -141,10 +116,7 @@ app.UseMiddleware<AstraTTS.Web.Middleware.TtsExceptionMiddleware>();
 app.UseMiddleware<AstraTTS.Web.Middleware.WebUiCspMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-if (builder.Configuration.GetValue<bool>("RateLimiting:TrustForwardedHeaders"))
-{
-    app.UseForwardedHeaders();
-}
+app.UseAstraForwardedHeaders();
 app.UseRateLimiter();
 
 app.MapAstraApiDocs();

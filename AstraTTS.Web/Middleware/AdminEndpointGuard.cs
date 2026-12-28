@@ -87,10 +87,22 @@ namespace AstraTTS.Web.Middleware
 
         internal static bool IsDirectLoopbackRequest(HttpContext context)
         {
+            if (PreForwardingConnectionSnapshot.TryGet(context, out var snapshot))
+            {
+                if (snapshot.HasProxyForwardedHeaders || HasProxyForwardedHeaders(context.Request))
+                    return false;
+
+                return IsLoopbackAddress(snapshot.RemoteIpAddress);
+            }
+
             if (HasProxyForwardedHeaders(context.Request))
                 return false;
 
-            var remoteIp = context.Connection.RemoteIpAddress;
+            return IsLoopbackAddress(context.Connection.RemoteIpAddress);
+        }
+
+        private static bool IsLoopbackAddress(IPAddress? remoteIp)
+        {
             if (remoteIp == null)
                 return false;
 
@@ -100,11 +112,13 @@ namespace AstraTTS.Web.Middleware
             return IPAddress.IsLoopback(remoteIp);
         }
 
-        private static bool HasProxyForwardedHeaders(HttpRequest request)
+        internal static bool HasProxyForwardedHeaders(HttpRequest request)
         {
             return HasNonEmptyHeader(request, "X-Forwarded-For")
                 || HasNonEmptyHeader(request, "Forwarded")
-                || HasNonEmptyHeader(request, "X-Real-IP");
+                || HasNonEmptyHeader(request, "X-Real-IP")
+                || HasNonEmptyHeader(request, "X-Original-For")
+                || HasNonEmptyHeader(request, "X-Original-Proto");
         }
 
         private static bool HasNonEmptyHeader(HttpRequest request, string headerName)
