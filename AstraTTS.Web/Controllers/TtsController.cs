@@ -1673,8 +1673,9 @@ namespace AstraTTS.Web.Controllers
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
                 && System.IO.File.Exists(nativeScript) && Directory.Exists(templatesV2);
-            bool verifierAvailable = System.IO.File.Exists(verifyScript)
-                && ModelCatalogService.TryResolveVerifierPython(converterDir, _sdk.Config.ConverterPython, out _, out _);
+            var verifierStatus = new ModelCatalogService(_sdk.Config, cache: ModelCatalogService.SharedCache).GetVerifierStatus();
+            bool verifierAvailable = verifierStatus.Available;
+            string? verifierError = verifierStatus.Error;
 
             return Ok(new
             {
@@ -1685,6 +1686,7 @@ namespace AstraTTS.Web.Controllers
                 converterDir,
                 verifyScript,
                 verifierAvailable,
+                verifierError,
                 v1 = new { script = v1Script, templates = shellsDir, available = v1Available },
                 v2 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available },
                 v5 = new { script = v2Script, nativeScript, templates = templatesV2, available = v2Available }
@@ -1931,7 +1933,7 @@ namespace AstraTTS.Web.Controllers
 
             using var sseWriteLock = new SemaphoreSlim(1, 1);
 
-            async Task SendEvent(string type, string data, string? status = null, CancellationToken cancellationToken = default)
+            async Task SendEvent(string type, string data, string? status = null, object? verification = null, CancellationToken cancellationToken = default)
             {
                 var ct = cancellationToken == default ? requestAborted : cancellationToken;
                 if (ct.IsCancellationRequested)
@@ -1945,9 +1947,19 @@ namespace AstraTTS.Web.Controllers
                     if (ct.IsCancellationRequested)
                         return;
 
-                    var payload = status == null
-                        ? System.Text.Json.JsonSerializer.Serialize(new { type, data })
-                        : System.Text.Json.JsonSerializer.Serialize(new { type, data, status });
+                    string payload;
+                    if (verification != null)
+                    {
+                        payload = status == null
+                            ? System.Text.Json.JsonSerializer.Serialize(new { type, data, verification })
+                            : System.Text.Json.JsonSerializer.Serialize(new { type, data, status, verification });
+                    }
+                    else
+                    {
+                        payload = status == null
+                            ? System.Text.Json.JsonSerializer.Serialize(new { type, data })
+                            : System.Text.Json.JsonSerializer.Serialize(new { type, data, status });
+                    }
                     await Response.WriteAsync($"data: {payload}\n\n", ct);
                     await Response.Body.FlushAsync(ct);
                 }
@@ -2304,25 +2316,130 @@ namespace AstraTTS.Web.Controllers
                 {
                     if (format != "v1")
                     {
-                        // 转换器默认会继续调用 native_safetensors.py；先校验完整产物，
-                        // 再创建参考目录、刷新目录缓存并发出 success/refs_dir。
-                        var required = format == "v2"
-                            ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
-                            : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
-                        var missing = required.Where(f => !System.IO.File.Exists(Path.Combine(outDir, f))).ToList();
-                        if (missing.Count > 0)
+                        var catalogService = new ModelCatalogService(_sdk.Config, cache: ModelCatalogService.SharedCache);
+                        var verifierStatus = catalogService.GetVerifierStatus();
+                        ModelCatalogEntry? verifiedEntry = null;
+                        if (verifierStatus.Available)
                         {
-                            await SendEvent("error", "native safetensors 输出不完整，缺少: " + string.Join(", ", missing));
-                            await SendEvent("done", "Process finished with error.", "error");
-                            return;
+                            verifiedEntry = await catalogService.GetModelAsync(avatarId, refresh: true, requestAborted);
                         }
-                        if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
+
+                        if (verifiedEntry != null && verifiedEntry.ValidationAvailable)
                         {
-                            await SendEvent("error", "缺少 sv_emb.npy；请确认共享模板目录包含该文件");
-                            await SendEvent("done", "Process finished with error.", "error");
-                            return;
+                            var verificationPayload = new
+                            {
+                                id = verifiedEntry.Id,
+                                format = verifiedEntry.Format,
+                                source = verifiedEntry.Source,
+                                valid = verifiedEntry.Valid,
+                                validationAvailable = verifiedEntry.ValidationAvailable,
+                                validationError = verifiedEntry.ValidationError,
+                                errorCount = verifiedEntry.ErrorCount,
+                                warningCount = verifiedEntry.WarningCount,
+                                errors = verifiedEntry.Errors.Take(10).ToArray(),
+                                warnings = verifiedEntry.Warnings.Take(10).ToArray(),
+                                validatedAt = verifiedEntry.ValidatedAt
+                            };
+
+                            var summaryText = verifiedEntry.Valid
+                                ? (verifiedEntry.WarningCount > 0
+                                    ? $"模型结构校验通过（{verifiedEntry.Format}，{verifiedEntry.WarningCount} 条警告）"
+                                    : $"模型结构校验通过（{verifiedEntry.Format}）")
+                                : $"模型结构校验未通过（{verifiedEntry.Format}，{verifiedEntry.ErrorCount} 个错误）";
+
+                            await SendEvent("verification", summaryText, verification: verificationPayload);
+
+                            foreach (var warning in verifiedEntry.Warnings)
+                            {
+                                await SendEvent("warn", $"[校验警告] {warning}");
+                            }
+
+                            if (!verifiedEntry.Valid)
+                            {
+                                foreach (var error in verifiedEntry.Errors)
+                                {
+                                    await SendEvent("error", $"[校验失败] {error}");
+                                }
+                                await SendEvent("error", $"模型结构校验未通过（{verifiedEntry.ErrorCount} 个错误）");
+                                await SendEvent("done", "Process finished with error.", "error");
+                                return;
+                            }
+
+                            await SendEvent("info", $"native safetensors 结构校验通过（{verifiedEntry.Format}，no-ORT V2 引擎可直接加载）");
                         }
-                        await SendEvent("info", "native safetensors 校验通过（no-ORT V2 引擎可直接加载）");
+                        else
+                        {
+                            // 校验器不可用时回退到基础文件名检查，避免无 Python/脚本环境被完全锁死，同时通过 verification 事件告知前端。
+                            var required = format == "v2"
+                                ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
+                                : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
+                            var missing = required.Where(f => !System.IO.File.Exists(Path.Combine(outDir, f))).ToList();
+                            if (missing.Count > 0)
+                            {
+                                var missingMsg = "native safetensors 输出不完整，缺少: " + string.Join(", ", missing);
+                                var failedPayload = new
+                                {
+                                    id = avatarId,
+                                    format,
+                                    source = "models_v2",
+                                    valid = false,
+                                    validationAvailable = true,
+                                    validationError = (string?)null,
+                                    errorCount = missing.Count,
+                                    warningCount = 0,
+                                    errors = missing.Select(f => $"{f}: missing required file").ToArray(),
+                                    warnings = Array.Empty<string>(),
+                                    validatedAt = DateTimeOffset.UtcNow
+                                };
+                                await SendEvent("verification", missingMsg, verification: failedPayload);
+                                await SendEvent("error", missingMsg);
+                                await SendEvent("done", "Process finished with error.", "error");
+                                return;
+                            }
+                            if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
+                            {
+                                const string missingSvMsg = "缺少 sv_emb.npy；请确认共享模板目录包含该文件";
+                                var failedPayload = new
+                                {
+                                    id = avatarId,
+                                    format,
+                                    source = "models_v2",
+                                    valid = false,
+                                    validationAvailable = true,
+                                    validationError = (string?)null,
+                                    errorCount = 1,
+                                    warningCount = 0,
+                                    errors = new[] { "sv_emb.npy: missing required file" },
+                                    warnings = Array.Empty<string>(),
+                                    validatedAt = DateTimeOffset.UtcNow
+                                };
+                                await SendEvent("verification", missingSvMsg, verification: failedPayload);
+                                await SendEvent("error", missingSvMsg);
+                                await SendEvent("done", "Process finished with error.", "error");
+                                return;
+                            }
+
+                            var unavailableReason = verifiedEntry?.ValidationError
+                                ?? verifierStatus.Error
+                                ?? "Model verifier is unavailable.";
+                            var unavailablePayload = new
+                            {
+                                id = avatarId,
+                                format = verifiedEntry?.Format ?? format,
+                                source = "models_v2",
+                                valid = false,
+                                validationAvailable = false,
+                                validationError = unavailableReason,
+                                errorCount = 0,
+                                warningCount = 0,
+                                errors = Array.Empty<string>(),
+                                warnings = Array.Empty<string>(),
+                                validatedAt = DateTimeOffset.UtcNow
+                            };
+                            await SendEvent("verification", $"未校验（校验器不可用）: {unavailableReason}", verification: unavailablePayload);
+                            await SendEvent("warn", $"模型结构校验不可用，已跳过深度校验: {unavailableReason}");
+                            await SendEvent("info", "native safetensors 校验通过（校验器不可用，仅完成基础文件检查）");
+                        }
                     }
 
                     // Auto-create references directory and invalidate shared model catalog cache only after verification succeeds

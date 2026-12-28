@@ -15,6 +15,8 @@ const Converter = {
     isRunning: false,
     activeController: null,
     cancelledByUser: false,
+    lastVerification: null,
+    lastVerifiedModelId: null,
 
     escapeHtml(str) {
         return String(str ?? '')
@@ -140,6 +142,13 @@ const Converter = {
                 `⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates ?? ''} 缺失）`,
                 '#ef4444'
             );
+        }
+
+        if (s.verifierAvailable) {
+            appendColoredLine('✓ 模型校验器就绪 (verify_model_dir.py)', '#22c55e');
+        } else {
+            const reason = s.verifierError ? `（${s.verifierError}）` : '（verify_model_dir.py 或 Python 解释器不可用）';
+            appendColoredLine(`⚠ 模型校验器不可用${reason}`, '#f59e0b');
         }
 
         if (this.deps && this.deps.modules) {
@@ -374,6 +383,185 @@ const Converter = {
         }
     },
 
+    resetVerificationSummary() {
+        this.lastVerification = null;
+        this.lastVerifiedModelId = null;
+        const card = document.getElementById('converter-verification-card');
+        if (card) {
+            card.style.display = 'none';
+            card.replaceChildren();
+        }
+    },
+
+    renderVerificationSummary(verification, modelId) {
+        const card = document.getElementById('converter-verification-card');
+        if (!card || !verification) return;
+
+        const id = App.getProp(verification, 'id') || modelId || '';
+        const format = App.getProp(verification, 'format') || 'v2';
+        const source = App.getProp(verification, 'source') || 'models_v2';
+        const valid = !!App.getProp(verification, 'valid');
+        const validationAvailable = App.getProp(verification, 'validationAvailable') !== false;
+        const validationError = App.getProp(verification, 'validationError') || null;
+        const errors = App.getProp(verification, 'errors') || [];
+        const warnings = App.getProp(verification, 'warnings') || [];
+        const errorCount = App.getProp(verification, 'errorCount') ?? errors.length;
+        const warningCount = App.getProp(verification, 'warningCount') ?? warnings.length;
+
+        let state;
+        let icon;
+        let title;
+        if (!validationAvailable) {
+            state = 'unavailable';
+            icon = '⚠';
+            title = `未校验（校验器不可用）· ${id}`;
+        } else if (!valid) {
+            state = 'fail';
+            icon = '✕';
+            title = `模型校验未通过 (${source} / ${format}) · ${id}`;
+        } else if (warningCount > 0) {
+            state = 'warn';
+            icon = '⚠';
+            title = `模型校验通过，存在警告 (${source} / ${format}) · ${id}`;
+        } else {
+            state = 'valid';
+            icon = '✓';
+            title = `模型校验通过 (${source} / ${format}) · ${id}`;
+        }
+
+        card.className = `card verify-banner converter-verify-card verify-${state}`;
+        card.style.display = 'block';
+
+        const header = document.createElement('div');
+        header.className = 'verify-banner-header';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'verify-banner-title';
+        const iconSpan = document.createElement('span');
+        iconSpan.textContent = icon;
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = title;
+        titleWrap.append(iconSpan, titleSpan);
+
+        if (validationAvailable) {
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'verify-banner-meta';
+            metaSpan.textContent = `· ${errorCount} 错误 / ${warningCount} 警告`;
+            titleWrap.appendChild(metaSpan);
+        }
+
+        const reverifyBtn = document.createElement('button');
+        reverifyBtn.type = 'button';
+        reverifyBtn.id = 'conv-reverify-btn';
+        reverifyBtn.className = 'verify-reverify-btn';
+        reverifyBtn.textContent = '↻ 重新校验';
+        reverifyBtn.disabled = !id;
+        reverifyBtn.addEventListener('click', () => this.reverifyModel(id, reverifyBtn));
+
+        header.append(titleWrap, reverifyBtn);
+
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(header);
+
+        const messages = document.createElement('div');
+        messages.className = 'verify-banner-messages';
+        let hasMessages = false;
+
+        if (!validationAvailable && validationError) {
+            const line = document.createElement('div');
+            line.className = 'verify-msg-warn';
+            line.textContent = validationError;
+            messages.appendChild(line);
+            hasMessages = true;
+        } else {
+            const topErrors = errors.slice(0, 5);
+            topErrors.forEach(err => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-error';
+                line.textContent = err;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (errorCount > topErrors.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${errorCount - topErrors.length} 条错误`;
+                messages.appendChild(more);
+            }
+
+            const topWarnings = warnings.slice(0, 5);
+            topWarnings.forEach(warn => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-warn';
+                line.textContent = `⚠ ${warn}`;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (warningCount > topWarnings.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${warningCount - topWarnings.length} 条警告`;
+                messages.appendChild(more);
+            }
+        }
+
+        if (hasMessages) fragment.appendChild(messages);
+        card.replaceChildren(fragment);
+    },
+
+    async reverifyModel(modelId, btn) {
+        if (!modelId) return;
+        const origText = btn ? btn.textContent : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = '校验中...';
+        }
+        try {
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+                method: 'POST',
+                cache: 'no-cache'
+            });
+            if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try {
+                    const errBody = await resp.json();
+                    errMsg = errBody.message || errBody.error || errMsg;
+                } catch (_) { /* ignore */ }
+                throw new Error(errMsg);
+            }
+
+            const entry = await resp.json();
+            this.lastVerification = entry;
+            this.lastVerifiedModelId = modelId;
+            this.renderVerificationSummary(entry, modelId);
+
+            if (typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
+                Avatars.upsertModelCatalogEntry(entry);
+                Avatars.renderList();
+            }
+
+            const valid = !!App.getProp(entry, 'valid');
+            const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
+            const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            if (!validationAvailable) {
+                App.showToast('校验器不可用，无法完成模型校验', 'info');
+            } else if (valid) {
+                App.showToast(`模型 [${modelId}] 校验通过`);
+            } else {
+                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+            }
+        } catch (err) {
+            if (!err || !err.isAdminAuthError) {
+                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+            }
+        } finally {
+            if (btn && btn.isConnected) {
+                btn.disabled = false;
+                btn.textContent = origText || '↻ 重新校验';
+            }
+        }
+    },
+
     cancel() {
         if (!this.isRunning || !this.activeController) return;
         this.cancelledByUser = true;
@@ -417,6 +605,7 @@ const Converter = {
         document.getElementById('converter-log').textContent = '';
         document.getElementById('converter-timer').style.display = 'block';
         document.getElementById('conv-time-val').textContent = '00:00';
+        this.resetVerificationSummary();
         if (postActions) postActions.style.display = 'none';
         if (importHint) importHint.style.display = 'none';
 
@@ -487,6 +676,17 @@ const Converter = {
                         verifiedSuccess = true;
                         this.appendLog(data, 'log-success');
                         App.showToast('模型转换成功');
+                    } else if (type === 'verification') {
+                        if (data) this.appendLog(data, msg.verification && msg.verification.valid ? 'log-info' : 'log-warn');
+                        if (msg.verification) {
+                            this.lastVerification = msg.verification;
+                            this.lastVerifiedModelId = avatarId;
+                            this.renderVerificationSummary(msg.verification, avatarId);
+                            if (typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
+                                Avatars.upsertModelCatalogEntry(msg.verification);
+                                Avatars.renderList();
+                            }
+                        }
                     } else if (type === 'refs_dir') {
                         // 后端返回的是绝对路径，前端保持记录以便打开
                         App.state.lastConverterRefsDir = data;
