@@ -1,5 +1,8 @@
 using System.Globalization;
+using System.Net;
 using System.Threading.RateLimiting;
+using AstraTTS.Web.Middleware;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Scalar.AspNetCore;
 
@@ -79,6 +82,85 @@ namespace AstraTTS.Web.Configuration
             });
 
             return services;
+        }
+
+        public static IServiceCollection AddAstraForwardedHeaders(
+            this IServiceCollection services,
+            IConfiguration configuration)
+        {
+            if (!IsTrustForwardedHeadersEnabled(configuration))
+            {
+                return services;
+            }
+
+            services.Configure<ForwardedHeadersOptions>(options =>
+            {
+                options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+                var knownProxies = ParseKnownProxies(configuration);
+                if (knownProxies.Count > 0)
+                {
+                    options.KnownProxies.Clear();
+                    options.KnownIPNetworks.Clear();
+                    foreach (var address in knownProxies)
+                    {
+                        options.KnownProxies.Add(address);
+                    }
+                }
+            });
+
+            return services;
+        }
+
+        public static WebApplication UseAstraForwardedHeaders(this WebApplication app)
+        {
+            if (!IsTrustForwardedHeadersEnabled(app.Configuration))
+            {
+                return app;
+            }
+
+            var knownProxies = ParseKnownProxies(app.Configuration);
+            if (knownProxies.Count == 0)
+            {
+                var logger = app.Services.GetService<ILoggerFactory>()
+                    ?.CreateLogger(typeof(HttpHardeningExtensions).FullName!);
+                logger?.LogWarning(
+                    "[AstraTTS.Web] RateLimiting:TrustForwardedHeaders is enabled but RateLimiting:KnownProxies is empty. " +
+                    "Retaining ASP.NET Core default loopback proxy trust. Configure explicit proxy IPs in RateLimiting:KnownProxies " +
+                    "if deploying behind a non-loopback reverse proxy.");
+            }
+
+            app.Use(async (context, next) =>
+            {
+                PreForwardingConnectionSnapshot.Capture(context);
+                await next();
+            });
+            app.UseForwardedHeaders();
+
+            return app;
+        }
+
+        private static bool IsTrustForwardedHeadersEnabled(IConfiguration configuration)
+        {
+            return configuration.GetValue<bool>(
+                $"{RateLimitingOptions.SectionName}:{nameof(RateLimitingOptions.TrustForwardedHeaders)}");
+        }
+
+        private static List<IPAddress> ParseKnownProxies(IConfiguration configuration)
+        {
+            var rawProxies = configuration
+                .GetSection($"{RateLimitingOptions.SectionName}:{nameof(RateLimitingOptions.KnownProxies)}")
+                .Get<string[]>() ?? Array.Empty<string>();
+
+            var parsed = new List<IPAddress>();
+            foreach (var proxy in rawProxies)
+            {
+                if (!string.IsNullOrWhiteSpace(proxy) && IPAddress.TryParse(proxy.Trim(), out var address))
+                {
+                    parsed.Add(address);
+                }
+            }
+
+            return parsed;
         }
 
         public static IServiceCollection AddAstraApiDocs(

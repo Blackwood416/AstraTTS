@@ -45,7 +45,7 @@ namespace AstraTTS.Web.Configuration
         /// </summary>
         public bool TrustForwardedHeaders { get; set; } = false;
 
-        /// <summary>可信代理 IP 列表；开启 TrustForwardedHeaders 且留空时信任所有代理（需确保服务不直接暴露公网）。</summary>
+        /// <summary>可信代理 IP 列表；开启 TrustForwardedHeaders 且留空时保留 ASP.NET Core 默认回环代理信任策略。</summary>
         public string[] KnownProxies { get; set; } = Array.Empty<string>();
     }
 }
