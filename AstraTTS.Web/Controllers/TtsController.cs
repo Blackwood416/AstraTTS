@@ -671,57 +671,41 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
-            if (!session.TryGetCancellationToken(out var sessionToken))
-            {
-                _sessionManager.RemoveSession(sessionId);
-                Response.StatusCode = StatusCodes.Status409Conflict;
-                await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
-                return;
-            }
-
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
-            var streamToken = linkedCts.Token;
-            int sampleRate;
             try
             {
-                sampleRate = await _sdk.GetSamplingRateAsync(session.AvatarId, streamToken);
-            }
-            catch (OperationCanceledException)
-            {
-                _sessionManager.RemoveSession(sessionId);
-                session.DisposeCancellationTokenSource();
-                if (!Response.HasStarted)
+                if (!session.TryGetCancellationToken(out var sessionToken))
                 {
-                    Response.StatusCode = 499;
-                    await Response.WriteAsync("Stream cancelled by client");
+                    Response.StatusCode = StatusCodes.Status409Conflict;
+                    await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
+                    return;
                 }
-                return;
-            }
 
-            Response.ContentType = "audio/pcm";
-            Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
-            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
-            Response.Headers.Append("X-Accel-Buffering", "no");
-            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
-            Response.Headers.Append("X-Audio-Channels", "1");
-            Response.Headers.Append("X-Audio-Format", "f32le");
-            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, HttpContext.RequestAborted);
+                var streamToken = linkedCts.Token;
+                int sampleRate = await _sdk.GetSamplingRateAsync(session.AvatarId, streamToken);
 
-            var options = new TtsOptions
-            {
-                Speed = session.Speed,
-                NoiseScale = session.NoiseScale,
-                Temperature = session.Temperature,
-                TopK = session.TopK,
-                StreamingChunkSize = session.StreamingChunkSize,
-                G2PPriorityMode = session.G2PPriorityMode,
-                Languages = session.Languages,
-                SampleSteps = session.SampleSteps,
-                CfgRate = session.CfgRate
-            };
+                Response.ContentType = "audio/pcm";
+                Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
+                Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+                Response.Headers.Append("X-Accel-Buffering", "no");
+                Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
+                Response.Headers.Append("X-Audio-Channels", "1");
+                Response.Headers.Append("X-Audio-Format", "f32le");
+                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
-            try
-            {
+                var options = new TtsOptions
+                {
+                    Speed = session.Speed,
+                    NoiseScale = session.NoiseScale,
+                    Temperature = session.Temperature,
+                    TopK = session.TopK,
+                    StreamingChunkSize = session.StreamingChunkSize,
+                    G2PPriorityMode = session.G2PPriorityMode,
+                    Languages = session.Languages,
+                    SampleSteps = session.SampleSteps,
+                    CfgRate = session.CfgRate
+                };
+
                 await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, streamToken))
                 {
                     _sessionManager.TouchSession(sessionId);

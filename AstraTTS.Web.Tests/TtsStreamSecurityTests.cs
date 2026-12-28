@@ -25,9 +25,17 @@ namespace AstraTTS.Web.Tests
 
         private sealed class FakeEngine : ITtsEngine
         {
+            private readonly Func<TTSConfig, Task>? _onLoadAsync;
+
+            public FakeEngine(Func<TTSConfig, Task>? onLoadAsync = null)
+            {
+                _onLoadAsync = onLoadAsync;
+            }
+
             public int SamplingRate => 32000;
 
-            public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
+            public Task LoadAsync(TTSConfig config)
+                => _onLoadAsync != null ? _onLoadAsync(config) : Task.CompletedTask;
 
             public Task<TtsResult> PredictAsync(string text, TtsOptions options)
                 => Task.FromResult(new TtsResult { Audio = new float[16], TokenCount = 1, SampleRate = SamplingRate });
@@ -64,10 +72,25 @@ namespace AstraTTS.Web.Tests
             public static async Task<TestFixture> CreateAsync(
                 bool enableAdminEndpoints = true,
                 string? adminApiKey = null,
-                int maxSessions = StreamSessionManager.DefaultMaxSessions)
+                int maxSessions = StreamSessionManager.DefaultMaxSessions,
+                IEnumerable<Avatar>? extraAvatars = null,
+                Func<TTSConfig, ITtsEngine>? engineFactory = null)
             {
                 var root = Path.Combine(Path.GetTempPath(), "astratts-stream-sec-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(Path.Combine(root, "models_v2", "default"));
+                var avatars = new List<Avatar> { new() { Id = "default" } };
+                if (extraAvatars != null)
+                {
+                    foreach (var avatar in extraAvatars)
+                    {
+                        avatars.Add(avatar);
+                        var modelId = string.IsNullOrWhiteSpace(avatar.ModelId) ? avatar.Id : avatar.ModelId;
+                        if (!string.IsNullOrWhiteSpace(modelId))
+                        {
+                            Directory.CreateDirectory(Path.Combine(root, "models_v2", modelId));
+                        }
+                    }
+                }
                 var config = new TTSConfig
                 {
                     ResourcesDir = root,
@@ -76,9 +99,9 @@ namespace AstraTTS.Web.Tests
                     PoolCapacity = 1,
                     EnableAdminEndpoints = enableAdminEndpoints,
                     AdminApiKey = adminApiKey,
-                    Avatars = new List<Avatar> { new() { Id = "default" } }
+                    Avatars = avatars
                 };
-                var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+                var sdk = new AstraTtsSdk(config, engineFactory ?? (_ => new FakeEngine()));
                 await sdk.InitializeAsync();
                 return new TestFixture(root, config, sdk, new StreamSessionManager(maxSessions));
             }
@@ -335,6 +358,93 @@ namespace AstraTTS.Web.Tests
             var (cValid, _, _) = fixture.CreateController(r => r.Headers["X-Stream-Token"] = created.SessionToken);
             Assert.IsType<OkObjectResult>(cValid.CancelStreamSession(created.SessionId));
             Assert.Null(fixture.SessionManager.GetSession(created.SessionId));
+        }
+
+        [Fact]
+        public async Task GetStream_WhenGetSamplingRateThrowsInvalidOperation_RethrowsAndReleasesSessionAndCts()
+        {
+            using var fixture = await TestFixture.CreateAsync(
+                maxSessions: 1,
+                extraAvatars: new[] { new Avatar { Id = "broken", ModelId = "broken" } },
+                engineFactory: cfg => new FakeEngine(c =>
+                    string.Equals(c.DefaultAvatarId, "broken", StringComparison.Ordinal)
+                        ? Task.FromException(new InvalidOperationException("Simulated model load failure"))
+                        : Task.CompletedTask));
+
+            var created = fixture.SessionManager.CreateSession("fail on sample rate", "broken", null, 1f, 0.35f, 1f, 15, 22, null, null);
+            var session = fixture.SessionManager.GetSession(created.SessionId);
+            Assert.NotNull(session);
+
+            var (controller, _, _) = fixture.CreateController(r => r.Headers["X-Stream-Token"] = created.SessionToken);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => controller.GetStream(created.SessionId));
+            Assert.Contains("Simulated model load failure", ex.Message, StringComparison.Ordinal);
+
+            // 会话槽位立即释放、CTS 立即销毁
+            Assert.Null(fixture.SessionManager.GetSession(created.SessionId));
+            Assert.Empty(fixture.SessionManager.GetAllSessions());
+            Assert.False(session!.TryGetCancellationToken(out _));
+
+            // 容量为 1 时，后续创建新会话不应返回 429
+            var (nextController, _, _) = fixture.CreateController();
+            var nextResult = await nextController.CreateStreamSession(new TtsRequest { Text = "recovered" });
+            Assert.IsType<OkObjectResult>(nextResult);
+        }
+
+        [Fact]
+        public async Task GetStream_WhenGetSamplingRateThrowsValidationException_RethrowsAndReleasesSessionAndCts()
+        {
+            using var fixture = await TestFixture.CreateAsync(
+                maxSessions: 1,
+                extraAvatars: new[] { new Avatar { Id = "invalid-model", ModelId = "invalid-model" } },
+                engineFactory: cfg => new FakeEngine(c =>
+                    string.Equals(c.DefaultAvatarId, "invalid-model", StringComparison.Ordinal)
+                        ? Task.FromException(new TtsValidationException("Invalid model metadata"))
+                        : Task.CompletedTask));
+
+            var created = fixture.SessionManager.CreateSession("fail on validation", "invalid-model", null, 1f, 0.35f, 1f, 15, 22, null, null);
+            var session = fixture.SessionManager.GetSession(created.SessionId);
+            Assert.NotNull(session);
+
+            var (controller, _, _) = fixture.CreateController(r => r.Headers["X-Stream-Token"] = created.SessionToken);
+            var ex = await Assert.ThrowsAsync<TtsValidationException>(() => controller.GetStream(created.SessionId));
+            Assert.Contains("Invalid model metadata", ex.Message, StringComparison.Ordinal);
+
+            // 会话槽位立即释放、CTS 立即销毁
+            Assert.Null(fixture.SessionManager.GetSession(created.SessionId));
+            Assert.Empty(fixture.SessionManager.GetAllSessions());
+            Assert.False(session!.TryGetCancellationToken(out _));
+
+            // 容量为 1 时，后续创建新会话不应返回 429
+            var (nextController, _, _) = fixture.CreateController();
+            var nextResult = await nextController.CreateStreamSession(new TtsRequest { Text = "recovered after validation error" });
+            Assert.IsType<OkObjectResult>(nextResult);
+        }
+
+        [Fact]
+        public async Task GetStream_WhenCancelledBeforeSamplingRate_Returns499AndReleasesSessionAndCts()
+        {
+            using var fixture = await TestFixture.CreateAsync(maxSessions: 1);
+            var created = fixture.SessionManager.CreateSession("cancelled early", null, null, 1f, 0.35f, 1f, 15, 22, null, null);
+            var session = fixture.SessionManager.GetSession(created.SessionId);
+            Assert.NotNull(session);
+
+            using var abortedCts = new CancellationTokenSource();
+            abortedCts.Cancel();
+
+            var (controller, http, _) = fixture.CreateController(r => r.Headers["X-Stream-Token"] = created.SessionToken);
+            http.RequestAborted = abortedCts.Token;
+
+            await controller.GetStream(created.SessionId);
+
+            Assert.Equal(499, http.Response.StatusCode);
+            Assert.Null(fixture.SessionManager.GetSession(created.SessionId));
+            Assert.Empty(fixture.SessionManager.GetAllSessions());
+            Assert.False(session!.TryGetCancellationToken(out _));
+
+            // 容量为 1 时，后续创建新会话不应返回 429
+            var (nextController, _, _) = fixture.CreateController();
+            var nextResult = await nextController.CreateStreamSession(new TtsRequest { Text = "recovered after cancel" });
+            Assert.IsType<OkObjectResult>(nextResult);
         }
     }
 }
