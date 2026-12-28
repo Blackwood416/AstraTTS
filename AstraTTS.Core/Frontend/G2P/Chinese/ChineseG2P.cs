@@ -45,38 +45,110 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             LoadCustomDictionary(customDictPath);
         }
 
+        // 仅在无声调时与日语音素重叠的单字母拼音（用于区分未标记语言的两列条目）
+        private static readonly HashSet<string> AmbiguousTonelessJapaneseOverlap = new(StringComparer.Ordinal)
+        {
+            "a", "e", "o", "n", "m", "SP"
+        };
+
         private void LoadVocab(string vocabPath)
         {
-            if (!File.Exists(vocabPath)) return;
+            if (string.IsNullOrEmpty(vocabPath) || !File.Exists(vocabPath)) return;
             foreach (var line in File.ReadAllLines(vocabPath))
             {
+                if (string.IsNullOrWhiteSpace(line)) continue;
                 var parts = line.Split('\t');
                 if (parts.Length >= 2)
-                    _pinyinToPhonemes[parts[0]] = parts[1].Split(' ');
+                {
+                    string key = parts[0].Trim();
+                    string[] phonemes = parts[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (!string.IsNullOrEmpty(key) && phonemes.Length > 0)
+                        _pinyinToPhonemes[key] = phonemes;
+                }
             }
         }
 
         private void LoadDictionary(string pinyinDictPath)
         {
-            if (!File.Exists(pinyinDictPath)) return;
+            if (string.IsNullOrEmpty(pinyinDictPath) || !File.Exists(pinyinDictPath)) return;
             foreach (var line in File.ReadAllLines(pinyinDictPath))
             {
+                if (string.IsNullOrWhiteSpace(line)) continue;
                 var parts = line.Split('\t');
                 if (parts.Length >= 2)
-                    _wordToPinyin[parts[0]] = parts[1].Split(' ');
+                {
+                    string key = parts[0].Trim();
+                    string[] pinyins = parts[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (!string.IsNullOrEmpty(key) && pinyins.Length > 0)
+                        _wordToPinyin[key] = pinyins;
+                }
             }
         }
 
         private void LoadCustomDictionary(string customDictPath)
         {
-            if (!File.Exists(customDictPath)) return;
-            foreach (var line in File.ReadAllLines(customDictPath))
+            if (string.IsNullOrEmpty(customDictPath) || !File.Exists(customDictPath)) return;
+            var parsed = CustomDictParser.ParseFile(customDictPath, "zh");
+            int skipped = parsed.SkippedOtherLanguageCount;
+            foreach (var entry in parsed.Entries)
             {
-                if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#")) continue;
-                var parts = line.Split('\t');
-                if (parts.Length >= 2)
-                    _customWordToPinyin[parts[0]] = parts[1].Split(' ');
+                if (!IsValidChinesePinyinSequence(entry.Tokens, entry.IsExplicitLanguageMatch))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                _customWordToPinyin[entry.Word] = entry.Tokens;
+                if (entry.Word.Length > 1)
+                {
+                    _segmenter.AddWord(entry.Word);
+                }
             }
+            if (skipped > 0)
+            {
+                Console.WriteLine($"[ChineseG2P] Skipped {skipped} non-Chinese custom dictionary entries from {customDictPath}");
+            }
+        }
+
+        private bool IsValidChinesePinyinSequence(string[] tokens, bool isExplicitChinese)
+        {
+            if (tokens.Length == 0)
+                return false;
+
+            bool hasUnambiguousChineseSignal = isExplicitChinese;
+
+            foreach (var py in tokens)
+            {
+                if (string.IsNullOrWhiteSpace(py))
+                    return false;
+
+                if (py == "SP")
+                    continue;
+
+                bool hasDigit = char.IsDigit(py[^1]);
+                if (hasDigit)
+                {
+                    char tone = py[^1];
+                    if (tone < '1' || tone > '5')
+                        return false;
+                }
+
+                string pure = hasDigit ? py[..^1] : py;
+                if (pure.Length == 0)
+                    return false;
+
+                bool knownPinyin = _pinyinToPhonemes.ContainsKey(pure) ||
+                                   pure is "n" or "ng" or "m" or "hm" or "hng";
+                if (!knownPinyin)
+                    return false;
+
+                if (hasDigit || !AmbiguousTonelessJapaneseOverlap.Contains(py))
+                {
+                    hasUnambiguousChineseSignal = true;
+                }
+            }
+
+            return hasUnambiguousChineseSignal;
         }
 
         public G2PResult Process(string text, int? priorityMode = null)
@@ -325,11 +397,19 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     char tone = char.IsDigit(py[^1]) ? py[^1] : '5';
                     string pure = char.IsDigit(py[^1]) ? py[..^1] : py;
 
-                    if (_pinyinToPhonemes.TryGetValue(pure, out var ps))
+                    if (_pinyinToPhonemes.TryGetValue(pure, out var ps) && ps.Length > 0)
                     {
-                        phones.Add(ps[0]); // initial
-                        phones.Add(ps[1] + tone); // final+tone
-                        count = 2;
+                        if (ps.Length > 1)
+                        {
+                            phones.Add(ps[0]); // initial
+                            phones.Add(ps[1] + tone); // final+tone
+                            count = 2;
+                        }
+                        else
+                        {
+                            phones.Add(ps[0] + tone); // single-phoneme syllable (e.g. e2, er2)
+                            count = 1;
+                        }
                     }
                     else
                     {
@@ -366,8 +446,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             foreach (var c in word)
             {
                 string s = c.ToString();
-                if (_customWordToPinyin.TryGetValue(s, out var ccp)) result.Add(ccp[0]);
-                else if (_wordToPinyin.TryGetValue(s, out var cdp)) result.Add(cdp[0]);
+                if (_customWordToPinyin.TryGetValue(s, out var ccp) && ccp.Length > 0) result.Add(ccp[0]);
+                else if (_wordToPinyin.TryGetValue(s, out var cdp) && cdp.Length > 0) result.Add(cdp[0]);
                 else result.Add("SP");
             }
             return result;
@@ -380,6 +460,9 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
             foreach (var py in pinyins)
             {
+                if (string.IsNullOrWhiteSpace(py))
+                    continue;
+
                 if (py == "SP")
                 {
                     initials.Add("");
@@ -390,7 +473,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 char tone = char.IsDigit(py[^1]) ? py[^1] : '5';
                 string pure = char.IsDigit(py[^1]) ? py[..^1] : py;
 
-                if (_pinyinToPhonemes.TryGetValue(pure, out var ps))
+                if (_pinyinToPhonemes.TryGetValue(pure, out var ps) && ps.Length > 0)
                 {
                     // Opencpop: [Initial, Final]
                     initials.Add(ps.Length > 1 ? ps[0] : "");

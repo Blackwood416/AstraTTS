@@ -35,6 +35,64 @@ namespace AstraTTS.Core.Frontend.G2P.English
         public bool HasWordSegmenter => _wordSegmenter != null;
         public bool HasNeuralG2P => _neuralG2P != null;
 
+        // 有效英文 ARPAbet 音素集合（排除 UNK）
+        private static readonly HashSet<string> ValidEnglishPhonemes = BuildValidEnglishPhonemes();
+
+        private static HashSet<string> BuildValidEnglishPhonemes()
+        {
+            string[] arpabet =
+            {
+                "AA", "AA0", "AA1", "AA2",
+                "AE0", "AE1", "AE2",
+                "AH0", "AH1", "AH2",
+                "AO0", "AO1", "AO2",
+                "AW0", "AW1", "AW2",
+                "AY0", "AY1", "AY2",
+                "B", "CH", "D", "DH",
+                "EH0", "EH1", "EH2",
+                "ER", "ER0", "ER1", "ER2",
+                "EY0", "EY1", "EY2",
+                "F", "G", "HH",
+                "IH", "IH0", "IH1", "IH2",
+                "IY0", "IY1", "IY2",
+                "JH", "K", "L", "M", "N", "NG",
+                "OW0", "OW1", "OW2",
+                "OY0", "OY1", "OY2",
+                "P", "R", "S", "SH", "T", "TH",
+                "UH0", "UH1", "UH2",
+                "UW0", "UW1", "UW2",
+                "V", "W", "Y", "Z", "ZH",
+                "SP"
+            };
+
+            int unkId = Symbols.GetId("UNK");
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var ph in arpabet)
+            {
+                if (Symbols.GetId(ph) != unkId)
+                {
+                    set.Add(ph);
+                }
+            }
+            return set;
+        }
+
+        private static bool IsValidEnglishPhonemeSequence(string[] phonemes)
+        {
+            if (phonemes.Length == 0)
+                return false;
+
+            int unkId = Symbols.GetId("UNK");
+            foreach (var ph in phonemes)
+            {
+                if (!ValidEnglishPhonemes.Contains(ph) || Symbols.GetId(ph) == unkId)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         // 单字母发音词典 (用于字母拼读保底)
         private static readonly Dictionary<string, string[]> _manualDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
@@ -121,18 +179,22 @@ namespace AstraTTS.Core.Frontend.G2P.English
             if (!string.IsNullOrEmpty(customDictPath) && File.Exists(customDictPath))
             {
                 Console.WriteLine($"[EnglishG2P] Loading custom dictionary from {customDictPath}...");
-                foreach (var line in File.ReadAllLines(customDictPath))
+                var parsed = CustomDictParser.ParseFile(customDictPath, "en");
+                int skipped = parsed.SkippedOtherLanguageCount;
+                foreach (var entry in parsed.Entries)
                 {
-                    if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#")) continue;
-                    var parts = line.Split('\t');
-                    if (parts.Length >= 2)
+                    if (!IsValidEnglishPhonemeSequence(entry.Tokens))
                     {
-                        string word = parts[0].Trim();
-                        string[] phonemes = parts[1].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        _customDict[word] = phonemes;
+                        skipped++;
+                        continue;
                     }
+                    _customDict[entry.Word] = entry.Tokens;
                 }
                 Console.WriteLine($"[EnglishG2P] Loaded {_customDict.Count} custom English words.");
+                if (skipped > 0)
+                {
+                    Console.WriteLine($"[EnglishG2P] Skipped {skipped} non-English custom dictionary entries from {customDictPath}.");
+                }
             }
 
             // Load Special Dict

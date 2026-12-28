@@ -136,6 +136,43 @@ namespace AstraTTS.Tests
             Assert.Equal(new[] { "B", "AH1", "S", "AH0", "Z" }, busPossessive.Phones);
         }
 
+        [Fact]
+        public void Process_SharedCustomDict_FiltersNonEnglishEntries_AndSupportsLanguageMarkers()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", "hello HH AH0 L OW1\n");
+            string customPath = temp.WriteFile("custom_dict.txt", string.Join("\n", new[]
+            {
+                "单县\tshan4 xian4",
+                "hello\tni3 hao3",
+                "hello\ta s u",
+                "AI\tEY1 AY1",
+                "ja\tAI\te e a i",
+                "en\tAstra\tAE1 S T R AH0",
+                "# [zh]",
+                "hello\tHH EH1 L OW0",
+                "# [en]",
+                "Codex\tK OW1 D EH2 K S",
+            }));
+
+            var g2p = new EnglishG2P(cmuPath, customDictPath: customPath);
+
+            // Chinese/Japanese entries and # [zh]-scoped entry for "hello" are ignored
+            var hello = g2p.Process("hello");
+            Assert.Equal(new[] { "HH", "AH0", "L", "OW1" }, hello.Phones);
+
+            // Valid 2-column English entry loads and is not overwritten by ja-tagged entry
+            var ai = g2p.Process("AI");
+            Assert.Equal(new[] { "EY1", "AY1", "SP" }, ai.Phones);
+
+            // Explicit 3-column en entry and # [en] section entry load
+            var astra = g2p.Process("Astra");
+            Assert.Equal(new[] { "AE1", "S", "T", "R", "AH0" }, astra.Phones);
+
+            var codex = g2p.Process("Codex");
+            Assert.Equal(new[] { "K", "OW1", "D", "EH2", "K", "S" }, codex.Phones);
+        }
+
         #endregion
 
         #region EnglishPosTagger Exact Past-Marker Matching
