@@ -656,7 +656,16 @@ namespace AstraTTS.Core.Core
                 if (_isV5)
                 {
                     if (IsLoaded)
-                        Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
+                    {
+                        var (resolvedSteps, resolvedCfg) = ResolveV5SamplingOptions(
+                            null,
+                            null,
+                            _config?.Inference?.SampleSteps,
+                            _config?.Inference?.CfgRate,
+                            _modelConfig.ExportOptions?.SampleSteps,
+                            _modelConfig.ExportOptions?.CfgRate);
+                        Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={resolvedSteps}, cfg={resolvedCfg})");
+                    }
                     else
                         Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
                 }
@@ -1839,9 +1848,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
 
             var v5 = _v5Config;
-            int steps = sampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps ?? _config?.Inference?.SampleSteps ?? 4;
-            float cfg = cfgRate ?? _modelConfig?.ExportOptions?.CfgRate ?? _config?.Inference?.CfgRate ?? 0.0f;
-            if (steps <= 0) steps = 4;
+            var (steps, cfg) = ResolveV5SamplingOptions(
+                sampleSteps,
+                cfgRate,
+                _config?.Inference?.SampleSteps,
+                _config?.Inference?.CfgRate,
+                _modelConfig?.ExportOptions?.SampleSteps,
+                _modelConfig?.ExportOptions?.CfgRate);
 
             // 与上游 validate_v5_sampling() 保持一致，避免无意中跑出无效采样配置
             ValidateV5Sampling(steps, cfg);
@@ -2391,6 +2404,23 @@ namespace AstraTTS.Core.Core
             _v5VocoderBackend is VulkanV5Vocoder ||
             _v5EncpBackend is VulkanV5Encp ||
             _cfmCondBackend is VulkanV5CfmCondition;
+
+        /// <summary>
+        /// 解析 V5 采样参数，严格保持优先级：
+        /// 单次请求 TtsOptions / V5StreamOptions &gt; 全局 TTSConfig.Inference &gt; 模型 config.json export_options &gt; 兜底默认值 (4 / 0.0f)。
+        /// </summary>
+        internal static (int SampleSteps, float CfgRate) ResolveV5SamplingOptions(
+            int? requestSampleSteps,
+            float? requestCfgRate,
+            int? configSampleSteps,
+            float? configCfgRate,
+            int? modelSampleSteps,
+            float? modelCfgRate)
+        {
+            int steps = requestSampleSteps ?? configSampleSteps ?? modelSampleSteps ?? 4;
+            float cfg = requestCfgRate ?? configCfgRate ?? modelCfgRate ?? 0.0f;
+            return (steps, cfg);
+        }
 
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
         private static void ValidateV5Sampling(int steps, float cfg)

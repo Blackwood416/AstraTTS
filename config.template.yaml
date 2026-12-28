@@ -166,10 +166,10 @@ Inference:
   # --- v5 (CFM 条件流匹配) 专用，v1/v2 忽略 ---
   # Euler 积分步数：合法值 4/8/16/32。v5turbo 建议 4，v5dev 建议 32。
   # 留空时用模型 config.json 的 export_options.sample_steps。
-  SampleSteps: 4
+  # SampleSteps: 4
   # 无分类器引导系数：合法范围 [0, 2]。v5turbo 建议 0.0，v5dev 建议 1.3。
   # 大于 1e-5 时每步会额外跑一次负条件（全零 prompt）分支，耗时约翻倍。
-  CfgRate: 0.0
+  # CfgRate: 0.0
   # V5 流式核心窗口覆盖（100 Hz 帧网格，必须 > 0；留空由引擎自动选择）：
   # - V5StreamCoreFrames：首窗核心帧数；V5StreamCoreFramesMax：首窗后的最大核心窗口帧数。
   # - 启用 Vulkan V5 声学模块且留空时，引擎自动选择 160 / 568（首块 ~1.0-1.1 s，ASR CER 0.000），

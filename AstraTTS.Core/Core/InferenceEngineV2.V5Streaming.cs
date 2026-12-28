@@ -429,10 +429,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException("V5 子图未加载（需要 v5_encp / cfm_step / cfm_cond / vocoder safetensors）");
 
             var opts = options ?? new V5StreamOptions();
-            int steps = opts.SampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps
-                        ?? _config?.Inference?.SampleSteps ?? 4;
-            float cfg = opts.CfgRate ?? _modelConfig?.ExportOptions?.CfgRate
-                        ?? _config?.Inference?.CfgRate ?? 0.0f;
+            var (steps, cfg) = ResolveV5SamplingOptions(
+                opts.SampleSteps,
+                opts.CfgRate,
+                _config?.Inference?.SampleSteps,
+                _config?.Inference?.CfgRate,
+                _modelConfig?.ExportOptions?.SampleSteps,
+                _modelConfig?.ExportOptions?.CfgRate);
             ValidateV5Sampling(steps, cfg);
 
             var (resolvedCore, resolvedMaxCore) = ResolveV5StreamWindowOptions(
