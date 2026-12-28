@@ -288,6 +288,7 @@ V2_PROVENANCE_COMPONENTS: dict[str, dict[str, Any]] = {
     "vq_encoder": {"checkpoint": "sovits", "min_anonymous": 1},
 }
 VALID_SV_EMB_SOURCES = {"ref_audio", "explicit_sv_emb", "template_fallback"}
+EXPECTED_SV_EMB_FEATURE_PIPELINE = "kaldi_fbank_80_v1"
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -1180,6 +1181,25 @@ def _validate_v2_provenance(
             )
         elif sv_source == "template_fallback":
             _warn(report, "sv_emb.npy", "provenance indicates explicit template_fallback speaker embedding")
+        elif sv_source == "ref_audio":
+            feat_pipeline = sv_prov.get("feature_pipeline")
+            if feat_pipeline != EXPECTED_SV_EMB_FEATURE_PIPELINE:
+                if feat_pipeline is None:
+                    _warn(
+                        report,
+                        "sv_emb.npy",
+                        f"provenance.sv_emb is missing 'feature_pipeline' (expected {EXPECTED_SV_EMB_FEATURE_PIPELINE!r}); "
+                        "sv_emb.npy may have been generated with legacy non-Kaldi FBank/resampling — "
+                        "reconvert with updated v2_converter.py --ref_audio",
+                    )
+                else:
+                    _warn(
+                        report,
+                        "sv_emb.npy",
+                        f"provenance.sv_emb.feature_pipeline is {feat_pipeline!r} "
+                        f"(expected {EXPECTED_SV_EMB_FEATURE_PIPELINE!r}); "
+                        "reconvert with updated v2_converter.py --ref_audio",
+                    )
         sv_sha = sv_prov.get("sha256")
         if not _is_sha256_hex(sv_sha):
             _err(

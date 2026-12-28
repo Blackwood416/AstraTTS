@@ -22,13 +22,18 @@ pip install torch onnx onnxsim numpy soundfile safetensors
 
 ### 1. 转换命令
 
+V2ProPlus 转换需要提供说话人嵌入来源（推荐通过 `--ref_audio` 从参考音频实时提取 `sv_emb.npy`，也支持通过 `--sv_emb` 传入已有嵌入文件，或 `--allow_template_sv_emb` 显式回退复制模板嵌入）：
+
 ```bash
 python tools/converter/v2_converter.py \
   --gpt "path/to/character_gpt.ckpt" \
   --sovits "path/to/character_sovits.pth" \
+  --ref_audio "path/to/reference.wav" \
   --out "resources/models_v2/my_avatar" \
   --templates "resources/models_v2/default"
 ```
+
+> **关于 `--ref_audio` 预处理**：`v2_converter.py` 内置纯 NumPy 的 Kaiser 窗 sinc 带限抗混叠重采样器（支持 32 kHz / 44.1 kHz / 48 kHz 等任意采样率转 16 kHz）与 Kaldi 兼容 80-bin FBank 特征提取（与 `torchaudio.compliance.kaldi.fbank` 默认参数对齐），**无需额外安装 `torchaudio` 或 `scipy`**，并会在 `config.json` 的 `provenance.sv_emb` 中写入 `feature_pipeline: "kaldi_fbank_80_v1"` 与 `resampler: "bandlimited_sinc_16k"` 溯源标记。
 
 ### 2. 转换产物结构
 
@@ -40,7 +45,7 @@ python tools/converter/v2_converter.py \
 - `gpt_step.safetensors`：单步自回归 KV-Cache 步进解码器（v2ProPlus 为 F32 schema）
 - `ssl.safetensors`：HuBERT 基础模型（共享继承）
 - `bert.safetensors`：RoBERTa 基础模型（共享继承；引擎优先读取 `shared/v1_extra/bert/bert.safetensors`）
-- `sv_emb.npy`：说话人嵌入向量（缺失时 `native_safetensors.py` 会从 `--templates` 复制并提示）
+- `sv_emb.npy`：说话人嵌入向量（通过 `--ref_audio` 计算，或由 `--sv_emb` / `--allow_template_sv_emb` 指定；V2 引擎运行时直接加载该预计算向量）
 - 同名 `.onnx` 文件：转换中间产物/调试兼容（V2 引擎不加载）；`--no_native` 可跳过 safetensors 生成
 
 也可对已导出的 ONNX 模型目录单独补跑原生转换：
@@ -98,3 +103,16 @@ V2/V5 引擎直接加载 `.safetensors`，不需要再对 ONNX 做 simplify/quan
    部分 GPT-SoVITS WebUI 导出的 SoVITS 权重未写入标准 Zip PK 头。转换工具内置了内存自动修补机制，通常无需人工处理。
 2. **符号表长度不匹配**：
    V2 引擎启动时会通过 `Symbols.LoadDynamicSymbols(modelConfig.SymbolToId)` 自动加载模型专有的符号表，确保训练扩展的特殊音素不丢失。
+3. **`verify_model_dir.py` 提示 `provenance.sv_emb` 缺少或版本不匹配 `feature_pipeline` 警告**：
+   旧版 `v2_converter.py --ref_audio` 使用线性插值重采样和非 Kaldi 滤波器组，会导致 `sv_emb.npy` 音色漂移。校验工具会对此类旧模型包发出警告（不会强制失败以保持向后兼容）。建议直接用最新版 `v2_converter.py` 配合原始参考音频重新转换并校验：
+
+   ```bash
+   python tools/converter/v2_converter.py \
+     --gpt "path/to/character_gpt.ckpt" \
+     --sovits "path/to/character_sovits.pth" \
+     --ref_audio "path/to/reference.wav" \
+     --out "resources/models_v2/my_avatar" \
+     --templates "resources/models_v2/default"
+
+   python tools/converter/verify_model_dir.py resources/models_v2/my_avatar --format v2
+   ```
