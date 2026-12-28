@@ -217,9 +217,45 @@ const App = {
             fetchInit.body = options.body;
         }
         const resp = await fetch(url, fetchInit);
-        if (!resp.ok || !resp.body) {
-            throw new Error('SSE 请求失败: HTTP ' + resp.status);
+        if (!resp.ok) {
+            let detail = '';
+            try {
+                const rawText = (await resp.text()).trim();
+                if (rawText) {
+                    try {
+                        const parsed = JSON.parse(rawText);
+                        if (parsed && typeof parsed === 'object') {
+                            const extracted = parsed.error || parsed.message;
+                            if (typeof extracted === 'string' && extracted.trim()) {
+                                detail = extracted.trim();
+                            }
+                        } else if (typeof parsed === 'string' && parsed.trim()) {
+                            detail = parsed.trim();
+                        }
+                    } catch {
+                        detail = rawText;
+                    }
+                    if (!detail) {
+                        detail = rawText;
+                    }
+                }
+            } catch { /* ignore error body read failures */ }
+            const err = new Error(detail ? `${detail} (HTTP ${resp.status})` : `SSE 请求失败: HTTP ${resp.status}`);
+            err.status = resp.status;
+            if (detail) err.detail = detail;
+            throw err;
         }
+        if (!resp.body) {
+            const err = new Error('SSE 请求失败: HTTP ' + resp.status);
+            err.status = resp.status;
+            throw err;
+        }
+        const extractEventData = (rawEvent) => {
+            const dataLines = rawEvent.split('\n')
+                .filter(line => line && !line.startsWith(':') && line.startsWith('data:'))
+                .map(line => line.slice(5).trimStart());
+            return dataLines.length > 0 ? dataLines.join('\n') : null;
+        };
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -232,19 +268,15 @@ const App = {
                 while ((idx = buffer.indexOf('\n\n')) >= 0) {
                     const rawEvent = buffer.slice(0, idx);
                     buffer = buffer.slice(idx + 2);
-                    const dataLines = rawEvent.split('\n')
-                        .filter(line => line.startsWith('data:'))
-                        .map(line => line.slice(5).trimStart());
-                    if (dataLines.length === 0) continue;
-                    if (onEvent) onEvent(dataLines.join('\n'));
+                    const eventData = extractEventData(rawEvent);
+                    if (eventData !== null && onEvent) onEvent(eventData);
                 }
             }
+            buffer += decoder.decode().replace(/\r\n/g, '\n');
             const tail = buffer.trim();
             if (tail && onEvent) {
-                const dataLines = tail.split('\n')
-                    .filter(line => line.startsWith('data:'))
-                    .map(line => line.slice(5).trimStart());
-                if (dataLines.length > 0) onEvent(dataLines.join('\n'));
+                const eventData = extractEventData(tail);
+                if (eventData !== null) onEvent(eventData);
             }
         } finally {
             try { reader.releaseLock(); } catch { /* ignore */ }

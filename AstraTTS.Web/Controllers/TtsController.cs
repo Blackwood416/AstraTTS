@@ -29,12 +29,14 @@ namespace AstraTTS.Web.Controllers
         private const string StreamRetryAfterSeconds = "5";
         private static readonly SemaphoreSlim ConverterRunLock = new(1, 1);
         internal static readonly TimeSpan DefaultConverterTimeout = TimeSpan.FromMinutes(30);
+        internal static readonly TimeSpan DefaultConverterKeepaliveInterval = TimeSpan.FromSeconds(15);
 
         private readonly AstraTtsSdk _sdk;
         private readonly StreamSessionManager _sessionManager;
         private readonly AdminEndpointGuard? _adminGuard;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
+        internal TimeSpan ConverterKeepaliveInterval { get; set; } = DefaultConverterKeepaliveInterval;
 
         public TtsController(
             AstraTtsSdk sdk,
@@ -1966,6 +1968,39 @@ namespace AstraTTS.Web.Controllers
                 }
             }
 
+            async Task SendKeepalive(CancellationToken cancellationToken)
+            {
+                if (cancellationToken.IsCancellationRequested || requestAborted.IsCancellationRequested)
+                    return;
+
+                bool acquired = false;
+                try
+                {
+                    await sseWriteLock.WaitAsync(cancellationToken);
+                    acquired = true;
+                    if (cancellationToken.IsCancellationRequested || requestAborted.IsCancellationRequested)
+                        return;
+
+                    // Use requestAborted for the actual write/flush so stopping keepalives on
+                    // normal process exit never truncates an in-flight keepalive frame.
+                    await Response.WriteAsync(": keepalive\n\n", requestAborted);
+                    await Response.Body.FlushAsync(requestAborted);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || requestAborted.IsCancellationRequested)
+                {
+                    // Keepalive stopped or client disconnected mid-stream.
+                }
+                catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested || requestAborted.IsCancellationRequested)
+                {
+                    // Response stream disposed on disconnect.
+                }
+                finally
+                {
+                    if (acquired)
+                        sseWriteLock.Release();
+                }
+            }
+
             async Task TrySendTerminalError(string errorMessage)
             {
                 if (requestAborted.IsCancellationRequested) return;
@@ -2218,12 +2253,35 @@ namespace AstraTTS.Web.Controllers
                 using var timeoutCts = new CancellationTokenSource(ConverterTimeout);
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, timeoutCts.Token);
                 var processToken = linkedCts.Token;
+                using var keepaliveCts = CancellationTokenSource.CreateLinkedTokenSource(processToken);
+                var keepaliveToken = keepaliveCts.Token;
                 using var killReg = processToken.Register(() => TryKillProcessTree(process));
 
                 Task? stdoutTask = null;
                 Task? stderrTask = null;
+                Task? keepaliveTask = null;
                 try
                 {
+                    if (ConverterKeepaliveInterval > TimeSpan.Zero)
+                    {
+                        var keepaliveInterval = ConverterKeepaliveInterval;
+                        keepaliveTask = Task.Run(async () =>
+                        {
+                            using var timer = new PeriodicTimer(keepaliveInterval);
+                            try
+                            {
+                                while (await timer.WaitForNextTickAsync(keepaliveToken))
+                                {
+                                    await SendKeepalive(keepaliveToken);
+                                }
+                            }
+                            catch (OperationCanceledException) when (keepaliveToken.IsCancellationRequested)
+                            {
+                                // Process exited, timed out, or request aborted.
+                            }
+                        }, CancellationToken.None);
+                    }
+
                     // Read stdout and stderr concurrently; SSE writes are serialized via sseWriteLock
                     stdoutTask = Task.Run(async () =>
                     {
@@ -2271,26 +2329,34 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !requestAborted.IsCancellationRequested)
                 {
+                    try { keepaliveCts.Cancel(); } catch { /* ignore */ }
                     TryKillProcessTree(process);
+                    if (keepaliveTask != null)
+                    {
+                        try { await keepaliveTask; } catch { /* ignore */ }
+                    }
                     await SendEvent("error", $"Conversion timed out after {ConverterTimeout.TotalSeconds:F0}s.");
                     await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
                 catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
                 {
+                    try { keepaliveCts.Cancel(); } catch { /* ignore */ }
                     TryKillProcessTree(process);
                     return;
                 }
                 finally
                 {
+                    try { keepaliveCts.Cancel(); } catch { /* ignore */ }
                     TryKillProcessTree(process);
-                    if (stdoutTask != null || stderrTask != null)
+                    if (stdoutTask != null || stderrTask != null || keepaliveTask != null)
                     {
                         try
                         {
-                            var pending = new List<Task>(2);
+                            var pending = new List<Task>(3);
                             if (stdoutTask != null) pending.Add(stdoutTask);
                             if (stderrTask != null) pending.Add(stderrTask);
+                            if (keepaliveTask != null) pending.Add(keepaliveTask);
                             await Task.WhenAll(pending);
                         }
                         catch
