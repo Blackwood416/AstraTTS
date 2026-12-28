@@ -387,6 +387,213 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Config_SaveLoadAndDeserialize_SucceedWithSharedDeleteReaderAndFailCleanlyOnInvalidTargets()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_shared_delete_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string configPath = Path.Combine(tempDir, "config.yaml");
+            string bomConfigPath = Path.Combine(tempDir, "config_bom.yaml");
+            string badYamlPath = Path.Combine(tempDir, "bad.yaml");
+            string emptyYamlPath = Path.Combine(tempDir, "empty.yaml");
+            string dirAsTarget = Path.Combine(tempDir, "dir_target.yaml");
+            Directory.CreateDirectory(dirAsTarget);
+
+            try
+            {
+                var initial = new TTSConfig { DefaultAvatarId = "v0", Speed = 1.15f };
+                initial.Save(configPath);
+
+                // Hold an active shared-delete read handle while Save, Load, and DeserializeFile run concurrently
+                using (var heldReader = new FileStream(
+                    configPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                {
+                    var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+                    using var cts = new CancellationTokenSource();
+
+                    var writerTask = Task.Run(() =>
+                    {
+                        for (int i = 1; i <= 30; i++)
+                        {
+                            var next = initial.Clone();
+                            next.DefaultAvatarId = $"v{i}";
+                            next.Save(configPath);
+                        }
+                        cts.Cancel();
+                    });
+
+                    var loadTask = Task.Run(() =>
+                    {
+                        while (!cts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                var loaded = TTSConfig.Load(configPath);
+                                Assert.StartsWith("v", loaded.DefaultAvatarId);
+                            }
+                            catch (Exception ex)
+                            {
+                                exceptions.Add(ex);
+                            }
+                        }
+                    });
+
+                    var deserializeTask = Task.Run(() =>
+                    {
+                        while (!cts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                var deserialized = TTSConfig.DeserializeFile(configPath);
+                                Assert.StartsWith("v", deserialized.DefaultAvatarId);
+                            }
+                            catch (Exception ex)
+                            {
+                                exceptions.Add(ex);
+                            }
+                        }
+                    });
+
+                    await Task.WhenAll(writerTask, loadTask, deserializeTask);
+                    Assert.Empty(exceptions);
+                    Assert.True(heldReader.CanRead);
+                }
+
+                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+
+                // UTF-8 BOM files deserialize cleanly through the shared-delete reader
+                var bomBytes = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true)
+                    .GetBytes("DefaultAvatarId: bom_avatar\nSpeed: 1.5\n");
+                File.WriteAllBytes(bomConfigPath, bomBytes);
+                var bomConfig = TTSConfig.DeserializeFile(bomConfigPath);
+                Assert.Equal("bom_avatar", bomConfig.DefaultAvatarId);
+                Assert.Equal(1.5f, bomConfig.Speed);
+
+                // Invalid and empty files still fail strictly
+                File.WriteAllText(badYamlPath, "Avatars: [unterminated");
+                Assert.ThrowsAny<Exception>(() => TTSConfig.DeserializeFile(badYamlPath));
+
+                File.WriteAllText(emptyYamlPath, "   ");
+                Assert.Throws<InvalidDataException>(() => TTSConfig.DeserializeFile(emptyYamlPath));
+
+                // Directory targets still fail and clean up any temporary file
+                var dirSaveError = Assert.ThrowsAny<Exception>(() => initial.Save(dirAsTarget));
+                Assert.True(dirSaveError is IOException || dirSaveError is UnauthorizedAccessException, $"Unexpected save exception: {dirSaveError.GetType().Name}");
+                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Config_WindowsFileSharingRetry_RetriesTransientErrorsAndFailsFastOnPermanentErrors()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_retry_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string fileTarget = Path.Combine(tempDir, "config.yaml");
+
+            try
+            {
+                // Transient IOException and UnauthorizedAccessException succeed with bounded backoff on Windows
+                var delays = new List<int>();
+                int attempts = 0;
+                var result = TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        if (attempts == 1) throw new IOException("sharing violation");
+                        if (attempts == 2) throw new UnauthorizedAccessException("access denied");
+                        return "ok";
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms));
+
+                Assert.Equal("ok", result);
+                Assert.Equal(3, attempts);
+                Assert.Equal(new[] { 5, 10 }, delays);
+
+                // Exhausting transient failures stops after 6 attempts with total backoff under 200ms
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        throw new IOException("persistent lock");
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(6, attempts);
+                Assert.Equal(5, delays.Count);
+                Assert.True(delays.Sum() < 200, $"Expected total retry backoff under 200ms, got {delays.Sum()}ms");
+
+                // Permanent errors fail fast without retrying even on Windows
+                foreach (var permanentEx in new Exception[]
+                {
+                    new FileNotFoundException("missing"),
+                    new DirectoryNotFoundException("missing dir"),
+                    new InvalidDataException("empty")
+                })
+                {
+                    delays.Clear();
+                    attempts = 0;
+                    var thrown = Assert.ThrowsAny<Exception>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                        fileTarget,
+                        () =>
+                        {
+                            attempts++;
+                            throw permanentEx;
+                        },
+                        isWindows: () => true,
+                        sleep: ms => delays.Add(ms)));
+                    Assert.Same(permanentEx, thrown);
+                    Assert.Equal(1, attempts);
+                    Assert.Empty(delays);
+                }
+
+                // Existing directory targets fail fast without retrying even on Windows
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<UnauthorizedAccessException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    tempDir,
+                    () =>
+                    {
+                        attempts++;
+                        throw new UnauthorizedAccessException("target is directory");
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(1, attempts);
+                Assert.Empty(delays);
+
+                // Non-Windows platforms do not retry
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        throw new IOException("non-windows error");
+                    },
+                    isWindows: () => false,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(1, attempts);
+                Assert.Empty(delays);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
         public void Config_Load_ThrowsOnCorruptOrEmptyExistingFile()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_strict_{Guid.NewGuid():N}");
