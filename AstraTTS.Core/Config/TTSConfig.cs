@@ -816,12 +816,7 @@ namespace AstraTTS.Core.Config
         public static TTSConfig DeserializeFile(string path)
         {
             var fullPath = Path.GetFullPath(path);
-            string content;
-            using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var reader = new StreamReader(stream))
-            {
-                content = reader.ReadToEnd();
-            }
+            var content = ExecuteWithWindowsFileSharingRetry(fullPath, () => ReadAllTextSharedDelete(fullPath));
             if (string.IsNullOrWhiteSpace(content))
                 throw new InvalidDataException($"Config file '{fullPath}' is empty.");
 
@@ -922,20 +917,7 @@ namespace AstraTTS.Core.Config
             try
             {
                 WriteAllTextFlush(tempPath, FileMode.CreateNew, content);
-                // Retry atomic replacement briefly when a concurrent reader temporarily holds the target
-                // on Windows (sharing violation); fall back to in-place write only if replacement still fails.
-                for (int attempt = 1; ; attempt++)
-                {
-                    try
-                    {
-                        File.Move(tempPath, fullPath, overwrite: true);
-                        break;
-                    }
-                    catch (IOException) when (attempt < 20)
-                    {
-                        Thread.Sleep(5);
-                    }
-                }
+                ExecuteWithWindowsFileSharingRetry(fullPath, () => File.Move(tempPath, fullPath, overwrite: true));
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
@@ -964,6 +946,74 @@ namespace AstraTTS.Core.Config
                 TryDeleteFile(tempPath);
                 throw;
             }
+        }
+
+        private static readonly int[] WindowsSharingRetryDelaysMs = { 5, 10, 20, 40, 80 };
+
+        internal static T ExecuteWithWindowsFileSharingRetry<T>(
+            string targetPath,
+            Func<T> operation,
+            Func<bool>? isWindows = null,
+            Action<int>? sleep = null)
+        {
+            bool enableRetry = isWindows?.Invoke() ?? OperatingSystem.IsWindows();
+            var sleepAction = sleep ?? Thread.Sleep;
+
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return operation();
+                }
+                catch (Exception ex) when (enableRetry
+                    && attempt < WindowsSharingRetryDelaysMs.Length
+                    && IsTransientWindowsSharingException(ex, targetPath))
+                {
+                    sleepAction(WindowsSharingRetryDelaysMs[attempt]);
+                }
+            }
+        }
+
+        internal static void ExecuteWithWindowsFileSharingRetry(
+            string targetPath,
+            Action operation,
+            Func<bool>? isWindows = null,
+            Action<int>? sleep = null)
+        {
+            ExecuteWithWindowsFileSharingRetry<object?>(
+                targetPath,
+                () =>
+                {
+                    operation();
+                    return null;
+                },
+                isWindows,
+                sleep);
+        }
+
+        private static bool IsTransientWindowsSharingException(Exception ex, string targetPath)
+        {
+            if (ex is FileNotFoundException or DirectoryNotFoundException)
+                return false;
+
+            if (ex is not IOException and not UnauthorizedAccessException)
+                return false;
+
+            if (Directory.Exists(targetPath))
+                return false;
+
+            return true;
+        }
+
+        private static string ReadAllTextSharedDelete(string fullPath)
+        {
+            using var stream = new FileStream(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
         }
 
         private static void WriteAllTextFlush(string path, FileMode mode, string content)
