@@ -198,7 +198,7 @@ namespace AstraTTS.Web.Controllers
                     {
                         int originalIndex = validIndices[j];
                         var br = batchResults[j];
-                        results[originalIndex] = br with { Index = originalIndex, Text = request.Items[originalIndex]!.Text };
+                        results[originalIndex] = br with { Index = originalIndex, Text = validItems[j].Text };
                     }
                 }
                 catch (OperationCanceledException)
@@ -283,7 +283,8 @@ namespace AstraTTS.Web.Controllers
                 return BadRequest(new { error = envelopeError });
 
             var sw = Stopwatch.StartNew();
-            int count = request!.Items.Count;
+            var items = request!.Items!;
+            int count = items.Count;
             var prepared = PrepareBatch(request);
             var ct = HttpContext.RequestAborted;
 
@@ -313,7 +314,7 @@ namespace AstraTTS.Web.Controllers
                     var invalid = prepared.Results[i];
                     if (invalid == null) continue;
                     if (invalid.Success) succeeded++; else failed++;
-                    await WriteEventAsync(BuildBatchItemPayload(i, request.Items[i]?.Id, invalid,
+                    await WriteEventAsync(BuildBatchItemPayload(i, items[i]?.Id, invalid,
                         _sdk.SamplingRate, includeType: true));
                 }
 
@@ -322,9 +323,9 @@ namespace AstraTTS.Web.Controllers
                     await foreach (var br in _sdk.PredictBatchStreamAsync(prepared.ValidItems, ct).ConfigureAwait(false))
                     {
                         int originalIndex = prepared.ValidIndices[br.Index];
-                        var result = br with { Index = originalIndex, Text = request.Items[originalIndex]!.Text };
+                        var result = br with { Index = originalIndex, Text = prepared.ValidItems[br.Index].Text };
                         if (result.Success) succeeded++; else failed++;
-                        await WriteEventAsync(BuildBatchItemPayload(originalIndex, request.Items[originalIndex]?.Id, result,
+                        await WriteEventAsync(BuildBatchItemPayload(originalIndex, items[originalIndex]?.Id, result,
                             _sdk.SamplingRate, includeType: true));
                     }
                 }
@@ -395,13 +396,17 @@ namespace AstraTTS.Web.Controllers
 
         private (List<int> ValidIndices, List<TtsBatchRequestItem> ValidItems, TtsBatchItemResult?[] Results) PrepareBatch(TtsBatchRequest request)
         {
-            int count = request.Items.Count;
+            var items = request.Items;
+            if (items == null || items.Count == 0)
+                return (new List<int>(), new List<TtsBatchRequestItem>(), Array.Empty<TtsBatchItemResult?>());
+
+            int count = items.Count;
             var results = new TtsBatchItemResult?[count];
             var validIndices = new List<int>();
             var validItems = new List<TtsBatchRequestItem>();
             for (int i = 0; i < count; i++)
             {
-                var item = request.Items[i];
+                var item = items[i];
                 if (item == null || string.IsNullOrWhiteSpace(item.Text))
                 {
                     results[i] = new TtsBatchItemResult(i, item?.Text ?? "", false, null, "Text cannot be empty");

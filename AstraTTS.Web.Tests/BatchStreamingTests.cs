@@ -1,13 +1,23 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
+using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Controllers;
+using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace AstraTTS.Web.Tests
 {
@@ -400,6 +410,304 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(1, received);
             // PredictBatchStreamAsync must await Task.WhenAll(tasks) in finally before returning.
             Assert.True(slowEngine.SlowItemCompleted);
+        }
+
+        private sealed class BatchTestWebHost : IAsyncDisposable
+        {
+            private readonly WebApplication _app;
+            private readonly AstraTtsSdk _sdk;
+            private readonly TempResources _resources;
+            public HttpClient Client { get; }
+
+            private BatchTestWebHost(WebApplication app, AstraTtsSdk sdk, TempResources resources, Uri baseAddress)
+            {
+                _app = app;
+                _sdk = sdk;
+                _resources = resources;
+                Client = new HttpClient { BaseAddress = baseAddress };
+            }
+
+            public static async Task<BatchTestWebHost> StartAsync()
+            {
+                var res = new TempResources();
+                var config = new TTSConfig
+                {
+                    ResourcesDir = res.Root,
+                    DefaultAvatarId = "default",
+                    UseEngineV2 = true,
+                    PoolCapacity = 2,
+                    Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+                };
+                var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+                await sdk.InitializeAsync();
+
+                var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+                {
+                    EnvironmentName = Environments.Development,
+                    ApplicationName = typeof(TtsController).Assembly.GetName().Name
+                });
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["RateLimiting:Enabled"] = "false"
+                });
+
+                builder.Services.AddSingleton(sdk);
+                builder.Services.AddSingleton<StreamSessionManager>();
+                builder.Services.AddSingleton<AdminEndpointGuard>();
+                builder.Services.AddSingleton<OpenAIApiKeyGuard>();
+                builder.Services.AddControllers()
+                    .AddApplicationPart(typeof(TtsController).Assembly)
+                    .AddJsonOptions(options =>
+                    {
+                        options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+                        options.JsonSerializerOptions.WriteIndented = true;
+                    });
+                builder.Services.AddAstraRateLimiting(builder.Configuration);
+                builder.Services.AddAstraApiDocs(builder.Environment, builder.Configuration);
+
+                var app = builder.Build();
+                app.UseMiddleware<TtsExceptionMiddleware>();
+                app.UseRateLimiter();
+                app.MapAstraApiDocs();
+                app.MapControllers();
+
+                await app.StartAsync();
+
+                var server = app.Services.GetRequiredService<IServer>();
+                var address = server.Features.Get<IServerAddressesFeature>()!.Addresses.First();
+                return new BatchTestWebHost(app, sdk, res, new Uri(address));
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                Client.Dispose();
+                await _app.StopAsync();
+                await _app.DisposeAsync();
+                _sdk.Dispose();
+                _resources.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task HttpPipeline_PredictBatch_IsolatesEmptyWhitespaceNullAndMissingTextItems()
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            const string payload = """
+            {
+              "items": [
+                { "id": "ok", "text": "hello" },
+                { "id": "empty", "text": "" },
+                { "id": "ws", "text": "   " },
+                { "id": "null", "text": null },
+                { "id": "missing" }
+              ]
+            }
+            """;
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync("/api/tts/batch", content);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            string body = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+
+            Assert.Equal(5, root.GetProperty("count").GetInt32());
+            Assert.Equal(1, root.GetProperty("succeeded").GetInt32());
+            Assert.Equal(4, root.GetProperty("failed").GetInt32());
+
+            var items = root.GetProperty("items");
+            Assert.Equal(5, items.GetArrayLength());
+
+            Assert.True(items[0].GetProperty("success").GetBoolean());
+            Assert.Equal("ok", items[0].GetProperty("id").GetString());
+            Assert.Equal("hello", items[0].GetProperty("text").GetString());
+            Assert.False(string.IsNullOrEmpty(items[0].GetProperty("wavBase64").GetString()));
+
+            for (int i = 1; i < 5; i++)
+            {
+                Assert.False(items[i].GetProperty("success").GetBoolean());
+                Assert.Contains("empty", items[i].GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        [Fact]
+        public async Task HttpPipeline_PredictBatchStream_IsolatesEmptyWhitespaceNullAndMissingTextItems()
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            const string payload = """
+            {
+              "items": [
+                { "id": "ok", "text": "hello" },
+                { "id": "empty", "text": "" },
+                { "id": "ws", "text": "   " },
+                { "id": "null", "text": null },
+                { "id": "missing" }
+              ]
+            }
+            """;
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync("/api/tts/batch/stream", content);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType?.MediaType);
+
+            string body = await response.Content.ReadAsStringAsync();
+            var lines = body.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var events = lines.Select(l => JsonDocument.Parse(l).RootElement.Clone()).ToList();
+
+            Assert.Equal("start", events[0].GetProperty("type").GetString());
+            Assert.Equal(5, events[0].GetProperty("count").GetInt32());
+
+            var itemEvents = events.Where(e => e.GetProperty("type").GetString() == "item").ToList();
+            Assert.Equal(5, itemEvents.Count);
+
+            var okItem = itemEvents.Single(e => e.GetProperty("index").GetInt32() == 0);
+            Assert.True(okItem.GetProperty("success").GetBoolean());
+            Assert.Equal("ok", okItem.GetProperty("id").GetString());
+            Assert.False(string.IsNullOrEmpty(okItem.GetProperty("wavBase64").GetString()));
+
+            for (int i = 1; i < 5; i++)
+            {
+                var failedItem = itemEvents.Single(e => e.GetProperty("index").GetInt32() == i);
+                Assert.False(failedItem.GetProperty("success").GetBoolean());
+                Assert.Contains("empty", failedItem.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            var done = events[^1];
+            Assert.Equal("done", done.GetProperty("type").GetString());
+            Assert.Equal(5, done.GetProperty("count").GetInt32());
+            Assert.Equal(1, done.GetProperty("succeeded").GetInt32());
+            Assert.Equal(4, done.GetProperty("failed").GetInt32());
+        }
+
+        [Theory]
+        [InlineData("/api/tts/batch")]
+        [InlineData("/api/tts/batch/stream")]
+        public async Task HttpPipeline_BatchEndpoints_HandleNullElementInsideItems(string route)
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            const string payload = """{"items":[null,{"id":"ok","text":"hello"}]}""";
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync(route, content);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            string body = await response.Content.ReadAsStringAsync();
+
+            if (route.EndsWith("/stream", StringComparison.Ordinal))
+            {
+                var events = body.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(l => JsonDocument.Parse(l).RootElement.Clone())
+                    .ToList();
+                var itemEvents = events.Where(e => e.GetProperty("type").GetString() == "item").ToList();
+                Assert.Equal(2, itemEvents.Count);
+                Assert.False(itemEvents.Single(e => e.GetProperty("index").GetInt32() == 0).GetProperty("success").GetBoolean());
+                Assert.True(itemEvents.Single(e => e.GetProperty("index").GetInt32() == 1).GetProperty("success").GetBoolean());
+                var done = events[^1];
+                Assert.Equal(1, done.GetProperty("succeeded").GetInt32());
+                Assert.Equal(1, done.GetProperty("failed").GetInt32());
+            }
+            else
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                Assert.Equal(2, root.GetProperty("count").GetInt32());
+                Assert.Equal(1, root.GetProperty("succeeded").GetInt32());
+                Assert.Equal(1, root.GetProperty("failed").GetInt32());
+                var items = root.GetProperty("items");
+                Assert.False(items[0].GetProperty("success").GetBoolean());
+                Assert.True(items[1].GetProperty("success").GetBoolean());
+            }
+        }
+
+        [Theory]
+        [InlineData("/api/tts/batch", "{}")]
+        [InlineData("/api/tts/batch", """{"items":null}""")]
+        [InlineData("/api/tts/batch/stream", "{}")]
+        [InlineData("/api/tts/batch/stream", """{"items":null}""")]
+        public async Task HttpPipeline_BatchEndpoints_MissingOrNullItems_ReturnController400(string route, string payload)
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync(route, content);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            string body = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal("items cannot be empty", doc.RootElement.GetProperty("error").GetString());
+        }
+
+        [Theory]
+        [InlineData("/api/tts/batch")]
+        [InlineData("/api/tts/batch/stream")]
+        public async Task HttpPipeline_BatchEndpoints_AllEmptyItems_Return200WithZeroSucceeded(string route)
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            const string payload = """{"items":[{"id":"a","text":""},{"id":"b","text":"   "},{"id":"c"}]}""";
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync(route, content);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            string body = await response.Content.ReadAsStringAsync();
+
+            if (route.EndsWith("/stream", StringComparison.Ordinal))
+            {
+                var events = body.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(l => JsonDocument.Parse(l).RootElement.Clone())
+                    .ToList();
+                var done = events[^1];
+                Assert.Equal("done", done.GetProperty("type").GetString());
+                Assert.Equal(3, done.GetProperty("count").GetInt32());
+                Assert.Equal(0, done.GetProperty("succeeded").GetInt32());
+                Assert.Equal(3, done.GetProperty("failed").GetInt32());
+            }
+            else
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                Assert.Equal(3, root.GetProperty("count").GetInt32());
+                Assert.Equal(0, root.GetProperty("succeeded").GetInt32());
+                Assert.Equal(3, root.GetProperty("failed").GetInt32());
+            }
+        }
+
+        [Theory]
+        [InlineData("/api/tts/predict", """{"text":""}""")]
+        [InlineData("/api/tts/predict", """{"text":"   "}""")]
+        [InlineData("/api/tts/predict", """{"text":null}""")]
+        [InlineData("/api/tts/predict", "{}")]
+        [InlineData("/api/tts/stream/create", """{"text":""}""")]
+        [InlineData("/api/tts/stream/create", """{"text":"   "}""")]
+        [InlineData("/api/tts/stream/create", """{"text":null}""")]
+        [InlineData("/api/tts/stream/create", "{}")]
+        public async Task HttpPipeline_SingleItemEndpoints_StillReturn400OnBlankText(string route, string payload)
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var response = await host.Client.PostAsync(route, content);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        }
+
+        [Fact]
+        public async Task HttpPipeline_OpenApiSchema_GeneratesSuccessfullyWithNullableBatchProperties()
+        {
+            await using var host = await BatchTestWebHost.StartAsync();
+
+            var response = await host.Client.GetAsync("/openapi/v1.json");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+            string body = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            var schemas = doc.RootElement.GetProperty("components").GetProperty("schemas");
+            Assert.True(schemas.TryGetProperty("TtsRequest", out _));
+            Assert.True(schemas.TryGetProperty("TtsBatchRequest", out _));
         }
     }
 }
