@@ -190,7 +190,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 else
                 {
                     pinyins = GetPinyin(word);
-                    if (pinyins.Count > 0 && pinyins[0] != "SP")
+                    if (pinyins.Any(p => p != "SP"))
                     {
                         // --- 5. Correct Pronunciation (Polyphonic) ---
                         pinyins = _corrector.Correct(word, pinyins);
@@ -236,7 +236,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     pinyins = new List<string>(mergedCustomPinyins);
                 }
 
-                if (pinyins.Count == 0 || pinyins[0] == "SP")
+                if (pinyins.Count == 0 || pinyins.All(p => p == "SP"))
                 {
                     for (int ci = 0; ci < word.Length; ci++)
                     {
