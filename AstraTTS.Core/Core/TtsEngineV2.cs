@@ -24,6 +24,8 @@ namespace AstraTTS.Core.Core
     public class TtsEngineV2 : ITtsEngine
     {
         private readonly InferenceEngineV2 _engine = new();
+        private readonly SharedVulkanRuntimeRegistry? _vulkanRegistry;
+        private readonly SharedBertRegistry? _bertRegistry;
         private RobertaFeatureExtractor? _bert;
         private ChineseG2P? _chineseG2p;
         private EnglishG2P? _englishG2p;
@@ -60,8 +62,28 @@ namespace AstraTTS.Core.Core
         public bool IsVulkanActive => _engine.HasActiveVulkanBackend;
         public string ActiveDevice => _engine.ActiveDevice;
 
-        public async Task LoadAsync(TTSConfig config)
+        internal InferenceEngineV2 InferenceEngine => _engine;
+        internal BertBatcher? BertBatcher => _bertBatcher;
+        internal IBertEncoder? BertEncoder => _engine.BertBackend;
+        internal bool SkipG2pAndReferenceForTest { get; set; }
+
+        public TtsEngineV2()
+            : this(null, null)
         {
+        }
+
+        internal TtsEngineV2(SharedVulkanRuntimeRegistry? vulkanRegistry, SharedBertRegistry? bertRegistry)
+        {
+            _vulkanRegistry = vulkanRegistry;
+            _bertRegistry = bertRegistry;
+        }
+
+        public Task LoadAsync(TTSConfig config)
+            => LoadAsync(config, CancellationToken.None);
+
+        public async Task LoadAsync(TTSConfig config, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
 
             // 验证 V2 模型目录
@@ -73,11 +95,13 @@ namespace AstraTTS.Core.Core
             }
 
             IBertEncoder? nativeBert = null;
+            SharedBertRegistry.SharedBertLease? bertLease = null;
             bool engineOwnsBert = false;
             try
             {
                 await Task.Run(() =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     // 加载模型配置与每实例符号表（不写入全局静态 Symbols._dynamicSymbolToId，避免多模型并发互相覆盖）
                     var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
                     LoadModelConfig(modelConfigPath);
@@ -97,53 +121,116 @@ namespace AstraTTS.Core.Core
                             $"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）；" +
                             "V2 引擎已移除 ONNX Runtime 路径，请先运行 tools/converter/bert_safetensors.py 转换 bert.onnx");
                     }
-                    nativeBert = SafetensorsBertEncoder.Load(weightsPath);
-                    _bertBatcher = new BertBatcher(nativeBert, maxThreadsProvider: ResolveBertMaxThreads);
-                    Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
-                    Parallel.Invoke(
-                        () =>
-                        {
-                            _engine.LoadModels(config.ModelsV2Dir, config, nativeBert);
-                            engineOwnsBert = true;
-                        },
-                        () =>
-                        {
-                            if (File.Exists(config.TokenizerJsonPath))
-                                _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
-                        },
-                        () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
-                        () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
-                            config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
-                        () =>
-                        {
-                            // 日语 G2P (可选 - 词典目录存在时加载)
-                            if (Directory.Exists(config.JapaneseDictDir))
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_bertRegistry != null)
+                    {
+                        bertLease = _bertRegistry.Acquire(weightsPath, ResolveBertMaxThreads);
+                        nativeBert = bertLease.Encoder;
+                        _bertBatcher = bertLease.Batcher;
+                        Console.WriteLine($"[V2] 复用共享 safetensors BERT (RoBERTa)（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
+                    }
+                    else
+                    {
+                        nativeBert = SafetensorsBertEncoder.Load(weightsPath);
+                        _bertBatcher = new BertBatcher(nativeBert, maxThreadsProvider: ResolveBertMaxThreads);
+                        Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
+                    }
+
+                    var parallelOptions = new ParallelOptions { CancellationToken = cancellationToken };
+                    bool ownsBert = bertLease == null;
+                    if (SkipG2pAndReferenceForTest)
+                    {
+                        Parallel.Invoke(
+                            parallelOptions,
+                            () =>
                             {
-                                _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _engine.LoadModels(config.ModelsV2Dir, config, nativeBert, ownsBert, _vulkanRegistry, cancellationToken);
+                                engineOwnsBert = ownsBert;
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (File.Exists(config.TokenizerJsonPath))
+                                    _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
                             }
-                        }
-                    );
-                });
+                        );
+                    }
+                    else
+                    {
+                        Parallel.Invoke(
+                            parallelOptions,
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _engine.LoadModels(config.ModelsV2Dir, config, nativeBert, ownsBert, _vulkanRegistry, cancellationToken);
+                                engineOwnsBert = ownsBert;
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (File.Exists(config.TokenizerJsonPath))
+                                    _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
+                                    config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                // 日语 G2P (可选 - 词典目录存在时加载)
+                                if (Directory.Exists(config.JapaneseDictDir))
+                                {
+                                    _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                                }
+                            }
+                        );
+                    }
+                }, cancellationToken).ConfigureAwait(false);
 
-                if (_chineseG2p == null || _englishG2p == null)
-                    throw new Exception("G2P 核心初始化失败");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!SkipG2pAndReferenceForTest)
+                {
+                    if (_chineseG2p == null || _englishG2p == null)
+                        throw new Exception("G2P 核心初始化失败");
 
-                _englishG2p.DebugMode = config.DebugMode;
-                if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
-                if (_bert != null) _bert.DebugMode = config.DebugMode;
+                    _englishG2p.DebugMode = config.DebugMode;
+                    if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
+                    if (_bert != null) _bert.DebugMode = config.DebugMode;
 
-                _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
-                _mixedG2p.DebugMode = config.DebugMode;
+                    _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
+                    _mixedG2p.DebugMode = config.DebugMode;
+                }
+                else if (_bert != null)
+                {
+                    _bert.DebugMode = config.DebugMode;
+                }
 
-                _frontendResources = new SharedFrontendResources(_bert, _bertBatcher, _japaneseG2p);
+                _frontendResources = new SharedFrontendResources(_bert, (IDisposable?)bertLease ?? _bertBatcher, _japaneseG2p);
                 _ownsFrontendResources = true;
 
-                // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
-                await Task.Run(PrepareDefaultReference);
+                if (!SkipG2pAndReferenceForTest)
+                {
+                    // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
+                    await Task.Run(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        PrepareDefaultReference();
+                    }, cancellationToken).ConfigureAwait(false);
+                }
             }
             catch
             {
-                DisposeFailedLoad(nativeBert, engineOwnsBert);
+                DisposeFailedLoad(nativeBert, engineOwnsBert, bertLease);
                 throw;
             }
         }
@@ -168,7 +255,10 @@ namespace AstraTTS.Core.Core
                 : Symbols.GetIds(phones);
         }
 
-        private void DisposeFailedLoad(IBertEncoder? nativeBert, bool engineOwnsBert)
+        private void DisposeFailedLoad(
+            IBertEncoder? nativeBert,
+            bool engineOwnsBert,
+            SharedBertRegistry.SharedBertLease? bertLease)
         {
             var frontend = Interlocked.Exchange(ref _frontendResources, null);
             if (frontend != null)
@@ -178,7 +268,10 @@ namespace AstraTTS.Core.Core
             else
             {
                 _bert?.Dispose();
-                _bertBatcher?.Dispose();
+                if (bertLease != null)
+                    bertLease.Dispose();
+                else
+                    _bertBatcher?.Dispose();
                 _japaneseG2p?.Dispose();
             }
 
@@ -191,7 +284,7 @@ namespace AstraTTS.Core.Core
             _mixedG2p = null;
 
             _engine.Dispose();
-            if (!engineOwnsBert)
+            if (bertLease == null && !engineOwnsBert)
             {
                 try { (nativeBert as IDisposable)?.Dispose(); }
                 catch { /* best effort */ }

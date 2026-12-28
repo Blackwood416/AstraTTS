@@ -50,8 +50,12 @@ namespace AstraTTS.Core.Core
         public bool IsVulkanActive => false;
         public string ActiveDevice => "ONNX Runtime";
 
-        public async Task LoadAsync(TTSConfig config)
+        public Task LoadAsync(TTSConfig config)
+            => LoadAsync(config, CancellationToken.None);
+
+        public async Task LoadAsync(TTSConfig config, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
 
             // 验证 V1 模型目录
@@ -64,19 +68,36 @@ namespace AstraTTS.Core.Core
             // 异步并发加载资源
             await Task.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var opt = _engine.GetSessionOptions(config);
+                var parallelOptions = new ParallelOptions { CancellationToken = cancellationToken };
                 Parallel.Invoke(
-                    () => _engine.LoadModels(config.V1TtsDir, config, config.HubertPath, config.SpeakerEncoderPath),
+                    parallelOptions,
                     () =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _engine.LoadModels(config.V1TtsDir, config, config.HubertPath, config.SpeakerEncoderPath);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (File.Exists(config.BertModelPath) && File.Exists(config.TokenizerJsonPath))
                             _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, opt);
                     },
-                    () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
-                    () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
-                        config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
                     () =>
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
+                            config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode);
+                    },
+                    () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
                         // 日语 G2P (可选 - 词典目录存在时加载)
                         if (Directory.Exists(config.JapaneseDictDir))
                         {
@@ -88,8 +109,9 @@ namespace AstraTTS.Core.Core
                         }
                     }
                 );
-            });
+            }, cancellationToken).ConfigureAwait(false);
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (_chineseG2p == null || _englishG2p == null)
                 throw new Exception("G2P 核心初始化失败");
 
@@ -101,7 +123,11 @@ namespace AstraTTS.Core.Core
             _mixedG2p.DebugMode = config.DebugMode;
 
             // 预处理参考音频 (可能包含模型推理，保持在 Task.Run 里或之后执行)
-            await Task.Run(PrepareReference);
+            await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PrepareReference();
+            }, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>

@@ -31,12 +31,15 @@ namespace AstraTTS.Core.Core
         Task LoadAsync(Config.TTSConfig config);
 
         /// <summary>
-        /// 可取消地异步加载引擎所需的模型和资源。
+        /// 异步加载引擎所需的模型和资源（支持取消）。
         /// </summary>
         /// <param name="config">TTS 全局配置对象。</param>
         /// <param name="cancellationToken">取消令牌。</param>
         Task LoadAsync(Config.TTSConfig config, CancellationToken cancellationToken)
-            => LoadAsync(config);
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return LoadAsync(config);
+        }
 
         /// <summary>
         /// 执行异步推理并返回完整的音频数据及元数据。

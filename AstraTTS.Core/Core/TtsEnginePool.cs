@@ -115,6 +115,7 @@ namespace AstraTTS.Core.Core
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
             if (_isInitialized) return;
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -122,6 +123,7 @@ namespace AstraTTS.Core.Core
             try
             {
                 ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_isInitialized) return;
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -153,6 +155,7 @@ namespace AstraTTS.Core.Core
                         }
                     }
 
+                    cancellationToken.ThrowIfCancellationRequested();
                     lock (_stateLock)
                     {
                         if (_disposed)
