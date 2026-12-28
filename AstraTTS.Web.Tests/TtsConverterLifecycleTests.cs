@@ -10,6 +10,11 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
+    [CollectionDefinition("ConverterRun", DisableParallelization = true)]
+    public sealed class ConverterRunCollection
+    {
+    }
+
     [Collection("ConverterRun")]
     public class TtsConverterLifecycleTests
     {
