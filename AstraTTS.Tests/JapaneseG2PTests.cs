@@ -607,6 +607,74 @@ namespace AstraTTS.Tests
                 try { File.Delete(tempDict); } catch { }
             }
         }
+
+        [Fact]
+        public void Constructor_MissingDictionary_SkipsNativeInitializerAndReturnsFallbackSP()
+        {
+            string missingDir = Path.Combine(Path.GetTempPath(), $"nonexistent_dic_{Guid.NewGuid():N}");
+            int initializerCalls = 0;
+
+            using var g2p = new JapaneseG2P(
+                missingDir,
+                customDictPath: null,
+                openJTalkInitializer: _ =>
+                {
+                    initializerCalls++;
+                    throw new DllNotFoundException("Should not be called when dictionary is missing");
+                });
+
+            Assert.Equal(0, initializerCalls);
+            Assert.Equal(new[] { "SP" }, g2p.Process("こんにちは").Phones);
+            g2p.Dispose();
+            Assert.Equal(new[] { "SP" }, g2p.Process("こんにちは").Phones);
+        }
+
+        [Theory]
+        [InlineData("DllNotFoundException")]
+        [InlineData("BadImageFormatException")]
+        [InlineData("EntryPointNotFoundException")]
+        [InlineData("TypeInitializationException_DllNotFound")]
+        [InlineData("TypeInitializationException_BadImageFormat")]
+        public void Constructor_NativeLoadException_DegradesToFallbackSPAndDisposesSafely(string exceptionKind)
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_jp_dict_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                Exception toThrow = exceptionKind switch
+                {
+                    "DllNotFoundException" => new DllNotFoundException("Unable to load shared library 'openjtalk-lang'"),
+                    "BadImageFormatException" => new BadImageFormatException("An attempt was made to load a program with an incorrect format."),
+                    "EntryPointNotFoundException" => new EntryPointNotFoundException("Unable to find an entry point named 'OpenJTalk_initialize'."),
+                    "TypeInitializationException_DllNotFound" => new TypeInitializationException(
+                        "SharpOpenJTalk.Lang.OpenJTalkAPI",
+                        new DllNotFoundException("Unable to load shared library 'openjtalk-lang'")),
+                    "TypeInitializationException_BadImageFormat" => new TypeInitializationException(
+                        "SharpOpenJTalk.Lang.OpenJTalkAPI",
+                        new BadImageFormatException("Wrong architecture")),
+                    _ => throw new ArgumentOutOfRangeException(nameof(exceptionKind))
+                };
+
+                var g2p = new JapaneseG2P(
+                    tempDir,
+                    customDictPath: null,
+                    openJTalkInitializer: _ => throw toThrow);
+
+                var result = g2p.Process("こんにちは");
+                Assert.Equal(new[] { "SP" }, result.Phones);
+
+                // Ensure repeated disposal is safe when native API was never initialized
+                g2p.Dispose();
+                g2p.Dispose();
+
+                var afterDispose = g2p.Process("こんにちは");
+                Assert.Equal(new[] { "SP" }, afterDispose.Phones);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 
     /// <summary>
