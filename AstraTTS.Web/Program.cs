@@ -8,6 +8,12 @@ using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var fallbackUrl = ServerBindingResolver.ResolveFallbackUrl(args);
+if (!string.IsNullOrEmpty(fallbackUrl))
+{
+    builder.WebHost.UseUrls(fallbackUrl);
+}
+
 // 限制请求体大小（默认 1 MiB，可通过 Kestrel:Limits:MaxRequestBodySize 覆盖）
 builder.WebHost.ConfigureAstraKestrelLimits(builder.Configuration);
 

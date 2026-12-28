@@ -692,10 +692,18 @@ namespace AstraTTS.Core.Config
         [YamlIgnore]
         public static string LegacyConfigName => "config.json";
 
+        public const string ConfigPathEnvVar = "ASTRATTS_CONFIG";
+
         public static string DefaultConfigPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, DefaultConfigName);
 
         public static TTSConfig Load()
         {
+            var envConfigPath = Environment.GetEnvironmentVariable(ConfigPathEnvVar);
+            if (!string.IsNullOrWhiteSpace(envConfigPath))
+            {
+                return LoadOrCreate(envConfigPath.Trim());
+            }
+
             // Try CWD first
             if (File.Exists(DefaultConfigName)) return Load(DefaultConfigName);
             if (File.Exists(LegacyConfigName)) return Load(LegacyConfigName);
@@ -772,6 +780,12 @@ namespace AstraTTS.Core.Config
         public void Save(string path)
         {
             var fullPath = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
             var extension = Path.GetExtension(fullPath).ToLower();
             string content;
             if (extension == ".yaml" || extension == ".yml")
