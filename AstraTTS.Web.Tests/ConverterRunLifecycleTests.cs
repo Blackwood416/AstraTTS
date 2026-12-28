@@ -13,6 +13,9 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
+    [CollectionDefinition("ConverterRun", DisableParallelization = true)]
+    public class ConverterRunCollection { }
+
     [Collection("ConverterRun")]
     public class ConverterRunLifecycleTests
     {
