@@ -19,6 +19,7 @@ namespace AstraTTS.Core.Core
         private readonly Func<DateTime>? _utcNow;
         private TTSConfig _config;
         private readonly object _lock = new();
+        private readonly SemaphoreSlim _reloadLock = new(1, 1);
         private bool _disposed;
 
         /// <summary>
@@ -199,9 +200,18 @@ namespace AstraTTS.Core.Core
         public async Task ReloadConfigAsync()
         {
             ThrowIfDisposed();
-            var newConfig = TTSConfig.Reload();
-            await ApplyConfigAsync(newConfig).ConfigureAwait(false);
-            Console.WriteLine("[AstraTTS] Configuration reloaded successfully.");
+            await _reloadLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                ThrowIfDisposed();
+                var newConfig = TTSConfig.Reload();
+                await ApplyConfigCoreAsync(newConfig).ConfigureAwait(false);
+                Console.WriteLine("[AstraTTS] Configuration reloaded successfully.");
+            }
+            finally
+            {
+                _reloadLock.Release();
+            }
         }
 
         /// <summary>
@@ -209,6 +219,20 @@ namespace AstraTTS.Core.Core
         /// 不会从磁盘重新加载配置文件。
         /// </summary>
         public async Task ApplyConfigAsync(TTSConfig? config = null)
+        {
+            ThrowIfDisposed();
+            await _reloadLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await ApplyConfigCoreAsync(config).ConfigureAwait(false);
+            }
+            finally
+            {
+                _reloadLock.Release();
+            }
+        }
+
+        private async Task ApplyConfigCoreAsync(TTSConfig? config)
         {
             TTSConfig targetConfig;
             lock (_lock)
