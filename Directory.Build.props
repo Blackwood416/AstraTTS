@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <_RepoVersionFile>$(MSBuildThisFileDirectory)VERSION</_RepoVersionFile>
+    <_RepoVersion Condition="Exists('$(_RepoVersionFile)')">$([System.IO.File]::ReadAllText('$(_RepoVersionFile)').Trim())</_RepoVersion>
+    <Version Condition="'$(Version)' == '' and '$(_RepoVersion)' != ''">$(_RepoVersion)</Version>
+    <AssemblyVersion Condition="'$(AssemblyVersion)' == '' and '$(_RepoVersion)' != ''">$(_RepoVersion)</AssemblyVersion>
+  </PropertyGroup>
+</Project>
