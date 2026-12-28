@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
+    [Collection(nameof(ConfigStateCollection))]
     public class TtsControllerConfigTests
     {
         private sealed class ConfigurableFakeEngine : ITtsEngine
