@@ -102,6 +102,12 @@ def main() -> int:
             raise ValueError(f"{source_name}: non-finite values")
         tensors[mapping[source_name]] = converted
 
+    if len(tensors) != len(EXPECTED):
+        raise ValueError(f"expected {len(EXPECTED)} canonical tensors, got {len(tensors)}")
+    unused = sorted(set(initializers) - set(shapes))
+    if unused:
+        raise ValueError(f"unused initializers in vq_encoder.onnx: {unused[:8]}")
+
     save_file(tensors, str(output), metadata={
         "schema": "astratts-vq-encoder-inference-v1",
         "component": "vq_encoder",

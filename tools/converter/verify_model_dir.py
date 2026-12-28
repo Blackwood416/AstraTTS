@@ -22,6 +22,7 @@ Exit codes: ``0`` when the directory is valid (warnings allowed), ``1`` on error
 from __future__ import annotations
 
 import argparse
+import array
 import ast
 import hashlib
 import json
@@ -266,6 +267,10 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
 }
 
 SV_EMB_ELEMENTS = 20480
+SUPPORTED_EXPORT_PRECISIONS = ("fp32", "fp16-weights")
+NUMERIC_CHECK_MAX_TOL = 5e-3
+VALUE_CHECK_CHUNK_BYTES = 1024 * 1024
+FLOAT_DTYPES = frozenset({"F32", "F16", "BF16", "F64"})
 
 
 def _is_int(value: Any) -> bool:
@@ -371,6 +376,8 @@ def validate_config(
     load_error: str | None,
     fmt: str,
     report: dict[str, Any],
+    *,
+    strict: bool = False,
 ) -> None:
     entry = report["files"]["config.json"]
     if not path.is_file():
@@ -434,8 +441,24 @@ def validate_config(
                     entry["cfg_rate"] = cfg_rate
                     if float(cfg_rate) > 10:
                         _warn(report, "config.json", f"export_options.cfg_rate unusually large: {cfg_rate!r}")
+
+            precision = export_options.get("precision")
+            if precision is not None:
+                if not isinstance(precision, str) or precision not in SUPPORTED_EXPORT_PRECISIONS:
+                    _err(
+                        report,
+                        "config.json",
+                        f"export_options.precision must be one of {list(SUPPORTED_EXPORT_PRECISIONS)}, got {precision!r}",
+                    )
+                else:
+                    entry["precision"] = precision
+
+            _validate_numeric_check(export_options, fmt, report, entry, strict=strict)
     elif fmt == "v5":
-        _warn(report, "config.json", "export_options missing (V5 runtime defaults will be used)")
+        if strict:
+            _err(report, "config.json", "export_options missing (required in strict mode for V5)")
+        else:
+            _warn(report, "config.json", "export_options missing (V5 runtime defaults will be used)")
 
     if fmt == "v5":
         v5 = config.get("v5")
@@ -509,7 +532,150 @@ def _validate_v5_block(v5: dict[str, Any], report: dict[str, Any]) -> None:
             _err(report, "config.json", f"v5.spec_min ({spec_min}) must be < v5.spec_max ({spec_max})")
 
 
-def validate_safetensors(path: Path, component: str, report: dict[str, Any], entry: dict[str, Any]) -> None:
+def _validate_numeric_check(
+    export_options: dict[str, Any],
+    fmt: str,
+    report: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> None:
+    if "numeric_check" not in export_options or export_options["numeric_check"] is None:
+        if fmt == "v5":
+            msg = "export_options.numeric_check is missing (export parity was not recorded)"
+            if strict:
+                _err(report, "config.json", msg)
+            else:
+                _warn(report, "config.json", msg)
+        return
+
+    numeric_check = export_options["numeric_check"]
+    if not isinstance(numeric_check, dict):
+        _err(report, "config.json", f"export_options.numeric_check must be an object, got {type(numeric_check).__name__}")
+        return
+    if not numeric_check:
+        _err(report, "config.json", "export_options.numeric_check is empty (model was exported without numeric verification)")
+        return
+
+    max_err = 0.0
+    valid_count = 0
+    for check_name, value in numeric_check.items():
+        if not _is_number(value) or not math.isfinite(float(value)):
+            _err(
+                report,
+                "config.json",
+                f"export_options.numeric_check.{check_name} must be a finite number, got {value!r}",
+            )
+            continue
+        fval = float(value)
+        if fval < 0.0 or fval > NUMERIC_CHECK_MAX_TOL:
+            _err(
+                report,
+                "config.json",
+                f"export_options.numeric_check.{check_name} out of range [0, {NUMERIC_CHECK_MAX_TOL:g}]: {fval!r}",
+            )
+            continue
+        valid_count += 1
+        if fval > max_err:
+            max_err = fval
+
+    entry["numeric_check_count"] = len(numeric_check)
+    if valid_count > 0:
+        entry["numeric_check_max"] = max_err
+
+
+def _find_non_finite_in_chunk(chunk: bytes, dtype: str, base_index: int) -> tuple[int, str] | None:
+    elem_size = DTYPE_SIZES[dtype]
+    count = len(chunk) // elem_size
+    if count == 0:
+        return None
+
+    if dtype == "F32":
+        values = array.array("f")
+        values.frombytes(chunk)
+        if sys.byteorder != "little":
+            values.byteswap()
+        if math.isfinite(sum(values)):
+            return None
+        for idx, val in enumerate(values):
+            if not math.isfinite(val):
+                return base_index + idx, ("NaN" if math.isnan(val) else "Inf")
+        return None
+
+    if dtype == "F16":
+        values = struct.unpack(f"<{count}e", chunk)
+        if math.isfinite(sum(values)):
+            return None
+        for idx, val in enumerate(values):
+            if not math.isfinite(val):
+                return base_index + idx, ("NaN" if math.isnan(val) else "Inf")
+        return None
+
+    if dtype == "F64":
+        values = array.array("d")
+        values.frombytes(chunk)
+        if sys.byteorder != "little":
+            values.byteswap()
+        if math.isfinite(sum(values)):
+            return None
+        for idx, val in enumerate(values):
+            if not math.isfinite(val):
+                return base_index + idx, ("NaN" if math.isnan(val) else "Inf")
+        return None
+
+    if dtype == "BF16":
+        raw_bits = array.array("H")
+        raw_bits.frombytes(chunk)
+        if sys.byteorder != "little":
+            raw_bits.byteswap()
+        for idx, bits in enumerate(raw_bits):
+            if (bits & 0x7F80) == 0x7F80:
+                kind = "NaN" if (bits & 0x007F) != 0 else "Inf"
+                return base_index + idx, kind
+        return None
+
+    return None
+
+
+def _scan_float_payload(
+    stream: Any,
+    file_offset: int,
+    byte_length: int,
+    dtype: str,
+    chunk_bytes: int = VALUE_CHECK_CHUNK_BYTES,
+) -> tuple[int, str] | None:
+    if byte_length <= 0 or dtype not in FLOAT_DTYPES:
+        return None
+    elem_size = DTYPE_SIZES[dtype]
+    # Keep F16 unpack chunks modest to bound peak memory while remaining fast.
+    if dtype == "F16":
+        chunk_bytes = min(chunk_bytes, 128 * 1024)
+    step = max(elem_size, (chunk_bytes // elem_size) * elem_size)
+
+    stream.seek(file_offset)
+    remaining = byte_length
+    elem_index = 0
+    while remaining > 0:
+        to_read = step if remaining > step else remaining
+        chunk = stream.read(to_read)
+        if len(chunk) != to_read:
+            return elem_index, "truncated"
+        bad = _find_non_finite_in_chunk(chunk, dtype, elem_index)
+        if bad is not None:
+            return bad
+        elem_index += to_read // elem_size
+        remaining -= to_read
+    return None
+
+
+def validate_safetensors(
+    path: Path,
+    component: str,
+    report: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    check_values: bool = False,
+) -> None:
     filename = path.name if not entry.get("shared") else "bert.safetensors"
     if not path.is_file():
         _err(report, filename, "missing required file")
@@ -681,6 +847,35 @@ def validate_safetensors(path: Path, component: str, report: dict[str, Any], ent
         if prev_end != data_len:
             _warn(report, filename, f"tensor data covers {prev_end} of {data_len} bytes")
 
+    if check_values and tensors:
+        data_base = 8 + header_len
+        scannable = [
+            (tensor["offsets"][0], tensor["offsets"][1], name, tensor["dtype"])
+            for name, tensor in tensors.items()
+            if tensor["dtype"] in FLOAT_DTYPES
+            and tensor["offsets"][1] > tensor["offsets"][0]
+            and tensor["offsets"][1] <= data_len
+            and (tensor["offsets"][1] - tensor["offsets"][0])
+            == math.prod(tensor["shape"]) * DTYPE_SIZES[tensor["dtype"]]
+        ]
+        scannable.sort(key=lambda item: item[0])
+        non_finite_tensors: list[str] = []
+        with path.open("rb") as stream:
+            for start, end, name, dtype in scannable:
+                bad = _scan_float_payload(stream, data_base + start, end - start, dtype)
+                if bad is not None:
+                    elem_idx, kind = bad
+                    non_finite_tensors.append(name)
+                    if len(non_finite_tensors) <= 10:
+                        _err(
+                            report,
+                            filename,
+                            f"tensor {name}: contains non-finite value ({kind} at element {elem_idx})",
+                        )
+        entry["values_checked"] = True
+        if non_finite_tensors:
+            entry["non_finite_tensors"] = non_finite_tensors
+
 
 def _validate_quantized_gpt_step(tensors: dict[str, dict[str, Any]], report: dict[str, Any], filename: str) -> None:
     expected_weights: list[str] = []
@@ -720,7 +915,13 @@ def _validate_quantized_gpt_step(tensors: dict[str, dict[str, Any]], report: dic
             _err(report, filename, f"tensor {scale_name}: expected dtype F32, got {scale['dtype']}")
 
 
-def validate_sv_emb(path: Path, report: dict[str, Any], entry: dict[str, Any]) -> None:
+def validate_sv_emb(
+    path: Path,
+    report: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    check_values: bool = False,
+) -> None:
     if not path.is_file():
         _err(report, "sv_emb.npy", "missing required file")
         return
@@ -793,6 +994,15 @@ def validate_sv_emb(path: Path, report: dict[str, Any], entry: dict[str, Any]) -
     expected_size = header_offset + header_len + elements * 4
     if size != expected_size:
         _err(report, "sv_emb.npy", f"file size {size} does not match expected {expected_size} bytes")
+        return
+
+    if check_values and not entry.get("errors"):
+        with path.open("rb") as stream:
+            bad = _scan_float_payload(stream, header_offset + header_len, elements * 4, "F32")
+        entry["values_checked"] = True
+        if bad is not None:
+            elem_idx, kind = bad
+            _err(report, "sv_emb.npy", f"contains non-finite value ({kind} at element {elem_idx})")
 
 
 def _sha256_file(path: Path) -> str:
@@ -888,6 +1098,8 @@ def verify_model_dir(
     fmt: str = "auto",
     shared_bert: str | Path | None = None,
     check_sources: bool = False,
+    check_values: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Verify ``model_dir`` and return a structured report (never raises for invalid dirs)."""
     model_path = Path(model_dir).expanduser()
@@ -936,7 +1148,7 @@ def verify_model_dir(
     report["format_source"] = format_source
 
     _new_entry(report, "config.json", "config")
-    validate_config(config_path, config_data, config_load_error, resolved_format, report)
+    validate_config(config_path, config_data, config_load_error, resolved_format, report, strict=strict)
 
     components = V2_COMPONENTS if resolved_format == "v2" else V5_COMPONENTS
     for component in components:
@@ -951,7 +1163,7 @@ def verify_model_dir(
                     filename,
                     f"not in model directory; validating shared BERT at {shared_bert_path}",
                 )
-                validate_safetensors(shared_bert_path, component, report, entry)
+                validate_safetensors(shared_bert_path, component, report, entry, check_values=check_values)
             else:
                 entry["path"] = str(model_file)
                 _err(
@@ -961,7 +1173,7 @@ def verify_model_dir(
                 )
         else:
             entry["path"] = str(model_file)
-            validate_safetensors(model_file, component, report, entry)
+            validate_safetensors(model_file, component, report, entry, check_values=check_values)
 
     if resolved_format == "v5" and (model_path / "sovits.safetensors").is_file():
         _warn(report, None, "sovits.safetensors is present in a V5 model directory (unused by the V5 runtime)")
@@ -975,7 +1187,7 @@ def verify_model_dir(
             sv_entry["optional"] = True
             _warn(report, "sv_emb.npy", "not present (optional for V5)")
     else:
-        validate_sv_emb(sv_path, report, sv_entry)
+        validate_sv_emb(sv_path, report, sv_entry, check_values=check_values)
 
     if check_sources:
         _check_sources_impl(report, model_path, shared_bert_path)
@@ -1003,6 +1215,8 @@ def format_report(report: dict[str, Any]) -> str:
                 details.append(f"sample_steps={entry.get('sample_steps')}")
             if entry.get("cfg_rate") is not None:
                 details.append(f"cfg_rate={entry.get('cfg_rate')}")
+            if entry.get("precision") is not None:
+                details.append(f"precision={entry.get('precision')}")
             lines.append(f"  {status} config.json: " + ", ".join(details))
         elif kind == "safetensors":
             dtypes = "/".join(entry.get("dtypes") or []) or "?"
@@ -1044,6 +1258,16 @@ def main(argv: list[str] | None = None) -> int:
         help="verify __metadata__.source_sha256 against available source ONNX/checkpoint files",
     )
     parser.add_argument(
+        "--check-values",
+        action="store_true",
+        help="stream F32/F16 tensor payloads and sv_emb.npy in bounded chunks to reject NaN/Inf values",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="treat missing V5 export_options.numeric_check as an error instead of a warning",
+    )
+    parser.add_argument(
         "--shared-bert",
         type=Path,
         default=None,
@@ -1057,6 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
         fmt=args.format,
         shared_bert=args.shared_bert,
         check_sources=args.check_sources,
+        check_values=args.check_values,
+        strict=args.strict,
     )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

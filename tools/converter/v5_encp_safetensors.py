@@ -27,6 +27,7 @@ except ImportError:  # bundled runtime may not ship safetensors
 
 SCHEMA = "astratts-v5-encp-inference-v1"
 COMPONENT = "v5_encp"
+EXPECTED_TENSOR_COUNT = 292
 
 # Anonymous MatMul weights in ref_enc (ONNX MatMul layout [in, out]).
 _REF_MATMUL_MAP = {
@@ -110,12 +111,16 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
             cast_src[node.output[0]] = node.input[0]
 
     tensors: dict[str, np.ndarray] = {}
+    used: set[str] = set()
     for t in graph.initializer:
         if t.name.startswith("onnx::"):
             continue
         name = t.name[:-len("__fp16")] if t.name.endswith("__fp16") else t.name
-        arr = numpy_helper.to_array(t).astype(np.float32, copy=False)
-        tensors[name] = np.ascontiguousarray(arr)
+        arr = np.ascontiguousarray(numpy_helper.to_array(t).astype(np.float32, copy=False))
+        if not np.isfinite(arr).all():
+            raise ValueError(f"{name}: non-finite values")
+        used.add(t.name)
+        tensors[name] = arr
 
     # Anonymous weights consumed by ref_enc MatMul and wns1 Conv nodes.
     for node in graph.node:
@@ -124,10 +129,13 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
             if src is None:
                 raise SystemExit(f"missing MatMul weight for {node.name}")
             dst = _REF_MATMUL_MAP[node.name]
-            arr = numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False)
+            arr = np.ascontiguousarray(numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False))
+            if not np.isfinite(arr).all():
+                raise ValueError(f"{dst}: non-finite values")
             if dst in tensors:
                 raise SystemExit(f"duplicate weight {dst}")
-            tensors[dst] = np.ascontiguousarray(arr)
+            used.add(src)
+            tensors[dst] = arr
         elif node.op_type == "Conv" and node.name.startswith("/enc/"):
             src = _resolve_initializer(node.input[1], initializers, cast_src)
             if src is None:
@@ -139,10 +147,13 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
             if layer.endswith("_1") and layer[:-2].startswith(("in_layers.", "res_skip_layers.")):
                 layer = layer[:-2]
             dst = f"wns1.enc.{layer}.weight"
-            arr = numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False)
+            used.add(src)
             if dst in tensors:
                 continue
-            tensors[dst] = np.ascontiguousarray(arr)
+            arr = np.ascontiguousarray(numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False))
+            if not np.isfinite(arr).all():
+                raise ValueError(f"{dst}: non-finite values")
+            tensors[dst] = arr
 
     for name, shape in _EXPECTED.items():
         if name not in tensors:
@@ -190,6 +201,15 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
         out_ch = 1024 if i < 7 else 512
         if tuple(tensors[rw].shape) != (out_ch, 512, 1) or tuple(tensors[rb].shape) != (out_ch,):
             raise SystemExit(f"bad res_skip_layers.{i}")
+
+    for name, arr in tensors.items():
+        if not np.isfinite(arr).all():
+            raise ValueError(f"{name}: non-finite values")
+    if len(tensors) != EXPECTED_TENSOR_COUNT:
+        raise ValueError(f"expected {EXPECTED_TENSOR_COUNT} canonical tensors, got {len(tensors)}")
+    unused = sorted(set(initializers) - used)
+    if unused:
+        raise ValueError(f"unused initializers in v5_encp.onnx: {unused[:8]}")
 
     metadata = {
         "schema": SCHEMA,

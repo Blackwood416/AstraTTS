@@ -81,26 +81,41 @@ def build_synthetic_cfm_step_onnx(
             return plain_name
         return init_name
 
-    def add_named(suffix: str, shape: tuple[int, ...], fill_value: float = 0.0) -> None:
+    def add_named(suffix: str, shape: tuple[int, ...], fill_value: float = 0.0) -> str | None:
         if suffix in omit_named:
-            return
-        add_weight("dit." + suffix, shape, fill_value=fill_value)
+            return None
+        return add_weight("dit." + suffix, shape, fill_value=fill_value)
 
-    def add_matmul(node_name: str, shape: tuple[int, ...], fill_value: float = 0.0) -> None:
+    def add_matmul(
+        node_name: str,
+        shape: tuple[int, ...],
+        fill_value: float = 0.0,
+        bias_input: str | None = None,
+    ) -> None:
         raw_name = "onnx::MatMul_" + node_name.strip("/").replace("/", "_")
         weight_input = add_weight(raw_name, shape, fill_value=fill_value)
+        mm_out = node_name + "_out"
         nodes.append(
             helper.make_node(
                 "MatMul",
                 ["dummy_in", weight_input],
-                [node_name + "_out"],
+                [mm_out],
                 name=node_name,
             )
         )
+        if bias_input is not None:
+            nodes.append(
+                helper.make_node(
+                    "Add",
+                    [mm_out, bias_input],
+                    [node_name + "_bias_out"],
+                    name=node_name + "_Add",
+                )
+            )
 
-    # Required Constant nodes.
-    time_freq = np.arange(128, dtype=np.float32).reshape(1, 128) * 0.01
-    rope_freq = np.arange(32, dtype=np.float32) * 0.05
+    # Required Constant nodes (strictly decreasing schedules in (0, 1] with Mul consumers).
+    time_freq = np.exp(-np.arange(128, dtype=np.float32) * (np.log(10000.0) / 127.0)).reshape(1, 128)
+    rope_freq = (1.0 / (10000.0 ** (np.arange(0, 64, 2, dtype=np.float32) / 64.0))).astype(np.float32)
     nodes.append(
         helper.make_node(
             "Constant",
@@ -111,10 +126,26 @@ def build_synthetic_cfm_step_onnx(
     )
     nodes.append(
         helper.make_node(
+            "Mul",
+            ["dummy_in", "/time_embed/time_embed/Constant_2_output_0"],
+            ["/time_embed/time_embed/Mul_output_0"],
+            name="/time_embed/time_embed/Mul",
+        )
+    )
+    nodes.append(
+        helper.make_node(
             "Constant",
             [],
             ["/Constant_8_output_0"],
             value=numpy_helper.from_array(rope_freq),
+        )
+    )
+    nodes.append(
+        helper.make_node(
+            "Mul",
+            ["dummy_in", "/Constant_8_output_0"],
+            ["/Mul_rope_output_0"],
+            name="/Mul_rope",
         )
     )
 
@@ -154,8 +185,8 @@ def build_synthetic_cfm_step_onnx(
     # Final AdaLN + projection.
     add_named("norm_out.linear.weight", (2048, 1024), fill_value=0.0)
     add_named("norm_out.linear.bias", (2048,), fill_value=0.0)
-    add_named("proj_out.bias", (extractor.MEL,), fill_value=0.0)
-    add_matmul("/proj_out/MatMul", (1024, extractor.MEL), fill_value=0.5)
+    proj_out_bias = add_named("proj_out.bias", (extractor.MEL,), fill_value=0.0)
+    add_matmul("/proj_out/MatMul", (1024, extractor.MEL), fill_value=0.5, bias_input=proj_out_bias)
 
     # Transformer blocks.
     for n in range(blocks):
@@ -163,14 +194,14 @@ def build_synthetic_cfm_step_onnx(
         add_named(f"{base}.attn_norm.linear.weight", (6144, 1024), fill_value=0.0)
         add_named(f"{base}.attn_norm.linear.bias", (6144,), fill_value=0.0)
         for proj_name in ("to_q", "to_k", "to_v"):
-            add_matmul(f"/{base}/attn/{proj_name}/MatMul", (1024, 1024), fill_value=0.0)
-            add_named(f"{base}.attn.{proj_name}.bias", (1024,), fill_value=0.0)
-        add_matmul(f"/{base}/attn/to_out.0/MatMul", (1024, 1024), fill_value=0.0)
-        add_named(f"{base}.attn.to_out.0.bias", (1024,), fill_value=0.0)
-        add_matmul(f"/{base}/ff/ff/ff.0/ff.0.0/MatMul", (1024, extractor.FFN), fill_value=0.0)
-        add_named(f"{base}.ff.ff.0.0.bias", (extractor.FFN,), fill_value=0.0)
-        add_matmul(f"/{base}/ff/ff/ff.2/MatMul", (extractor.FFN, 1024), fill_value=0.0)
-        add_named(f"{base}.ff.ff.2.bias", (1024,), fill_value=0.0)
+            bias_inp = add_named(f"{base}.attn.{proj_name}.bias", (1024,), fill_value=0.0)
+            add_matmul(f"/{base}/attn/{proj_name}/MatMul", (1024, 1024), fill_value=0.0, bias_input=bias_inp)
+        to_out_bias = add_named(f"{base}.attn.to_out.0.bias", (1024,), fill_value=0.0)
+        add_matmul(f"/{base}/attn/to_out.0/MatMul", (1024, 1024), fill_value=0.0, bias_input=to_out_bias)
+        ff1_bias = add_named(f"{base}.ff.ff.0.0.bias", (extractor.FFN,), fill_value=0.0)
+        add_matmul(f"/{base}/ff/ff/ff.0/ff.0.0/MatMul", (1024, extractor.FFN), fill_value=0.0, bias_input=ff1_bias)
+        ff2_bias = add_named(f"{base}.ff.ff.2.bias", (1024,), fill_value=0.0)
+        add_matmul(f"/{base}/ff/ff/ff.2/MatMul", (extractor.FFN, 1024), fill_value=0.0, bias_input=ff2_bias)
 
     for extra_name, extra_arr in extra_initializers.items():
         initializers.append(numpy_helper.from_array(extra_arr, name=extra_name))

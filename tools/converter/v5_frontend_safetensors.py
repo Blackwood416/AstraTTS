@@ -81,6 +81,8 @@ def main() -> int:
     missing = sorted(set(EXPECTED_SHAPES.values()) - set(tensors))
     if missing:
         raise ValueError(f"v5_frontend graph is missing constants: {missing}")
+    if len(tensors) != len(EXPECTED_SHAPES):
+        raise ValueError(f"expected {len(EXPECTED_SHAPES)} canonical tensors, got {len(tensors)}")
 
     save_file(tensors, str(output), metadata={
         "schema": "astratts-v5-frontend-inference-v1",
