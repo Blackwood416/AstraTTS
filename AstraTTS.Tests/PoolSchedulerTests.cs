@@ -285,7 +285,7 @@ namespace AstraTTS.Tests
             var config = new TTSConfig
             {
                 PoolCapacity = 1,
-                MaxQueueDepth = 2,
+                MaxQueueDepth = 2, // default split: High=1, Normal=1
                 QueueRetryAfterSeconds = 5,
                 QueueTimeoutMs = 15000
             };
@@ -300,13 +300,96 @@ namespace AstraTTS.Tests
             await WaitUntilAsync(() => pool.QueuedWaiters == 2);
 
             var ex = await Assert.ThrowsAsync<TtsQueueFullException>(() => pool.LeaseAsync(EngineLeasePriority.Normal));
-            Assert.Equal(2, ex.MaxQueueDepth);
+            Assert.Equal(1, ex.MaxQueueDepth);
+            Assert.Equal(EngineLeasePriority.Normal, ex.Priority);
             Assert.Equal(5, ex.RetryAfterSeconds);
 
             cts.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => w1);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => w2);
             Assert.Equal(0, pool.QueuedWaiters);
+        }
+
+        [Fact]
+        public async Task Pool_NormalQueueFull_StillAdmitsHighPriorityWaiter()
+        {
+            // Only MaxQueueDepth is configured; default split reserves High headroom (High=1, Normal=3).
+            var config = new TTSConfig
+            {
+                PoolCapacity = 1,
+                MaxQueueDepth = 4,
+                QueueRetryAfterSeconds = 2,
+                QueueTimeoutMs = 15000
+            };
+            using var pool = new TtsEnginePool(config, _ => new GatedEngine());
+            await pool.InitializeAsync();
+
+            var active = await pool.LeaseAsync(EngineLeasePriority.Normal);
+            using var normalCts = new CancellationTokenSource();
+            var n1 = pool.LeaseAsync(EngineLeasePriority.Normal, normalCts.Token);
+            var n2 = pool.LeaseAsync(EngineLeasePriority.Normal, normalCts.Token);
+            var n3 = pool.LeaseAsync(EngineLeasePriority.Normal, normalCts.Token);
+
+            await WaitUntilAsync(() => pool.NormalQueueDepth == 3);
+
+            // Normal lane is now full -> 4th Normal request is rejected.
+            var normalEx = await Assert.ThrowsAsync<TtsQueueFullException>(() => pool.LeaseAsync(EngineLeasePriority.Normal));
+            Assert.Equal(3, normalEx.MaxQueueDepth);
+            Assert.Equal(EngineLeasePriority.Normal, normalEx.Priority);
+
+            // High lane still has reserved capacity -> enters _highQueue and succeeds when active lease is released.
+            var highTask = pool.LeaseAsync(EngineLeasePriority.High);
+            await WaitUntilAsync(() => pool.HighQueueDepth == 1);
+
+            active.Dispose();
+            using var highLease = await highTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(highLease.Engine);
+            Assert.Equal(0, pool.HighQueueDepth);
+
+            normalCts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => n1);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => n2);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => n3);
+        }
+
+        [Fact]
+        public async Task Pool_ExplicitPerLaneCaps_EnforcedIndependently()
+        {
+            var config = new TTSConfig
+            {
+                PoolCapacity = 1,
+                MaxQueueDepth = 64,
+                MaxNormalQueueDepth = 1,
+                MaxHighQueueDepth = 2,
+                QueueRetryAfterSeconds = 3,
+                QueueTimeoutMs = 15000
+            };
+            using var pool = new TtsEnginePool(config, _ => new GatedEngine());
+            await pool.InitializeAsync();
+
+            var active = await pool.LeaseAsync(EngineLeasePriority.Normal);
+            using var cts = new CancellationTokenSource();
+
+            var n1 = pool.LeaseAsync(EngineLeasePriority.Normal, cts.Token);
+            await WaitUntilAsync(() => pool.NormalQueueDepth == 1);
+
+            var normalEx = await Assert.ThrowsAsync<TtsQueueFullException>(() => pool.LeaseAsync(EngineLeasePriority.Normal));
+            Assert.Equal(1, normalEx.MaxQueueDepth);
+            Assert.Equal(EngineLeasePriority.Normal, normalEx.Priority);
+
+            var h1 = pool.LeaseAsync(EngineLeasePriority.High, cts.Token);
+            var h2 = pool.LeaseAsync(EngineLeasePriority.High, cts.Token);
+            await WaitUntilAsync(() => pool.HighQueueDepth == 2);
+
+            var highEx = await Assert.ThrowsAsync<TtsQueueFullException>(() => pool.LeaseAsync(EngineLeasePriority.High));
+            Assert.Equal(2, highEx.MaxQueueDepth);
+            Assert.Equal(EngineLeasePriority.High, highEx.Priority);
+
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => n1);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h1);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h2);
+            active.Dispose();
         }
 
         [Fact]

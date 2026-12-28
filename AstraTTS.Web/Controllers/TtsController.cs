@@ -282,13 +282,7 @@ namespace AstraTTS.Web.Controllers
             int count = request!.Items.Count;
             var prepared = PrepareBatch(request);
             var ct = HttpContext.RequestAborted;
-
-            Response.StatusCode = 200;
-            Response.ContentType = "application/x-ndjson; charset=utf-8";
-            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
-            Response.Headers.Append("X-Accel-Buffering", "no");
-            Response.Headers.Append("X-Batch-Count", count.ToString());
-            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            bool streamStarted = false;
 
             async Task WriteEventAsync(object payload)
             {
@@ -299,8 +293,19 @@ namespace AstraTTS.Web.Controllers
 
             int succeeded = 0;
             int failed = 0;
-            try
+
+            async Task EnsureStreamStartedAsync()
             {
+                if (streamStarted) return;
+                streamStarted = true;
+
+                Response.StatusCode = 200;
+                Response.ContentType = "application/x-ndjson; charset=utf-8";
+                Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+                Response.Headers.Append("X-Accel-Buffering", "no");
+                Response.Headers.Append("X-Batch-Count", count.ToString());
+                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+
                 await WriteEventAsync(new { type = "start", count, totalMs = 0.0 });
 
                 // 先输出校验失败的项，再按完成顺序流式输出有效项。
@@ -312,11 +317,15 @@ namespace AstraTTS.Web.Controllers
                     await WriteEventAsync(BuildBatchItemPayload(i, request.Items[i]?.Id, invalid,
                         _sdk.SamplingRate, includeType: true));
                 }
+            }
 
+            try
+            {
                 if (prepared.ValidItems.Count > 0)
                 {
                     await foreach (var br in _sdk.PredictBatchStreamAsync(prepared.ValidItems, ct).ConfigureAwait(false))
                     {
+                        await EnsureStreamStartedAsync();
                         int originalIndex = prepared.ValidIndices[br.Index];
                         var result = br with { Index = originalIndex, Text = request.Items[originalIndex]!.Text };
                         if (result.Success) succeeded++; else failed++;
@@ -324,6 +333,8 @@ namespace AstraTTS.Web.Controllers
                             _sdk.SamplingRate, includeType: true));
                     }
                 }
+
+                await EnsureStreamStartedAsync();
 
                 sw.Stop();
                 await WriteEventAsync(new
@@ -340,7 +351,7 @@ namespace AstraTTS.Web.Controllers
             {
                 return new EmptyResult();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (streamStarted || Response.HasStarted)
             {
                 try
                 {
@@ -698,15 +709,6 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
-            Response.ContentType = "audio/pcm";
-            Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
-            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
-            Response.Headers.Append("X-Accel-Buffering", "no");
-            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
-            Response.Headers.Append("X-Audio-Channels", "1");
-            Response.Headers.Append("X-Audio-Format", "f32le");
-            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
-
             var options = new TtsOptions
             {
                 Speed = session.Speed,
@@ -720,10 +722,23 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = session.CfgRate
             };
 
+            bool headersWritten = false;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(session.Text, options, session.AvatarId, session.ReferenceId, streamToken))
                 {
+                    if (!headersWritten)
+                    {
+                        headersWritten = true;
+                        Response.ContentType = "audio/pcm";
+                        Response.Headers.Append("Content-Disposition", $"inline; filename=\"{sessionId}.pcm\"");
+                        Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+                        Response.Headers.Append("X-Accel-Buffering", "no");
+                        Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
+                        Response.Headers.Append("X-Audio-Channels", "1");
+                        Response.Headers.Append("X-Audio-Format", "f32le");
+                        HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                    }
                     _sessionManager.TouchSession(sessionId);
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);

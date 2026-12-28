@@ -156,5 +156,34 @@ namespace AstraTTS.Web.Tests
             Assert.False(body.GetProperty("success").GetBoolean());
             Assert.Contains("too large", body.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
         }
+
+        [Fact]
+        public async Task HandleExceptionAsync_ClearsStaleStreamingHeaders_BeforeWritingJsonError()
+        {
+            var logger = new RecordingLogger<TtsExceptionMiddleware>();
+            var env = new FakeHostEnvironment { EnvironmentName = Environments.Production };
+            var middleware = new TtsExceptionMiddleware(ctx =>
+            {
+                ctx.Response.ContentType = "audio/pcm";
+                ctx.Response.Headers.Append("Content-Disposition", "inline; filename=\"test.pcm\"");
+                ctx.Response.Headers.Append("X-Audio-Sample-Rate", "32000");
+                ctx.Response.Headers.Append("X-Audio-Channels", "1");
+                ctx.Response.Headers.Append("X-Audio-Format", "f32le");
+                ctx.Response.Headers.Append("X-Request-Id", "keep-me");
+                throw new TtsQueueFullException(maxQueueDepth: 4, retryAfterSeconds: 2);
+            }, logger, env);
+
+            var context = new DefaultHttpContext();
+            context.Response.Body = new MemoryStream();
+
+            await middleware.InvokeAsync(context);
+
+            Assert.Equal(StatusCodes.Status429TooManyRequests, context.Response.StatusCode);
+            Assert.Equal("application/json", context.Response.ContentType);
+            Assert.Equal("2", context.Response.Headers.RetryAfter.ToString());
+            Assert.False(context.Response.Headers.ContainsKey("Content-Disposition"));
+            Assert.DoesNotContain(context.Response.Headers.Keys, k => k.StartsWith("X-Audio-", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("keep-me", context.Response.Headers["X-Request-Id"].ToString());
+        }
     }
 }

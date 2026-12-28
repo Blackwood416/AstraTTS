@@ -442,10 +442,23 @@ namespace AstraTTS.Core.Config
         public int PoolCapacity { get; set; } = 1;
 
         /// <summary>
-        /// 单个模型池等待队列的最大长度（High + Normal 合计）。默认 64。
+        /// 单个模型池等待队列的最大长度（未分别设置 <see cref="MaxHighQueueDepth"/> / <see cref="MaxNormalQueueDepth"/> 时的总上限）。默认 64。
         /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// 仅设置本字段时，默认会为 High 优先级保留一部分队列配额（约 25%，至少 1），避免 Normal 批处理打满队列导致交互式流式请求被拒。
         /// </summary>
         public int MaxQueueDepth { get; set; } = 64;
+
+        /// <summary>
+        /// High 优先级（交互式流式）等待队列的最大长度。留空时从 <see cref="MaxQueueDepth"/> 自动派生预留配额。
+        /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int? MaxHighQueueDepth { get; set; }
+
+        /// <summary>
+        /// Normal 优先级（非流式/批量）等待队列的最大长度。留空时从 <see cref="MaxQueueDepth"/> 扣除 High 预留配额后派生。
+        /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int? MaxNormalQueueDepth { get; set; }
 
         /// <summary>
         /// 等待引擎租约（及 ffmpeg 编码槽位）的超时时间（毫秒）。默认 30000（30 秒）。
@@ -969,6 +982,8 @@ namespace AstraTTS.Core.Config
                 IntraOpAllowSpinning = IntraOpAllowSpinning,
                 PoolCapacity = PoolCapacity,
                 MaxQueueDepth = MaxQueueDepth,
+                MaxHighQueueDepth = MaxHighQueueDepth,
+                MaxNormalQueueDepth = MaxNormalQueueDepth,
                 QueueTimeoutMs = QueueTimeoutMs,
                 QueueRetryAfterSeconds = QueueRetryAfterSeconds,
                 MaxConsecutiveHighPriorityLeases = MaxConsecutiveHighPriorityLeases,

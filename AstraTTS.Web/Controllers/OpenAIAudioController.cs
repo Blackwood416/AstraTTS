@@ -188,6 +188,12 @@ namespace AstraTTS.Web.Controllers
             {
                 return OpenAIError(400, ex.Message, "invalid_request_error", null);
             }
+            catch (InvalidOperationException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                _logger.LogWarning(ex, "[OpenAI Audio] engine or model pool capacity/state error");
+                return OpenAIError(503, ex.Message, "server_error", null);
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] speech synthesis failed");

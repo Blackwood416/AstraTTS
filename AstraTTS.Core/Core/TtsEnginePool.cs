@@ -225,14 +225,14 @@ namespace AstraTTS.Core.Core
                     return new EngineLease(this, engine);
                 }
 
-                int maxQueueDepth = _config.MaxQueueDepth;
-                if (maxQueueDepth >= 0 && (_highQueue.Count + _normalQueue.Count) >= maxQueueDepth)
+                var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
+                int maxQueueDepth = ResolveLaneMaxQueueDepth(priority);
+                if (maxQueueDepth >= 0 && queue.Count >= maxQueueDepth)
                 {
-                    throw new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds);
+                    throw new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds, priority);
                 }
 
                 waiter = new LeaseWaiter(priority);
-                var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
                 waiter.Node = queue.AddLast(waiter);
             }
 
@@ -386,6 +386,31 @@ namespace AstraTTS.Core.Core
 
             if (removed)
                 waiter.Tcs.TrySetException(new TtsQueueTimeoutException(_config.QueueTimeoutMs));
+        }
+
+        private int ResolveLaneMaxQueueDepth(EngineLeasePriority priority)
+        {
+            if (priority == EngineLeasePriority.High)
+            {
+                if (_config.MaxHighQueueDepth.HasValue)
+                    return _config.MaxHighQueueDepth.Value;
+
+                int maxQueueDepth = _config.MaxQueueDepth;
+                if (maxQueueDepth <= 0) return maxQueueDepth;
+                if (maxQueueDepth == 1) return 1;
+                return Math.Clamp(maxQueueDepth / 4, 1, maxQueueDepth - 1);
+            }
+            else
+            {
+                if (_config.MaxNormalQueueDepth.HasValue)
+                    return _config.MaxNormalQueueDepth.Value;
+
+                int maxQueueDepth = _config.MaxQueueDepth;
+                if (maxQueueDepth <= 0) return maxQueueDepth;
+                if (maxQueueDepth == 1) return 1;
+                int highReserve = Math.Clamp(maxQueueDepth / 4, 1, maxQueueDepth - 1);
+                return maxQueueDepth - highReserve;
+            }
         }
 
         private void RemoveWaiterLocked(LeaseWaiter waiter)
