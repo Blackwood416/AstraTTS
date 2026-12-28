@@ -70,18 +70,26 @@ namespace AstraTTS.Core.Config
         public string GetModelsV2Dir(string avatarId) => Path.Combine(ModelsV2BaseDir, avatarId);
 
         /// <summary>
+        /// 运行时模型目录 ID 覆盖（仅由多模型路由器按池设置，不持久化到配置文件）。
+        /// 非空时 <see cref="ModelsV1Dir"/> 与 <see cref="ModelsV2Dir"/> 使用该值，否则回退到 <see cref="DefaultAvatarId"/>。
+        /// </summary>
+        [JsonIgnore]
+        [YamlIgnore]
+        internal string? RuntimeModelId { get; set; }
+
+        /// <summary>
         /// 获取默认 Avatar 的 V1 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
         [YamlIgnore]
-        public string ModelsV1Dir => GetModelsV1Dir(DefaultAvatarId);
+        public string ModelsV1Dir => GetModelsV1Dir(string.IsNullOrWhiteSpace(RuntimeModelId) ? DefaultAvatarId : RuntimeModelId!);
 
         /// <summary>
         /// 获取默认 Avatar 的 V2 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
         [YamlIgnore]
-        public string ModelsV2Dir => GetModelsV2Dir(DefaultAvatarId);
+        public string ModelsV2Dir => GetModelsV2Dir(string.IsNullOrWhiteSpace(RuntimeModelId) ? DefaultAvatarId : RuntimeModelId!);
 
         // ============================================================
         // V1 引擎模型路径
@@ -975,6 +983,7 @@ namespace AstraTTS.Core.Config
                 _openAIApiKeyFromEnv = _openAIApiKeyFromEnv,
                 _persistedOpenAIApiKey = _persistedOpenAIApiKey,
                 DefaultAvatarId = DefaultAvatarId,
+                RuntimeModelId = RuntimeModelId,
                 Avatars = Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
                 UseEngineV2 = UseEngineV2,
 

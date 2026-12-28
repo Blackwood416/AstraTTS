@@ -249,7 +249,7 @@ namespace AstraTTS.Core.Core
         /// </summary>
         /// <param name="avatarId">
         /// 音色 ID（可选）。null/空白时使用 config.DefaultAvatarId。
-        /// 未知音色会路由到默认模型池，以便引擎按既有逻辑抛出音色校验错误。
+        /// 显式传入未知音色时会立即抛出 <see cref="TtsValidationException"/>，避免触发无效模型池加载或驱逐。
         /// </param>
         public Task<EngineLease> LeaseAsync(string? avatarId = null, CancellationToken cancellationToken = default)
             => LeaseAsync(avatarId, EngineLeasePriority.Normal, cancellationToken);
@@ -264,6 +264,7 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
+            ValidateAvatarId(avatarId);
             EvictIdlePools();
 
             var route = ResolveRoute(avatarId);
@@ -287,6 +288,7 @@ namespace AstraTTS.Core.Core
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
+            ValidateAvatarId(avatarId);
             EvictIdlePools();
             var route = ResolveRoute(avatarId);
             var slot = AcquireSlot(route);
@@ -365,39 +367,72 @@ namespace AstraTTS.Core.Core
             return toDispose.Count;
         }
 
+        private void ValidateAvatarId(string? avatarId)
+        {
+            if (string.IsNullOrWhiteSpace(avatarId))
+                return;
+
+            if (string.Equals(avatarId, _config.DefaultAvatarId, StringComparison.Ordinal))
+                return;
+
+            if (_config.Avatars != null && _config.Avatars.Any(a => a.Id == avatarId))
+                return;
+
+            throw new TtsValidationException(
+                $"未找到音色 '{avatarId}'（DefaultAvatarId='{_config.DefaultAvatarId}'）。请检查配置中的 Avatars。");
+        }
+
         /// <summary>
         /// 解析音色对应的模型路由（供诊断与测试使用）。
         /// </summary>
         internal (string Key, string ModelId, bool UseEngineV2) ResolveRoute(string? avatarId)
         {
-            string effectiveAvatarId = string.IsNullOrWhiteSpace(avatarId)
-                ? _config.DefaultAvatarId
-                : avatarId!;
+            var defaultRoute = ResolveDefaultRoute();
+            if (string.IsNullOrWhiteSpace(avatarId))
+                return defaultRoute;
 
-            Avatar? avatar = _config.Avatars?.FirstOrDefault(a => a.Id == effectiveAvatarId);
+            Avatar? avatar = _config.Avatars?.FirstOrDefault(a => a.Id == avatarId);
             // 兼容旧配置：DefaultAvatarId 找不到条目时回退到 GetDefaultAvatar() 的语义（与 TtsEngineV2 一致）。
-            if (avatar == null && effectiveAvatarId == _config.DefaultAvatarId && _config.Avatars != null)
-                avatar = _config.GetDefaultAvatar();
+            if (avatar == null && avatarId == _config.DefaultAvatarId)
+                return defaultRoute;
 
-            bool useV2;
-            string modelId;
             if (avatar == null)
             {
-                // 未知音色：路由到默认模型，让引擎在推理时按既有逻辑报告未知音色错误。
-                useV2 = _config.UseEngineV2;
-                modelId = _config.DefaultAvatarId;
-            }
-            else
-            {
-                useV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
-                modelId = ResolveModelId(avatar, useV2);
+                // 未知音色：回退到已解析的默认路由（LeaseAsync 会在 AcquireSlot 前拦截并抛出 TtsValidationException）。
+                return defaultRoute;
             }
 
-            string key = $"{(useV2 ? "v2" : "v1")}:{modelId}";
-            return (key, modelId, useV2);
+            if (!string.IsNullOrWhiteSpace(avatar.ModelId))
+            {
+                bool useV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
+                string modelId = avatar.ModelId!.Trim();
+                return (BuildRouteKey(useV2, modelId), modelId, useV2);
+            }
+
+            bool candidateUseV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
+            string candidateBaseDir = candidateUseV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
+            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(candidateBaseDir, avatar.Id)))
+            {
+                return (BuildRouteKey(candidateUseV2, avatar.Id), avatar.Id, candidateUseV2);
+            }
+
+            // 次级音色未设置 ModelId 且无专属模型目录：继承默认音色的路由（若未显式覆盖 UseEngineV2，一并继承其引擎版本）。
+            bool resolvedUseV2 = avatar.UseEngineV2 ?? defaultRoute.UseEngineV2;
+            string resolvedModelId = defaultRoute.ModelId;
+            return (BuildRouteKey(resolvedUseV2, resolvedModelId), resolvedModelId, resolvedUseV2);
         }
 
-        private string ResolveModelId(Avatar avatar, bool useV2)
+        private (string Key, string ModelId, bool UseEngineV2) ResolveDefaultRoute()
+        {
+            Avatar? defaultAvatar = _config.Avatars != null ? _config.GetDefaultAvatar() : null;
+            bool useV2 = defaultAvatar?.UseEngineV2 ?? _config.UseEngineV2;
+            string modelId = defaultAvatar != null
+                ? ResolveModelId(defaultAvatar, useV2, _config.DefaultAvatarId)
+                : _config.DefaultAvatarId;
+            return (BuildRouteKey(useV2, modelId), modelId, useV2);
+        }
+
+        private string ResolveModelId(Avatar avatar, bool useV2, string fallbackModelId)
         {
             if (!string.IsNullOrWhiteSpace(avatar.ModelId))
                 return avatar.ModelId!.Trim();
@@ -406,8 +441,11 @@ namespace AstraTTS.Core.Core
             if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(baseDir, avatar.Id)))
                 return avatar.Id;
 
-            return _config.DefaultAvatarId;
+            return fallbackModelId;
         }
+
+        private static string BuildRouteKey(bool useV2, string modelId)
+            => $"{(useV2 ? "v2" : "v1")}:{modelId}";
 
         private PoolSlot AcquireSlot((string Key, string ModelId, bool UseEngineV2) route)
         {
@@ -581,15 +619,16 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>
-        /// 为单个模型池克隆配置：只改 DefaultAvatarId（= modelId）与 UseEngineV2，
-        /// 其余设置与 Avatars 保持不变，且不修改原始配置。
+        /// 为单个模型池克隆配置：设置运行时模型目录覆盖 RuntimeModelId（= modelId）与 UseEngineV2，
+        /// 同时保留原始 DefaultAvatarId、其余设置与 Avatars 不变，且不修改原始配置。
         /// </summary>
         internal static TTSConfig CreatePoolConfig(TTSConfig source, string modelId, bool useEngineV2)
         {
             return new TTSConfig
             {
                 ResourcesDir = source.ResourcesDir,
-                DefaultAvatarId = modelId,
+                DefaultAvatarId = source.DefaultAvatarId,
+                RuntimeModelId = modelId,
                 Avatars = source.Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
                 UseEngineV2 = useEngineV2,
 
