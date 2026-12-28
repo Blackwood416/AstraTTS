@@ -813,6 +813,127 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertFalse(bad_report["valid"])
         self.assertEqual(bad_report["sources"]["vocoder.safetensors"]["status"], "mismatch")
 
+    def _write_vocoder_safetensors(self, model_dir: Path, fmt: str, digest: str) -> None:
+        spec = verifier.COMPONENT_SPECS["vocoder"]
+        schema = "astratts-v5-vocoder-inference-v1"
+        schema_spec = spec["schemas"][schema]
+        tensors = [(name, dtype, list(shape)) for name, (shape, dtype) in schema_spec["key_tensors"].items()]
+        index = 0
+        while len(tensors) < schema_spec["tensor_count"]:
+            tensors.append((f"filler.{index}", "F32", [0]))
+            index += 1
+        write_safetensors(
+            model_dir / "vocoder.safetensors",
+            {
+                "schema": schema,
+                "component": "vocoder_48k",
+                "format": fmt,
+                "source_sha256": digest,
+            },
+            tensors,
+        )
+
+    def test_check_sources_pt_vocoder_ignores_onnx_in_model_dir(self) -> None:
+        model_dir = make_model_dir(self.root / "check_sources_pt_only_onnx", "v5")
+        (model_dir / "vocoder_48k.onnx").write_bytes(b"fake-vocoder-onnx-bytes")
+        pt_digest = hashlib.sha256(b"external-vocoder-pth-bytes").hexdigest()
+        self._write_vocoder_safetensors(model_dir, "pt", pt_digest)
+
+        report = self._verify(model_dir, check_sources=True)
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "missing")
+        self.assertEqual(voc_source["expected"], ["vocoder.pth", "vocoder.pt"])
+        self.assertTrue(
+            any("vocoder.safetensors" in w and "source file not found" in w for w in report["warnings"]),
+            report["warnings"],
+        )
+
+    def test_check_sources_onnx_vocoder_ignores_pth_in_model_dir(self) -> None:
+        model_dir = make_model_dir(self.root / "check_sources_onnx_only_pth", "v5")
+        (model_dir / "vocoder.pth").write_bytes(b"fake-vocoder-pth-bytes")
+        onnx_digest = hashlib.sha256(b"external-vocoder-onnx-bytes").hexdigest()
+        self._write_vocoder_safetensors(model_dir, "onnx", onnx_digest)
+
+        report = self._verify(model_dir, check_sources=True)
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "missing")
+        self.assertEqual(voc_source["expected"], ["vocoder_48k.onnx"])
+        self.assertTrue(
+            any("vocoder.safetensors" in w and "source file not found" in w for w in report["warnings"]),
+            report["warnings"],
+        )
+
+    def test_check_sources_external_vocoder_via_source_overrides(self) -> None:
+        import native_safetensors
+
+        model_dir = make_model_dir(self.root / "check_sources_external_vocoder", "v5")
+        (model_dir / "vocoder_48k.onnx").write_bytes(b"different-onnx-bytes")
+
+        external_dir = self.root / "external_checkpoints"
+        external_dir.mkdir(parents=True, exist_ok=True)
+        external_pth = external_dir / "custom_vocoder_48k.pth"
+        external_pth.write_bytes(b"real-external-vocoder-checkpoint-bytes")
+        pt_digest = hashlib.sha256(external_pth.read_bytes()).hexdigest()
+        self._write_vocoder_safetensors(model_dir, "pt", pt_digest)
+
+        report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_pth},
+        )
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "verified")
+        self.assertEqual(Path(voc_source["source"]), external_pth.resolve())
+
+        # Nonexistent override path must be ignored and fall back to filtered model_dir candidates.
+        missing_override_report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_dir / "does_not_exist.pth"},
+        )
+        self.assertTrue(missing_override_report["valid"], missing_override_report["errors"])
+        self.assertEqual(
+            missing_override_report["sources"]["vocoder.safetensors"],
+            {"status": "missing", "expected": ["vocoder.pth", "vocoder.pt"]},
+        )
+
+        # Tampering with the external override checkpoint must fail --check-sources.
+        external_pth.write_bytes(b"tampered-external-vocoder-checkpoint-bytes")
+        bad_report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_pth},
+        )
+        self.assertFalse(bad_report["valid"])
+        self.assertEqual(bad_report["sources"]["vocoder.safetensors"]["status"], "mismatch")
+
+        # Verify native_safetensors.convert_model forwards resolved source_overrides to verify_model_dir.
+        captured_kwargs: dict = {}
+
+        def spy_verify(path, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"valid": True, "errors": [], "warnings": [], "files": {}, "sources": {}}
+
+        def fake_resolve(part, model_dir_arg, templates, vocoder):
+            if part == "vocoder":
+                return external_pth.resolve()
+            return (model_dir_arg / f"{part}.onnx").resolve()
+
+        with mock.patch.object(native_safetensors, "resolve_source", side_effect=fake_resolve), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(model_dir, fmt="v5", vocoder=external_pth, verify=True)
+
+        overrides = captured_kwargs.get("source_overrides")
+        self.assertIsInstance(overrides, dict)
+        self.assertEqual(overrides["vocoder"], external_pth.resolve())
+        self.assertEqual(set(overrides.keys()), set(native_safetensors.V5_PARTS))
+
 
 class _FakeDtype:
     def __init__(self, name: str) -> None:

@@ -1178,6 +1178,7 @@ def _check_sources_impl(
     report: dict[str, Any],
     model_dir: Path,
     shared_bert_path: Path | None,
+    source_overrides: dict[str, Path] | None = None,
 ) -> None:
     cache: dict[Path, str] = {}
     for filename, entry in report["files"].items():
@@ -1195,9 +1196,19 @@ def _check_sources_impl(
             continue
 
         names = SOURCE_FILES.get(component, ())
-        if component == "vocoder" and metadata.get("format") == "onnx" and "vocoder_48k.onnx" in names:
-            names = ("vocoder_48k.onnx",) + tuple(n for n in names if n != "vocoder_48k.onnx")
+        if component == "vocoder":
+            vocoder_format = metadata.get("format")
+            if vocoder_format == "pt":
+                names = ("vocoder.pth", "vocoder.pt")
+            elif vocoder_format == "onnx":
+                names = ("vocoder_48k.onnx",)
         candidates: list[Path] = []
+        if source_overrides:
+            override = source_overrides.get(component)
+            if override is None:
+                override = source_overrides.get(filename)
+            if override is not None:
+                candidates.append(Path(override).expanduser())
         if component == "bert" and entry.get("shared") and shared_bert_path is not None:
             for name in ("roberta.onnx", "bert.onnx"):
                 candidates.append(shared_bert_path.parent / name)
@@ -1261,6 +1272,7 @@ def verify_model_dir(
     check_sources: bool = False,
     check_values: bool = False,
     strict: bool = False,
+    source_overrides: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Verify ``model_dir`` and return a structured report (never raises for invalid dirs)."""
     model_path = Path(model_dir).expanduser()
@@ -1354,7 +1366,7 @@ def verify_model_dir(
         _validate_v2_provenance(config_data, model_path, report)
 
     if check_sources:
-        _check_sources_impl(report, model_path, shared_bert_path)
+        _check_sources_impl(report, model_path, shared_bert_path, source_overrides=source_overrides)
 
     report["valid"] = len(report["errors"]) == 0
     return report
