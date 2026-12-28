@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Threading.RateLimiting;
+using AstraTTS.Web.Middleware;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Scalar.AspNetCore;
 
@@ -7,6 +9,27 @@ namespace AstraTTS.Web.Configuration
 {
     public static class HttpHardeningExtensions
     {
+        public static IMvcBuilder ConfigureAstraOpenAIModelValidation(this IMvcBuilder mvcBuilder)
+        {
+            mvcBuilder.Services.PostConfigure<ApiBehaviorOptions>(options =>
+            {
+                var defaultFactory = options.InvalidModelStateResponseFactory;
+                options.InvalidModelStateResponseFactory = context =>
+                {
+                    if (OpenAIErrorResponses.IsOpenAIRoute(context.HttpContext))
+                    {
+                        return OpenAIErrorResponses.CreateInvalidModelStateResult(context);
+                    }
+
+                    return defaultFactory != null
+                        ? defaultFactory(context)
+                        : new BadRequestObjectResult(new ValidationProblemDetails(context.ModelState));
+                };
+            });
+
+            return mvcBuilder;
+        }
+
         public static bool IsApiDocsEnabled(IHostEnvironment environment, IConfiguration configuration)
         {
             return environment.IsDevelopment()
@@ -51,10 +74,22 @@ namespace AstraTTS.Web.Configuration
                             Math.Ceiling(retryAfter.TotalSeconds).ToString(CultureInfo.InvariantCulture);
                     }
 
+                    const string message = "Too many requests. Please try again later.";
+                    if (OpenAIErrorResponses.IsOpenAIRoute(context.HttpContext))
+                    {
+                        await OpenAIErrorResponses.WriteAsync(
+                            context.HttpContext,
+                            StatusCodes.Status429TooManyRequests,
+                            message,
+                            OpenAIErrorResponses.RateLimitError,
+                            cancellationToken: cancellationToken);
+                        return;
+                    }
+
                     await context.HttpContext.Response.WriteAsJsonAsync(new
                     {
                         success = false,
-                        message = "Too many requests. Please try again later.",
+                        message,
                         type = "RateLimitExceeded"
                     }, cancellationToken);
                 };

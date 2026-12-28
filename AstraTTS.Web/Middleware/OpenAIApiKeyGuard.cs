@@ -108,19 +108,12 @@ namespace AstraTTS.Web.Middleware
                 context.HttpContext.Response.Headers.WWWAuthenticate = "Bearer";
             }
 
-            context.Result = new ObjectResult(new
-            {
-                error = new
-                {
-                    message = denied.Message,
-                    type = "invalid_request_error",
-                    param = (string?)null,
-                    code = "invalid_api_key"
-                }
-            })
-            {
-                StatusCode = denied.StatusCode
-            };
+            context.Result = OpenAIErrorResponses.CreateResult(
+                denied.StatusCode,
+                denied.Message,
+                OpenAIErrorResponses.InvalidRequestError,
+                param: null,
+                code: "invalid_api_key");
         }
     }
 }

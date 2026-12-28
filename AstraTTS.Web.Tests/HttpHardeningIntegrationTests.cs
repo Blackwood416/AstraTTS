@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Configuration;
@@ -60,6 +61,7 @@ namespace AstraTTS.Web.Tests
                 builder.Services.AddSingleton<OpenAIApiKeyGuard>();
 
                 builder.Services.AddControllers()
+                    .ConfigureAstraOpenAIModelValidation()
                     .AddApplicationPart(typeof(HealthController).Assembly);
 
                 builder.Services.AddAstraRateLimiting(builder.Configuration);
@@ -149,6 +151,84 @@ namespace AstraTTS.Web.Tests
             var response = await host.Client.PostAsync("/api/tts/predict", content);
 
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        }
+
+        [Fact]
+        public async Task RequestBodyExceedingConfiguredLimit_OnOpenAISpeech_Returns413OpenAIEnvelope()
+        {
+            await using var host = await TestWebHost.StartAsync(
+                Environments.Production,
+                new Dictionary<string, string?>
+                {
+                    ["Kestrel:Limits:MaxRequestBodySize"] = "256",
+                    ["RateLimiting:Enabled"] = "false"
+                });
+
+            var oversizedInput = new string('a', 1024);
+            var json = $"{{\"input\":\"{oversizedInput}\",\"response_format\":\"wav\"}}";
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+            var response = await host.Client.PostAsync("/v1/audio/speech", content);
+
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var root = doc.RootElement;
+            Assert.False(root.TryGetProperty("success", out _));
+            var error = root.GetProperty("error");
+            Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
+            Assert.False(string.IsNullOrWhiteSpace(error.GetProperty("message").GetString()));
+            Assert.Equal(JsonValueKind.Null, error.GetProperty("param").ValueKind);
+            Assert.Equal(JsonValueKind.Null, error.GetProperty("code").ValueKind);
+        }
+
+        [Fact]
+        public async Task RateLimiting_OnOpenAISpeech_Returns429OpenAIEnvelopeWithRetryAfter()
+        {
+            await using var host = await TestWebHost.StartAsync(
+                Environments.Production,
+                new Dictionary<string, string?>
+                {
+                    ["RateLimiting:Enabled"] = "true",
+                    ["RateLimiting:PermitLimit"] = "1",
+                    ["RateLimiting:WindowSeconds"] = "60",
+                    ["RateLimiting:QueueLimit"] = "0"
+                });
+
+            using (var firstContent = new StringContent("{\"input\":\"\"}", Encoding.UTF8, "application/json"))
+            {
+                var first = await host.Client.PostAsync("/v1/audio/speech", firstContent);
+                Assert.Equal(HttpStatusCode.BadRequest, first.StatusCode);
+            }
+
+            using (var secondContent = new StringContent("{\"input\":\"\"}", Encoding.UTF8, "application/json"))
+            {
+                var openAiResponse = await host.Client.PostAsync("/v1/audio/speech", secondContent);
+                Assert.Equal(HttpStatusCode.TooManyRequests, openAiResponse.StatusCode);
+                Assert.True(openAiResponse.Headers.TryGetValues("Retry-After", out var retryValues));
+                Assert.Contains(retryValues, v => int.TryParse(v, out int sec) && sec > 0);
+
+                using var doc = JsonDocument.Parse(await openAiResponse.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                Assert.False(root.TryGetProperty("success", out _));
+                var error = root.GetProperty("error");
+                Assert.Equal("rate_limit_error", error.GetProperty("type").GetString());
+                Assert.False(string.IsNullOrWhiteSpace(error.GetProperty("message").GetString()));
+                Assert.Equal(JsonValueKind.Null, error.GetProperty("param").ValueKind);
+                Assert.Equal(JsonValueKind.Null, error.GetProperty("code").ValueKind);
+            }
+
+            // Legacy /api/tts/predict must preserve its existing 429 schema.
+            using (var legacyContent = new StringContent("{\"text\":\"\"}", Encoding.UTF8, "application/json"))
+            {
+                var legacyResponse = await host.Client.PostAsync("/api/tts/predict", legacyContent);
+                Assert.Equal(HttpStatusCode.TooManyRequests, legacyResponse.StatusCode);
+
+                using var doc = JsonDocument.Parse(await legacyResponse.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                Assert.False(root.GetProperty("success").GetBoolean());
+                Assert.Equal("RateLimitExceeded", root.GetProperty("type").GetString());
+                Assert.False(root.TryGetProperty("error", out _));
+            }
         }
 
         [Fact]
