@@ -668,6 +668,298 @@ def _check(name, ref, got, tol=2e-3, subgraph=None, precision=None):
 
 
 # ---------------------------------------------------------------------------
+# custom GPT checkpoint validation & ONNX template injection
+# ---------------------------------------------------------------------------
+EXPECTED_GPT_SYMBOL_COUNT = 732
+MIN_GPT_MATCH_RATIO = 0.95
+GPT_KEY_PREFIXES = ("t2s_model", "t2s_model.model", "model")
+GPT_LAYERS = 24
+_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear", "QLinearMatMul"})
+
+
+def _load_gpt_checkpoint(path: str) -> dict:
+    from io import BytesIO
+    import torch
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"GPT checkpoint file not found: {path}")
+
+    size_mb = os.path.getsize(path) / (1024 * 1024)
+    log.info("加载自定义 GPT checkpoint: %s (%.2f MB)", os.path.basename(path), size_mb)
+
+    with open(path, "rb") as fh:
+        header = fh.read(2)
+    if header != b"PK":
+        log.warning("GPT checkpoint 缺少 'PK' zip 头，尝试内存修补加载: %s", path)
+        with open(path, "rb") as fh:
+            data = b"PK" + fh.read()
+        ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
+    else:
+        try:
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        except Exception:
+            ckpt = torch.load(path, map_location="cpu", weights_only=False)
+
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"GPT checkpoint 格式无效（期望 dict，收到 {type(ckpt).__name__}）: {path}")
+    return ckpt
+
+
+def _extract_gpt_state_dict(ckpt: dict) -> dict:
+    import torch
+
+    if "weight" in ckpt and isinstance(ckpt["weight"], dict):
+        weights = ckpt["weight"]
+    elif "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+        weights = ckpt["state_dict"]
+    else:
+        weights = ckpt
+
+    if not isinstance(weights, dict):
+        raise ValueError(f"GPT checkpoint 权重字典格式无效（{type(weights).__name__}）")
+
+    cleaned = {}
+    for k, v in weights.items():
+        if isinstance(v, torch.Tensor):
+            clean_k = k
+            if clean_k.startswith("module."):
+                clean_k = clean_k[7:]
+            if clean_k.startswith("_orig_mod."):
+                clean_k = clean_k[10:]
+            cleaned[clean_k] = v.detach().cpu()
+
+    if not cleaned:
+        raise ValueError("GPT checkpoint 中未找到任何有效的张量权重（state_dict 为空）")
+    return cleaned
+
+
+def _extract_symbol_to_id(obj: object) -> dict | None:
+    if not isinstance(obj, dict):
+        return None
+    sym = obj.get("symbol_to_id")
+    if isinstance(sym, dict):
+        return sym
+    cfg = obj.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("symbol_to_id"), dict):
+        return cfg["symbol_to_id"]
+    return None
+
+
+def _validate_gpt_symbols_against_ref(gpt_symbols: dict, ref_symbols: dict | None, ref_label: str) -> None:
+    if len(gpt_symbols) != EXPECTED_GPT_SYMBOL_COUNT:
+        raise ValueError(
+            f"GPT checkpoint 的 symbol_to_id 条目数不兼容：期望 {EXPECTED_GPT_SYMBOL_COUNT}，"
+            f"实际 {len(gpt_symbols)}（V5 要求与 732 条符号表一致）"
+        )
+    if ref_symbols is None:
+        return
+    if len(ref_symbols) != EXPECTED_GPT_SYMBOL_COUNT:
+        raise ValueError(
+            f"{ref_label} 的 symbol_to_id 条目数异常：期望 {EXPECTED_GPT_SYMBOL_COUNT}，"
+            f"实际 {len(ref_symbols)}"
+        )
+    if gpt_symbols != ref_symbols:
+        missing_keys = sorted(set(ref_symbols) - set(gpt_symbols))[:5]
+        extra_keys = sorted(set(gpt_symbols) - set(ref_symbols))[:5]
+        mismatched = [
+            k for k in ref_symbols
+            if k in gpt_symbols and gpt_symbols[k] != ref_symbols[k]
+        ][:5]
+        raise ValueError(
+            f"GPT checkpoint 的 symbol_to_id 与 {ref_label} 不一致"
+            f"（缺失={missing_keys}，多余={extra_keys}，ID不同={mismatched}）"
+        )
+
+
+def _validate_gpt_symbols(gpt_raw: dict, sovits_ckpt: dict | None, templates: Path) -> dict | None:
+    gpt_symbols = _extract_symbol_to_id(gpt_raw)
+    if gpt_symbols is None:
+        return None
+
+    _validate_gpt_symbols_against_ref(gpt_symbols, None, "V5 732-entry table")
+
+    tmpl_cfg_path = templates / "config.json"
+    if tmpl_cfg_path.is_file():
+        with open(tmpl_cfg_path, "r", encoding="utf-8") as fh:
+            tmpl_cfg = json.load(fh)
+        tmpl_symbols = _extract_symbol_to_id(tmpl_cfg)
+        if tmpl_symbols is not None:
+            _validate_gpt_symbols_against_ref(gpt_symbols, tmpl_symbols, str(tmpl_cfg_path))
+
+    sovits_symbols = _extract_symbol_to_id(sovits_ckpt)
+    if sovits_symbols is not None:
+        _validate_gpt_symbols_against_ref(gpt_symbols, sovits_symbols, "SoVITS checkpoint")
+
+    return gpt_symbols
+
+
+def _is_quantized_onnx_graph(model) -> bool:
+    for node in model.graph.node:
+        if node.op_type in _QUANTIZED_ONNX_OPS:
+            return True
+    for init in model.graph.initializer:
+        if init.name.endswith("_quantized"):
+            return True
+    return False
+
+
+def _lookup_state_dict_tensor(name: str, state_dict: dict, key_prefixes: tuple[str, ...] = GPT_KEY_PREFIXES):
+    if name in state_dict:
+        return state_dict[name]
+    for p in key_prefixes:
+        candidate = f"{p}.{name}"
+        if candidate in state_dict:
+            return state_dict[candidate]
+        if name.startswith(f"{p}."):
+            candidate = name[len(p) + 1:]
+            if candidate in state_dict:
+                return state_dict[candidate]
+    return None
+
+
+def _build_gpt_matmul_weight_map(graph, is_encoder: bool) -> dict[str, str]:
+    """Map anonymous ONNX MatMul weight initializers to PyTorch T2S state_dict parameter names."""
+    node_to_param: dict[str, str] = {
+        "/ar_predict_layer/MatMul": "t2s_model.model.ar_predict_layer.weight",
+    }
+    if is_encoder:
+        node_to_param["/bert_proj/MatMul"] = "t2s_model.model.bert_proj.weight"
+
+    for n in range(GPT_LAYERS):
+        base = f"t2s_model.model.h.layers.{n}"
+        mm_base = 6 * n
+        in_proj_node = "/MatMul" if n == 0 else f"/MatMul_{mm_base}"
+        node_to_param[in_proj_node] = f"{base}.self_attn.in_proj_weight"
+        node_to_param[f"/MatMul_{mm_base + 3}"] = f"{base}.self_attn.out_proj.weight"
+        node_to_param[f"/MatMul_{mm_base + 4}"] = f"{base}.linear1.weight"
+        node_to_param[f"/MatMul_{mm_base + 5}"] = f"{base}.linear2.weight"
+
+    init_map: dict[str, str] = {}
+    for node in graph.node:
+        if node.op_type == "MatMul" and node.name in node_to_param and len(node.input) >= 2:
+            init_map[node.input[1]] = node_to_param[node.name]
+    return init_map
+
+
+def _inject_gpt_onnx(
+    template_onnx_path: Path,
+    state_dict: dict,
+    is_encoder: bool,
+    min_match_ratio: float = MIN_GPT_MATCH_RATIO,
+):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, numpy_helper
+
+    if not template_onnx_path.is_file():
+        raise FileNotFoundError(f"模板 GPT ONNX 不存在: {template_onnx_path}")
+
+    model = onnx.load(str(template_onnx_path), load_external_data=False)
+    if _is_quantized_onnx_graph(model):
+        raise ValueError(
+            f"模板 {template_onnx_path.name} 已是 INT8 量化图，无法注入自定义 GPT 权重；"
+            "请提供未量化的 FP32 模板（量化可通过 tools/v5_optimize_gpt.py 后处理完成）。"
+        )
+
+    matmul_map = _build_gpt_matmul_weight_map(model.graph, is_encoder=is_encoder)
+
+    total_float_inits = 0
+    matched = 0
+    missing: list[str] = []
+
+    for init in model.graph.initializer:
+        if init.data_type != TensorProto.FLOAT:
+            continue
+        total_float_inits += 1
+        init_name = init.name
+        transpose_2d = False
+
+        matched_tensor = _lookup_state_dict_tensor(init_name, state_dict)
+        if matched_tensor is None and init_name in matmul_map:
+            mapped_name = matmul_map[init_name]
+            matched_tensor = _lookup_state_dict_tensor(mapped_name, state_dict)
+            transpose_2d = True
+
+        if matched_tensor is None:
+            missing.append(init_name)
+            continue
+
+        arr = matched_tensor.numpy() if hasattr(matched_tensor, "numpy") else np.asarray(matched_tensor)
+        if transpose_2d and arr.ndim == 2:
+            arr = arr.T
+
+        init_shape = list(init.dims)
+        if init_shape and list(arr.shape) != init_shape:
+            if not transpose_2d and arr.ndim == 2 and list(arr.T.shape) == init_shape:
+                arr = arr.T
+            else:
+                raise ValueError(
+                    f"{template_onnx_path.name} 权重形状不匹配 ({init_name}): "
+                    f"模板期望 {init_shape}，checkpoint 提供 {list(arr.shape)}"
+                )
+
+        arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+        if not np.isfinite(arr_f32).all():
+            raise ValueError(f"{template_onnx_path.name} 权重包含 NaN/Inf: {init_name}")
+
+        new_init = numpy_helper.from_array(arr_f32, name=init_name)
+        init.CopyFrom(new_init)
+        matched += 1
+
+    if total_float_inits == 0:
+        raise ValueError(f"模板 {template_onnx_path.name} 不包含任何 FP32 权重 initializer")
+
+    match_ratio = matched / total_float_inits
+    log.info(
+        "  自定义 GPT 注入校验 %s: 匹配 %d/%d (%.1f%%)",
+        template_onnx_path.name, matched, total_float_inits, match_ratio * 100.0,
+    )
+    if match_ratio < min_match_ratio:
+        sample = missing[:5]
+        raise ValueError(
+            f"{template_onnx_path.name} 权重匹配率过低: {matched}/{total_float_inits} "
+            f"({match_ratio * 100:.1f}% < {min_match_ratio * 100:.1f}%)，"
+            f"未匹配示例: {sample}"
+        )
+
+    return model, {"matched": matched, "total": total_float_inits, "ratio": match_ratio}
+
+
+def prepare_custom_gpt(
+    gpt_path: str,
+    templates_dir: str | None,
+    sovits_ckpt: dict | None = None,
+    min_match_ratio: float = MIN_GPT_MATCH_RATIO,
+) -> dict:
+    """Validate custom GPT checkpoint and inject weights into template graphs in memory."""
+    if not templates_dir:
+        raise ValueError("使用 --gpt 注入自定义 GPT 权重时必须提供 --templates（包含 gpt_encoder.onnx / gpt_step.onnx）")
+
+    templates = Path(templates_dir)
+    if not templates.is_dir():
+        raise FileNotFoundError(f"共享模型目录不存在: {templates}")
+
+    gpt_raw = _load_gpt_checkpoint(gpt_path)
+    gpt_sd = _extract_gpt_state_dict(gpt_raw)
+    gpt_symbols = _validate_gpt_symbols(gpt_raw, sovits_ckpt, templates)
+
+    enc_model, enc_stats = _inject_gpt_onnx(
+        templates / "gpt_encoder.onnx", gpt_sd, is_encoder=True, min_match_ratio=min_match_ratio
+    )
+    step_model, step_stats = _inject_gpt_onnx(
+        templates / "gpt_step.onnx", gpt_sd, is_encoder=False, min_match_ratio=min_match_ratio
+    )
+    return {
+        "gpt_path": gpt_path,
+        "gpt_symbols": gpt_symbols,
+        "encoder_model": enc_model,
+        "step_model": step_model,
+        "encoder_stats": enc_stats,
+        "step_stats": step_stats,
+    }
+
+
+# ---------------------------------------------------------------------------
 # main conversion
 # ---------------------------------------------------------------------------
 def export_v5(
@@ -680,9 +972,15 @@ def export_v5(
     verify: bool = True,
     ckpt: dict | None = None,
     precision: str = DEFAULT_PRECISION,
+    gpt_path: str | None = None,
 ) -> dict:
     if precision not in PRECISION_CHOICES:
         raise ValueError(f"precision 必须是 {PRECISION_CHOICES} 之一，收到 {precision!r}")
+
+    gpt_path = gpt_path.strip() if isinstance(gpt_path, str) and gpt_path.strip() else None
+    prepared_gpt = None
+    if gpt_path is not None:
+        prepared_gpt = prepare_custom_gpt(gpt_path, templates_dir, sovits_ckpt=ckpt)
 
     repo = bootstrap_upstream(upstream_dir)
     log.info("上游 checkout: %s", repo)
@@ -692,6 +990,12 @@ def export_v5(
 
     if ckpt is None:
         ckpt = load_checkpoint(sovits_path)
+        if prepared_gpt is not None and prepared_gpt["gpt_symbols"] is not None:
+            sovits_symbols = _extract_symbol_to_id(ckpt)
+            if sovits_symbols is not None:
+                _validate_gpt_symbols_against_ref(
+                    prepared_gpt["gpt_symbols"], sovits_symbols, "SoVITS checkpoint"
+                )
     version = detect_version(ckpt, model_version)
     log.info("模型版本: %s（精度策略: %s）", version, precision)
 
@@ -948,12 +1252,22 @@ def export_v5(
                 reports[f"vocoder_{frames}"] = _check(
                     "audio", ra.numpy(), ga, tol=5e-3, subgraph="vocoder_48k.onnx", precision=precision)
 
+    # ---------------- custom GPT ONNX ----------------
+    if prepared_gpt is not None:
+        import onnx
+
+        enc_out = out / "gpt_encoder.onnx"
+        step_out = out / "gpt_step.onnx"
+        onnx.save(prepared_gpt["encoder_model"], str(enc_out))
+        onnx.save(prepared_gpt["step_model"], str(step_out))
+        log.info("已写入自定义 GPT 子图: %s, %s", enc_out.name, step_out.name)
+
     # ---------------- config.json ----------------
-    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision, fp16_summary=fp16_summary)
+    write_config(out, ckpt, hps, version, sovits_path, vocoder_path, reports, precision, fp16_summary=fp16_summary, gpt_path=gpt_path)
 
     # ---------------- shared base models ----------------
     if templates_dir:
-        copy_shared_models(Path(templates_dir), out)
+        copy_shared_models(Path(templates_dir), out, include_gpt=(prepared_gpt is None))
 
     log.info("\n✅ V5 真实模型导出完成: %s", out.resolve())
     return {"version": version, "out_dir": str(out), "reports": reports}
@@ -1060,7 +1374,7 @@ V5_META = {
 
 def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: str,
                  vocoder_path: str, reports: dict, precision: str = "fp32",
-                 fp16_summary: dict | None = None) -> dict:
+                 fp16_summary: dict | None = None, gpt_path: str | None = None) -> dict:
     import hashlib
 
     def sha256(path, limit=None):
@@ -1112,6 +1426,15 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
             "sovits_sha256": sha256(sovits_path),
             "vocoder": os.path.basename(vocoder_path),
             "vocoder_sha256": sha256(vocoder_path),
+            **(
+                {
+                    "gpt_source": "custom",
+                    "gpt": os.path.basename(gpt_path),
+                    "gpt_sha256": sha256(gpt_path),
+                }
+                if gpt_path
+                else {"gpt_source": "shared_template"}
+            ),
         },
         "numeric_check": {k: float(v) for k, v in reports.items()},
     }
@@ -1127,14 +1450,16 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
 
 
 SHARED_MODELS = ["bert.onnx", "ssl.onnx", "gpt_encoder.onnx", "gpt_step.onnx", "sv_emb.npy"]
+GPT_SHARED_MODELS = ("gpt_encoder.onnx", "gpt_step.onnx")
 
 
-def copy_shared_models(templates: Path, out: Path) -> None:
+def copy_shared_models(templates: Path, out: Path, include_gpt: bool = True) -> None:
     import shutil
 
     if not templates.is_dir():
         raise FileNotFoundError(f"共享模型目录不存在: {templates}")
-    for name in SHARED_MODELS:
+    names = SHARED_MODELS if include_gpt else [n for n in SHARED_MODELS if n not in GPT_SHARED_MODELS]
+    for name in names:
         src = templates / name
         dst = out / name
         if src.is_file() and not dst.exists():
@@ -1148,6 +1473,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--sovits", required=True, help="v5 SoVITS checkpoint (例如 s2Gv5turbo.pth)")
     parser.add_argument("--vocoder", required=True, help="v5 48kHz 声码器 checkpoint (vocoder.pth)")
+    parser.add_argument("--gpt", default=None, help="可选：自定义 GPT .ckpt 权重（留空则复用共享模板 GPT）")
     parser.add_argument("--out", required=True, help="输出目录")
     parser.add_argument("--model_version", default=None, choices=sorted(V5_VERSIONS),
                         help="显式声明 v5turbo / v5dev（checkpoint 通常不声明）")
@@ -1176,6 +1502,7 @@ def main(argv=None) -> int:
         upstream_dir=args.upstream,
         verify=not args.no_verify,
         precision=args.precision,
+        gpt_path=args.gpt,
     )
     return 0
 

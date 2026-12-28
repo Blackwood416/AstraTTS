@@ -40,6 +40,9 @@ const Converter = {
         document.getElementById('conv-ckpt-browse').addEventListener('click', () => {
             this.openFilePicker('*.ckpt', (path) => document.getElementById('conv-ckpt').value = path);
         });
+        document.getElementById('conv-ckpt-clear')?.addEventListener('click', () => {
+            document.getElementById('conv-ckpt').value = '';
+        });
         document.getElementById('conv-pth-browse').addEventListener('click', () => {
             this.openFilePicker('*.pth', (path) => document.getElementById('conv-pth').value = path);
         });
