@@ -146,14 +146,18 @@ public sealed partial class SafetensorsGptStepF32
     /// across all active slots instead of once per slot. The first caller becomes the leader.
     /// </summary>
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null);
+
+    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest, float[]? vNewDest)
     {
-        ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, out _, out _, out _);
+        ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, out _, out _, out _);
         if (!_batchEnabled)
-            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx);
+            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest);
 
         if (Volatile.Read(ref _batchDisposed) != 0)
             throw new ObjectDisposedException(nameof(SafetensorsGptStepF32));
-        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx));
+        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest));
         _pendingSteps.Enqueue(pending);
         lock (_batchLock)
         {
@@ -251,7 +255,8 @@ public sealed partial class SafetensorsGptStepF32
             {
                 var p = batch[0];
                 var input = p.Input;
-                p.Complete(StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx));
+                p.Complete(StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
+                    input.KNewDest, input.VNewDest));
             }
             else
             {
@@ -283,12 +288,12 @@ public sealed partial class SafetensorsGptStepF32
         {
             if (input == null) throw new ArgumentNullException(nameof(inputs), "batch item is null");
             ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                out _, out _, out _);
+                input.KNewDest, input.VNewDest, out _, out _, out _);
         }
         if (inputs.Count == 1)
         {
             var x = inputs[0];
-            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx) };
+            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx, x.KNewDest, x.VNewDest) };
         }
         if (inputs.Count > _maxBatchSize || inputs.Count > 4)
             throw new ArgumentOutOfRangeException(nameof(inputs), $"batch size {inputs.Count} exceeds supported maximum ({Math.Min(_maxBatchSize, 4)})");
@@ -296,13 +301,18 @@ public sealed partial class SafetensorsGptStepF32
     }
 
     private static void ValidateStepInput(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        out int writePos, out int validLen, out int pos)
+        float[]? kNewDest, float[]? vNewDest, out int writePos, out int validLen, out int pos)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
         long expectedCache = (long)Layers * CacheSeq * Hidden;
         if (kCache.LongLength != expectedCache || vCache.LongLength != expectedCache)
             throw new ArgumentException($"kCache/vCache must contain {expectedCache} floats each");
+        int expectedNew = Layers * Hidden;
+        if (kNewDest != null && kNewDest.Length != expectedNew)
+            throw new ArgumentException($"kNewDest must contain {expectedNew} floats, got {kNewDest.Length}", nameof(kNewDest));
+        if (vNewDest != null && vNewDest.Length != expectedNew)
+            throw new ArgumentException($"vNewDest must contain {expectedNew} floats, got {vNewDest.Length}", nameof(vNewDest));
         if (token < 0 || token >= AudioVocab)
             throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
         if (xLen < 0 || yLen < 0 || idx < 0)
@@ -333,11 +343,11 @@ public sealed partial class SafetensorsGptStepF32
             {
                 var input = inputs[b];
                 ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                    out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
+                    input.KNewDest, input.VNewDest, out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
                 ws.KCaches[b] = input.KCache;
                 ws.VCaches[b] = input.VCache;
-                ws.KNews[b] = new float[Layers * Hidden];
-                ws.VNews[b] = new float[Layers * Hidden];
+                ws.KNews[b] = input.KNewDest ?? new float[Layers * Hidden];
+                ws.VNews[b] = input.VNewDest ?? new float[Layers * Hidden];
             }
 
             _pool.BeginSession();
@@ -449,6 +459,10 @@ public sealed partial class SafetensorsGptStepF32
             finally
             {
                 _pool.EndSession();
+                Array.Clear(ws.KCaches, 0, B);
+                Array.Clear(ws.VCaches, 0, B);
+                Array.Clear(ws.KNews, 0, B);
+                Array.Clear(ws.VNews, 0, B);
             }
         }
 

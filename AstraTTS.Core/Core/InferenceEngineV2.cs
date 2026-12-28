@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
@@ -75,6 +76,7 @@ namespace AstraTTS.Core.Core
         private IV5CfmCondition? _cfmCondBackend;     // V5 cfm_cond
         private VulkanRuntime? _vulkanRuntime;       // shared Vulkan runtime (M2+ accelerator)
         private IV5Encp? _v5EncpBackend;             // V5 decode_encp
+        private KvCacheBufferPool? _kvCachePool;     // bounded pool of exact-size [24,1,1024,512] KV cache arrays
 
         // ============================================================
         // 模型配置
@@ -474,6 +476,9 @@ namespace AstraTTS.Core.Core
                 sw.Stop();
                 Console.WriteLine($"[V2] 模型加载完成，耗时: {sw.ElapsedMilliseconds}ms");
 
+                int kvCacheLen = checked(_kvCacheShape[0] * _kvCacheShape[1] * _kvCacheShape[2] * _kvCacheShape[3]);
+                _kvCachePool = new KvCacheBufferPool(Math.Max(1, config.PoolCapacity) * 2, kvCacheLen);
+
                 _sharedResources = new SharedModelResources(
                     _sslBackend as IDisposable,
                     _bertBackend as IDisposable,
@@ -486,7 +491,8 @@ namespace AstraTTS.Core.Core
                     _v5FrontendBackend as IDisposable,
                     _cfmCondBackend as IDisposable,
                     _v5EncpBackend as IDisposable,
-                    _vulkanRuntime);
+                    _vulkanRuntime,
+                    _kvCachePool);
             }
             catch
             {
@@ -517,6 +523,8 @@ namespace AstraTTS.Core.Core
             DisposeOne(_v5EncpBackend);
             try { _vulkanRuntime?.Dispose(); }
             catch { /* best effort */ }
+            try { _kvCachePool?.Dispose(); }
+            catch { /* best effort */ }
 
             _sslBackend = null;
             _bertBackend = null;
@@ -530,6 +538,7 @@ namespace AstraTTS.Core.Core
             _cfmCondBackend = null;
             _v5EncpBackend = null;
             _vulkanRuntime = null;
+            _kvCachePool = null;
         }
 
         /// <summary>
@@ -561,6 +570,7 @@ namespace AstraTTS.Core.Core
             _cfmCondBackend = other._cfmCondBackend;
             _v5EncpBackend = other._v5EncpBackend;
             _vulkanRuntime = other._vulkanRuntime;
+            _kvCachePool = other._kvCachePool;
             _modelConfig = other._modelConfig;
             _maxKvLen = other._maxKvLen;
             _kvCacheShape = other._kvCacheShape;
@@ -601,12 +611,36 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // BERT 特征提取
         // ============================================================
-        private (float[] TopkValues, long[] TopkIndices, float[] KCache, float[] VCache, long[] XLen, long[] YLen)
+        private (float[] TopkValues, long[] TopkIndices, float[] KCache, float[] VCache, long[] XLen, long[] YLen, bool Pooled)
             RunGptEncoder(long[] phonemeIds, long[] promptCodes, float[,] bertFeature)
         {
             if (_gptEncoderBackend == null) throw new InvalidOperationException("GPT Encoder 模型未加载");
-            var enc = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature));
-            return (enc.TopkValues, enc.TopkIndices, enc.KCache, enc.VCache, enc.XLen, enc.YLen);
+            int cacheSeq = _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : 1024;
+            var pool = _kvCachePool;
+            if (pool != null && phonemeIds.Length + promptCodes.Length <= cacheSeq)
+            {
+                float[] kDest = pool.Rent();
+                float[] vDest = pool.Rent();
+                try
+                {
+                    var enc = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature), kDest, vDest);
+                    bool pooled = ReferenceEquals(enc.KCache, kDest) && ReferenceEquals(enc.VCache, vDest);
+                    if (!pooled)
+                    {
+                        if (!ReferenceEquals(enc.KCache, kDest)) pool.Return(kDest);
+                        if (!ReferenceEquals(enc.VCache, vDest)) pool.Return(vDest);
+                    }
+                    return (enc.TopkValues, enc.TopkIndices, enc.KCache, enc.VCache, enc.XLen, enc.YLen, pooled);
+                }
+                catch
+                {
+                    pool.Return(kDest);
+                    pool.Return(vDest);
+                    throw;
+                }
+            }
+            var unpooled = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature));
+            return (unpooled.TopkValues, unpooled.TopkIndices, unpooled.KCache, unpooled.VCache, unpooled.XLen, unpooled.YLen, false);
         }
 
         public float[] ExtractBERT(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
@@ -888,107 +922,114 @@ namespace AstraTTS.Core.Core
 
             float[] topkValues, kCache, vCache;
             long[] topkIndices, xLen, yLen;
+            bool kvPooled;
 
             long encT0 = Stopwatch.GetTimestamp();
-            (topkValues, topkIndices, kCache, vCache, xLen, yLen) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
             Stats.GptEncoderMs += Stopwatch.GetElapsedTime(encT0).TotalMilliseconds;
 
             DebugLog($"GPT Encoder 完成，耗时: {sw.ElapsedMilliseconds}ms");
 
-            // ========== 2. GPT Step Loop with Retry ==========
-            int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
-            // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
-            // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
-            bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
-            int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
-            int retryCount = 0;
+            bool kvBuffersOwned = kvPooled;
             bool success = false;
-            bool emittedAnyAudio = false;
-            // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
-            float[]? pristineKCache = maxRetries > 1 ? (float[])kCache.Clone() : null;
-            float[]? pristineVCache = maxRetries > 1 ? (float[])vCache.Clone() : null;
-
-            float[]? flatReferSpec = null;
-            if (useNativeSovitsStream)
+            try
             {
-                int specDim = referSpec.GetLength(0);
-                int specLen = referSpec.GetLength(1);
-                flatReferSpec = new float[checked(specDim * specLen)];
-                Buffer.BlockCopy(referSpec, 0, flatReferSpec, 0, flatReferSpec.Length * sizeof(float));
-            }
+                // ========== 2. GPT Step Loop with Retry ==========
+                int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
+                // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
+                // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
+                bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
+                int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
+                int retryCount = 0;
+                bool emittedAnyAudio = false;
+                // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
+                float[]? pristineKCache = maxRetries > 1 ? (float[])kCache.Clone() : null;
+                float[]? pristineVCache = maxRetries > 1 ? (float[])vCache.Clone() : null;
 
-            V5StreamingSynthesizer? v5Stream = null;
-            // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
-            // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
-            Task<IReadOnlyList<float[]>>? pendingBlocks = null;
-            bool streamPipeline = _config.StreamPipeline ?? true;
-            if (_isV5)
-            {
-                v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
+                float[]? flatReferSpec = null;
+                if (useNativeSovitsStream)
                 {
-                    CoreFrames = options.V5StreamCoreFrames,
-                    MaxCoreFrames = options.V5StreamCoreFramesMax,
-                    SampleSteps = options.SampleSteps,
-                    CfgRate = options.CfgRate
-                }, v5PromptState);
-                DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
-                         $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
-                         $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
-            }
+                    int specDim = referSpec.GetLength(0);
+                    int specLen = referSpec.GetLength(1);
+                    flatReferSpec = new float[checked(specDim * specLen)];
+                    Buffer.BlockCopy(referSpec, 0, flatReferSpec, 0, flatReferSpec.Length * sizeof(float));
+                }
 
-            while (retryCount < maxRetries)
-            {
-                retryCount++;
-                generatedTokens.Clear();
-                validTokens.Clear();
-                GptStepCache? gptKvCache = null;
-                IVitsStream? sovitsStream = null;
-                Task<(float[] Audio, double Ms)>? pendingSovits = null;
-                try
+                V5StreamingSynthesizer? v5Stream = null;
+                // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
+                // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
+                Task<IReadOnlyList<float[]>>? pendingBlocks = null;
+                bool streamPipeline = _config.StreamPipeline ?? true;
+                if (_isV5)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
-
-                    if (useNativeSovitsStream)
+                    v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
                     {
-                        sovitsStream = _sovitsBackend!.CreateStream(phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale);
-                    }
-                    int sovitsEmittedTokens = 0;
-                    bool sovitsFinalized = false;
-                    int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
-                        ? svt
-                        : (Environment.ProcessorCount > 10 ? Environment.ProcessorCount - 8 : Math.Max(1, Environment.ProcessorCount / 2));
-                    int stepThreads = _gptStepBackend?.StepThreads
-                        ?? (int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS"), out int gst) && gst > 0 ? gst : 8);
-                    int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
-                        ? v5t
-                        : Math.Max(1, Environment.ProcessorCount - stepThreads);
-                    // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
-                    // can place the unprotected seam inside the opening phrase and hurt ASR CER.
-                    // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
-                    int sovitsFirstChunk = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"), out int sfc) && sfc > 0
-                        ? Math.Min(sfc, chunkSize)
-                        : chunkSize;
-                    bool sovitsFirstEmitted = false;
-                    int sovitsLocalCalls = 0;
-                    if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
-                        threadedSovits.MaxThreads = sovitsOverlapThreads;
+                        CoreFrames = options.V5StreamCoreFrames,
+                        MaxCoreFrames = options.V5StreamCoreFramesMax,
+                        SampleSteps = options.SampleSteps,
+                        CfgRate = options.CfgRate
+                    }, v5PromptState);
+                    DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
+                             $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
+                             $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
+                }
 
-                    long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature);
-                    generatedTokens.Add(currentToken);
-                    if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
-
-                    int lastEmitPosition = 0;
-                    int lastAudioLength = 0;
-                    int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
-
-                    float[] attemptK = kCache, attemptV = vCache;
-                    if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
+                while (retryCount < maxRetries)
+                {
+                    retryCount++;
+                    generatedTokens.Clear();
+                    validTokens.Clear();
+                    GptStepCache? gptKvCache = null;
+                    IVitsStream? sovitsStream = null;
+                    Task<(float[] Audio, double Ms)>? pendingSovits = null;
+                    try
                     {
-                        attemptK = (float[])pristineKCache.Clone();
-                        attemptV = (float[])pristineVCache.Clone();
-                    }
-                    gptKvCache = new GptStepCache(this, attemptK, attemptV, topkValues.Length);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (DebugMode) DebugLog($"[V2 Stream] Retry {retryCount}/{maxRetries}, clearing previous audio...");
+
+                        if (useNativeSovitsStream)
+                        {
+                            sovitsStream = _sovitsBackend!.CreateStream(phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale);
+                        }
+                        int sovitsEmittedTokens = 0;
+                        bool sovitsFinalized = false;
+                        int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
+                            ? svt
+                            : (Environment.ProcessorCount > 10 ? Environment.ProcessorCount - 8 : Math.Max(1, Environment.ProcessorCount / 2));
+                        int stepThreads = _gptStepBackend?.StepThreads
+                            ?? (int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS"), out int gst) && gst > 0 ? gst : 8);
+                        int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
+                            ? v5t
+                            : Math.Max(1, Environment.ProcessorCount - stepThreads);
+                        // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
+                        // can place the unprotected seam inside the opening phrase and hurt ASR CER.
+                        // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
+                        int sovitsFirstChunk = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"), out int sfc) && sfc > 0
+                            ? Math.Min(sfc, chunkSize)
+                            : chunkSize;
+                        bool sovitsFirstEmitted = false;
+                        int sovitsLocalCalls = 0;
+                        if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
+                            threadedSovits.MaxThreads = sovitsOverlapThreads;
+
+                        long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature);
+                        generatedTokens.Add(currentToken);
+                        if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
+
+                        int lastEmitPosition = 0;
+                        int lastAudioLength = 0;
+                        int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
+
+                        float[] attemptK = kCache, attemptV = vCache;
+                        bool cacheOwnsBuffers = kvBuffersOwned;
+                        if (retryCount > 1 && pristineKCache != null && pristineVCache != null)
+                        {
+                            attemptK = (float[])pristineKCache.Clone();
+                            attemptV = (float[])pristineVCache.Clone();
+                            cacheOwnsBuffers = false;
+                        }
+                        gptKvCache = new GptStepCache(this, attemptK, attemptV, topkValues.Length, ownsBuffers: cacheOwnsBuffers);
+                        if (cacheOwnsBuffers) kvBuffersOwned = false;
 
                     for (int step = 0; step < maxSteps; step++)
                     {
@@ -1287,6 +1328,16 @@ namespace AstraTTS.Core.Core
                     gptKvCache?.Dispose();
                 }
             }
+            }
+            finally
+            {
+                if (kvBuffersOwned && _kvCachePool != null)
+                {
+                    kvBuffersOwned = false;
+                    _kvCachePool.Return(kCache);
+                    _kvCachePool.Return(vCache);
+                }
+            }
 
             if (!success)
             {
@@ -1365,50 +1416,62 @@ namespace AstraTTS.Core.Core
 
             float[] topkValues, kCache, vCache;
             long[] topkIndices, xLen, yLen;
+            bool kvPooled;
 
-            (topkValues, topkIndices, kCache, vCache, xLen, yLen) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
 
-            int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
-            int maxRetries = options.MaxRetries!.Value;
-            int retryCount = 0;
             bool success = false;
             long[]? finalResult = null;
-
-            while (retryCount < maxRetries)
+            try
             {
-                retryCount++;
-                var generatedTokens = new List<long>();
-                long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature);
-                generatedTokens.Add(currentToken);
+                int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
+                int maxRetries = options.MaxRetries!.Value;
+                int retryCount = 0;
 
-                using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length);
-
-                int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
-                const long EOS_TOKEN = 1024;
-
-                for (int step = 0; step < maxSteps; step++)
+                while (retryCount < maxRetries)
                 {
-                    var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
-
-                    currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
-                    if (currentToken >= EOS_TOKEN) break;
+                    retryCount++;
+                    var generatedTokens = new List<long>();
+                    long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature);
                     generatedTokens.Add(currentToken);
-                }
 
-                if (generatedTokens.Count + 1 >= maxSteps)
-                {
-                    Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
-                                      $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
-                                      "可用更大的 cache_len 或拆分文本。");
-                }
+                    using var gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length, ownsBuffers: false);
 
-                if (generatedTokens.Count >= minExpectedTokens)
-                {
-                    success = true;
-                    finalResult = generatedTokens.ToArray();
-                    break;
+                    int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
+                    const long EOS_TOKEN = 1024;
+
+                    for (int step = 0; step < maxSteps; step++)
+                    {
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
+
+                        currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
+                        if (currentToken >= EOS_TOKEN) break;
+                        generatedTokens.Add(currentToken);
+                    }
+
+                    if (generatedTokens.Count + 1 >= maxSteps)
+                    {
+                        Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
+                                          $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
+                                          "可用更大的 cache_len 或拆分文本。");
+                    }
+
+                    if (generatedTokens.Count >= minExpectedTokens)
+                    {
+                        success = true;
+                        finalResult = generatedTokens.ToArray();
+                        break;
+                    }
+                    if (DebugMode) DebugLog($"[InferTokens] Insufficient tokens ({generatedTokens.Count} < {minExpectedTokens}), retrying {retryCount}/{maxRetries}...");
                 }
-                if (DebugMode) DebugLog($"[InferTokens] Insufficient tokens ({generatedTokens.Count} < {minExpectedTokens}), retrying {retryCount}/{maxRetries}...");
+            }
+            finally
+            {
+                if (kvPooled && _kvCachePool != null)
+                {
+                    _kvCachePool.Return(kCache);
+                    _kvCachePool.Return(vCache);
+                }
             }
 
             if (!success || finalResult == null)
@@ -2087,11 +2150,11 @@ namespace AstraTTS.Core.Core
         {
             private readonly GPT_KV_NativeSlotCache _nativeCache;
 
-            public GptStepCache(InferenceEngineV2 owner, float[] kData, float[] vData, int topk)
+            public GptStepCache(InferenceEngineV2 owner, float[] kData, float[] vData, int topk, bool ownsBuffers = false)
             {
                 if (owner._gptStepBackend == null)
                     throw new InvalidOperationException("GPT Step 模型未加载");
-                _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData);
+                _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData, ownsBuffers);
             }
 
             public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
@@ -2101,18 +2164,23 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>Native gpt_step slot cache: keeps the [24,1,1024,512] K/V arrays in managed memory.</summary>
-        private sealed class GPT_KV_NativeSlotCache : IDisposable
+        internal sealed class GPT_KV_NativeSlotCache : IDisposable
         {
             private readonly InferenceEngineV2 _owner;
             private readonly IGptStep _step;
-            private readonly float[] _k;
-            private readonly float[] _v;
+            private readonly KvCacheBufferPool? _returnPool;
+            private readonly bool _ownsK;
+            private readonly bool _ownsV;
+            private float[]? _k;
+            private float[]? _v;
+            private readonly float[] _kNew;
+            private readonly float[] _vNew;
             private readonly int _layers;
             private readonly int _seq;
             private readonly int _dim;
             private int _disposed;
 
-            public GPT_KV_NativeSlotCache(InferenceEngineV2 owner, IGptStep step, float[] kData, float[] vData)
+            public GPT_KV_NativeSlotCache(InferenceEngineV2 owner, IGptStep step, float[] kData, float[] vData, bool ownsBuffers = false)
             {
                 _owner = owner;
                 _step = step;
@@ -2120,8 +2188,15 @@ namespace AstraTTS.Core.Core
                 _layers = shape[0];
                 _seq = shape[2];
                 _dim = shape[3];
-                _k = TrimCache(kData, shape);
-                _v = TrimCache(vData, shape);
+                var k = TrimCache(kData, shape);
+                var v = TrimCache(vData, shape);
+                _k = k;
+                _v = v;
+                _returnPool = ownsBuffers ? owner._kvCachePool : null;
+                _ownsK = ownsBuffers && ReferenceEquals(k, kData);
+                _ownsV = ownsBuffers && ReferenceEquals(v, vData);
+                _kNew = new float[_layers * _dim];
+                _vNew = new float[_layers * _dim];
                 _step.BeginDecodeSession();
             }
 
@@ -2154,10 +2229,12 @@ namespace AstraTTS.Core.Core
 
             public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
             {
+                var k = _k ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
+                var v = _v ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 long xl = xLen.Length > 0 ? xLen[0] : 0;
                 long yl = yLen.Length > 0 ? yLen[0] : 0;
                 long t0 = Stopwatch.GetTimestamp();
-                var output = _step.Step(token, _k, _v, xl, yl, step);
+                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew);
                 _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 _owner.Stats.GptSteps++;
 
@@ -2168,8 +2245,8 @@ namespace AstraTTS.Core.Core
                 for (int l = 0; l < _layers; l++)
                 {
                     long dst = (long)l * rowStride + (long)w * _dim;
-                    Array.Copy(output.KNew, (long)l * _dim, _k, dst, _dim);
-                    Array.Copy(output.VNew, (long)l * _dim, _v, dst, _dim);
+                    Array.Copy(output.KNew, (long)l * _dim, k, dst, _dim);
+                    Array.Copy(output.VNew, (long)l * _dim, v, dst, _dim);
                 }
                 _owner.Stats.KvHandoffs++;
                 return (output.TopkValues, output.TopkIndices);
@@ -2179,6 +2256,89 @@ namespace AstraTTS.Core.Core
             {
                 if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
                 _step.EndDecodeSession();
+                var k = Interlocked.Exchange(ref _k, null);
+                var v = Interlocked.Exchange(ref _v, null);
+                if (_returnPool != null)
+                {
+                    if (_ownsK && k != null) _returnPool.Return(k);
+                    if (_ownsV && v != null) _returnPool.Return(v);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Bounded exact-size buffer pool for GPT KV cache arrays (24 * 1024 * 512 floats = 48 MiB each).
+        /// Avoids <see cref="ArrayPool{T}.Shared"/> (1M element cap) and <see cref="ArrayPool{T}.Create"/>
+        /// (power-of-two rounding to 64 MiB that fails exact-length checks in gpt_step).
+        /// </summary>
+        internal sealed class KvCacheBufferPool : IDisposable
+        {
+            internal const int DefaultArrayLength = 24 * 1024 * 512;
+
+            private readonly ConcurrentStack<float[]> _stack = new();
+            private readonly int _maxRetained;
+            private readonly int _arrayLength;
+            private int _count;
+            private int _disposed;
+
+            public KvCacheBufferPool(int maxRetained, int arrayLength = DefaultArrayLength)
+            {
+                if (maxRetained < 0) throw new ArgumentOutOfRangeException(nameof(maxRetained));
+                if (arrayLength <= 0) throw new ArgumentOutOfRangeException(nameof(arrayLength));
+                _maxRetained = maxRetained;
+                _arrayLength = arrayLength;
+            }
+
+            internal int MaxRetained => _maxRetained;
+            internal int ArrayLength => _arrayLength;
+            internal int Count => _stack.Count;
+
+            public float[] Rent()
+            {
+                if (Volatile.Read(ref _disposed) == 0 && _stack.TryPop(out var buffer))
+                {
+                    Interlocked.Decrement(ref _count);
+                    return buffer;
+                }
+                return GC.AllocateUninitializedArray<float>(_arrayLength);
+            }
+
+            public void Return(float[]? buffer)
+            {
+                if (buffer == null || buffer.Length != _arrayLength) return;
+                if (Volatile.Read(ref _disposed) != 0) return;
+
+                while (true)
+                {
+                    int current = Volatile.Read(ref _count);
+                    if (current >= _maxRetained || Volatile.Read(ref _disposed) != 0)
+                        return;
+                    if (Interlocked.CompareExchange(ref _count, current + 1, current) == current)
+                        break;
+                }
+
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    Interlocked.Decrement(ref _count);
+                    return;
+                }
+
+                _stack.Push(buffer);
+
+                if (Volatile.Read(ref _disposed) != 0)
+                    Clear();
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                Clear();
+            }
+
+            private void Clear()
+            {
+                while (_stack.TryPop(out _))
+                    Interlocked.Decrement(ref _count);
             }
         }
 
