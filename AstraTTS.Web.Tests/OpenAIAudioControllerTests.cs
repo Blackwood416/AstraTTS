@@ -4,8 +4,12 @@ using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
+using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Tests
@@ -673,6 +677,140 @@ namespace AstraTTS.Web.Tests
                     () => env.FakeFfmpegPath));
 
             Assert.Contains("simulated encoder failure", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private sealed class FakeHostEnvironment : IHostEnvironment
+        {
+            public string EnvironmentName { get; set; } = Environments.Production;
+            public string ApplicationName { get; set; } = "AstraTTS.Web.Tests";
+            public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        }
+
+        private sealed class RecordingLogger : ILogger<OpenAIAudioController>
+        {
+            public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                Entries.Add((logLevel, formatter(state, exception), exception));
+            }
+        }
+
+        [Fact]
+        public async Task Speech_UninitializedEngine_Returns503OpenAIError()
+        {
+            var (controller, sdk, _, res, _) = await CreateControllerAsync(
+                predict: (_, _) => throw new InvalidOperationException("TTS engine pool is not initialized"));
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                ResponseFormat = "wav"
+            }));
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+            var error = SerializeResult(result).GetProperty("error");
+            Assert.Equal("server_error", error.GetProperty("type").GetString());
+            Assert.Equal(JsonValueKind.Null, error.GetProperty("param").ValueKind);
+            Assert.Equal(JsonValueKind.Null, error.GetProperty("code").ValueKind);
+            Assert.Equal("TTS engine pool is not initialized", error.GetProperty("message").GetString());
+        }
+
+        [Fact]
+        public async Task Speech_FfmpegFailure_InProduction_RedactsStderrAndLogsFullException()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho 'ffmpeg internal error at /var/secret/codec.so' >&2\nexit 1\n",
+                "@echo off\r\necho ffmpeg internal error at C:\\secret\\codec.dll 1>&2\r\nexit /b 1\r\n");
+
+            var config = new TTSConfig
+            {
+                ResourcesDir = env.ResourcesDir,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new() { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+            await sdk.InitializeAsync();
+
+            var logger = new RecordingLogger();
+            var controller = new OpenAIAudioController(
+                sdk,
+                logger,
+                () => env.FakeFfmpegPath,
+                new FakeHostEnvironment { EnvironmentName = Environments.Production })
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            var error = SerializeResult(result).GetProperty("error");
+            Assert.Equal("server_error", error.GetProperty("type").GetString());
+            Assert.Equal("response_format", error.GetProperty("param").GetString());
+            Assert.Equal(OpenAIErrorResponses.GenericServerErrorMessage, error.GetProperty("message").GetString());
+            Assert.DoesNotContain("secret", error.GetProperty("message").GetString()!, StringComparison.OrdinalIgnoreCase);
+
+            var logged = Assert.Single(logger.Entries, e => e.Level == LogLevel.Error && e.Exception != null);
+            Assert.Contains("secret", logged.Exception!.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task Speech_FfmpegFailure_InDevelopment_IncludesStderr()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho 'simulated dev ffmpeg stderr' >&2\nexit 1\n",
+                "@echo off\r\necho simulated dev ffmpeg stderr 1>&2\r\nexit /b 1\r\n");
+
+            var config = new TTSConfig
+            {
+                ResourcesDir = env.ResourcesDir,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new() { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+            await sdk.InitializeAsync();
+
+            var controller = new OpenAIAudioController(
+                sdk,
+                NullLogger<OpenAIAudioController>.Instance,
+                () => env.FakeFfmpegPath,
+                new FakeHostEnvironment { EnvironmentName = Environments.Development })
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+            };
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            var error = SerializeResult(result).GetProperty("error");
+            Assert.Equal("server_error", error.GetProperty("type").GetString());
+            Assert.Equal("response_format", error.GetProperty("param").GetString());
+            Assert.Contains("simulated dev ffmpeg stderr", error.GetProperty("message").GetString()!, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

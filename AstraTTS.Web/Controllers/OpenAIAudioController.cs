@@ -20,7 +20,7 @@ namespace AstraTTS.Web.Controllers
         public string? Model { get; set; }
 
         /// <summary>待合成文本。</summary>
-        public string Input { get; set; } = "";
+        public string? Input { get; set; }
 
         /// <summary>音色：优先匹配配置中的 Avatar.Id；标准 OpenAI voice 名映射到默认音色。</summary>
         public string? Voice { get; set; }
@@ -54,6 +54,7 @@ namespace AstraTTS.Web.Controllers
         private readonly ILogger<OpenAIAudioController> _logger;
         private readonly FfmpegProcessLimiter _ffmpegLimiter;
         private readonly Func<int, string, ProcessStartInfo>? _ffmpegProcessStartInfoFactory;
+        private readonly IHostEnvironment? _environment;
 
         private static readonly ConditionalWeakTable<AstraTtsSdk, FfmpegProcessLimiter> FallbackLimiters = new();
 
@@ -68,8 +69,9 @@ namespace AstraTTS.Web.Controllers
         public OpenAIAudioController(
             AstraTtsSdk sdk,
             ILogger<OpenAIAudioController> logger,
-            FfmpegProcessLimiter? ffmpegLimiter = null)
-            : this(sdk, logger, ffmpegLimiter, null, null)
+            FfmpegProcessLimiter? ffmpegLimiter = null,
+            IHostEnvironment? environment = null)
+            : this(sdk, logger, ffmpegLimiter, null, null, environment)
         {
         }
 
@@ -77,13 +79,18 @@ namespace AstraTTS.Web.Controllers
             AstraTtsSdk sdk,
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter,
-            Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory)
-            : this(sdk, logger, ffmpegLimiter, ffmpegProcessStartInfoFactory, null)
+            Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory,
+            IHostEnvironment? environment = null)
+            : this(sdk, logger, ffmpegLimiter, ffmpegProcessStartInfoFactory, null, environment)
         {
         }
 
-        internal OpenAIAudioController(AstraTtsSdk sdk, ILogger<OpenAIAudioController> logger, Func<string?>? findFfmpeg)
-            : this(sdk, logger, null, null, findFfmpeg)
+        internal OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            Func<string?>? findFfmpeg,
+            IHostEnvironment? environment = null)
+            : this(sdk, logger, null, null, findFfmpeg, environment)
         {
         }
 
@@ -92,12 +99,14 @@ namespace AstraTTS.Web.Controllers
             ILogger<OpenAIAudioController> logger,
             FfmpegProcessLimiter? ffmpegLimiter,
             Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory,
-            Func<string?>? findFfmpeg)
+            Func<string?>? findFfmpeg,
+            IHostEnvironment? environment)
         {
             _sdk = sdk;
             _logger = logger;
             _ffmpegLimiter = ffmpegLimiter ?? FallbackLimiters.GetValue(sdk, s => new FfmpegProcessLimiter(s));
             _ffmpegProcessStartInfoFactory = ffmpegProcessStartInfoFactory;
+            _environment = environment;
             FfmpegLocator = findFfmpeg ?? FindFfmpeg;
         }
 
@@ -192,12 +201,16 @@ namespace AstraTTS.Web.Controllers
             {
                 if (Response.HasStarted) return new EmptyResult();
                 _logger.LogWarning(ex, "[OpenAI Audio] engine or model pool capacity/state error");
-                return OpenAIError(503, ex.Message, "server_error", null);
+                return OpenAIError(503, ex.Message, OpenAIErrorResponses.ServerError, null);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] speech synthesis failed");
-                return OpenAIError(500, "speech synthesis failed: " + ex.Message, "server_error", null);
+                if (Response.HasStarted) return new EmptyResult();
+                string message = IsDevelopmentEnvironment()
+                    ? "speech synthesis failed: " + ex.Message
+                    : OpenAIErrorResponses.GenericServerErrorMessage;
+                return OpenAIError(500, message, OpenAIErrorResponses.ServerError, null);
             }
             sw.Stop();
 
@@ -255,17 +268,26 @@ namespace AstraTTS.Web.Controllers
                 if (Response.HasStarted) return new EmptyResult();
                 return OpenAIError(503, ex.Message, "server_error", null);
             }
+            catch (FfmpegUnavailableException ex)
+            {
+                _logger.LogError(ex, "[OpenAI Audio] ffmpeg unavailable for format {Format}", format);
+                if (Response.HasStarted) return new EmptyResult();
+                return OpenAIError(500, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
+            }
             catch (TimeoutException ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] encoding timed out for format {Format}", format);
                 if (Response.HasStarted) return new EmptyResult();
-                return OpenAIError(504, ex.Message, "server_error", "response_format");
+                return OpenAIError(504, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] encoding failed for format {Format}", format);
                 if (Response.HasStarted) return new EmptyResult();
-                return OpenAIError(500, ex.Message, "server_error", "response_format");
+                string message = IsDevelopmentEnvironment()
+                    ? ex.Message
+                    : OpenAIErrorResponses.GenericServerErrorMessage;
+                return OpenAIError(500, message, OpenAIErrorResponses.ServerError, "response_format");
             }
 
             return File(payload, contentType, $"speech.{extension}");
@@ -370,8 +392,7 @@ namespace AstraTTS.Web.Controllers
         {
             string? ffmpeg = (ffmpegLocator ?? FindFfmpeg)();
             if (ffmpeg == null)
-                throw new InvalidOperationException(
-                    $"response_format '{format}' requires ffmpeg (not found in PATH); use response_format=wav or pcm instead");
+                throw new FfmpegUnavailableException(format);
 
             var args = new List<string>
             {
@@ -555,18 +576,23 @@ namespace AstraTTS.Web.Controllers
                 appendExeOnWindows: true);
         }
 
-        private ObjectResult OpenAIError(int status, string message, string type, string? param)
+        private bool IsDevelopmentEnvironment()
         {
-            return StatusCode(status, new
+            var env = _environment ?? HttpContext?.RequestServices?.GetService<IHostEnvironment>();
+            return env?.IsDevelopment() == true;
+        }
+
+        private ObjectResult OpenAIError(int status, string message, string type, string? param, string? code = null)
+        {
+            return OpenAIErrorResponses.CreateResult(status, message, type, param, code);
+        }
+
+        private sealed class FfmpegUnavailableException : InvalidOperationException
+        {
+            public FfmpegUnavailableException(string format)
+                : base($"response_format '{format}' requires ffmpeg (not found in PATH); use response_format=wav or pcm instead")
             {
-                error = new
-                {
-                    message,
-                    type,
-                    param,
-                    code = (string?)null
-                }
-            });
+            }
         }
 
         private sealed class ArraySampleProvider : ISampleProvider

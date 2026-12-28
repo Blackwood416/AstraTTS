@@ -67,6 +67,7 @@ Console.WriteLine($"[AstraTTS.Web] Loading config from: {TTSConfig.LoadedPath}")
 
 // Add services to the container.
 builder.Services.AddControllers()
+    .ConfigureAstraOpenAIModelValidation()
     .AddJsonOptions(options =>
     {
         options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
