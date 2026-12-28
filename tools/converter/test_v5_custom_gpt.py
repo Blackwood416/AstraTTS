@@ -23,6 +23,10 @@ try:
 except ModuleNotFoundError:
     _boot_np = types.ModuleType("numpy")
     _boot_np.float32 = "float32"
+    _boot_np.float16 = "float16"
+    _boot_np.finfo = lambda dtype: types.SimpleNamespace(
+        max=65504.0 if dtype == "float16" else 3.4028235e38
+    )
     with mock.patch.dict(sys.modules, {"numpy": _boot_np}):
         import v5_export  # noqa: E402
 
