@@ -850,7 +850,7 @@ namespace AstraTTS.Core.Config
         {
             var fullPath = Path.GetFullPath(path);
             var dir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(dir))
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
             }
@@ -884,28 +884,57 @@ namespace AstraTTS.Core.Config
 
             try
             {
-                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                WriteAllTextFlush(tempPath, FileMode.CreateNew, content);
+                File.Move(tempPath, fullPath, overwrite: true);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                TryDeleteFile(tempPath);
+
+                // In hardened containers (e.g. root-owned /app with app-owned /app/config.yaml)
+                // or Linux single-file bind mounts (rename -> EBUSY), fall back to truncating and
+                // overwriting the existing target file in place.
+                if (File.Exists(fullPath))
                 {
-                    writer.Write(content);
-                    writer.Flush();
-                    fs.Flush(flushToDisk: true);
+                    try
+                    {
+                        WriteAllTextFlush(fullPath, FileMode.Truncate, content);
+                        return;
+                    }
+                    catch
+                    {
+                        // Rethrow the original exception below if the in-place write fails.
+                    }
                 }
 
-                File.Move(tempPath, fullPath, overwrite: true);
+                throw;
             }
             catch
             {
-                try
-                {
-                    if (File.Exists(tempPath))
-                        File.Delete(tempPath);
-                }
-                catch
-                {
-                    // best effort cleanup
-                }
+                TryDeleteFile(tempPath);
                 throw;
+            }
+        }
+
+        private static void WriteAllTextFlush(string path, FileMode mode, string content)
+        {
+            using var fs = new FileStream(path, mode, FileAccess.Write, FileShare.None);
+            using var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            writer.Write(content);
+            writer.Flush();
+            fs.Flush(flushToDisk: true);
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch
+            {
+                // best effort cleanup
             }
         }
 

@@ -182,6 +182,8 @@ docker run -d --name astratts \
 # For read-only inference (no WebUI writes to the resources folder), mount with :ro instead of changing ownership:
 # docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
 # For a full V2/V5 resources directory, replace ./resources-minimal with ./resources and mount your config.yaml.
+# If you bind-mount a single config.yaml and want WebUI edits to persist, grant UID 1654 write access (e.g. sudo chown 1654:1654 ./config.yaml).
+# For atomic temp-file config saves in Docker, mount a UID 1654-writable config directory and set ASTRATTS_CONFIG (e.g. -e ASTRATTS_CONFIG=/app/config/config.yaml).
 ```
 
 #### Optional Mainland China Mirror Overrides
@@ -202,7 +204,7 @@ docker build --target full \
   -t astratts-server:full .
 ```
 
-After the container starts, access `http://localhost:5000` in your browser to see the Web management dashboard; Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
+After the container starts, access `http://localhost:5000` in your browser to see the Web management dashboard; Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. If you bind-mount a single `config.yaml` file and want WebUI config edits to persist, ensure UID 1654 has write access (`sudo chown 1654:1654 ./config.yaml`); operators who want atomic temp-file saves in Docker can mount a writable config directory and point `ASTRATTS_CONFIG` to it (for example `-e ASTRATTS_CONFIG=/app/config/config.yaml`). Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
 
 ### 3. LAN Access (Cross-Device Usage)
 

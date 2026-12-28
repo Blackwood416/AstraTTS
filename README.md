@@ -179,7 +179,9 @@ docker run -d --name astratts \
 
 # 若仅做只读推理（无需 WebUI 写入资源目录），可使用 :ro 只读挂载而无需修改宿主机属主：
 # docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
-# 如使用完整的 V2/V5 资源目录，将上述 ./resources-minimal 替换为 ./resources，并挂载自定义 config.yaml 即可。
+# 如使用完整的 V2/V5 资源目录，将上述 ./resources-minimal 替换为 ./resources，并挂载自定义 config.yaml：
+# 若需通过 WebUI 保存配置修改，请赋予宿主机 config.yaml UID 1654 写权限（例如 sudo chown 1654:1654 ./config.yaml）；
+# 如希望在 Docker 中启用临时文件原子替换写入，可挂载一个 UID 1654 可写的配置目录并通过 -e ASTRATTS_CONFIG=/app/config/config.yaml 指定路径。
 ```
 
 #### 国内网络加速构建（可选）
@@ -200,7 +202,7 @@ docker build --target full \
   -t astratts-server:full .
 ```
 
-容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板，Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
+容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板，Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。若单文件挂载宿主机 `config.yaml` 并希望通过 WebUI 保存配置，需确保该文件对容器内 UID 1654 可写（`sudo chown 1654:1654 ./config.yaml`）；如需临时文件原子替换写入，请改为挂载可写配置目录并设置环境变量 `ASTRATTS_CONFIG`（如 `/app/config/config.yaml`）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
 
 ### 3. 局域网访问 (跨设备使用)
 
