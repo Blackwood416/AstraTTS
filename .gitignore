@@ -106,6 +106,7 @@ AstraTTS.Core/GenieData(Optional)/
 
 # Dictionary files
 *.txt
+!tools/converter/requirements-ci.txt
 *.dict
 
 # Resource files
