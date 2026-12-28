@@ -352,12 +352,203 @@ namespace AstraTTS.Core.Core
             return refPath;
         }
 
+        internal static (string NormalizedText, string? ResolvedLanguage) NormalizeAndDetectReferenceLanguage(
+            string? refText, string? explicitLanguage)
+        {
+            if (string.IsNullOrWhiteSpace(refText))
+                throw new TtsValidationException("参考文本不能为空或仅包含空白字符。");
+
+            string normalized = LanguageDetector.NormalizePunctuation(refText);
+            string? resolvedLanguage = string.IsNullOrWhiteSpace(explicitLanguage) ? null : explicitLanguage.Trim();
+
+            if (resolvedLanguage == null)
+            {
+                // 参考音频未设置语种 → 自动检测：仅依据日语假名/长音/叠字符与 LanguageDetector.DetectMode，
+                // 不再将中文也常用的直角引号「」(0x300C/0x300D) 强判为日语。
+                bool hasJaHints = normalized.Any(c =>
+                    (c >= 0x3040 && c <= 0x309F) ||
+                    (c >= 0x30A0 && c <= 0x30FF) ||
+                    c == 0x30FC ||
+                    c == 0x3005);
+
+                if (hasJaHints || LanguageDetector.DetectMode(normalized) == LanguageDetector.LanguageMode.Japanese)
+                {
+                    resolvedLanguage = "ja";
+                }
+            }
+
+            return (normalized, resolvedLanguage);
+        }
+
+        internal static bool HasSpeechPhonemes(G2PResult res)
+        {
+            if (res.Phones == null || res.Phones.Count == 0)
+                return false;
+
+            for (int i = 0; i < res.Phones.Count; i++)
+            {
+                string phone = res.Phones[i];
+                if (string.IsNullOrEmpty(phone)) continue;
+                if (phone == "SP" || phone == "SP2" || phone == "SP3" || phone == "_" || phone == "-") continue;
+                if (Symbols.Punctuation.Contains(phone)) continue;
+                if (res.LanguageTags != null && i < res.LanguageTags.Length && res.LanguageTags[i] == PhoneLanguage.Other)
+                    continue;
+                return true;
+            }
+            return false;
+        }
+
+        internal static (string Path, bool UsedDefaultFallback) ResolveSpeakerEmbeddingPath(
+            TTSConfig config, Avatar avatar, string refPath)
+        {
+            string? refDir = Path.GetDirectoryName(refPath);
+            string refStem = Path.GetFileNameWithoutExtension(refPath);
+            string refAdjacent = string.IsNullOrEmpty(refDir)
+                ? $"{refStem}.sv_emb.npy"
+                : Path.Combine(refDir, $"{refStem}.sv_emb.npy");
+            if (File.Exists(refAdjacent))
+                return (refAdjacent, false);
+
+            string avatarDirNpy = Path.Combine(config.AvatarsDir, avatar.Id, "sv_emb.npy");
+            if (File.Exists(avatarDirNpy))
+                return (avatarDirNpy, false);
+
+            string avatarModelDirNpy = Path.Combine(config.GetModelsV2Dir(avatar.Id), "sv_emb.npy");
+            if (File.Exists(avatarModelDirNpy))
+                return (avatarModelDirNpy, false);
+
+            string defaultModelDirNpy = Path.Combine(config.ModelsV2Dir, "sv_emb.npy");
+            if (File.Exists(defaultModelDirNpy))
+                return (defaultModelDirNpy, true);
+
+            throw new FileNotFoundException(
+                $"V2Pro/V2ProPlus 需要说话人嵌入文件 sv_emb.npy（sv.onnx 推理路径已移除），已依次查找: " +
+                $"'{refAdjacent}', '{avatarDirNpy}', '{avatarModelDirNpy}', '{defaultModelDirNpy}'");
+        }
+
+        internal static int ComputeMaxTargetPhones(int kvCapacity, int refPhoneLen, int promptCodeLen)
+        {
+            int availableBudget = kvCapacity - refPhoneLen - promptCodeLen - 8;
+            if (availableBudget <= 16)
+            {
+                throw new InvalidOperationException(
+                    $"KV Cache 容量 {kvCapacity} 不足以容纳参考音素 {refPhoneLen} + 参考语义 token {promptCodeLen}（剩余预算 {availableBudget} <= 16）");
+            }
+            // 每个目标音素除自身占用 1 槽外，预留 ~4 倍自回归语义 token 空间，并始终保证至少 16 步自回归余量。
+            return Math.Max(1, Math.Min(availableBudget - 16, availableBudget / 5));
+        }
+
+        private static readonly char[] SecondarySplitPunctuation =
+        {
+            ',', ';', ':', '、', '，', '；', '：', '—', '…'
+        };
+
+        internal static bool TrySplitOversizedChunk(string text, out string left, out string right)
+        {
+            left = "";
+            right = "";
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            string trimmed = text.Trim();
+            if (trimmed.Length < 2)
+                return false;
+
+            int mid = trimmed.Length / 2;
+
+            // 1. 优先在距离中点最近的次级标点后切分（保留标点在左半段，且不拆开 {...} 标签）
+            int bestPuncIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: true,
+                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0);
+            if (bestPuncIdx >= 0)
+            {
+                left = trimmed[..(bestPuncIdx + 1)].Trim();
+                right = trimmed[(bestPuncIdx + 1)..].Trim();
+                if (left.Length > 0 && right.Length > 0)
+                    return true;
+            }
+
+            // 2. 其次在距离中点最近的空白字符处切分（适用于无逗号长英文句，且不拆开 {...} 标签）
+            int bestWsIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: false, char.IsWhiteSpace);
+            if (bestWsIdx >= 0)
+            {
+                left = trimmed[..bestWsIdx].Trim();
+                right = trimmed[(bestWsIdx + 1)..].Trim();
+                if (left.Length > 0 && right.Length > 0)
+                    return true;
+            }
+
+            // 3. 兜底：无标点无空格的超长文本（如连续无标点中文），在标签外且不拆代理对的中点切分
+            int bestFallback = -1;
+            int bestDist = int.MaxValue;
+            int braceDepth = 0;
+            for (int i = 0; i < trimmed.Length - 1; i++)
+            {
+                char c = trimmed[i];
+                if (c == '{') braceDepth++;
+                else if (c == '}' && braceDepth > 0) braceDepth--;
+
+                if (braceDepth != 0) continue;
+                int splitPos = i + 1;
+                if (splitPos <= 0 || splitPos >= trimmed.Length) continue;
+                if (char.IsHighSurrogate(trimmed[splitPos - 1]) && char.IsLowSurrogate(trimmed[splitPos]))
+                    continue;
+
+                int dist = Math.Abs(splitPos - mid);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestFallback = splitPos;
+                }
+            }
+
+            if (bestFallback > 0)
+            {
+                left = trimmed[..bestFallback].Trim();
+                right = trimmed[bestFallback..].Trim();
+                if (left.Length > 0 && right.Length > 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static int FindBestSplitIndex(string text, int targetMid, bool includeDelimiterInLeft, Func<char, bool> isDelimiter)
+        {
+            int bestIdx = -1;
+            int bestDist = int.MaxValue;
+            int braceDepth = 0;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '{') { braceDepth++; continue; }
+                if (c == '}') { if (braceDepth > 0) braceDepth--; continue; }
+                if (braceDepth != 0 || !isDelimiter(c)) continue;
+
+                int leftEnd = includeDelimiterInLeft ? i + 1 : i;
+                int rightStart = i + 1;
+                if (leftEnd <= 0 || rightStart >= text.Length) continue;
+
+                string candidateLeft = text[..leftEnd].Trim();
+                string candidateRight = text[rightStart..].Trim();
+                if (candidateLeft.Length == 0 || candidateRight.Length == 0) continue;
+
+                int dist = Math.Abs(leftEnd - targetMid);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestIdx = i;
+                }
+            }
+
+            return bestIdx;
+        }
+
         private ReferenceState PrepareReferenceState(Avatar avatar, ReferenceAudio reference)
         {
             var config = _config!;
+            var (normalizedRefText, refLanguage) = NormalizeAndDetectReferenceLanguage(reference.Text, reference.Language);
             string refPath = ResolveReferenceAudioPath(config, avatar, reference);
-            string refText = reference.Text ?? "";
-            string? refLanguage = reference.Language;
 
             float[] audio16k = AudioHelper.ReadWav(refPath, 16000);
 
@@ -399,11 +590,11 @@ namespace AstraTTS.Core.Core
             float[]? svEmb = null;
             if (!_engine.IsV5 && _engine.ModelVersion.Contains("Pro", StringComparison.OrdinalIgnoreCase))
             {
-                // V2 引擎已移除 ONNX Runtime 路径（sv.onnx 推理），说话人嵌入必须由模型目录下的 sv_emb.npy 提供。
-                string npyPath = Path.Combine(config.ModelsV2Dir, "sv_emb.npy");
-                if (!File.Exists(npyPath))
-                    throw new FileNotFoundException(
-                        $"V2ProPlus 需要说话人嵌入文件 sv_emb.npy（sv.onnx 推理路径已移除）: {npyPath}");
+                var (npyPath, usedDefaultFallback) = ResolveSpeakerEmbeddingPath(config, avatar, refPath);
+                if (usedDefaultFallback)
+                {
+                    Console.WriteLine($"[V2] 警告: 音色 '{avatar.Id}'（参考 '{reference.Id}'）未找到专属 sv_emb.npy，回退使用默认说话人嵌入: {npyPath}");
+                }
                 svEmb = LoadNpyFloat32(npyPath);
                 if (svEmb == null || svEmb.Length != 20480)
                     throw new InvalidDataException($"sv_emb.npy 格式无效（期望 20480 个 float32）: {npyPath}");
@@ -417,22 +608,10 @@ namespace AstraTTS.Core.Core
             {
                 var refLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
                 var lower = refLanguage.ToLowerInvariant();
-                if (!refLangs.Contains(lower))
+                string normalizedLang = lower == "jp" ? "ja" : lower;
+                if (!refLangs.Any(l => l.Equals(normalizedLang, StringComparison.OrdinalIgnoreCase)))
                 {
-                    refLangs.Add(lower == "jp" ? "ja" : lower);
-                    refG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = config.DebugMode;
-                }
-            }
-            else
-            {
-                // 参考音频未设置语种 → 自动检测：如果文本包含假名或日语特征，临时允许日语
-                bool hasJaHints = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) || c == 0x30FC || c == 0x300C || c == 0x300D || c == 0x3005);
-                if (hasJaHints)
-                {
-                    refLanguage = "ja";
-                    var refLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
-                    if (!refLangs.Contains("ja")) refLangs.Add("ja");
+                    refLangs.Add(normalizedLang);
                     refG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, refLangs);
                     refG2p.DebugMode = config.DebugMode;
                 }
@@ -444,7 +623,12 @@ namespace AstraTTS.Core.Core
             // G2P 与 BERT 提取器为共享前端组件，需与 ProcessFrontend 用同一把锁串行化。
             lock (_frontendProcessLock)
             {
-                res = refG2p.Process(refText, refLanguage);
+                res = refG2p.Process(normalizedRefText, refLanguage, priorityMode: null, padShortInput: false);
+                if (!HasSpeechPhonemes(res))
+                {
+                    throw new TtsValidationException(
+                        $"参考文本未能生成有效语音音素（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。请检查参考文本配置。");
+                }
                 refPhoneIds = ResolvePhoneIds(res.Phones);
                 refBert = ExtractMixedBertFeature(_bert, res);
             }
@@ -465,35 +649,94 @@ namespace AstraTTS.Core.Core
         {
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
+            // 1. 标点归一化并切分句子（与 V1 保持一致，语言路由交由分段 G2P 处理）
+            string normalized = LanguageDetector.NormalizePunctuation(text);
+            var sentences = LanguageDetector.SplitSentences(normalized);
+
             return await Task.Run(() =>
             {
                 _engine.Stats.Reset();
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
-                var (res, phoneIds, bertFeat) = ProcessFrontend(text, options);
-                _engine.Stats.FrontendMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                if (sentences.Count == 0)
+                {
+                    _engine.Stats.SampleRate = _engine.SamplingRate;
+                    _engine.Stats.TotalMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    return new TtsResult
+                    {
+                        Audio = Array.Empty<float>(),
+                        TokenCount = 0,
+                        SampleRate = _engine.SamplingRate,
+                        Stats = _engine.Stats.Clone()
+                    };
+                }
 
-                var semanticTokens = _engine.InferTokens(
-                    reference.RefPhoneIds, ConvertTo2D(reference.RefBert),
-                    phoneIds, ConvertTo2D(bertFeat),
-                    reference.PromptCodes,
-                    res.LanguageTags,
-                    options,
-                    topK: options.TopK,
-                    temperature: options.Temperature
-                );
+                int maxTargetPhones = ComputeMaxTargetPhones(
+                    _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
+                float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-                var audio = _engine.RunSoVITS(
-                    semanticTokens,
-                    phoneIds,
-                    reference.ReferSpec,
-                    reference.SvEmb,
-                    options.NoiseScale,
-                    options.Speed,
-                    options.SampleSteps,
-                    options.CfgRate,
-                    v5Prompt: reference.V5Prompt
-                );
+                var audioChunks = new List<float[]>();
+                int totalSamples = 0;
+                int totalTokens = 0;
+
+                foreach (var sentence in sentences)
+                {
+                    long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones);
+                    _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
+
+                    foreach (var (res, phoneIds, bertFeat) in preparedChunks)
+                    {
+                        var semanticTokens = _engine.InferTokens(
+                            reference.RefPhoneIds, refBert2D,
+                            phoneIds, ConvertTo2D(bertFeat),
+                            reference.PromptCodes,
+                            res.LanguageTags,
+                            options,
+                            topK: options.TopK,
+                            temperature: options.Temperature
+                        );
+
+                        var chunkAudio = _engine.RunSoVITS(
+                            semanticTokens,
+                            phoneIds,
+                            reference.ReferSpec,
+                            reference.SvEmb,
+                            options.NoiseScale,
+                            options.Speed,
+                            options.SampleSteps,
+                            options.CfgRate,
+                            v5Prompt: reference.V5Prompt
+                        );
+
+                        if (chunkAudio.Length > 0)
+                        {
+                            audioChunks.Add(chunkAudio);
+                            totalSamples += chunkAudio.Length;
+                        }
+                        totalTokens += semanticTokens.Length;
+                    }
+                }
+
+                float[] audio;
+                if (audioChunks.Count == 0)
+                {
+                    audio = Array.Empty<float>();
+                }
+                else if (audioChunks.Count == 1)
+                {
+                    audio = audioChunks[0];
+                }
+                else
+                {
+                    audio = new float[totalSamples];
+                    int offset = 0;
+                    foreach (var chunk in audioChunks)
+                    {
+                        Array.Copy(chunk, 0, audio, offset, chunk.Length);
+                        offset += chunk.Length;
+                    }
+                }
 
                 _engine.Stats.AudioSamples = audio.Length;
                 _engine.Stats.SampleRate = _engine.SamplingRate;
@@ -502,7 +745,7 @@ namespace AstraTTS.Core.Core
                 return new TtsResult
                 {
                     Audio = audio,
-                    TokenCount = semanticTokens.Length,
+                    TokenCount = totalTokens,
                     SampleRate = _engine.SamplingRate,
                     Stats = _engine.Stats.Clone()
                 };
@@ -511,30 +754,52 @@ namespace AstraTTS.Core.Core
 
         public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
             _engine.Stats.Reset();
+            // 1. 标点归一化并切分句子（与 V1 保持一致，语言路由交由分段 G2P 处理）
+            string normalized = LanguageDetector.NormalizePunctuation(text);
+            var sentences = LanguageDetector.SplitSentences(normalized);
+            if (sentences.Count == 0)
+                yield break;
 
-            var (res, phoneIds, bertFeat) = ProcessFrontend(text, options);
+            int maxTargetPhones = ComputeMaxTargetPhones(
+                _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
+            float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-            // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
-            // 这里不再单独退化为整句合成。
-            await foreach (var chunk in _engine.InferStream(
-                reference.RefPhoneIds, ConvertTo2D(reference.RefBert),
-                phoneIds, ConvertTo2D(bertFeat),
-                reference.PromptCodes, reference.ReferSpec, reference.SvEmb,
-                res.LanguageTags, options,
-                topK: options.TopK,
-                temperature: options.Temperature,
-                noiseScale: options.NoiseScale,
-                speed: options.Speed,
-                chunkSize: options.StreamingChunkSize,
-                cancellationToken: cancellationToken,
-                v5Prompt: reference.V5Prompt).WithCancellation(cancellationToken))
+            foreach (var sentence in sentences)
             {
-                if (chunk.Length > 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+                long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones);
+                _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
+
+                foreach (var (res, phoneIds, bertFeat) in preparedChunks)
                 {
-                    yield return chunk;
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
+                    // 这里不再单独退化为整句合成。
+                    await foreach (var chunk in _engine.InferStream(
+                        reference.RefPhoneIds, refBert2D,
+                        phoneIds, ConvertTo2D(bertFeat),
+                        reference.PromptCodes, reference.ReferSpec, reference.SvEmb,
+                        res.LanguageTags, options,
+                        topK: options.TopK,
+                        temperature: options.Temperature,
+                        noiseScale: options.NoiseScale,
+                        speed: options.Speed,
+                        chunkSize: options.StreamingChunkSize,
+                        cancellationToken: cancellationToken,
+                        v5Prompt: reference.V5Prompt).WithCancellation(cancellationToken))
+                    {
+                        if (chunk.Length > 0)
+                        {
+                            yield return chunk;
+                        }
+                    }
                 }
             }
         }
@@ -551,7 +816,39 @@ namespace AstraTTS.Core.Core
 
         private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
 
+        private List<(G2PResult res, long[] phoneIds, float[,] bert)> PrepareBudgetedChunks(
+            string sentence, TtsOptions options, string? explicitLanguage, int maxTargetPhones)
+        {
+            var chunks = new List<(G2PResult res, long[] phoneIds, float[,] bert)>();
+            CollectBudgetedChunks(sentence, options, explicitLanguage, maxTargetPhones, chunks);
+            return chunks;
+        }
+
+        private void CollectBudgetedChunks(
+            string text, TtsOptions options, string? explicitLanguage, int maxTargetPhones,
+            List<(G2PResult res, long[] phoneIds, float[,] bert)> output)
+        {
+            var (res, phoneIds, prepared, lockElapsedMs, timing) = PrepareFrontendUnencoded(text, options, explicitLanguage);
+            if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(text, out string left, out string right))
+            {
+                CollectBudgetedChunks(left, options, explicitLanguage, maxTargetPhones, output);
+                CollectBudgetedChunks(right, options, explicitLanguage, maxTargetPhones, output);
+                return;
+            }
+
+            float[,] bertFeat = EncodeFrontend(res, prepared, lockElapsedMs, timing);
+            output.Add((res, phoneIds, bertFeat));
+        }
+
         private (G2PResult res, long[] phoneIds, float[,] bert) ProcessFrontend(string text, TtsOptions options, string? explicitLanguage = null)
+        {
+            var (res, phoneIds, prepared, lockElapsedMs, timing) = PrepareFrontendUnencoded(text, options, explicitLanguage);
+            float[,] bertFeat = EncodeFrontend(res, prepared, lockElapsedMs, timing);
+            return (res, phoneIds, bertFeat);
+        }
+
+        private (G2PResult res, long[] phoneIds, List<PreparedBertSegment> prepared, double lockElapsedMs, bool timing)
+            PrepareFrontendUnencoded(string text, TtsOptions options, string? explicitLanguage = null)
         {
             // 仅进行标点符号归一化，有助于后续语种识别
             string normalized = LanguageDetector.NormalizePunctuation(text);
@@ -595,17 +892,22 @@ namespace AstraTTS.Core.Core
 
                 phoneIds = ResolvePhoneIds(res.Phones);
             }
-            long t1 = timing ? Stopwatch.GetTimestamp() : 0;
+            double lockElapsedMs = timing ? Stopwatch.GetElapsedTime(t0).TotalMilliseconds : 0;
+            return (res, phoneIds, prepared, lockElapsedMs, timing);
+        }
 
+        private float[,] EncodeFrontend(G2PResult res, List<PreparedBertSegment> prepared, double lockElapsedMs, bool timing)
+        {
+            long t1 = timing ? Stopwatch.GetTimestamp() : 0;
             float[,] bertFeat = new float[res.PhoneIds.Length, 1024];
             if (prepared.Count > 0)
                 EncodePreparedBertFeatures(prepared, bertFeat);
             if (timing)
             {
-                long t2 = Stopwatch.GetTimestamp();
-                Console.WriteLine($"[frontend_timing] lock={Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds:F1}ms bert={Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds:F1}ms segs={prepared.Count}");
+                double bertMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+                Console.WriteLine($"[frontend_timing] lock={lockElapsedMs:F1}ms bert={bertMs:F1}ms segs={prepared.Count}");
             }
-            return (res, phoneIds, bertFeat);
+            return bertFeat;
         }
 
         private void EncodePreparedBertFeatures(List<PreparedBertSegment> prepared, float[,] final)

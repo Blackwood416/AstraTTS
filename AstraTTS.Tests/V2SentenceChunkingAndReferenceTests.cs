@@ -1,0 +1,810 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Core.Frontend.G2P;
+using AstraTTS.Core.Frontend.G2P.Chinese;
+using AstraTTS.Core.Frontend.G2P.Common;
+using AstraTTS.Core.Frontend.G2P.English;
+using AstraTTS.Core.Frontend.TextNorm;
+using AstraTTS.Inference;
+using Xunit;
+
+namespace AstraTTS.Tests
+{
+    /// <summary>
+    /// V2 分句/预算切分与严格参考音频准备的纯逻辑及假后端端到端测试。
+    /// 不依赖外部模型权重，在 CI 环境下可直接完整执行。
+    /// </summary>
+    public class V2SentenceChunkingAndReferenceTests
+    {
+        private static void SetPrivateField<T>(object target, string name, T value)
+        {
+            var field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException($"找不到私有字段 {name}");
+            field.SetValue(target, value);
+        }
+
+        private static T GetPrivateField<T>(object target, string name)
+        {
+            var field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException($"找不到私有字段 {name}");
+            return (T)field.GetValue(target)!;
+        }
+
+        private static readonly string SharedJiebaDir = CreateSharedJiebaDir();
+
+        private static string CreateSharedJiebaDir()
+        {
+            string projectDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
+            string realJiebaDir = Path.Combine(projectDir, "resources", "shared", "g2p", "dicts", "chinese", "jieba");
+            if (Directory.Exists(realJiebaDir) && File.Exists(Path.Combine(realJiebaDir, "pos_prob_start.json")))
+                return realJiebaDir;
+
+            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            string jiebaPkgRoot = Path.Combine(nugetRoot, "jieba.net");
+            if (Directory.Exists(jiebaPkgRoot))
+            {
+                foreach (var verDir in Directory.GetDirectories(jiebaPkgRoot).OrderByDescending(d => d))
+                {
+                    string resDir = Path.Combine(verDir, "Resources");
+                    if (File.Exists(Path.Combine(resDir, "pos_prob_start.json")))
+                        return resDir;
+                }
+            }
+
+            string dir = Path.Combine(Path.GetTempPath(), $"astratts_v2_chunk_jieba_{Environment.ProcessId}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "dict.txt"),
+                "你好 100 n\n世界 100 n\n测试 100 n\n中文 100 n\n他说 100 v\n一 100 m\n二 100 m\n三 100 m\n");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
+            File.WriteAllText(Path.Combine(dir, "pos_prob_emit.json"), "{\"S-n\": {}}");
+            File.WriteAllText(Path.Combine(dir, "char_state_tab.json"), "{}");
+            File.WriteAllText(Path.Combine(dir, "prob_trans.json"), "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
+            File.WriteAllText(Path.Combine(dir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
+            return dir;
+        }
+
+        /// <summary>创建仅包含少量常用词条的临时 G2P 词典，避免依赖外部 resources/shared/g2p。</summary>
+        private static (ChineseG2P Zh, EnglishG2P En, MixedLanguageG2P Mixed) CreateMinimalG2P(
+            string tempDir, IEnumerable<string>? languages = null)
+        {
+            Directory.CreateDirectory(tempDir);
+            string vocabPath = Path.Combine(tempDir, "vocab.txt");
+            File.WriteAllText(vocabPath,
+                "ni\tn i\n" +
+                "hao\th ao\n" +
+                "shi\tsh ir\n" +
+                "jie\tj ie\n" +
+                "ce\tc e\n" +
+                "yi\ty i\n" +
+                "er\ter\n" +
+                "san\ts an\n" +
+                "ta\tt a\n" +
+                "shuo\tsh uo\n" +
+                "zhong\tzh ong\n" +
+                "wen\tw en\n");
+
+            string pinyinPath = Path.Combine(tempDir, "pinyin.dict");
+            File.WriteAllText(pinyinPath,
+                "你\tni3\n" +
+                "好\thao3\n" +
+                "世\tshi4\n" +
+                "界\tjie4\n" +
+                "测\tce4\n" +
+                "试\tshi4\n" +
+                "一\tyi1\n" +
+                "二\ter4\n" +
+                "三\tsan1\n" +
+                "他\tta1\n" +
+                "说\tshuo1\n" +
+                "中\tzhong1\n" +
+                "文\twen2\n");
+
+            string polyPath = Path.Combine(tempDir, "polyphonic.json");
+            File.WriteAllText(polyPath, "{}");
+
+            string cmuPath = Path.Combine(tempDir, "cmudict.dict");
+            File.WriteAllText(cmuPath,
+                "hello HH AH0 L OW1\n" +
+                "world W ER1 L D\n" +
+                "test T EH1 S T\n" +
+                "sentence S EH1 N T AH0 N S\n" +
+                "chunk CH AH1 NG K\n" +
+                "alpha AE1 L F AH0\n" +
+                "beta B EY1 T AH0\n" +
+                "gamma G AE1 M AH0\n" +
+                "delta D EH1 L T AH0\n" +
+                "word W ER1 D\n");
+
+            var zh = new ChineseG2P(vocabPath, pinyinPath, "", polyPath, SharedJiebaDir);
+            var en = new EnglishG2P(cmuPath);
+            var mixed = new MixedLanguageG2P(zh, en, null, languages ?? new[] { "zh", "en" });
+            return (zh, en, mixed);
+        }
+
+        private static void WriteMinimalWav(string path, int sampleRate = 16000, int samples = 1600)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var fs = File.Create(path);
+            using var bw = new BinaryWriter(fs);
+            int byteRate = sampleRate * 2;
+            int dataSize = samples * 2;
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(36 + dataSize);
+            bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+            bw.Write(Encoding.ASCII.GetBytes("fmt "));
+            bw.Write(16);
+            bw.Write((short)1); // PCM
+            bw.Write((short)1); // Mono
+            bw.Write(sampleRate);
+            bw.Write(byteRate);
+            bw.Write((short)2); // BlockAlign
+            bw.Write((short)16); // BitsPerSample
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataSize);
+            for (int i = 0; i < samples; i++)
+                bw.Write((short)(Math.Sin(2 * Math.PI * 440.0 * i / sampleRate) * 1000));
+        }
+
+        private static void WriteNpyFloat32(string path, float[] data)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string dict = $"{{'descr': '<f4', 'fortran_order': False, 'shape': ({data.Length},), }}";
+            int preambleLen = 10; // 6 magic + 2 version + 2 headerLen
+            int padLen = 16 - ((preambleLen + dict.Length + 1) % 16);
+            if (padLen == 16) padLen = 0;
+            string header = dict + new string(' ', padLen) + "\n";
+            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+
+            using var fs = File.Create(path);
+            using var bw = new BinaryWriter(fs);
+            bw.Write(new byte[] { 0x93, (byte)'N', (byte)'U', (byte)'M', (byte)'P', (byte)'Y' });
+            bw.Write((byte)1);
+            bw.Write((byte)0);
+            bw.Write((ushort)headerBytes.Length);
+            bw.Write(headerBytes);
+            foreach (float v in data) bw.Write(v);
+        }
+
+        private sealed class FakeSslEncoder : ISslEncoder
+        {
+            public string ComputeBackend => "fake";
+            public float[] Extract(float[] audio16k) => new float[768 * 4];
+        }
+
+        private sealed class FakeVqEncoder : IVqEncoder
+        {
+            public string ComputeBackend => "fake";
+            public long[] PromptCodes { get; set; } = Enumerable.Range(1, 20).Select(i => (long)i).ToArray();
+            public long[] Encode(float[] sslContent) => (long[])PromptCodes.Clone();
+        }
+
+        private sealed class RecordingGptEncoder : IGptEncoder
+        {
+            public string ComputeBackend => "fake";
+            public readonly List<int> RecordedTextLengths = new();
+            public readonly List<int> RecordedPromptLengths = new();
+
+            public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+            {
+                RecordedTextLengths.Add(phonemeIds.Length);
+                RecordedPromptLengths.Add(prompts.Length);
+
+                var topkVals = new float[50];
+                Array.Fill(topkVals, -1e9f);
+                var topkIdx = new long[50];
+                topkVals[0] = 10.0f;
+                topkIdx[0] = 10; // first semantic token
+
+                return new GptEncoderOutput
+                {
+                    TopkValues = topkVals,
+                    TopkIndices = topkIdx,
+                    KCache = new float[24 * 1024 * 512],
+                    VCache = new float[24 * 1024 * 512],
+                    XLen = new long[] { phonemeIds.Length },
+                    YLen = new long[] { prompts.Length }
+                };
+            }
+        }
+
+        private sealed class DeterministicGptStep : IGptStep
+        {
+            public string ComputeBackend => "fake";
+            public int TokensPerChunk { get; set; } = 12;
+
+            public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
+            {
+                var topkVals = new float[50];
+                Array.Fill(topkVals, -1e9f);
+                var topkIdx = new long[50];
+                topkVals[0] = 10.0f;
+                // 在达到 TokensPerChunk - 1 步后输出 EOS (1024)
+                topkIdx[0] = (idx + 1 >= TokensPerChunk) ? 1024 : (10 + idx + 1);
+                return new GptStepOutput
+                {
+                    TopkValues = topkVals,
+                    TopkIndices = topkIdx,
+                    KNew = new float[24 * 512],
+                    VNew = new float[24 * 512],
+                    WriteIdx = xLen + yLen + idx
+                };
+            }
+        }
+
+        private sealed class RecordingSovits : ISovits
+        {
+            public string ComputeBackend => "fake";
+            public int CallCount { get; private set; }
+            public readonly List<int> TextLengths = new();
+
+            public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
+                float[]? svEmb, float noiseScale)
+            {
+                CallCount++;
+                TextLengths.Add(textSeq.Length);
+                int tag = CallCount;
+                var pcm = new float[codes.Length * 4];
+                Array.Fill(pcm, tag);
+                return pcm;
+            }
+
+            public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+                float[]? svEmb, float noiseScale)
+            {
+                CallCount++;
+                TextLengths.Add(textSeq.Length);
+                return new RecordingVitsStream(CallCount);
+            }
+
+            private sealed class RecordingVitsStream : IVitsStream
+            {
+                private readonly int _tag;
+                public RecordingVitsStream(int tag) => _tag = tag;
+                public float[] Push(long[] newCodes, bool isFinal)
+                {
+                    if (newCodes.Length == 0) return Array.Empty<float>();
+                    var pcm = new float[newCodes.Length * 4];
+                    Array.Fill(pcm, _tag);
+                    return pcm;
+                }
+                public void Dispose() { }
+            }
+        }
+
+        private static (TtsEngineV2 Tts, RecordingGptEncoder GptEnc, RecordingSovits Sovits) CreateFakePipelineEngine(
+            string tempDir, int refPhoneLen = 10, int promptCodeLen = 20, int tokensPerChunk = 12)
+        {
+            var (zh, en, mixed) = CreateMinimalG2P(tempDir);
+            var config = new TTSConfig
+            {
+                ResourcesDir = tempDir,
+                DefaultAvatarId = "default",
+                StreamPipeline = false
+            };
+            config.Inference.MaxRetries = 1;
+            config.Inference.MinTokenMultiplierChinese = 0.1f;
+            config.Inference.MinTokenMultiplierEnglish = 0.1f;
+            config.Inference.MinTokenMultiplierJapanese = 0.1f;
+            config.Inference.MinTokenMultiplierOther = 0.1f;
+            config.Avatars.Add(new Avatar
+            {
+                Id = "default",
+                DefaultReferenceId = "default",
+                References = new List<ReferenceAudio>
+                {
+                    new ReferenceAudio { Id = "default", AudioPath = "ref.wav", Text = "你好世界", Language = "zh" }
+                }
+            });
+
+            var tts = new TtsEngineV2();
+            var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+            var gptEnc = new RecordingGptEncoder();
+            var gptStep = new DeterministicGptStep { TokensPerChunk = tokensPerChunk };
+            var sovits = new RecordingSovits();
+
+            SetPrivateField(inner, "_config", config);
+            SetPrivateField(inner, "_gptEncoderBackend", (IGptEncoder)gptEnc);
+            SetPrivateField(inner, "_gptStepBackend", (IGptStep)gptStep);
+            SetPrivateField(inner, "_sovitsBackend", (ISovits)sovits);
+
+            SetPrivateField(tts, "_config", config);
+            SetPrivateField(tts, "_chineseG2p", zh);
+            SetPrivateField(tts, "_englishG2p", en);
+            SetPrivateField(tts, "_mixedG2p", mixed);
+
+            var refState = new ReferenceState(
+                "default", "default",
+                Enumerable.Range(1, refPhoneLen).Select(i => (long)i).ToArray(),
+                new float[refPhoneLen, 1024],
+                Enumerable.Range(1, promptCodeLen).Select(i => (long)i).ToArray(),
+                new float[1025, 4],
+                null,
+                null);
+            GetPrivateField<ReferenceCache>(tts, "_referenceCache").Add("default", "default", refState);
+
+            return (tts, gptEnc, sovits);
+        }
+
+        // ============================================================
+        // 1. V2 多句分句与流式/非流式端到端测试 (Requirements 1, 2, 3)
+        // ============================================================
+
+        [Fact]
+        public async Task PredictAsync_TenSentences_SynthesizesAllChunksInOrderAndAccumulatesStats()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_10s_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, gptEnc, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    string tenSentences = string.Join("", Enumerable.Range(1, 10).Select(i => "你好世界。"));
+                    var options = new TtsOptions { Speed = 1.0f };
+
+                    var result = await tts.PredictAsync(tenSentences, options);
+
+                    Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
+                    Assert.Equal(10, sovits.CallCount);
+                    Assert.Equal(10 * 12, result.TokenCount);
+                    Assert.Equal(10 * 12 * 4, result.Audio.Length);
+                    // 验证音频严格按句子顺序拼接（第 1 句填充 1.0f，第 10 句填充 10.0f）
+                    Assert.Equal(1f, result.Audio[0]);
+                    Assert.Equal(10f, result.Audio[^1]);
+
+                    Assert.NotNull(result.Stats);
+                    Assert.Equal(result.Audio.Length, result.Stats!.AudioSamples);
+                    Assert.Equal(10, result.Stats.SovitsCalls);
+                    Assert.True(result.Stats.GptSteps >= 10 * 11);
+                    Assert.True(result.Stats.TotalMs >= 0);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictStreamAsync_TenSentences_YieldsContinuouslyAndHonorsCancellation()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_stream_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, gptEnc, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    string tenSentences = string.Join("", Enumerable.Range(1, 10).Select(i => "你好世界！"));
+                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+
+                    var received = new List<float[]>();
+                    await foreach (var chunk in tts.PredictStreamAsync(tenSentences, options))
+                    {
+                        received.Add(chunk);
+                    }
+
+                    Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
+                    Assert.Equal(10, sovits.CallCount);
+                    Assert.Equal(10 * 12 * 4, received.Sum(c => c.Length));
+                    Assert.Equal(1f, received.First()[0]);
+                    Assert.Equal(10f, received.Last()[^1]);
+
+                    // 验证 CancellationToken 生效（收到第一句后取消，不应继续合成后续句子）
+                    using var cts = new CancellationTokenSource();
+                    int beforeCancel = gptEnc.RecordedTextLengths.Count;
+                    int chunksBeforeCancel = 0;
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    {
+                        await foreach (var _ in tts.PredictStreamAsync(tenSentences, options, cts.Token))
+                        {
+                            chunksBeforeCancel++;
+                            cts.Cancel();
+                        }
+                    });
+                    Assert.Equal(1, chunksBeforeCancel);
+                    Assert.True(gptEnc.RecordedTextLengths.Count - beforeCancel < 10);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictAsync_SingleOversizedSentence_TriggersSecondaryChunkingAndCompletes()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_long_{Guid.NewGuid():N}");
+            try
+            {
+                // 大 promptCodeLen=850 使剩余预算 = 1024 - 10 - 850 - 8 = 156，maxTargetPhones = 31
+                var (tts, gptEnc, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 850, tokensPerChunk: 10);
+                using (tts)
+                {
+                    // 单句无句号，仅含逗号，音素总数远超 maxTargetPhones (31)
+                    string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
+                    var options = new TtsOptions { Speed = 1.0f };
+
+                    var result = await tts.PredictAsync(longSentence, options);
+
+                    Assert.True(gptEnc.RecordedTextLengths.Count > 1, "单句超长时应触发次级切分");
+                    Assert.All(gptEnc.RecordedTextLengths, totalTextLen =>
+                    {
+                        // totalTextLen = refPhoneLen (10) + chunkPhoneLen
+                        int chunkPhoneLen = totalTextLen - 10;
+                        Assert.True(chunkPhoneLen <= 31, $"切分后的块音素数 {chunkPhoneLen} 超过预算 31");
+                    });
+                    Assert.Equal(gptEnc.RecordedTextLengths.Count * 10, result.TokenCount);
+                    Assert.NotEmpty(result.Audio);
+
+                    // 同样验证 PredictStreamAsync
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(longSentence, options))
+                        streamChunks.Add(c);
+                    Assert.Equal(result.Audio.Length, streamChunks.Sum(c => c.Length));
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public void TrySplitOversizedChunk_SplitsOnSecondaryPunctuationWhitespaceAndMidpointWithoutBreakingTags()
+        {
+            // 1. 次级标点优先
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("alpha beta, gamma delta, epsilon", out var l1, out var r1));
+            Assert.EndsWith(",", l1);
+            Assert.False(string.IsNullOrWhiteSpace(r1));
+
+            // 2. 无次级标点时按空白切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("alpha beta gamma delta", out var l2, out var r2));
+            Assert.Equal("alpha beta", l2);
+            Assert.Equal("gamma delta", r2);
+
+            // 3. 无标点无空格时按中点切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("你好世界测试中文", out var l3, out var r3));
+            Assert.Equal("你好世界", l3);
+            Assert.Equal("测试中文", r3);
+
+            // 4. 不破坏 {...} 标签
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("你好{zh 5.3}世界", out var l4, out var r4));
+            Assert.DoesNotContain("{", l4.Replace("{zh 5.3}", ""));
+            Assert.DoesNotContain("}", r4.Replace("{zh 5.3}", ""));
+        }
+
+        [Fact]
+        public void ComputeMaxTargetPhones_LeavesSafeAutoregressiveHeadroom()
+        {
+            // 1024 - 40 - 150 - 8 = 826 -> 826 / 5 = 165
+            Assert.Equal(165, TtsEngineV2.ComputeMaxTargetPhones(1024, 40, 150));
+
+            // 极限预算 1024 - 10 - 990 - 8 = 16 -> 不足以留出 16 步余量 + 至少 1 音素
+            Assert.Throws<InvalidOperationException>(() => TtsEngineV2.ComputeMaxTargetPhones(1024, 10, 990));
+        }
+
+        // ============================================================
+        // 2. MixedLanguageG2P 可选禁用 SP 填充 (Requirement 5)
+        // ============================================================
+
+        [Fact]
+        public void MixedLanguageG2P_PadShortInputFlag_ControlsLeadingSpPadding()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_g2p_pad_{Guid.NewGuid():N}");
+            try
+            {
+                var (_, _, mixed) = CreateMinimalG2P(tempDir);
+
+                // 默认（目标文本）：短输入补齐至 MIN_PHONES = 6，句首添加 SP
+                var padded = mixed.Process("你");
+                Assert.True(padded.Phones.Count >= 6);
+                Assert.Equal("SP", padded.Phones[0]);
+
+                // 禁用填充（参考文本）：不添加句首 SP
+                var unpadded = mixed.Process("你", null, null, padShortInput: false);
+                Assert.True(unpadded.Phones.Count < 6);
+                Assert.DoesNotContain("SP", unpadded.Phones);
+
+                // 纯标点禁用填充：不产生语音音素
+                var puncOnly = mixed.Process("。。。", null, null, padShortInput: false);
+                Assert.DoesNotContain("SP", puncOnly.Phones);
+                Assert.False(TtsEngineV2.HasSpeechPhonemes(puncOnly));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // ============================================================
+        // 3. PrepareReferenceState 校验、标点归一化与语种检测 (Requirements 4, 5, 6, 7)
+        // ============================================================
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   \t\n  ")]
+        public void PrepareReferenceState_NullEmptyOrWhitespaceRefText_ThrowsTtsValidationException(string? badText)
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_ref_empty_{Guid.NewGuid():N}");
+            try
+            {
+                var config = new TTSConfig { ResourcesDir = tempDir, DefaultAvatarId = "default" };
+                config.Avatars.Add(new Avatar
+                {
+                    Id = "default",
+                    DefaultReferenceId = "default",
+                    References = new List<ReferenceAudio>
+                    {
+                        new ReferenceAudio { Id = "default", AudioPath = "ref.wav", Text = badText! }
+                    }
+                });
+
+                using var engine = new TtsEngineV2();
+                SetPrivateField(engine, "_config", config);
+
+                Assert.Throws<TtsValidationException>(() => engine.EnsureReference(null, null));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public void PrepareReferenceState_PunctuationOnlyRefText_ThrowsTtsValidationExceptionInsteadOfPaddingSp()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_ref_punc_{Guid.NewGuid():N}");
+            try
+            {
+                var (zh, en, mixed) = CreateMinimalG2P(tempDir);
+                string wavPath = Path.Combine(tempDir, "avatars", "default", "references", "ref.wav");
+                WriteMinimalWav(wavPath);
+
+                var config = new TTSConfig { ResourcesDir = tempDir, DefaultAvatarId = "default" };
+                config.Avatars.Add(new Avatar
+                {
+                    Id = "default",
+                    DefaultReferenceId = "default",
+                    References = new List<ReferenceAudio>
+                    {
+                        new ReferenceAudio { Id = "default", AudioPath = "ref.wav", Text = "，。！？" }
+                    }
+                });
+
+                using var tts = new TtsEngineV2();
+                var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                SetPrivateField(inner, "_sslBackend", (ISslEncoder)new FakeSslEncoder());
+                SetPrivateField(inner, "_vqEncoderBackend", (IVqEncoder)new FakeVqEncoder());
+                SetPrivateField(tts, "_config", config);
+                SetPrivateField(tts, "_chineseG2p", zh);
+                SetPrivateField(tts, "_englishG2p", en);
+                SetPrivateField(tts, "_mixedG2p", mixed);
+
+                Assert.Throws<TtsValidationException>(() => tts.EnsureReference(null, null));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public void NormalizeAndDetectReferenceLanguage_CornerQuotesDoNotForceJapanese_AndPunctuationNormalized()
+        {
+            // 中文包含直角引号「」且未指定 Language -> 不得判为日语
+            var (normZh, langZh) = TtsEngineV2.NormalizeAndDetectReferenceLanguage("他说：「你好，世界！」", null);
+            Assert.Null(langZh);
+            Assert.Equal(LanguageDetector.NormalizePunctuation("他说：「你好，世界！」"), normZh);
+            Assert.Contains(",", normZh);
+            Assert.Contains("!", normZh);
+
+            // 包含日语假名 -> 自动检测为 ja
+            var (_, langJa) = TtsEngineV2.NormalizeAndDetectReferenceLanguage("こんにちは世界", null);
+            Assert.Equal("ja", langJa);
+
+            // 包含长音符号 ー (0x30FC) 或叠字符 々 (0x3005) -> 自动检测为 ja
+            var (_, langJaHint) = TtsEngineV2.NormalizeAndDetectReferenceLanguage("人々", null);
+            Assert.Equal("ja", langJaHint);
+
+            // 显式指定语言保持不变
+            var (_, explicitLang) = TtsEngineV2.NormalizeAndDetectReferenceLanguage("你好", "zh");
+            Assert.Equal("zh", explicitLang);
+        }
+
+        [Fact]
+        public void PrepareReferenceState_ChineseWithCornerQuotes_UsesChineseG2PNotJapanese()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_ref_quote_{Guid.NewGuid():N}");
+            try
+            {
+                // 只允许 zh/en 且 _japaneseG2p = null；若误判为 ja 会输出 fallback 警告或报错
+                var (zh, en, mixed) = CreateMinimalG2P(tempDir, new[] { "zh", "en" });
+                string wavPath = Path.Combine(tempDir, "avatars", "default", "references", "quote.wav");
+                WriteMinimalWav(wavPath);
+
+                var config = new TTSConfig { ResourcesDir = tempDir, DefaultAvatarId = "default" };
+                config.Avatars.Add(new Avatar
+                {
+                    Id = "default",
+                    DefaultReferenceId = "quote",
+                    References = new List<ReferenceAudio>
+                    {
+                        new ReferenceAudio
+                        {
+                            Id = "quote",
+                            AudioPath = "quote.wav",
+                            Text = "他说：「你好，世界！」",
+                            Language = null
+                        }
+                    }
+                });
+
+                using var tts = new TtsEngineV2();
+                var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                SetPrivateField(inner, "_sslBackend", (ISslEncoder)new FakeSslEncoder());
+                SetPrivateField(inner, "_vqEncoderBackend", (IVqEncoder)new FakeVqEncoder());
+                SetPrivateField(tts, "_config", config);
+                SetPrivateField(tts, "_chineseG2p", zh);
+                SetPrivateField(tts, "_englishG2p", en);
+                SetPrivateField(tts, "_mixedG2p", mixed);
+
+                var state = tts.EnsureReference(null, null);
+
+                // 与直接对归一化文本调用中文 G2P（禁用 SP 填充）生成的音素 ID 完全一致
+                var expectedG2p = mixed.Process(LanguageDetector.NormalizePunctuation("他说：「你好，世界！」"), null, null, padShortInput: false);
+                var expectedIds = tts.ResolvePhoneIds(expectedG2p.Phones);
+                Assert.Equal(expectedIds, state.RefPhoneIds);
+                Assert.DoesNotContain("SP", expectedG2p.Phones);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // ============================================================
+        // 4. Pro 模型 sv_emb.npy 四级优先级解析与多音色切换 (Requirement 8)
+        // ============================================================
+
+        [Fact]
+        public void ResolveSpeakerEmbeddingPath_FollowsExactPriorityOrder()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_sv_prio_{Guid.NewGuid():N}");
+            try
+            {
+                var config = new TTSConfig { ResourcesDir = tempDir, DefaultAvatarId = "default" };
+                var avatar = new Avatar { Id = "alice" };
+                string refPath = Path.Combine(config.AvatarsDir, "alice", "references", "happy.wav");
+                Directory.CreateDirectory(Path.GetDirectoryName(refPath)!);
+
+                string p1RefAdj = Path.Combine(config.AvatarsDir, "alice", "references", "happy.sv_emb.npy");
+                string p2AvatarDir = Path.Combine(config.AvatarsDir, "alice", "sv_emb.npy");
+                string p3AvatarModel = Path.Combine(config.GetModelsV2Dir("alice"), "sv_emb.npy");
+                string p4DefaultModel = Path.Combine(config.ModelsV2Dir, "sv_emb.npy");
+
+                // 全部缺失 -> FileNotFoundException
+                Assert.Throws<FileNotFoundException>(() => TtsEngineV2.ResolveSpeakerEmbeddingPath(config, avatar, refPath));
+
+                // 仅默认目录存在 -> 回退命中并标记 UsedDefaultFallback = true
+                Directory.CreateDirectory(Path.GetDirectoryName(p4DefaultModel)!);
+                File.WriteAllBytes(p4DefaultModel, new byte[] { 1 });
+                var r4 = TtsEngineV2.ResolveSpeakerEmbeddingPath(config, avatar, refPath);
+                Assert.Equal(p4DefaultModel, r4.Path);
+                Assert.True(r4.UsedDefaultFallback);
+
+                // 音色模型目录存在 -> 优先于默认目录，UsedDefaultFallback = false
+                Directory.CreateDirectory(Path.GetDirectoryName(p3AvatarModel)!);
+                File.WriteAllBytes(p3AvatarModel, new byte[] { 2 });
+                var r3 = TtsEngineV2.ResolveSpeakerEmbeddingPath(config, avatar, refPath);
+                Assert.Equal(p3AvatarModel, r3.Path);
+                Assert.False(r3.UsedDefaultFallback);
+
+                // 音色目录存在 -> 优先于音色模型目录
+                Directory.CreateDirectory(Path.GetDirectoryName(p2AvatarDir)!);
+                File.WriteAllBytes(p2AvatarDir, new byte[] { 3 });
+                var r2 = TtsEngineV2.ResolveSpeakerEmbeddingPath(config, avatar, refPath);
+                Assert.Equal(p2AvatarDir, r2.Path);
+                Assert.False(r2.UsedDefaultFallback);
+
+                // 参考音频同目录 <ref_stem>.sv_emb.npy -> 最高优先级
+                File.WriteAllBytes(p1RefAdj, new byte[] { 4 });
+                var r1 = TtsEngineV2.ResolveSpeakerEmbeddingPath(config, avatar, refPath);
+                Assert.Equal(p1RefAdj, r1.Path);
+                Assert.False(r1.UsedDefaultFallback);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public void EnsureReference_SwitchingTwoAvatarsOnV2ProPlus_LoadsDistinctSvEmbAndCachesDistinctStates()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_sv_switch_{Guid.NewGuid():N}");
+            try
+            {
+                var (zh, en, mixed) = CreateMinimalG2P(tempDir);
+                var config = new TTSConfig { ResourcesDir = tempDir, DefaultAvatarId = "alice" };
+                config.Avatars.Add(new Avatar
+                {
+                    Id = "alice",
+                    DefaultReferenceId = "calm",
+                    References = new List<ReferenceAudio>
+                    {
+                        new ReferenceAudio { Id = "calm", AudioPath = "calm.wav", Text = "你好世界", Language = "zh" }
+                    }
+                });
+                config.Avatars.Add(new Avatar
+                {
+                    Id = "bob",
+                    DefaultReferenceId = "bright",
+                    References = new List<ReferenceAudio>
+                    {
+                        new ReferenceAudio { Id = "bright", AudioPath = "bright.wav", Text = "测试中文", Language = "zh" }
+                    }
+                });
+
+                string aliceWav = Path.Combine(config.AvatarsDir, "alice", "references", "calm.wav");
+                string bobWav = Path.Combine(config.AvatarsDir, "bob", "references", "bright.wav");
+                WriteMinimalWav(aliceWav);
+                WriteMinimalWav(bobWav);
+
+                // alice 使用参考相邻的 calm.sv_emb.npy (值 1.25f)
+                var aliceVec = new float[20480];
+                Array.Fill(aliceVec, 1.25f);
+                WriteNpyFloat32(Path.Combine(config.AvatarsDir, "alice", "references", "calm.sv_emb.npy"), aliceVec);
+
+                // bob 使用音色目录 avatars/bob/sv_emb.npy (值 2.75f)
+                var bobVec = new float[20480];
+                Array.Fill(bobVec, 2.75f);
+                WriteNpyFloat32(Path.Combine(config.AvatarsDir, "bob", "sv_emb.npy"), bobVec);
+
+                // 全局 models_v2/alice/sv_emb.npy 放另一个值 (9.99f)，验证不会被错误复用
+                var globalVec = new float[20480];
+                Array.Fill(globalVec, 9.99f);
+                WriteNpyFloat32(Path.Combine(config.ModelsV2Dir, "sv_emb.npy"), globalVec);
+
+                using var tts = new TtsEngineV2();
+                var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                SetPrivateField(inner, "_isV5", false);
+                SetPrivateField(inner, "_modelVersion", "v2ProPlus");
+                SetPrivateField(inner, "_sslBackend", (ISslEncoder)new FakeSslEncoder());
+                SetPrivateField(inner, "_vqEncoderBackend", (IVqEncoder)new FakeVqEncoder());
+                SetPrivateField(tts, "_config", config);
+                SetPrivateField(tts, "_chineseG2p", zh);
+                SetPrivateField(tts, "_englishG2p", en);
+                SetPrivateField(tts, "_mixedG2p", mixed);
+
+                var stateAlice = tts.EnsureReference("alice", "calm");
+                var stateBob = tts.EnsureReference("bob", "bright");
+
+                Assert.NotSame(stateAlice, stateBob);
+                Assert.NotNull(stateAlice.SvEmb);
+                Assert.NotNull(stateBob.SvEmb);
+                Assert.Equal(1.25f, stateAlice.SvEmb![0]);
+                Assert.Equal(2.75f, stateBob.SvEmb![0]);
+
+                // 再次请求命中缓存，返回各自独立快照
+                Assert.Same(stateAlice, tts.EnsureReference("alice", "calm"));
+                Assert.Same(stateBob, tts.EnsureReference("bob", "bright"));
+                Assert.Equal(2, GetPrivateField<ReferenceCache>(tts, "_referenceCache").Count);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+    }
+}
