@@ -495,13 +495,23 @@ namespace AstraTTS.Core.Frontend.G2P
                     if (seg.lang == Language.Numeric)
                     {
                         bool hasCurrencyPrefix = false;
+                        bool hasYenCurrency = seg.text.Contains('¥') || seg.text.Contains('￥');
                         if (i > 0)
                         {
                             string prevText = segments[i - 1].text.Trim();
                             if ((prevText == "$" || prevText == "£" || prevText == "€") && _allowedLanguages.Contains(Language.English))
                                 hasCurrencyPrefix = true;
+                            if (prevText == "¥" || prevText == "￥")
+                                hasYenCurrency = true;
                         }
-                        context = hasCurrencyPrefix ? Language.English : dominantLang;
+                        if (hasCurrencyPrefix)
+                            context = Language.English;
+                        else if (hasYenCurrency && _allowedLanguages.Contains(Language.Chinese))
+                            context = Language.Chinese;
+                        else if (hasYenCurrency && _allowedLanguages.Contains(Language.Japanese))
+                            context = Language.Japanese;
+                        else
+                            context = dominantLang;
                     }
                     else
                     {
