@@ -373,6 +373,9 @@ namespace AstraTTS.Core.Config
         /// <summary>Vulkan 物理设备索引；-1 = 自动选择（优先独显 + 显存 + cooperative matrix）。</summary>
         public int VulkanDeviceIndex { get; set; } = -1;
 
+        /// <summary>是否允许在自动选择 Vulkan 设备时使用软件 CPU 驱动（如 llvmpipe / SwiftShader，默认 false）。显式指定 VulkanDeviceIndex >= 0 或设置环境变量 ASTRATTS_VK_ALLOW_SOFTWARE=1 也可启用。</summary>
+        public bool VulkanAllowSoftwareDevice { get; set; } = false;
+
         /// <summary>是否启用 Vulkan Validation Layer（开发/测试用，默认 false）。</summary>
         public bool VulkanValidation { get; set; } = false;
 
@@ -954,6 +957,7 @@ namespace AstraTTS.Core.Config
                     : null,
                 V2Accelerator = V2Accelerator,
                 VulkanDeviceIndex = VulkanDeviceIndex,
+                VulkanAllowSoftwareDevice = VulkanAllowSoftwareDevice,
                 VulkanValidation = VulkanValidation,
                 VulkanModules = VulkanModules != null
                     ? new List<string>(VulkanModules)

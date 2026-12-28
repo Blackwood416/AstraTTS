@@ -591,6 +591,7 @@ namespace AstraTTS.Core.Core
                     : null,
                 V2Accelerator = source.V2Accelerator,
                 VulkanDeviceIndex = source.VulkanDeviceIndex,
+                VulkanAllowSoftwareDevice = source.VulkanAllowSoftwareDevice,
                 VulkanValidation = source.VulkanValidation,
                 VulkanModules = source.VulkanModules != null
                     ? new List<string>(source.VulkanModules)

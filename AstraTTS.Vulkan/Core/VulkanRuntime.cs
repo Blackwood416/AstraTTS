@@ -20,9 +20,9 @@ public sealed class VulkanRuntime : IDisposable
         Ops = ops;
     }
 
-    public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false)
+    public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false, bool allowSoftwareDevice = false)
     {
-        var ctx = VulkanContext.Create(deviceIndex, validation, requirePushDescriptors: true);
+        var ctx = VulkanContext.Create(deviceIndex, validation, requirePushDescriptors: true, allowSoftwareDevice: allowSoftwareDevice);
         VulkanPipelineCache? cache = null;
         try
         {

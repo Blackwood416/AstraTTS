@@ -24,6 +24,7 @@ public sealed class VulkanOperatorLibrary : IDisposable
     private readonly VulkanPipelineCache _cache;
     private readonly bool _ownsCache;
     private readonly Dictionary<(string Shader, uint PushSize, int Bindings), VulkanComputePipeline> _pipelines = new();
+    private readonly Func<string, uint, int, VulkanComputePipeline>? _pipelineFactory;
     private bool _disposed;
 
     public VulkanOperatorLibrary(VulkanContext context, VulkanPipelineCache? cache = null)
@@ -41,25 +42,39 @@ public sealed class VulkanOperatorLibrary : IDisposable
         }
     }
 
+    internal VulkanOperatorLibrary(VulkanContext context, Func<string, uint, int, VulkanComputePipeline> pipelineFactory)
+    {
+        Context = context ?? throw new ArgumentNullException(nameof(context));
+        _cache = null!;
+        _ownsCache = false;
+        _pipelineFactory = pipelineFactory ?? throw new ArgumentNullException(nameof(pipelineFactory));
+    }
+
     public VulkanComputePipeline GetPipeline(string shader, uint pushConstantSize, int bindingCount)
     {
         var key = (shader, pushConstantSize, bindingCount);
-        if (_pipelines.TryGetValue(key, out var pipe)) return pipe;
-        pipe = new VulkanComputePipeline(Context, shader, pushConstantSize, bindingCount, _cache);
-        _pipelines[key] = pipe;
-        return pipe;
+        lock (Context.SyncRoot)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
+            if (_pipelines.TryGetValue(key, out var pipe)) return pipe;
+            pipe = _pipelineFactory != null
+                ? _pipelineFactory(shader, pushConstantSize, bindingCount)
+                : new VulkanComputePipeline(Context, shader, pushConstantSize, bindingCount, _cache);
+            _pipelines[key] = pipe;
+            return pipe;
+        }
     }
 
     public void Dispatch(string shader, uint pushConstantSize, int bindingCount,
         VulkanBufferSlice[] slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
         if (pushConstants.Length != pushConstantSize)
             throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
-        var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
         var pc = pushConstants.ToArray();
         lock (Context.SyncRoot)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
+            var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
             pipe.SetBufferSlices(slices);
             Context.ResetCommandBuffer();
             Context.BeginCommandBuffer();
@@ -170,10 +185,13 @@ public sealed class VulkanOperatorLibrary : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        foreach (var p in _pipelines.Values) p.Dispose();
-        _pipelines.Clear();
-        if (_ownsCache) _cache.Dispose();
+        lock (Context.SyncRoot)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var p in _pipelines.Values) p.Dispose();
+            _pipelines.Clear();
+            if (_ownsCache) _cache.Dispose();
+        }
     }
 }

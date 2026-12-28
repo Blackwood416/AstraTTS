@@ -23,6 +23,17 @@ public sealed unsafe class VulkanComputePipeline : IDisposable
 
     private bool _disposed;
 
+    internal static VulkanComputePipeline CreateForTest(VulkanContext context, uint pushConstantSize, int bindingCount)
+        => new VulkanComputePipeline(context, pushConstantSize, bindingCount);
+
+    private VulkanComputePipeline(VulkanContext context, uint pushConstantSize, int bindingCount)
+    {
+        Context = context;
+        PushConstantSize = pushConstantSize;
+        BindingCount = bindingCount;
+        UsesPushDescriptors = context.SupportsPushDescriptors;
+    }
+
     public VulkanComputePipeline(VulkanContext context, string shaderName, uint pushConstantSize, int bindingCount = 3, VulkanPipelineCache? pipelineCache = null)
     {
         Context = context;

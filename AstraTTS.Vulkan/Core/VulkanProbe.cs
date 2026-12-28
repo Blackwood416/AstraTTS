@@ -56,7 +56,9 @@ public sealed class VulkanDeviceInfo
     public bool HasShaderFloat16;
     public bool HasShaderInt8;
     public bool HasStorageBuffer16Bit;
+    public bool HasUniformAndStorageBuffer16Bit;
     public bool HasStorageBuffer8Bit;
+    public bool HasUniformAndStorageBuffer8Bit;
     public bool HasSynchronization2;
     public bool HasSubgroupSizeControl;
     public bool HasSubgroupClustered;
