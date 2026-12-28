@@ -23,6 +23,11 @@ namespace AstraTTS.Core.Core
             ReferSpecLen = referSpecLen;
             ReferMel = referMel ?? throw new ArgumentNullException(nameof(referMel));
             ReferMelFrames = referMelFrames;
+            if (referSpecLen > 0 && (long)referSpec.Length >= 1025L * referSpecLen &&
+                promptSemantic.Length > 0 && promptPhones.Length > 0)
+            {
+                EncpCacheKey = V5PromptKey.Compute(referSpec, referSpecLen, promptSemantic, promptPhones);
+            }
         }
 
         public long[] PromptSemantic { get; }
@@ -31,6 +36,7 @@ namespace AstraTTS.Core.Core
         public int ReferSpecLen { get; }
         public float[] ReferMel { get; }
         public int ReferMelFrames { get; }
+        internal V5PromptKey? EncpCacheKey { get; }
     }
 
     /// <summary>
@@ -75,6 +81,8 @@ namespace AstraTTS.Core.Core
         private IVqEncoder? _vqEncoderBackend;       // VQ encoder
         private IV5CfmCondition? _cfmCondBackend;     // V5 cfm_cond
         private VulkanRuntime? _vulkanRuntime;       // shared Vulkan runtime (M2+ accelerator)
+        private SharedVulkanRuntimeRegistry.VulkanRuntimeLease? _vulkanRuntimeLease;
+        private bool _ownsBertBackend = true;
         private IV5Encp? _v5EncpBackend;             // V5 decode_encp
         private KvCacheBufferPool? _kvCachePool;     // bounded pool of exact-size [24,1,1024,512] KV cache arrays
 
@@ -102,6 +110,7 @@ namespace AstraTTS.Core.Core
         }
 
         internal ModelLoaderSeams? TestSeams { get; set; }
+        internal IBertEncoder? BertBackend => _bertBackend;
         internal IGptEncoder? GptEncoderBackend => _gptEncoderBackend;
         internal ISovits? SovitsBackend => _sovitsBackend;
         internal IV5CfmStep? V5CfmStepBackend => _v5CfmStepBackend;
@@ -172,6 +181,9 @@ namespace AstraTTS.Core.Core
         /// <summary>仅供单元测试注入 VulkanRuntime 创建逻辑。</summary>
         internal Func<int, bool, VulkanRuntime>? VulkanRuntimeFactory { get; set; }
 
+        /// <summary>仅供单元测试注入带 allowSoftwareDevice 参数的 VulkanRuntime 创建逻辑。</summary>
+        internal Func<int, bool, bool, VulkanRuntime>? VulkanRuntimeFactoryWithOptions { get; set; }
+
         internal sealed class WarmupFallbackLoaders
         {
             public Func<IGptEncoder>? LoadCpuGptEncoder { get; init; }
@@ -229,8 +241,19 @@ namespace AstraTTS.Core.Core
         }
 
         public void LoadModels(string modelDir, AstraTTS.Core.Config.TTSConfig config, IBertEncoder? sharedBertBackend = null)
+            => LoadModels(modelDir, config, sharedBertBackend, ownsBertBackend: true, vulkanRegistry: null, cancellationToken: default);
+
+        internal void LoadModels(
+            string modelDir,
+            AstraTTS.Core.Config.TTSConfig config,
+            IBertEncoder? sharedBertBackend,
+            bool ownsBertBackend,
+            SharedVulkanRuntimeRegistry? vulkanRegistry,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
+            _ownsBertBackend = ownsBertBackend;
             this.DebugMode = config.DebugMode;
             var sw = Stopwatch.StartNew();
             Console.WriteLine($"[V2] 加载模型目录: {modelDir}");
@@ -302,21 +325,36 @@ namespace AstraTTS.Core.Core
                 }
             }
             var seams = TestSeams;
+            cancellationToken.ThrowIfCancellationRequested();
             if (vkCfm || vkCfmCond || vkVocoder || vkEncp || vkGptEncoder || vkSovits)
             {
                 try
                 {
                     bool validation = config.VulkanValidation || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-                    _vulkanRuntime = seams?.CreateVulkanRuntime != null
-                        ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
-                        : VulkanRuntimeFactory != null
-                            ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
-                            : VulkanRuntime.Create(config.VulkanDeviceIndex, validation);
-                    Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    bool allowSoftware = config.VulkanAllowSoftwareDevice || string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE"), "1", StringComparison.Ordinal);
+                    if (vulkanRegistry != null && seams?.CreateVulkanRuntime == null && VulkanRuntimeFactory == null && VulkanRuntimeFactoryWithOptions == null)
+                    {
+                        _vulkanRuntimeLease = vulkanRegistry.Acquire(config.VulkanDeviceIndex, validation, allowSoftware);
+                        _vulkanRuntime = _vulkanRuntimeLease.Runtime;
+                        Console.WriteLine($"[V2] 复用共享 Vulkan 运行时：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    }
+                    else
+                    {
+                        _vulkanRuntime = seams?.CreateVulkanRuntime != null
+                            ? seams.CreateVulkanRuntime(config.VulkanDeviceIndex, validation)
+                            : VulkanRuntimeFactoryWithOptions != null
+                                ? VulkanRuntimeFactoryWithOptions(config.VulkanDeviceIndex, validation, allowSoftware)
+                                : VulkanRuntimeFactory != null
+                                    ? VulkanRuntimeFactory(config.VulkanDeviceIndex, validation)
+                                    : VulkanRuntime.Create(config.VulkanDeviceIndex, validation, allowSoftware);
+                        Console.WriteLine($"[V2] Vulkan 运行时已创建：{_vulkanRuntime.Context.DeviceInfo.Name}（validation={validation}）");
+                    }
                 }
                 catch (Exception ex) when (config.VulkanFallbackToCpu)
                 {
                     Console.WriteLine($"[V2] ⚠️ Vulkan 初始化失败，回退 CPU native：{ex.Message}");
+                    try { _vulkanRuntimeLease?.Dispose(); } catch { /* best effort */ }
+                    _vulkanRuntimeLease = null;
                     _vulkanRuntime = null;
                     vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
                 }
@@ -609,14 +647,25 @@ namespace AstraTTS.Core.Core
 
             try
             {
-                Parallel.Invoke(tasks.ToArray());
+                cancellationToken.ThrowIfCancellationRequested();
+                Parallel.Invoke(new ParallelOptions { CancellationToken = cancellationToken }, tasks.ToArray());
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (_sovitsBackend != null)
                     Console.WriteLine("[V2] SoVITS 模型已加载");
                 if (_isV5)
                 {
                     if (IsLoaded)
-                        Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={_modelConfig.ExportOptions?.SampleSteps ?? 4}, cfg={_modelConfig.ExportOptions?.CfgRate ?? 0f})");
+                    {
+                        var (resolvedSteps, resolvedCfg) = ResolveV5SamplingOptions(
+                            null,
+                            null,
+                            _config?.Inference?.SampleSteps,
+                            _config?.Inference?.CfgRate,
+                            _modelConfig.ExportOptions?.SampleSteps,
+                            _modelConfig.ExportOptions?.CfgRate);
+                        Console.WriteLine($"[V5] 条件流匹配 (DiT 单步) + 条件编码器 + 48kHz {_v5VocoderBackend!.ComputeBackend} 声码器已加载 (steps={resolvedSteps}, cfg={resolvedCfg})");
+                    }
                     else
                         Console.WriteLine("[V5] ⚠️ V5 子图不完整，推理将不可用");
                 }
@@ -653,7 +702,7 @@ namespace AstraTTS.Core.Core
 
                 _sharedResources = new SharedModelResources(
                     _sslBackend as IDisposable,
-                    _bertBackend as IDisposable,
+                    _ownsBertBackend ? _bertBackend as IDisposable : null,
                     _vqEncoderBackend as IDisposable,
                     _gptEncoderBackend as IDisposable,
                     _gptStepBackend as IDisposable,
@@ -663,7 +712,7 @@ namespace AstraTTS.Core.Core
                     _v5FrontendBackend as IDisposable,
                     _cfmCondBackend as IDisposable,
                     _v5EncpBackend as IDisposable,
-                    _vulkanRuntime,
+                    (IDisposable?)_vulkanRuntimeLease ?? _vulkanRuntime,
                     _kvCachePool);
             }
             catch
@@ -683,7 +732,8 @@ namespace AstraTTS.Core.Core
             }
 
             DisposeOne(_sslBackend);
-            DisposeOne(_bertBackend);
+            if (_ownsBertBackend)
+                DisposeOne(_bertBackend);
             DisposeOne(_vqEncoderBackend);
             DisposeOne(_gptEncoderBackend);
             DisposeOne(_gptStepBackend);
@@ -693,13 +743,23 @@ namespace AstraTTS.Core.Core
             DisposeOne(_v5FrontendBackend);
             DisposeOne(_cfmCondBackend);
             DisposeOne(_v5EncpBackend);
-            try { _vulkanRuntime?.Dispose(); }
-            catch { /* best effort */ }
+            if (_vulkanRuntimeLease != null)
+            {
+                try { _vulkanRuntimeLease.Dispose(); }
+                catch { /* best effort */ }
+                _vulkanRuntimeLease = null;
+            }
+            else
+            {
+                try { _vulkanRuntime?.Dispose(); }
+                catch { /* best effort */ }
+            }
             try { _kvCachePool?.Dispose(); }
             catch { /* best effort */ }
 
             _sslBackend = null;
             _bertBackend = null;
+            _ownsBertBackend = true;
             _vqEncoderBackend = null;
             _gptEncoderBackend = null;
             _gptStepBackend = null;
@@ -1111,7 +1171,8 @@ namespace AstraTTS.Core.Core
                 // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
                 // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
                 bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
-                int maxRetries = (_isV5 || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
+                bool useV5NativeStream = _isV5 && Math.Abs(speed - 1f) <= 0.01f;
+                int maxRetries = (useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
                 int retryCount = 0;
                 bool emittedAnyAudio = false;
                 // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
@@ -1132,7 +1193,7 @@ namespace AstraTTS.Core.Core
                 // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
                 Task<IReadOnlyList<float[]>>? pendingBlocks = null;
                 bool streamPipeline = _config.StreamPipeline ?? true;
-                if (_isV5)
+                if (useV5NativeStream)
                 {
                     v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
                     {
@@ -1207,7 +1268,7 @@ namespace AstraTTS.Core.Core
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         generatedTokens.Add(currentToken);
@@ -1216,7 +1277,7 @@ namespace AstraTTS.Core.Core
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
                         // V5 与 native SoVITS 重叠管线均需每步检查在途任务是否落地，以便尽快吐出首块并衔接下一窗
-                        bool shouldEmit = _isV5 || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        bool shouldEmit = v5Stream != null || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
@@ -1239,15 +1300,17 @@ namespace AstraTTS.Core.Core
                                 if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
                                 {
                                     var tokensForVocoder = validTokens.ToArray();
-                                    if (streamPipeline)
+                                    if (streamPipeline && v5Stream.Cursor > 0)
                                     {
                                         // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads);
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
                                     {
-                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS);
+                                        // Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
+                                        // 避免首窗被 v5OverlapThreads 限流导致首音延迟飙升。
+                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
                                         foreach (var block in blocks)
                                         {
                                             if (block.Length > 0) yield return block;
@@ -1295,7 +1358,7 @@ namespace AstraTTS.Core.Core
                                                 if (sovitsStream is IThreadedVitsStream tsFirst)
                                                     tsFirst.MaxThreads = 0;
                                                 long st = Stopwatch.GetTimestamp();
-                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow);
+                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken);
                                                 Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                                 Stats.SovitsCalls++;
                                                 sovitsLocalCalls++;
@@ -1315,9 +1378,9 @@ namespace AstraTTS.Core.Core
                                                 pendingSovits = Task.Run(() =>
                                                 {
                                                     long st = Stopwatch.GetTimestamp();
-                                                    var audio = streamRef.Push(deltaTokens, finalNow);
+                                                    var audio = streamRef.Push(deltaTokens, finalNow, cancellationToken);
                                                     return (audio, Stopwatch.GetElapsedTime(st).TotalMilliseconds);
-                                                });
+                                                }, cancellationToken);
                                                 Stats.StreamOverlapWindows++;
                                                 sovitsLocalCalls++;
                                                 sovitsEmittedTokens = validCount;
@@ -1344,7 +1407,7 @@ namespace AstraTTS.Core.Core
                                             deltaTokens = Array.Empty<long>();
                                         }
                                         long st = Stopwatch.GetTimestamp();
-                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS);
+                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken);
                                         Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                         Stats.SovitsCalls++;
                                         sovitsEmittedTokens = validCount;
@@ -1357,7 +1420,7 @@ namespace AstraTTS.Core.Core
                             else if (validTokens.Count > 0)
                             {
                                 var tokensForVocoder = validTokens.ToArray();
-                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState);
+                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState, cancellationToken);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
                                 {
@@ -1422,7 +1485,7 @@ namespace AstraTTS.Core.Core
                                 delta = Array.Empty<long>();
                             }
                             long st = Stopwatch.GetTimestamp();
-                            var tailAudio = sovitsStream.Push(delta, true);
+                            var tailAudio = sovitsStream.Push(delta, true, cancellationToken);
                             Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                             Stats.SovitsCalls++;
                             if (tailAudio.Length > 0) yield return tailAudio;
@@ -1454,7 +1517,7 @@ namespace AstraTTS.Core.Core
                         if (validTokens.Count > 0)
                         {
                             var tailTokens = validTokens.ToArray();
-                            foreach (var block in v5Stream.Push(tailTokens, true))
+                            foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
                             {
                                 if (block.Length > 0) yield return block;
                             }
@@ -1487,13 +1550,13 @@ namespace AstraTTS.Core.Core
                 {
                     if (pendingSovits != null)
                     {
-                        try { pendingSovits.GetAwaiter().GetResult(); } catch { }
+                        try { await pendingSovits.ConfigureAwait(false); } catch { }
                         pendingSovits = null;
                     }
                     if (pendingBlocks != null)
                     {
                         // 后台声学窗口必须在本租约归还前结束，避免池引擎被下一请求复用时踩到旧状态。
-                        try { pendingBlocks.GetAwaiter().GetResult(); } catch { }
+                        try { await pendingBlocks.ConfigureAwait(false); } catch { }
                         pendingBlocks = null;
                     }
                     sovitsStream?.Dispose();
@@ -1560,8 +1623,10 @@ namespace AstraTTS.Core.Core
             long[] phonemeIds, float[,] bertFeature,
             long[] promptCodes,
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
-            int topK = 15, float temperature = 1.0f)
+            int topK = 15, float temperature = 1.0f,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
             if (_gptEncoderBackend == null || _gptStepBackend == null)
                 throw new InvalidOperationException("模型未加载");
@@ -1614,7 +1679,8 @@ namespace AstraTTS.Core.Core
 
                     for (int step = 0; step < maxSteps; step++)
                     {
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         if (currentToken >= EOS_TOKEN) break;
@@ -1659,8 +1725,9 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // SoVITS 音频合成
         // ============================================================
-        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null)
+        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Math.Abs(speed - 1.0f) > 0.01f)
             {
                 DebugLog($"执行语义 Token 插值变速: {speed}x");
@@ -1670,7 +1737,7 @@ namespace AstraTTS.Core.Core
             // V5: 使用真实的 decode_encp + 条件流匹配 + 48kHz 声码器链路
             if (_isV5)
             {
-                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate, v5Prompt);
+                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate, v5Prompt, cancellationToken);
             }
 
             if (_sovitsBackend == null)
@@ -1724,17 +1791,42 @@ namespace AstraTTS.Core.Core
             long[] promptSemantic, long[] promptPhones,
             long[] targetSemantic, long[] targetPhones,
             float[] referSpec, int referSpecLen)
+            => RunV5Encp(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null);
+
+        internal (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) RunV5Encp(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey)
         {
             if (_v5EncpBackend == null)
                 throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
 
             long t0 = Stopwatch.GetTimestamp();
             var (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe) = _v5EncpBackend.Compute(
-                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
             Stats.EncpCalls++;
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出（native）: fea_ref=[1,512,{nFeaRefFrames}], fea_todo=[1,512,{nFeaTodoFrames}]");
             return (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe);
+        }
+
+        internal (float[] FeaTodo, int FeaTodoFrames) RunV5EncpTarget(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey = null)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var (nFeaTodo, nFeaTodoFrames) = _v5EncpBackend.ComputeTarget(
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            DebugLog($"[V5] encp target 输出（native）: fea_todo=[1,512,{nFeaTodoFrames}]");
+            return (nFeaTodo, nFeaTodoFrames);
         }
 
         /// <summary>
@@ -1743,8 +1835,10 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public float[] RunV5Synthesis(long[] targetSemantic, long[] targetPhones,
                                       int? sampleSteps = null, float? cfgRate = null,
-                                      V5PromptState? promptState = null)
+                                      V5PromptState? promptState = null,
+                                      CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 V5 版本");
             if (_v5EncpBackend == null || _v5CfmStepBackend == null || _v5VocoderBackend == null || _cfmCondBackend == null)
@@ -1754,9 +1848,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException("V5 参考状态未设置，请先调用 SetV5Prompt");
 
             var v5 = _v5Config;
-            int steps = sampleSteps ?? _modelConfig?.ExportOptions?.SampleSteps ?? _config?.Inference?.SampleSteps ?? 4;
-            float cfg = cfgRate ?? _modelConfig?.ExportOptions?.CfgRate ?? _config?.Inference?.CfgRate ?? 0.0f;
-            if (steps <= 0) steps = 4;
+            var (steps, cfg) = ResolveV5SamplingOptions(
+                sampleSteps,
+                cfgRate,
+                _config?.Inference?.SampleSteps,
+                _config?.Inference?.CfgRate,
+                _modelConfig?.ExportOptions?.SampleSteps,
+                _modelConfig?.ExportOptions?.CfgRate);
 
             // 与上游 validate_v5_sampling() 保持一致，避免无意中跑出无效采样配置
             ValidateV5Sampling(steps, cfg);
@@ -1770,7 +1868,7 @@ namespace AstraTTS.Core.Core
             // ---------- 1. 条件编码 (decode_encp) ----------
             var (feaRef, feaRefFrames, feaTodo, feaTodoFrames, _) =
                 RunV5Encp(v5PromptState.PromptSemantic, v5PromptState.PromptPhones, targetSemantic, targetPhones,
-                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen);
+                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen, v5PromptState.EncpCacheKey);
 
             // ---------- 2. 参考 mel / 参考特征对齐并裁剪到 500 帧 ----------
             int refFrames = Math.Min(feaRefFrames, v5PromptState.ReferMelFrames);
@@ -1829,7 +1927,8 @@ namespace AstraTTS.Core.Core
                 var muChannelsFirst = ConcatFrames(features, keptFrames, target, len);
                 var condition = ChannelsToFrames(muChannelsFirst, feaCh, muFrames);
 
-                var generatedFull = RunV5CfmInference(condition, muFrames, prompt, keptFrames, steps, cfg);
+                var generatedFull = RunV5CfmInference(condition, muFrames, prompt, keptFrames, steps, cfg,
+                                                      cancellationToken: cancellationToken, priority: BatchPriority.Normal);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = TakeFrames(generatedFull, muFrames, keptFrames, len);
 
@@ -1878,8 +1977,17 @@ namespace AstraTTS.Core.Core
         {
             if (_vulkanRuntime != null && !HasActiveVulkanBackend)
             {
-                try { _vulkanRuntime.Dispose(); }
-                catch { /* best effort */ }
+                if (_vulkanRuntimeLease != null)
+                {
+                    try { _vulkanRuntimeLease.Dispose(); }
+                    catch { /* best effort */ }
+                    _vulkanRuntimeLease = null;
+                }
+                else
+                {
+                    try { _vulkanRuntime.Dispose(); }
+                    catch { /* best effort */ }
+                }
                 _vulkanRuntime = null;
             }
         }
@@ -2191,71 +2299,94 @@ namespace AstraTTS.Core.Core
         /// 条件外提（cfm_cond）在真实长度上把 text_embed(ConvNeXtV2)+proj 算一次，steps 内共用。
         /// </summary>
         internal float[] RunV5CfmInference(float[] condition, int frames, float[] prompt, int promptLen,
-                                          int steps, float cfg, int padToFrames = 0)
+                                          int steps, float cfg, int padToFrames = 0,
+                                          CancellationToken cancellationToken = default,
+                                          BatchPriority priority = BatchPriority.Normal)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int melCh = _v5Config.MelChannels;
             float stepSize = 1.0f / steps;
             if (_cfmCondBackend == null)
                 throw new InvalidOperationException("cfm_cond 后端未加载");
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             // cfm_cond 需要完整长度 [1, melCh, frames] 的 prompt_x（promptLen 之后补 0）。
             var promptFull = new float[melCh * frames];
             for (int c = 0; c < melCh; c++)
                 Array.Copy(prompt, c * promptLen, promptFull, c * frames, promptLen);
 
+            cancellationToken.ThrowIfCancellationRequested();
             long c0 = Stopwatch.GetTimestamp();
             var (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition);
             Stats.CfmCondCalls++;
             Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
-            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
+            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, cancellationToken, priority);
         }
 
         internal float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
-                                                int melCh, float stepSize)
+                                                int melCh, float stepSize,
+                                                CancellationToken cancellationToken = default,
+                                                BatchPriority priority = BatchPriority.Normal)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
             for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
 
-            for (int index = 0; index < steps; index++)
+            var backend = _v5CfmStepBackend
+                ?? throw new InvalidOperationException("cfm_step 后端未加载");
+            backend.BeginCfmSession();
+            try
             {
-                float t = index * stepSize;
-                float[] velocity;
-                if (cfg > 1e-5f)
+                for (int index = 0; index < steps; index++)
                 {
-                    var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames);
-                    velocity = vpos;
-                    for (int i = 0; i < velocity.Length; i++)
-                        velocity[i] += cfg * (velocity[i] - vneg[i]);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    float t = index * stepSize;
+                    float[] velocity;
+                    if (cfg > 1e-5f)
+                    {
+                        var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames, cancellationToken, priority);
+                        velocity = vpos;
+                        for (int i = 0; i < velocity.Length; i++)
+                            velocity[i] += cfg * (velocity[i] - vneg[i]);
+                    }
+                    else
+                    {
+                        velocity = RunV5CfmStepNative(x, t, stat, melCh, frames, cancellationToken, priority);
+                    }
+                    for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
+                    for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
                 }
-                else
-                {
-                    velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
-                }
-                for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
-                for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+            }
+            finally
+            {
+                backend.EndCfmSession();
             }
             return x;
         }
 
-        private float[] RunV5CfmStepNative(float[] x, float t, float[] staticCond, int channels, int frames)
+        private float[] RunV5CfmStepNative(
+            float[] x, float t, float[] staticCond, int channels, int frames,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             var backend = _v5CfmStepBackend
                 ?? throw new InvalidOperationException("cfm_step 后端未加载");
             long t0 = Stopwatch.GetTimestamp();
-            var velocity = backend.Step(x, frames, t, staticCond);
+            var velocity = backend.Step(x, frames, t, staticCond, cancellationToken, priority);
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return velocity;
         }
 
         private (float[] Positive, float[] Negative) RunV5CfmStepPairNative(
-            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames)
+            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             var backend = _v5CfmStepBackend
                 ?? throw new InvalidOperationException("cfm_step 后端未加载");
             long t0 = Stopwatch.GetTimestamp();
-            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond);
+            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond, cancellationToken, priority);
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return pair;
@@ -2273,6 +2404,23 @@ namespace AstraTTS.Core.Core
             _v5VocoderBackend is VulkanV5Vocoder ||
             _v5EncpBackend is VulkanV5Encp ||
             _cfmCondBackend is VulkanV5CfmCondition;
+
+        /// <summary>
+        /// 解析 V5 采样参数，严格保持优先级：
+        /// 单次请求 TtsOptions / V5StreamOptions &gt; 全局 TTSConfig.Inference &gt; 模型 config.json export_options &gt; 兜底默认值 (4 / 0.0f)。
+        /// </summary>
+        internal static (int SampleSteps, float CfgRate) ResolveV5SamplingOptions(
+            int? requestSampleSteps,
+            float? requestCfgRate,
+            int? configSampleSteps,
+            float? configCfgRate,
+            int? modelSampleSteps,
+            float? modelCfgRate)
+        {
+            int steps = requestSampleSteps ?? configSampleSteps ?? modelSampleSteps ?? 4;
+            float cfg = requestCfgRate ?? configCfgRate ?? modelCfgRate ?? 0.0f;
+            return (steps, cfg);
+        }
 
         /// <summary>上游 validate_v5_sampling()：步数只能 4/8/16/32，cfg 必须在 [0, 2]。</summary>
         private static void ValidateV5Sampling(int steps, float cfg)
@@ -2521,8 +2669,9 @@ namespace AstraTTS.Core.Core
                 _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData, ownsBuffers);
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
-                => _nativeCache.Step(token, xLen, yLen, step);
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+                => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority);
 
             public void Dispose() => _nativeCache.Dispose();
         }
@@ -2591,14 +2740,15 @@ namespace AstraTTS.Core.Core
                 return dst;
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
             {
                 var k = _k ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 var v = _v ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 long xl = xLen.Length > 0 ? xLen[0] : 0;
                 long yl = yLen.Length > 0 ? yLen[0] : 0;
                 long t0 = Stopwatch.GetTimestamp();
-                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew);
+                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, cancellationToken, priority);
                 _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 _owner.Stats.GptSteps++;
 
@@ -2709,7 +2859,8 @@ namespace AstraTTS.Core.Core
         private interface IGptStepCache : IDisposable
         {
             /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布。</summary>
-            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step);
+            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal);
         }
 
         /// <summary>

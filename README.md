@@ -1,7 +1,7 @@
 # AstraTTS
 
 <p align="center">
-  <img src="images/banner.png" alt="AstraTTS Banner" width="400">
+  <img src="images/banner.svg" alt="AstraTTS Banner" width="400">
 </p>
 
 <p align="center">
@@ -174,12 +174,15 @@ docker build -t astratts-server:latest .
 sudo chown -R 1654:1654 ./resources-minimal
 docker run -d --name astratts \
   -p 5000:5000 \
+  -e ASTRATTS_ADMIN_API_KEY=<your-strong-key> \
   -v ./resources-minimal:/app/resources \
   astratts-server:latest
 
 # 若仅做只读推理（无需 WebUI 写入资源目录），可使用 :ro 只读挂载而无需修改宿主机属主：
-# docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
-# 如使用完整的 V2/V5 资源目录，将上述 ./resources-minimal 替换为 ./resources，并挂载自定义 config.yaml 即可。
+# docker run -d --name astratts -p 5000:5000 -e ASTRATTS_ADMIN_API_KEY=<your-strong-key> -v ./resources-minimal:/app/resources:ro astratts-server:latest
+# 如使用完整的 V2/V5 资源目录，将上述 ./resources-minimal 替换为 ./resources，并挂载自定义 config.yaml：
+# 若需通过 WebUI 保存配置修改，请赋予宿主机 config.yaml UID 1654 写权限（例如 sudo chown 1654:1654 ./config.yaml）；
+# 如希望在 Docker 中启用临时文件原子替换写入，可挂载一个 UID 1654 可写的配置目录并通过 -e ASTRATTS_CONFIG=/app/config/config.yaml 指定路径。
 ```
 
 #### 国内网络加速构建（可选）
@@ -200,16 +203,32 @@ docker build --target full \
   -t astratts-server:full .
 ```
 
-容器启动后，在浏览器访问 `http://localhost:5000` 即可见到完整的 Web 控制面板，Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
+容器启动后，在浏览器访问 `http://localhost:5000`，在右上角 **「API Key」** 对话框中填入并保存启动时设置的 `ASTRATTS_ADMIN_API_KEY` 即可使用完整的 Web 控制面板（Docker 网桥转发流量在容器内属于非本机回环地址，未设置管理密钥时管理端点会返回 `403`）。Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。若单文件挂载宿主机 `config.yaml` 并希望通过 WebUI 保存配置，需确保该文件对容器内 UID 1654 可写（`sudo chown 1654:1654 ./config.yaml`）；如需临时文件原子替换写入，请改为挂载可写配置目录并设置环境变量 `ASTRATTS_CONFIG`（如 `/app/config/config.yaml`）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
 
 ### 3. 局域网访问 (跨设备使用)
 
-如果你想在同一局域网下的其他手机或电脑上访问 Web 控制面板，可以使用 ASP.NET 自带的命令行参数 `--urls` 来指定监听所有网络接口：
+如果你想在同一局域网下的其他手机或电脑上访问 Web 控制面板，请先配置管理密钥（设置环境变量 `ASTRATTS_ADMIN_API_KEY` 或在 `config.yaml` 中设置 `AdminApiKey`），再使用 ASP.NET 自带的命令行参数 `--urls` 监听所有网络接口（`AdminApiKey` 留空时，非本机回环或代理转发请求访问管理端点会返回 `403`）：
 
-- **Windows**: 打开终端（PowerShell 或 CMD），运行 `.\astra-server.exe --urls "http://0.0.0.0:5000"`
-- **Linux**: 运行 `./astra-server --urls "http://0.0.0.0:5000"`
+- **Windows (PowerShell)**:
+  ```powershell
+  $env:ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+  .\astra-server.exe --urls "http://0.0.0.0:5000"
+  ```
+- **Linux / macOS**:
+  ```bash
+  ASTRATTS_ADMIN_API_KEY="<your-strong-key>" ./astra-server --urls "http://0.0.0.0:5000"
+  ```
 
-启动后，在其他设备的浏览器中输入这台电脑的局域网 IP 地址即可访问（例如 `http://192.168.1.100:5000`）。
+启动后，在其他设备的浏览器中输入这台电脑的局域网 IP 地址即可访问（例如 `http://192.168.1.100:5000`），并在页面右上角 **「API Key」** 对话框中填入相同的密钥。
+
+### 4. 运行时环境变量参考
+
+| 环境变量 | 说明 | 优先级与行为 |
+| :--- | :--- | :--- |
+| `ASTRATTS_ADMIN_API_KEY` | 管理端点 API Key（用于 WebUI 及 `/api/tts/*` 管理接口鉴权） | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `AdminApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_ADMIN_API_KEY` > `config.yaml` 中的 `AdminApiKey` > 留空（仅允许本机直连回环地址，Docker 网桥/局域网/代理转发请求返回 HTTP 403）。 |
+| `ASTRATTS_OPENAI_API_KEY` | OpenAI 兼容端点（`/v1/audio/speech`、`/v1/models`）API Key | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `OpenAIApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_OPENAI_API_KEY` > `config.yaml` 中的 `OpenAIApiKey` > 留空（不鉴权）。 |
+| `ASTRATTS_CONFIG` | 指定配置文件路径（不存在时自动创建默认配置） | 优先级：CLI `-c` / `--config` > `ASTRATTS_CONFIG` > 当前工作目录 `./config.yaml` / `./config.json` > 程序目录 `<AppDir>/config.yaml` / `<AppDir>/config.json`。 |
+| `ASTRATTS_PORT` | 回退监听端口（合法整数 `1-65535`，绑定为 `http://127.0.0.1:<port>`） | 优先级：CLI `--urls` > `ASPNETCORE_URLS`（注：Docker 镜像默认设置 `ASPNETCORE_URLS=http://+:5000`） > `ASTRATTS_PORT` > ASP.NET Core 默认值（`http://localhost:5000`）。 |
 
 ---
 

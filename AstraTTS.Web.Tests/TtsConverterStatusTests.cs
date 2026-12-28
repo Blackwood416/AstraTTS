@@ -62,6 +62,8 @@ namespace AstraTTS.Web.Tests
                 var verifyScript = status.GetProperty("verifyScript").GetString();
                 Assert.EndsWith("verify_model_dir.py", verifyScript, StringComparison.OrdinalIgnoreCase);
                 Assert.True(status.GetProperty("verifierAvailable").GetBoolean());
+                Assert.True(status.TryGetProperty("verifierError", out var verifierErr));
+                Assert.Equal(JsonValueKind.Null, verifierErr.ValueKind);
             }
             finally
             {
@@ -92,6 +94,9 @@ namespace AstraTTS.Web.Tests
                     status.GetProperty("verifyScript").GetString(),
                     StringComparison.OrdinalIgnoreCase);
                 Assert.False(status.GetProperty("verifierAvailable").GetBoolean());
+                var verifierError = status.GetProperty("verifierError").GetString();
+                Assert.False(string.IsNullOrWhiteSpace(verifierError));
+                Assert.Contains("verify_model_dir.py", verifierError, StringComparison.OrdinalIgnoreCase);
             }
             finally
             {

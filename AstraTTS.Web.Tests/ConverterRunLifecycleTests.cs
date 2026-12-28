@@ -13,7 +13,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
-    [Collection("ConverterRun")]
+    [Collection(nameof(WebSharedStateCollection))]
     public class ConverterRunLifecycleTests
     {
         private sealed class FakeResponseBodyFeature : IHttpResponseBodyFeature
@@ -377,6 +377,229 @@ namespace AstraTTS.Web.Tests
             Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
             Assert.Contains("timed out", sseText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_EmitsKeepaliveDuringSilentPhase_WithoutOverlappingOutputWrites()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "sleep 0.25\n" +
+                "(i=0; while [ $i -lt 20 ]; do echo \"stdout-$i\"; i=$((i+1)); done) &\n" +
+                "(i=0; while [ $i -lt 20 ]; do echo \"stderr-$i\" >&2; i=$((i+1)); done) &\n" +
+                "wait\n" +
+                "sleep 0.2\n",
+                "@echo off\r\n" +
+                "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 250\"\r\n" +
+                "for /L %%i in (0,1,19) do (echo stdout-%%i & echo stderr-%%i 1>&2)\r\n" +
+                "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 200\"\r\n");
+
+            var detectingStream = new ConcurrentWriteDetectingStream();
+            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream);
+            controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(50);
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1")
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.False(detectingStream.OverlapDetected);
+
+            var raw = detectingStream.GetWrittenText();
+            var frames = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+            int keepaliveCount = 0;
+            int logCount = 0;
+            int warnCount = 0;
+            string? lastEventType = null;
+            string? lastEventStatus = null;
+
+            foreach (var frame in frames)
+            {
+                if (frame == ": keepalive")
+                {
+                    keepaliveCount++;
+                    continue;
+                }
+
+                Assert.StartsWith("data: ", frame, StringComparison.Ordinal);
+                using var doc = JsonDocument.Parse(frame["data: ".Length..]);
+                var type = doc.RootElement.GetProperty("type").GetString();
+                lastEventType = type;
+                lastEventStatus = doc.RootElement.TryGetProperty("status", out var st) ? st.GetString() : null;
+                if (type == "log") logCount++;
+                else if (type == "warn") warnCount++;
+            }
+
+            Assert.True(keepaliveCount >= 1, $"Expected at least 1 keepalive frame, got {keepaliveCount}.");
+            Assert.Equal(20, logCount);
+            Assert.Equal(20, warnCount);
+            Assert.Equal("done", lastEventType);
+            Assert.Equal("success", lastEventStatus);
+            Assert.StartsWith("data: ", frames[^1], StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_KeepaliveStopsCleanly_OnTimeoutAndAbort()
+        {
+            // 1. Timeout case: keepalive frames emitted during wait, then stopped cleanly before timeout error/done.
+            using (var timeoutEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                var detectingStream = new ConcurrentWriteDetectingStream();
+                var (controller, sdk, _, _, _) = timeoutEnv.CreateController(customBody: detectingStream);
+                controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(40);
+                controller.ConverterTimeout = TimeSpan.FromMilliseconds(220);
+                using var _ = sdk;
+
+                await controller.ConverterRun(timeoutEnv.CkptFile, timeoutEnv.PthFile, "test_avatar", format: "v1")
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+
+                if (File.Exists(timeoutEnv.PidFile) && int.TryParse((await File.ReadAllTextAsync(timeoutEnv.PidFile)).Trim(), out int pid))
+                {
+                    Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                }
+
+                Assert.False(detectingStream.OverlapDetected);
+                var frames = detectingStream.GetWrittenText().Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+                Assert.Contains(": keepalive", frames);
+                Assert.StartsWith("data: ", frames[^1], StringComparison.Ordinal);
+                Assert.Contains("\"type\":\"done\"", frames[^1], StringComparison.Ordinal);
+            }
+
+            // 2. Abort case: keepalive frames emitted during wait, then stopped cleanly without lingering writes.
+            using (var abortEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                using var cts = new CancellationTokenSource();
+                var detectingStream = new ConcurrentWriteDetectingStream();
+                var (controller, sdk, _, _, _) = abortEnv.CreateController(customBody: detectingStream, requestAborted: cts.Token);
+                controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(40);
+                using var _ = sdk;
+
+                var runTask = controller.ConverterRun(abortEnv.CkptFile, abortEnv.PthFile, "test_avatar", format: "v1");
+                int pid = await WaitForPidFileAsync(abortEnv.PidFile, TimeSpan.FromSeconds(5));
+                await Task.Delay(150);
+
+                cts.Cancel();
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+                Assert.False(detectingStream.OverlapDetected);
+                var lengthAtExit = detectingStream.Length;
+                await Task.Delay(120);
+                Assert.Equal(lengthAtExit, detectingStream.Length);
+                Assert.Contains(": keepalive", detectingStream.GetWrittenText(), StringComparison.Ordinal);
+            }
+        }
+
+        [Theory]
+        [InlineData("v2", "default")]
+        [InlineData("v2", "Default")]
+        [InlineData("v2", "DEFAULT")]
+        [InlineData("v5", "default")]
+        [InlineData("v5", "Default")]
+        [InlineData("v5", "DEFAULT")]
+        public async Task ConverterRun_RejectsDefaultAvatarIdForV2AndV5_WithoutLaunchingPython(string format, string avatarId)
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var (controller, sdk, _, body, _) = env.CreateController();
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                avatarId,
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null);
+
+            Assert.False(File.Exists(env.PidFile), "Python subprocess must not be launched when targeting the shared template directory.");
+            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("default", sseText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"error\"", sseText, StringComparison.Ordinal);
+        }
+
+        [SkippableTheory]
+        [InlineData("v2")]
+        [InlineData("v5")]
+        public async Task ConverterRun_RejectsSymlinkPointingToTemplatesDir_ForV2AndV5(string format)
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\n");
+
+            var templatesDir = Path.Combine(env.ResourcesDir, "models_v2", "default");
+            Directory.CreateDirectory(templatesDir);
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var symlinkOut = Path.Combine(env.ResourcesDir, "models_v2", "alias_default");
+            try
+            {
+                Directory.CreateSymbolicLink(symlinkOut, templatesDir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                Skip.If(true, $"无符号链接权限的环境跳过: {ex.Message}");
+            }
+
+            var (controller, sdk, _, body, _) = env.CreateController();
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                "alias_default",
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null);
+
+            Assert.False(File.Exists(env.PidFile), "Python subprocess must not be launched when outDir symlinks to templatesDir.");
+            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"error\"", sseText, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_StillAllowsDefaultAvatarIdForV1_AndNonDefaultForV2()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\necho launched > \"{PID_FILE}\"\necho ok\n",
+                "@echo off\r\necho launched > \"{PID_FILE}\"\r\necho ok\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+
+            var (v1Controller, v1Sdk, _, v1Body, _) = env.CreateController();
+            using var _1 = v1Sdk;
+            await v1Controller.ConverterRun(env.CkptFile, env.PthFile, "default", format: "v1");
+
+            Assert.True(File.Exists(env.PidFile), "V1 conversion with avatarId='default' must still launch Python.");
+            var v1Sse = Encoding.UTF8.GetString(((MemoryStream)v1Body).ToArray());
+            Assert.DoesNotContain("\"status\":\"error\"", v1Sse, StringComparison.Ordinal);
+
+            File.Delete(env.PidFile);
+
+            var (v2Controller, v2Sdk, _, v2Body, _) = env.CreateController();
+            using var _2 = v2Sdk;
+            await v2Controller.ConverterRun(env.CkptFile, env.PthFile, "custom_voice", format: "v2", allowTemplateSvEmb: true);
+
+            Assert.True(File.Exists(env.PidFile), "V2 conversion with non-default avatarId must still launch Python.");
+            var v2Sse = Encoding.UTF8.GetString(((MemoryStream)v2Body).ToArray());
+            Assert.Contains("\"type\":\"log\"", v2Sse, StringComparison.Ordinal);
+            Assert.Contains("\"data\":\"ok\"", v2Sse, StringComparison.Ordinal);
+            Assert.DoesNotContain("共享基础模型模板目录", v2Sse, StringComparison.Ordinal);
         }
     }
 }

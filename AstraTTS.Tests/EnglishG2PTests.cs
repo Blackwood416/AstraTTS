@@ -136,6 +136,43 @@ namespace AstraTTS.Tests
             Assert.Equal(new[] { "B", "AH1", "S", "AH0", "Z" }, busPossessive.Phones);
         }
 
+        [Fact]
+        public void Process_SharedCustomDict_FiltersNonEnglishEntries_AndSupportsLanguageMarkers()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", "hello HH AH0 L OW1\n");
+            string customPath = temp.WriteFile("custom_dict.txt", string.Join("\n", new[]
+            {
+                "单县\tshan4 xian4",
+                "hello\tni3 hao3",
+                "hello\ta s u",
+                "AI\tEY1 AY1",
+                "ja\tAI\te e a i",
+                "en\tAstra\tAE1 S T R AH0",
+                "# [zh]",
+                "hello\tHH EH1 L OW0",
+                "# [en]",
+                "Codex\tK OW1 D EH2 K S",
+            }));
+
+            var g2p = new EnglishG2P(cmuPath, customDictPath: customPath);
+
+            // Chinese/Japanese entries and # [zh]-scoped entry for "hello" are ignored
+            var hello = g2p.Process("hello");
+            Assert.Equal(new[] { "HH", "AH0", "L", "OW1" }, hello.Phones);
+
+            // Valid 2-column English entry loads and is not overwritten by ja-tagged entry
+            var ai = g2p.Process("AI");
+            Assert.Equal(new[] { "EY1", "AY1", "SP" }, ai.Phones);
+
+            // Explicit 3-column en entry and # [en] section entry load
+            var astra = g2p.Process("Astra");
+            Assert.Equal(new[] { "AE1", "S", "T", "R", "AH0" }, astra.Phones);
+
+            var codex = g2p.Process("Codex");
+            Assert.Equal(new[] { "K", "OW1", "D", "EH2", "K", "S" }, codex.Phones);
+        }
+
         #endregion
 
         #region EnglishPosTagger Exact Past-Marker Matching
@@ -179,6 +216,130 @@ namespace AstraTTS.Tests
             var pastRead = g2p.Process("I read it yesterday");
             Assert.Contains("EH1", pastRead.Phones);
             Assert.DoesNotContain("IY1", pastRead.Phones);
+        }
+
+        [Fact]
+        public void Process_SinglePhonemeCmuDictWords_AreAcceptedWithoutOovFallback()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "oh OW1",
+                "eye AY1",
+                "owe OW1",
+                "awe AO1",
+                "eight EY1 T",
+                "five F AY1 V",
+                "am AE1 M",
+                "i AY1",
+                "here HH IY1 R"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            Assert.Equal(new[] { "OW1", "SP", "SP" }, g2p.Process("oh").Phones);
+            Assert.Equal(new[] { "AY1", "SP", "SP" }, g2p.Process("eye").Phones);
+            Assert.Equal(new[] { "OW1", "SP", "SP" }, g2p.Process("owe").Phones);
+            Assert.Equal(new[] { "AO1", "SP", "SP" }, g2p.Process("awe").Phones);
+
+            // 8:05am -> "eight oh five AM" -> oh is OW1 and uppercase AM spells out EY1 EH1 M
+            var timeAm = g2p.Process("8:05am");
+            Assert.Equal(new[] { "EY1", "T", "OW1", "F", "AY1", "V", "EY1", "EH1", "M" }, timeAm.Phones);
+
+            // Lowercase "am" still uses CMUDict verb pronunciation AE1 M
+            var verbAm = g2p.Process("I am here");
+            Assert.Equal(new[] { "AY1", "AE1", "M", "HH", "IY1", "R" }, verbAm.Phones);
+
+            // Uppercase PM spells out P IY1 EH1 M
+            var timePm = g2p.Process("8:05pm");
+            Assert.Equal(new[] { "EY1", "T", "OW1", "F", "AY1", "V", "P", "IY1", "EH1", "M" }, timePm.Phones);
+        }
+
+        [Fact]
+        public void Process_HyphenatedTokens_SplitIntoDictionaryWords()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "well W EH1 L",
+                "known N OW1 N",
+                "ray R EY1",
+                "neck N EH1 K"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            var wellKnown = g2p.Process("well-known");
+            Assert.Equal(new[] { "W", "EH1", "L", "N", "OW1", "N" }, wellKnown.Phones);
+
+            var xray = g2p.Process("X-ray");
+            Assert.Equal(new[] { "EH1", "K", "S", "R", "EY1" }, xray.Phones);
+
+            var vneck = g2p.Process("V-neck");
+            Assert.Equal(new[] { "V", "IY1", "N", "EH1", "K" }, vneck.Phones);
+        }
+
+        [Fact]
+        public void PosTagger_RefineTags_ScopesToSentenceAndExcludesInfinitivesAndNonTimeLast()
+        {
+            using var temp = new TempTestDir();
+            string posDir = temp.CreateSubDir("pos_refined");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.weights.json"), "{}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.tagdict.json"),
+                "{\"I\":\"PRP\",\"want\":\"VBP\",\"to\":\"TO\",\"read\":\"VB\",\"the\":\"DT\",\"last\":\"JJ\",\"chapter\":\"NN\"," +
+                "\"went\":\"VBD\",\"there\":\"RB\",\"yesterday\":\"NN\",\"books\":\"NNS\",\"night\":\"NN\",\"it\":\"PRP\"," +
+                "\"did\":\"VBD\",\"not\":\"RB\",\"will\":\"MD\"}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.classes.json"),
+                "[\"NN\",\"VBP\",\"VB\",\"VBD\"]");
+
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "i AY1",
+                "want W AA1 N T",
+                "to T UW1",
+                "the DH AH0",
+                "last L AE1 S T",
+                "chapter CH AE1 P T ER0",
+                "went W EH1 N T",
+                "there DH EH1 R",
+                "yesterday Y EH1 S T ER0 D EY2",
+                "books B UH1 K S",
+                "night N AY1 T",
+                "it IH1 T",
+                "did D IH1 D",
+                "not N AA1 T",
+                "will W IH1 L"
+            }));
+
+            var tagger = new EnglishPosTagger(posDir);
+
+            // "the last chapter" is not a time expression and "to read" is an infinitive -> stays VB
+            var lastChapterTags = tagger.Tag(new[] { "I", "want", "to", "read", "the", "last", "chapter" });
+            Assert.Equal("VB", lastChapterTags[3]);
+
+            // Infinitive / modal / auxiliary complements must not become VBD even with "yesterday"
+            var toReadYesterday = tagger.Tag(new[] { "I", "want", "to", "read", "it", "yesterday" });
+            Assert.Equal("VB", toReadYesterday[3]);
+
+            var didNotReadYesterday = tagger.Tag(new[] { "I", "did", "not", "read", "it", "yesterday" });
+            Assert.Equal("VB", didNotReadYesterday[3]);
+
+            var willReadYesterday = tagger.Tag(new[] { "I", "will", "read", "it", "yesterday" });
+            Assert.Equal("VB", willReadYesterday[2]);
+
+            // "last night" IS a past time expression -> "read" becomes VBD
+            var lastNightTags = tagger.Tag(new[] { "I", "read", "it", "last", "night" });
+            Assert.Equal("VBD", lastNightTags[1]);
+
+            // End-to-end check: "I want to read the last chapter." uses present /ri:d/ (IY1), not /rEd/ (EH1)
+            var g2p = new EnglishG2P(cmuPath, posTaggerDir: posDir);
+            var chapterResult = g2p.Process("I want to read the last chapter.");
+            Assert.Contains("IY1", chapterResult.Phones);
+            Assert.DoesNotContain("EH1", chapterResult.Phones);
+
+            // Cross-sentence isolation: "yesterday" in sentence 1 must not force "read" in sentence 2 to VBD
+            var twoSentences = g2p.Process("I went there yesterday. I read books.");
+            Assert.Contains("IY1", twoSentences.Phones);
         }
 
         #endregion

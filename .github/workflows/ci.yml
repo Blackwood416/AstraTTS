@@ -23,26 +23,32 @@ on:
 permissions:
   contents: read
 
+env:
+  RESOURCES_RELEASE_VERSION: '1.2.2'
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.real_models == true && 'real-models' || 'standard' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: ${{ matrix.name }}
     if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x64
             os: ubuntu-latest
+            timeout: 30
           - name: windows-x64
             os: windows-latest
+            timeout: 30
           - name: macos-arm64
             os: macos-latest
+            timeout: 45
 
     steps:
       - name: Checkout
@@ -68,7 +74,7 @@ jobs:
           path: |
             resources/shared/g2p
             resources/shared/custom_dict.txt
-          key: g2p-resources-1.2.2
+          key: g2p-resources-${{ env.RESOURCES_RELEASE_VERSION }}
 
       - name: Download G2P resources
         if: steps.g2p-cache.outputs.cache-hit != 'true'
@@ -76,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
-            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+            "https://github.com/Blackwood416/AstraTTS/releases/download/${RESOURCES_RELEASE_VERSION}/resources-minimal.zip"
           if command -v unzip >/dev/null 2>&1; then
             unzip -q resources-minimal.zip \
               'resources-minimal/shared/g2p/*' \
@@ -109,6 +115,8 @@ jobs:
         run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
       - name: Test CLI
+        env:
+          ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
         run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=cli.trx" --results-directory TestResults
 
       - name: Smoke-test CLI
@@ -124,6 +132,25 @@ jobs:
             echo "expected non-zero exit code for invalid CLI flag"
             exit 1
           fi
+          if "$cli" --g2p-dump </dev/null >/dev/null 2>&1; then
+            echo "expected non-zero exit code for --g2p-dump without input text"
+            exit 1
+          fi
+          PYTHON_BIN=$(command -v python3 || command -v python)
+          dump_json="$("$cli" --g2p-dump --json "请于2024-10-01 10:30到A座3楼。")"
+          "$PYTHON_BIN" - "$dump_json" <<'PY'
+          import json, sys
+          payload = json.loads(sys.argv[1])
+          required = ("input", "normalizedText", "phones", "phoneIds", "word2Ph", "languageTags", "segments")
+          for key in required:
+              assert key in payload, f"missing key: {key}"
+          assert payload["phones"], "phones must not be empty"
+          assert len(payload["phones"]) == len(payload["phoneIds"]), "phones/phoneIds length mismatch"
+          assert len(payload["phones"]) == len(payload["languageTags"]), "phones/languageTags length mismatch"
+          assert sum(payload["word2Ph"]) == len(payload["phones"]), "word2Ph sum mismatch"
+          assert "UNK" not in payload["phones"], "UNK phone found in --g2p-dump output"
+          assert "二零二四年十月一日" in payload["normalizedText"], f"unexpected normalizedText: {payload['normalizedText']}"
+          PY
 
       # Simulate ARM64/non-AVX2 CPU fallback on x64 runners by disabling hardware intrinsics.
       # macOS ARM64 runners already exercise the portable Vector<float> / NEON path natively.
@@ -134,7 +161,7 @@ jobs:
           DOTNET_EnableAVX: '0'
           DOTNET_EnableAVX2: '0'
           DOTNET_EnableFMA: '0'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
 
       - name: Publish and verify Linux (x64 + arm64)
         if: runner.os == 'Linux'
@@ -160,21 +187,86 @@ jobs:
             echo "$info"
             echo "$info" | grep -Eqi 'ELF 64-bit.*(ARM aarch64|AArch64)'
           done
+          for script in pack-release.sh pack-mac-dmg.sh init-env.sh; do bash -n "$script"; done
+          expected_version="v$(tr -d '[:space:]' < VERSION)"
           ./pack-release.sh
           for arch in x64 arm64; do
-            archive=$(ls releases/AstraTTS-*-linux-"$arch".tar.gz)
+            archive="releases/AstraTTS-${expected_version}-linux-${arch}.tar.gz"
+            test -f "$archive"
             listing=$(tar -tzf "$archive")
             for expected in astra-server astra-cli config.yaml init-env.sh; do
               echo "$listing" | grep -Eq "(^|/)$expected$"
             done
           done
 
-      - name: Publish and verify Windows (x64)
+      - name: Verify shell script error propagation
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          # 1. Failing tar in pack-release.sh must exit non-zero
+          pack_dir="$tmpdir/pack"
+          mkdir -p "$pack_dir/bin" "$pack_dir/publish-linux-x64"
+          cp pack-release.sh VERSION "$pack_dir/"
+          echo "dummy" > "$pack_dir/publish-linux-x64/dummy.txt"
+          cat > "$pack_dir/bin/tar" <<'EOF'
+          #!/bin/bash
+          exit 42
+          EOF
+          chmod +x "$pack_dir/bin/tar" "$pack_dir/pack-release.sh"
+          if (cd "$pack_dir" && PATH="$pack_dir/bin:$PATH" ./pack-release.sh >/dev/null 2>&1); then
+            echo "expected pack-release.sh to exit non-zero when tar fails"
+            exit 1
+          fi
+
+          # 2. Failing pip in init-env.sh must exit non-zero (with unset PS1 during venv activate)
+          init_dir="$tmpdir/init"
+          mkdir -p "$init_dir/bin"
+          cp init-env.sh "$init_dir/"
+          cat > "$init_dir/bin/python3" <<'EOF'
+          #!/bin/bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "Python 3.12.0"
+            exit 0
+          fi
+          if [ "${1:-}" = "-m" ] && [ "${2:-}" = "venv" ]; then
+            mkdir -p "$3/bin"
+            cat > "$3/bin/activate" <<'ACT'
+          _OLD_PS1="$PS1"
+          export VIRTUAL_ENV="$PWD/$3"
+          ACT
+            exit 0
+          fi
+          exit 1
+          EOF
+          cat > "$init_dir/bin/pip" <<'EOF'
+          #!/bin/bash
+          echo "simulated pip failure" >&2
+          exit 23
+          EOF
+          chmod +x "$init_dir/bin/python3" "$init_dir/bin/pip" "$init_dir/init-env.sh"
+          set +e
+          (cd "$init_dir" && env -u PS1 PATH="$init_dir/bin:$PATH" ./init-env.sh >"$init_dir/out.log" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 23 ]; then
+            echo "expected init-env.sh to exit 23 on pip failure, got $rc"
+            cat "$init_dir/out.log"
+            exit 1
+          fi
+
+      - name: Publish and verify Windows (x64 + arm64)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           ./publish.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) {
+            throw "publish.ps1 -Arch x64 failed with exit code $LASTEXITCODE"
+          }
           foreach ($f in @('publish-win-x64/astra-server.exe', 'publish-win-x64/astra-cli.exe', 'publish-win-x64/config.yaml')) {
             if (-not (Test-Path $f -PathType Leaf)) {
               throw "missing published file: $f"
@@ -189,6 +281,52 @@ jobs:
           & './publish-win-x64/astra-cli.exe' --help
           if ($LASTEXITCODE -ne 0) {
             throw "astra-cli.exe --help failed with exit code $LASTEXITCODE"
+          }
+
+          ./pack-release.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "pack-release.ps1 failed with exit code $LASTEXITCODE"
+          }
+          $zips = @(Get-ChildItem -Path 'releases' -Filter 'AstraTTS-*-win-x64.zip' -File)
+          if ($zips.Count -ne 1) {
+            throw "expected 1 releases/AstraTTS-*-win-x64.zip archive, found $($zips.Count)"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
+          try {
+            $entries = @($zipArchive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+          } finally {
+            $zipArchive.Dispose()
+          }
+          foreach ($expected in @('astra-server.exe', 'astra-cli.exe', 'config.yaml')) {
+            if (-not ($entries | Where-Object { $_ -match "(^|/)$([regex]::Escape($expected))$" })) {
+              throw "missing $expected in $($zips[0].Name)"
+            }
+          }
+
+          # Verify win-arm64 fails without -AllowMissingOpenJTalk
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $arm64FailOut = & pwsh -NoProfile -File ./publish.ps1 -Arch arm64 2>&1 | Out-String
+          $arm64FailCode = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          Write-Host $arm64FailOut
+          if ($arm64FailCode -eq 0) {
+            throw "expected publish.ps1 -Arch arm64 without -AllowMissingOpenJTalk to fail, but it exited 0"
+          }
+          if ($arm64FailOut -notmatch 'AllowMissingOpenJTalk') {
+            throw "publish.ps1 -Arch arm64 failed without expected AllowMissingOpenJTalk guard message"
+          }
+
+          # Verify win-arm64 succeeds with -AllowMissingOpenJTalk
+          ./publish.ps1 -Arch arm64 -AllowMissingOpenJTalk
+          if ($LASTEXITCODE -ne 0) {
+            throw "publish.ps1 -Arch arm64 -AllowMissingOpenJTalk failed with exit code $LASTEXITCODE"
+          }
+          foreach ($f in @('publish-win-arm64/astra-server.exe', 'publish-win-arm64/astra-cli.exe', 'publish-win-arm64/config.yaml')) {
+            if (-not (Test-Path $f -PathType Leaf)) {
+              throw "missing published file: $f"
+            }
           }
 
       - name: Publish and verify macOS (arm64 + x64)
@@ -228,6 +366,43 @@ jobs:
             echo "$info" | grep -Eq 'Mach-O 64-bit.*x86_64'
           done
 
+          ./pack-release.sh
+          for arch in arm64 x64; do
+            archive=$(ls releases/AstraTTS-*-macOS-"$arch".tar.gz)
+            test -s "$archive"
+            listing=$(tar -tzf "$archive")
+            for expected in astra-server astra-cli config.yaml init-env-mac.sh; do
+              echo "$listing" | grep -Eq "(^|/)$expected$"
+            done
+            dmg=$(ls releases/AstraTTS-*-macOS-"$arch".dmg)
+            test -s "$dmg"
+          done
+
+          arm64_dmg=$(ls releases/AstraTTS-*-macOS-arm64.dmg)
+          mount_dir=$(mktemp -d /tmp/astratts-dmg-mount.XXXXXX)
+          mount_dir=$(cd "$mount_dir" && pwd -P)
+          dmg_mounted=0
+          cleanup_dmg() {
+            if [ "${dmg_mounted:-0}" -eq 1 ]; then
+              hdiutil detach "$mount_dir" -quiet || hdiutil detach "$mount_dir" -force -quiet || true
+            fi
+            rm -rf "${mount_dir:-}"
+          }
+          trap cleanup_dmg EXIT
+
+          hdiutil attach "$arm64_dmg" -nobrowse -readonly -mountpoint "$mount_dir"
+          dmg_mounted=1
+
+          app_dir="$mount_dir/AstraTTS.app"
+          test -d "$app_dir"
+          test -L "$mount_dir/Applications"
+          plutil -lint "$app_dir/Contents/Info.plist"
+          test -x "$app_dir/Contents/MacOS/AstraTTS"
+          bash -n "$app_dir/Contents/MacOS/AstraTTS"
+          test -x "$app_dir/Contents/Resources/app/astra-server"
+          test -x "$app_dir/Contents/Resources/app/astra-cli"
+          test -f "$app_dir/Contents/Resources/app/config.yaml"
+
       - name: Upload test results on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -251,15 +426,45 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: tools/converter/requirements-ci.txt
 
-      - name: Install lightweight converter test deps
-        run: python3 -m pip install --quiet --disable-pip-version-check onnx numpy safetensors
+      - name: Install converter CI deps (CPU-only torch + onnxruntime)
+        run: python3 -m pip install --quiet --disable-pip-version-check -r tools/converter/requirements-ci.txt
 
       - name: Run verify_model_dir self-tests
         run: python3 tools/converter/test_verify_model_dir.py
 
-      - name: Run full converter unit test suite
-        run: python3 -m unittest discover -s tools/converter -p "test_*.py" -v
+      - name: Run full converter and tools unit test suite (zero skips allowed)
+        env:
+          ASTRATTS_REQUIRE_ML_DEPS: '1'
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          import torch
+
+          assert torch.version.cuda is None, f"Expected CPU-only torch wheel, got CUDA {torch.version.cuda}"
+
+          loader = unittest.TestLoader()
+          suite = unittest.TestSuite([
+              loader.discover("tools", pattern="test_*.py", top_level_dir="tools"),
+              loader.discover("tools/converter", pattern="test_*.py", top_level_dir="tools/converter"),
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0:
+              print("ERROR: No unit tests were discovered.", file=sys.stderr)
+              sys.exit(1)
+          if result.skipped:
+              print(f"ERROR: {len(result.skipped)} unit test(s) were skipped in CI:", file=sys.stderr)
+              for test, reason in result.skipped:
+                  print(f"  - {test}: {reason}", file=sys.stderr)
+              sys.exit(1)
+          if not result.wasSuccessful():
+              sys.exit(1)
+
+          print(f"Verified {result.testsRun} tests with zero skips.")
+          PY
 
   docker:
     name: docker-slim
@@ -283,35 +488,123 @@ jobs:
           test "${uid}" -ne 0
           docker run --rm --entrypoint ffmpeg astratts-server:slim -version
 
-      - name: Verify /healthz and Docker HEALTHCHECK
+      - name: Verify /healthz, Docker HEALTHCHECK, and config persistence
         shell: bash
         run: |
           set -euo pipefail
+          admin_key="ci-smoke-admin-key"
+
+          wait_healthy() {
+            local name="$1"
+            local port="$2"
+            for i in $(seq 1 30); do
+              status="$(docker inspect --format='{{.State.Health.Status}}' "${name}")"
+              echo "[${name}] Attempt ${i}: health status = ${status}"
+              if [ "${status}" = "healthy" ]; then
+                curl -fsS "http://localhost:${port}/healthz"
+                echo ""
+                return 0
+              fi
+              sleep 2
+            done
+
+            echo "Container ${name} failed to become healthy:"
+            docker inspect --format='{{json .State.Health}}' "${name}" || true
+            docker logs "${name}" || true
+            return 1
+          }
+
+          check_config_save() {
+            local name="$1"
+            local port="$2"
+            local speed="$3"
+            local resp_file="$4"
+
+            local payload http_code body
+            payload="$(curl -fsS -H "X-Admin-Key: ${admin_key}" "http://localhost:${port}/api/tts/config" | jq --argjson s "${speed}" '.speed = $s')"
+            http_code="$(curl -sS -o "${resp_file}" -w '%{http_code}' \
+              -X POST "http://localhost:${port}/api/tts/config" \
+              -H "X-Admin-Key: ${admin_key}" \
+              -H "Content-Type: application/json" \
+              -d "${payload}")"
+            body="$(cat "${resp_file}")"
+            echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
+
+            # Config changes are applied before they are persisted (PR #66). In the model-less slim
+            # CI container, ApplyConfigAsync fails with a missing-model error and the on-disk config
+            # must remain unchanged. When models are mounted, HTTP 200 must persist the new speed.
+            if [ "${http_code}" -eq 200 ]; then
+              docker exec "${name}" grep -Eq "^[[:space:]]*Speed:[[:space:]]*${speed//./\\.}([[:space:]]|$)" /app/config.yaml
+            else
+              if [ "${http_code}" -ne 500 ] || ! grep -Fq "模型目录不存在" "${resp_file}"; then
+                echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
+                exit 1
+              fi
+              # Failed apply must not truncate or persist the rejected config.
+              docker exec "${name}" grep -Eq '^[[:space:]]*Speed:[[:space:]]*' /app/config.yaml
+            fi
+          }
+
+          # 1. Default hardened container (/app owned by root:root, /app/config.yaml owned by UID 1654)
           docker run -d --name astratts-ci \
             -p 5000:5000 \
+            -e "ASTRATTS_ADMIN_API_KEY=${admin_key}" \
             --health-interval=2s \
             --health-start-period=2s \
             astratts-server:slim
 
-          for i in $(seq 1 30); do
-            status="$(docker inspect --format='{{.State.Health.Status}}' astratts-ci)"
-            echo "Attempt ${i}: health status = ${status}"
-            if [ "${status}" = "healthy" ]; then
-              curl -fsS http://localhost:5000/healthz
-              echo ""
-              exit 0
-            fi
-            sleep 2
-          done
+          wait_healthy astratts-ci 5000
 
-          echo "Container failed to become healthy:"
-          docker inspect --format='{{json .State.Health}}' astratts-ci || true
-          docker logs astratts-ci || true
-          exit 1
+          # Confirm /app remains owned by root:root (immutability preserved)
+          app_owner="$(docker exec astratts-ci stat -c '%u:%g' /app)"
+          echo "[astratts-ci] /app owner: ${app_owner}"
+          test "${app_owner}" = "0:0"
+
+          check_config_save astratts-ci 5000 1.25 /tmp/astratts-ci-resp.json
+          docker exec astratts-ci test -w /app/config.yaml
+          if docker exec astratts-ci test -w /app; then
+            echo "[astratts-ci] /app must stay root-owned (only /app/config.yaml and /app/resources writable)"
+            exit 1
+          fi
+          if docker exec astratts-ci grep -Fq "${admin_key}" /app/config.yaml; then
+            echo "Admin API key from environment must not be persisted to /app/config.yaml"
+            exit 1
+          fi
+
+          # 2. Single-file bind-mounted config.yaml owned by UID 1654
+          rm -rf /tmp/astratts-ci-bind
+          mkdir -p /tmp/astratts-ci-bind
+          cp config.template.v1.yaml /tmp/astratts-ci-bind/config.yaml
+          sudo chown 1654:1654 /tmp/astratts-ci-bind/config.yaml
+          sudo chmod 644 /tmp/astratts-ci-bind/config.yaml
+
+          docker run -d --name astratts-ci-bind \
+            -p 5001:5000 \
+            -e "ASTRATTS_ADMIN_API_KEY=${admin_key}" \
+            -v /tmp/astratts-ci-bind/config.yaml:/app/config.yaml \
+            --health-interval=2s \
+            --health-start-period=2s \
+            astratts-server:slim
+
+          wait_healthy astratts-ci-bind 5001
+
+          check_config_save astratts-ci-bind 5001 1.35 /tmp/astratts-ci-bind-resp.json
+          docker exec astratts-ci-bind test -w /app/config.yaml
+          if docker exec astratts-ci-bind test -w /app; then
+            echo "[astratts-ci-bind] /app must stay root-owned (only bind-mounted /app/config.yaml writable)"
+            exit 1
+          fi
+          grep -Eq '^[[:space:]]*Speed:[[:space:]]*' /tmp/astratts-ci-bind/config.yaml
+          if grep -Fq "${admin_key}" /tmp/astratts-ci-bind/config.yaml; then
+            echo "Admin API key from environment must not be persisted to host-mounted config.yaml"
+            exit 1
+          fi
 
       - name: Cleanup container
         if: always()
-        run: docker rm -f astratts-ci || true
+        run: |
+          docker rm -f astratts-ci astratts-ci-bind || true
+          sudo rm -rf /tmp/astratts-ci-bind /tmp/astratts-ci-resp.json /tmp/astratts-ci-bind-resp.json || true
 
   macos-real-model:
     name: macos-arm64 real models (manual)
@@ -353,7 +646,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources-minimal.zip \
-            https://github.com/Blackwood416/AstraTTS/releases/download/1.2.2/resources-minimal.zip
+            "https://github.com/Blackwood416/AstraTTS/releases/download/${RESOURCES_RELEASE_VERSION}/resources-minimal.zip"
           python3 - <<'PY'
           import zipfile
           prefixes = (
@@ -404,15 +697,17 @@ jobs:
           done
           curl -fL --retry 3 --connect-timeout 30 --max-time 600 -sS -o resources/avatars/default/references/normal.wav "$base/default__normal.wav"
 
-      - name: Verify native V5 model directory
+      - name: Verify native V5 and V2 model directories
         shell: bash
         run: |
           set -euo pipefail
-          # The legacy V2 bundle on ci-models-v1 predates V2 provenance metadata;
-          # V2 conversion/provenance is covered by the converter-python unit suite.
           python3 tools/converter/verify_model_dir.py \
             resources/models_v2/v5opt \
             --format v5 \
+            --shared-bert resources/shared/v1_extra/bert/bert.safetensors
+          python3 tools/converter/verify_model_dir.py \
+            resources/models_v2/default \
+            --format v2 \
             --shared-bert resources/shared/v1_extra/bert/bert.safetensors
 
       - name: Download prebuilt V5 parity fixtures

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -20,10 +21,22 @@ for _p in (_CONVERTER_DIR, _TOOLS_DIR):
         sys.path.insert(0, _p)
 
 import v5_export as V  # noqa: E402
+import verify_v5_pipeline as P  # noqa: E402
 import verify_v5_streaming as S  # noqa: E402
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 HAS_ONNXRUNTIME = importlib.util.find_spec("onnxruntime") is not None
+
+if os.environ.get("ASTRATTS_REQUIRE_ML_DEPS") == "1":
+    _missing = [
+        pkg
+        for pkg, present in (("torch", HAS_TORCH), ("onnxruntime", HAS_ONNXRUNTIME))
+        if not present
+    ]
+    if _missing:
+        raise RuntimeError(
+            f"ASTRATTS_REQUIRE_ML_DEPS=1 is set, but required ML dependencies are missing: {', '.join(_missing)}"
+        )
 
 
 def _make_test_onnx(path: Path) -> None:
@@ -78,10 +91,8 @@ def _make_test_onnx(path: Path) -> None:
 
 
 class ShrinkWeightsToFp16Tests(unittest.TestCase):
-    @unittest.skipUnless(HAS_ONNXRUNTIME, "requires onnxruntime")
     def test_guards_keep_unsafe_initializers_fp32_and_convert_normal_weights(self) -> None:
         import onnx
-        import onnxruntime as ort
         from onnx import TensorProto, numpy_helper
 
         with tempfile.TemporaryDirectory(prefix="v5_fp16_guard_") as tmp:
@@ -119,8 +130,18 @@ class ShrinkWeightsToFp16Tests(unittest.TestCase):
             self.assertIn("int_indices", inits)
             self.assertEqual(inits["int_indices"].data_type, TensorProto.INT64)
 
-            # Graph remains valid and runnable in ORT with optimizations disabled
+            # Graph remains valid ONNX
             onnx.checker.check_model(model)
+
+    @unittest.skipUnless(HAS_ONNXRUNTIME, "requires onnxruntime")
+    def test_shrunk_graph_runs_in_onnxruntime(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_fp16_guard_ort_") as tmp:
+            model_path = Path(tmp) / "test.onnx"
+            _make_test_onnx(model_path)
+
+            V.shrink_weights_to_fp16(str(model_path))
+
+            # Graph remains runnable in ORT with optimizations disabled
             sess = V._ort_session(str(model_path))
             x = np.ones((1, 16), dtype=np.float32) * 0.1
             y, idx = sess.run(None, {"x": x})
@@ -213,6 +234,12 @@ def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
         def __init__(self):
             super().__init__()
             self.ssl_proj = nn.Conv1d(768, 16, kernel_size=2, stride=2)
+            if cancel_perturbation:
+                # Keep VQ argmax codes stable under fp16 weight rounding so the deliberate
+                # CFM drift is what triggers the expected parity failure.
+                with torch.no_grad():
+                    self.ssl_proj.weight.zero_()
+                    self.ssl_proj.bias.copy_(torch.arange(16, dtype=torch.float32) * 0.25)
             self.cfm = nn.Module()
             self.cfm.estimator = SyntheticDit()
 
@@ -312,9 +339,91 @@ def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
     return vits, gen, wrappers
 
 
+class WriteConfigVerificationTests(unittest.TestCase):
+    def test_write_config_records_verified_numeric_check_and_wrapper_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_write_cfg_") as tmp:
+            tmp_path = Path(tmp)
+            sovits = tmp_path / "sovits.pth"
+            vocoder = tmp_path / "vocoder.pth"
+            sovits.write_bytes(b"sovits")
+            vocoder.write_bytes(b"vocoder")
+            out_dir = tmp_path / "out"
+            out_dir.mkdir()
+
+            wrapper_reports = {
+                "cfm_upstream_eq_80_pos": 1e-6,
+                "cfm_upstream_eq_80_neg": 1e-6,
+                "cfm_upstream_eq_173_pos": 1e-6,
+                "cfm_upstream_eq_173_neg": 1e-6,
+                "cfm_masked_ones_80": 1e-6,
+                "cfm_masked_ones_173": 1e-6,
+                "cfm_masked_ones_440": 1e-6,
+                "cfm_pad_80_to_128": 1e-6,
+                "cfm_pad_173_to_192": 1e-6,
+                "cfm_pad_173_to_256": 1e-6,
+                "cfm_pad_440_to_512": 1e-6,
+            }
+
+            cfg_unverified = V.write_config(
+                out_dir,
+                {},
+                {"data": {"sampling_rate": 32000}},
+                "v5turbo",
+                str(sovits),
+                str(vocoder),
+                {},
+                precision="fp16-weights",
+                verify=False,
+                wrapper_reports=wrapper_reports,
+            )
+            eo = cfg_unverified["export_options"]
+            self.assertIs(eo["verified"], False)
+            self.assertEqual(eo["numeric_check"], {})
+            self.assertEqual(set(eo["wrapper_check"].keys()), set(wrapper_reports.keys()))
+            self.assertEqual(len(eo["wrapper_check"]), 11)
+
+            cfg_verified = V.write_config(
+                out_dir,
+                {},
+                {"data": {"sampling_rate": 32000}},
+                "v5turbo",
+                str(sovits),
+                str(vocoder),
+                {"cfm_step_80": 1.2e-5},
+                precision="fp16-weights",
+                verify=True,
+                wrapper_reports=wrapper_reports,
+            )
+            eo_ok = cfg_verified["export_options"]
+            self.assertIs(eo_ok["verified"], True)
+            self.assertEqual(eo_ok["numeric_check"], {"cfm_step_80": 1.2e-5})
+            self.assertEqual(set(eo_ok["wrapper_check"].keys()), set(wrapper_reports.keys()))
+
+
+EXPECTED_WRAPPER_CHECK_KEYS = {
+    "cfm_upstream_eq_80_pos",
+    "cfm_upstream_eq_80_neg",
+    "cfm_upstream_eq_173_pos",
+    "cfm_upstream_eq_173_neg",
+    "cfm_masked_ones_80",
+    "cfm_masked_ones_173",
+    "cfm_masked_ones_440",
+    "cfm_pad_80_to_128",
+    "cfm_pad_173_to_192",
+    "cfm_pad_173_to_256",
+    "cfm_pad_440_to_512",
+}
+
+
 @unittest.skipUnless(HAS_TORCH and HAS_ONNXRUNTIME, "requires torch and onnxruntime")
 class ExportV5IntegrationTests(unittest.TestCase):
-    def _run_synthetic_export(self, tmp_dir: Path, precision: str, cancel_perturbation: bool = False):
+    def _run_synthetic_export(
+        self,
+        tmp_dir: Path,
+        precision: str,
+        cancel_perturbation: bool = False,
+        verify: bool = True,
+    ):
         vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
         param_snap = {k: v.detach().clone() for k, v in vits.named_parameters()}
         buf_snap = {k: v.detach().clone() for k, v in vits.named_buffers()}
@@ -323,7 +432,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
         vocoder_file = tmp_dir / "dummy_vocoder.pth"
         sovits_file.write_bytes(b"synthetic-sovits")
         vocoder_file.write_bytes(b"synthetic-vocoder")
-        out_dir = tmp_dir / f"out_{precision}"
+        out_dir = tmp_dir / f"out_{precision}_{'verified' if verify else 'noverify'}"
 
         ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": "v5turbo"}}}
         hps = ckpt["config"]
@@ -339,7 +448,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 vocoder_path=str(vocoder_file),
                 out_dir=str(out_dir),
                 model_version="v5turbo",
-                verify=True,
+                verify=verify,
                 ckpt=ckpt,
                 precision=precision,
             )
@@ -363,6 +472,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
 
             # 2. config.json contains ORT parity metrics for cfm_step_masked (all-ones + padded) and all subgraphs
             cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertIs(cfg["export_options"]["verified"], True)
             nc = cfg["export_options"]["numeric_check"]
             for required_key in (
                 "v5_frontend_32000",
@@ -377,6 +487,11 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 "vocoder_60",
             ):
                 self.assertIn(required_key, nc, f"missing numeric_check key: {required_key}")
+
+            # Pre-FP16 PyTorch wrapper checks are kept separate in wrapper_check, not numeric_check
+            wc = cfg["export_options"]["wrapper_check"]
+            self.assertEqual(set(wc.keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+            self.assertTrue(set(nc.keys()).isdisjoint(EXPECTED_WRAPPER_CHECK_KEYS))
 
             # 3. Deliberate FP32-only perturbation produces measurable non-zero drift in fp16-weights mode
             self.assertGreater(nc["cfm_step_80"], 0.0)
@@ -394,6 +509,23 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 self.assertIn("skipped", entry, name)
                 self.assertGreaterEqual(entry["converted"], 0)
                 self.assertGreaterEqual(entry["skipped"], 0)
+
+    def test_export_v5_no_verify_leaves_numeric_check_empty_and_records_wrapper_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_no_verify_test_") as tmp:
+            result, out_dir, _, _, _ = self._run_synthetic_export(
+                Path(tmp), precision="fp16-weights", cancel_perturbation=False, verify=False
+            )
+
+            self.assertIs(result["verified"], False)
+            self.assertEqual(result["reports"], {})
+            self.assertEqual(set(result["wrapper_reports"].keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            eo = cfg["export_options"]
+            self.assertIs(eo["verified"], False)
+            self.assertEqual(eo["numeric_check"], {})
+            self.assertEqual(set(eo["wrapper_check"].keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+            self.assertEqual(len(eo["wrapper_check"]), 11)
 
     def test_export_v5_fp16_drift_failure_recommends_fp32_and_fp32_passes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v5_drift_fail_") as tmp:
@@ -414,21 +546,87 @@ class ExportV5IntegrationTests(unittest.TestCase):
             self.assertIn("cfm_step_masked_pad_80_to_128", cfg["export_options"]["numeric_check"])
 
 
+def _make_v5_ckpt(declared_version: str | None = None) -> dict:
+    """Create a minimal V5 checkpoint dict compatible with V.detect_version."""
+    model_cfg = {}
+    if declared_version is not None:
+        model_cfg["version"] = declared_version
+    return {
+        "weight": {
+            "cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+            "ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+        },
+        "config": {"model": model_cfg},
+    }
+
+
 class VerifyV5StreamingOptionTests(unittest.TestCase):
     def test_reference_precision_option_defaults_to_fp32(self) -> None:
-        parser = S.build_arg_parser()
-        args_default = parser.parse_args([])
-        self.assertEqual(args_default.reference_precision, "fp32")
-        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_default.reference_precision))
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__):
+                parser = mod.build_arg_parser()
+                args_default = parser.parse_args([])
+                self.assertEqual(args_default.reference_precision, "fp32")
+                self.assertFalse(mod.should_round_reference_to_fp16("fp16-weights", args_default.reference_precision))
 
-        args_match = parser.parse_args(["--reference-precision", "match-export"])
-        self.assertEqual(args_match.reference_precision, "match-export")
-        self.assertTrue(S.should_round_reference_to_fp16("fp16-weights", args_match.reference_precision))
-        self.assertFalse(S.should_round_reference_to_fp16("fp32", args_match.reference_precision))
+                args_match = parser.parse_args(["--reference-precision", "match-export"])
+                self.assertEqual(args_match.reference_precision, "match-export")
+                self.assertTrue(mod.should_round_reference_to_fp16("fp16-weights", args_match.reference_precision))
+                self.assertFalse(mod.should_round_reference_to_fp16("fp32", args_match.reference_precision))
 
-        args_alias = parser.parse_args(["--reference_precision", "fp32"])
-        self.assertEqual(args_alias.reference_precision, "fp32")
-        self.assertFalse(S.should_round_reference_to_fp16("fp16-weights", args_alias.reference_precision))
+                args_alias = parser.parse_args(["--reference_precision", "fp32"])
+                self.assertEqual(args_alias.reference_precision, "fp32")
+                self.assertFalse(mod.should_round_reference_to_fp16("fp16-weights", args_alias.reference_precision))
+
+    def test_model_version_cli_flag_defaults_to_none_and_accepts_aliases(self) -> None:
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__):
+                parser = mod.build_arg_parser()
+                self.assertIsNone(parser.parse_args([]).model_version)
+                self.assertEqual(parser.parse_args(["--model-version", "v5dev"]).model_version, "v5dev")
+                self.assertEqual(parser.parse_args(["--model_version", "v5turbo"]).model_version, "v5turbo")
+
+    def test_model_version_resolution_precedence(self) -> None:
+        for mod in (S, P):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory(prefix="v5_ver_") as tmp:
+                model_dir = Path(tmp)
+                cfg_path = model_dir / "config.json"
+
+                # 1. CLI flag overrides config.json and checkpoint metadata
+                cfg_path.write_text(json.dumps({"model": {"version": "v5turbo"}}), encoding="utf-8")
+                ckpt_turbo = _make_v5_ckpt("v5turbo")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_turbo, model_dir, cli_version="v5dev"),
+                    "v5dev",
+                )
+
+                # 2. config.json model.version overrides checkpoint metadata when CLI flag is omitted
+                cfg_path.write_text(json.dumps({"model": {"version": "v5dev"}}), encoding="utf-8")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_turbo, model_dir, cli_version=None),
+                    "v5dev",
+                )
+
+                # 3. Checkpoint metadata is used when config.json omits model.version
+                cfg_path.write_text(json.dumps({"export_options": {"precision": "fp16-weights"}}), encoding="utf-8")
+                ckpt_dev = _make_v5_ckpt("v5dev")
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_dev, model_dir, cli_version=None),
+                    "v5dev",
+                )
+
+                # 4. Missing config.json passes None -> uses checkpoint metadata or falls back to v5turbo
+                cfg_path.unlink()
+                self.assertEqual(
+                    mod.resolve_model_version(ckpt_dev, model_dir, cli_version=None),
+                    "v5dev",
+                )
+                ckpt_undeclared = _make_v5_ckpt(None)
+                with self.assertLogs(V.log, level="WARNING"):
+                    self.assertEqual(
+                        mod.resolve_model_version(ckpt_undeclared, model_dir, cli_version=None),
+                        "v5turbo",
+                    )
 
 
 if __name__ == "__main__":

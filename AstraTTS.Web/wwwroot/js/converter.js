@@ -15,6 +15,8 @@ const Converter = {
     isRunning: false,
     activeController: null,
     cancelledByUser: false,
+    lastVerification: null,
+    lastVerifiedModelId: null,
 
     escapeHtml(str) {
         return String(str ?? '')
@@ -48,6 +50,38 @@ const Converter = {
         });
         document.getElementById('conv-vocoder-browse').addEventListener('click', () => {
             this.openFilePicker('*.pth', (path) => document.getElementById('conv-vocoder').value = path);
+        });
+        document.getElementById('conv-ref-audio-browse')?.addEventListener('click', () => {
+            this.openFilePicker('*.wav', (path) => {
+                document.getElementById('conv-ref-audio').value = path;
+                const svEmbInput = document.getElementById('conv-sv-emb');
+                if (svEmbInput) svEmbInput.value = '';
+                const allowTmpl = document.getElementById('conv-allow-template-sv');
+                if (allowTmpl) allowTmpl.checked = false;
+            });
+        });
+        document.getElementById('conv-ref-audio-clear')?.addEventListener('click', () => {
+            document.getElementById('conv-ref-audio').value = '';
+        });
+        document.getElementById('conv-sv-emb-browse')?.addEventListener('click', () => {
+            this.openFilePicker('*.npy', (path) => {
+                document.getElementById('conv-sv-emb').value = path;
+                const refAudioInput = document.getElementById('conv-ref-audio');
+                if (refAudioInput) refAudioInput.value = '';
+                const allowTmpl = document.getElementById('conv-allow-template-sv');
+                if (allowTmpl) allowTmpl.checked = false;
+            });
+        });
+        document.getElementById('conv-sv-emb-clear')?.addEventListener('click', () => {
+            document.getElementById('conv-sv-emb').value = '';
+        });
+        document.getElementById('conv-allow-template-sv')?.addEventListener('change', (e) => {
+            if (e.target.checked) {
+                const refAudioInput = document.getElementById('conv-ref-audio');
+                if (refAudioInput) refAudioInput.value = '';
+                const svEmbInput = document.getElementById('conv-sv-emb');
+                if (svEmbInput) svEmbInput.value = '';
+            }
         });
         document.getElementById('conv-format').addEventListener('change', () => this.onFormatChange());
         document.getElementById('conv-python').addEventListener('change', () => { this.deps = null; this.probeDeps(); });
@@ -142,6 +176,13 @@ const Converter = {
             );
         }
 
+        if (s.verifierAvailable) {
+            appendColoredLine('✓ 模型校验器就绪 (verify_model_dir.py)', '#22c55e');
+        } else {
+            const reason = s.verifierError ? `（${s.verifierError}）` : '（verify_model_dir.py 或 Python 解释器不可用）';
+            appendColoredLine(`⚠ 模型校验器不可用${reason}`, '#f59e0b');
+        }
+
         if (this.deps && this.deps.modules) {
             const need = ['torch', 'onnx', 'onnxruntime', 'numpy', 'safetensors', 'transformers', 'librosa', 'soundfile', 'x_transformers'];
             const missing = need.filter(m => !this.deps.modules[m]);
@@ -199,12 +240,15 @@ const Converter = {
     onFormatChange() {
         const v = document.getElementById('conv-format').value;
         const isV1 = v === 'v1';
+        const isV2 = v === 'v2';
         const isV5 = v === 'v5turbo' || v === 'v5dev';
 
         document.getElementById('conv-v1-options').style.display = isV1 ? '' : 'none';
+        const v2SvSection = document.getElementById('conv-v2-sv-section');
+        if (v2SvSection) v2SvSection.style.display = isV2 ? '' : 'none';
         document.getElementById('conv-vocoder-field').style.display = isV5 ? '' : 'none';
         document.getElementById('conv-precision-field').style.display = isV5 ? '' : 'none';
-        document.getElementById('conv-python-field').style.display = (isV5 || v === 'v2') ? '' : 'none';
+        document.getElementById('conv-python-field').style.display = (isV5 || isV2) ? '' : 'none';
         document.getElementById('conv-upstream-field').style.display = isV5 ? '' : 'none';
         document.getElementById('conv-ckpt-hint').textContent = isV5
             ? '（可选，留空则复用共享的 GPT 子图）'
@@ -374,6 +418,185 @@ const Converter = {
         }
     },
 
+    resetVerificationSummary() {
+        this.lastVerification = null;
+        this.lastVerifiedModelId = null;
+        const card = document.getElementById('converter-verification-card');
+        if (card) {
+            card.style.display = 'none';
+            card.replaceChildren();
+        }
+    },
+
+    renderVerificationSummary(verification, modelId) {
+        const card = document.getElementById('converter-verification-card');
+        if (!card || !verification) return;
+
+        const id = App.getProp(verification, 'id') || modelId || '';
+        const format = App.getProp(verification, 'format') || 'v2';
+        const source = App.getProp(verification, 'source') || 'models_v2';
+        const valid = !!App.getProp(verification, 'valid');
+        const validationAvailable = App.getProp(verification, 'validationAvailable') !== false;
+        const validationError = App.getProp(verification, 'validationError') || null;
+        const errors = App.getProp(verification, 'errors') || [];
+        const warnings = App.getProp(verification, 'warnings') || [];
+        const errorCount = App.getProp(verification, 'errorCount') ?? errors.length;
+        const warningCount = App.getProp(verification, 'warningCount') ?? warnings.length;
+
+        let state;
+        let icon;
+        let title;
+        if (!validationAvailable) {
+            state = 'unavailable';
+            icon = '⚠';
+            title = `未校验（校验器不可用）· ${id}`;
+        } else if (!valid) {
+            state = 'fail';
+            icon = '✕';
+            title = `模型校验未通过 (${source} / ${format}) · ${id}`;
+        } else if (warningCount > 0) {
+            state = 'warn';
+            icon = '⚠';
+            title = `模型校验通过，存在警告 (${source} / ${format}) · ${id}`;
+        } else {
+            state = 'valid';
+            icon = '✓';
+            title = `模型校验通过 (${source} / ${format}) · ${id}`;
+        }
+
+        card.className = `card verify-banner converter-verify-card verify-${state}`;
+        card.style.display = 'block';
+
+        const header = document.createElement('div');
+        header.className = 'verify-banner-header';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'verify-banner-title';
+        const iconSpan = document.createElement('span');
+        iconSpan.textContent = icon;
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = title;
+        titleWrap.append(iconSpan, titleSpan);
+
+        if (validationAvailable) {
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'verify-banner-meta';
+            metaSpan.textContent = `· ${errorCount} 错误 / ${warningCount} 警告`;
+            titleWrap.appendChild(metaSpan);
+        }
+
+        const reverifyBtn = document.createElement('button');
+        reverifyBtn.type = 'button';
+        reverifyBtn.id = 'conv-reverify-btn';
+        reverifyBtn.className = 'verify-reverify-btn';
+        reverifyBtn.textContent = '↻ 重新校验';
+        reverifyBtn.disabled = !id;
+        reverifyBtn.addEventListener('click', () => this.reverifyModel(id, reverifyBtn));
+
+        header.append(titleWrap, reverifyBtn);
+
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(header);
+
+        const messages = document.createElement('div');
+        messages.className = 'verify-banner-messages';
+        let hasMessages = false;
+
+        if (!validationAvailable && validationError) {
+            const line = document.createElement('div');
+            line.className = 'verify-msg-warn';
+            line.textContent = validationError;
+            messages.appendChild(line);
+            hasMessages = true;
+        } else {
+            const topErrors = errors.slice(0, 5);
+            topErrors.forEach(err => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-error';
+                line.textContent = err;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (errorCount > topErrors.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${errorCount - topErrors.length} 条错误`;
+                messages.appendChild(more);
+            }
+
+            const topWarnings = warnings.slice(0, 5);
+            topWarnings.forEach(warn => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-warn';
+                line.textContent = `⚠ ${warn}`;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (warningCount > topWarnings.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${warningCount - topWarnings.length} 条警告`;
+                messages.appendChild(more);
+            }
+        }
+
+        if (hasMessages) fragment.appendChild(messages);
+        card.replaceChildren(fragment);
+    },
+
+    async reverifyModel(modelId, btn) {
+        if (!modelId) return;
+        const origText = btn ? btn.textContent : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = '校验中...';
+        }
+        try {
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+                method: 'POST',
+                cache: 'no-cache'
+            });
+            if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try {
+                    const errBody = await resp.json();
+                    errMsg = errBody.message || errBody.error || errMsg;
+                } catch (_) { /* ignore */ }
+                throw new Error(errMsg);
+            }
+
+            const entry = await resp.json();
+            this.lastVerification = entry;
+            this.lastVerifiedModelId = modelId;
+            this.renderVerificationSummary(entry, modelId);
+
+            if (typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
+                Avatars.upsertModelCatalogEntry(entry);
+                Avatars.renderList();
+            }
+
+            const valid = !!App.getProp(entry, 'valid');
+            const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
+            const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            if (!validationAvailable) {
+                App.showToast('校验器不可用，无法完成模型校验', 'info');
+            } else if (valid) {
+                App.showToast(`模型 [${modelId}] 校验通过`);
+            } else {
+                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+            }
+        } catch (err) {
+            if (!err || !err.isAdminAuthError) {
+                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+            }
+        } finally {
+            if (btn && btn.isConnected) {
+                btn.disabled = false;
+                btn.textContent = origText || '↻ 重新校验';
+            }
+        }
+    },
+
     cancel() {
         if (!this.isRunning || !this.activeController) return;
         this.cancelledByUser = true;
@@ -388,6 +611,7 @@ const Converter = {
 
         const sel = document.getElementById('conv-format').value;
         const isV1 = sel === 'v1';
+        const isV2 = sel === 'v2';
         const isV5 = sel === 'v5turbo' || sel === 'v5dev';
         const format = isV5 ? 'v5' : sel;
 
@@ -395,10 +619,25 @@ const Converter = {
         const pth = document.getElementById('conv-pth').value;
         const vocoder = document.getElementById('conv-vocoder').value;
         const avatarId = document.getElementById('conv-avatar-id').value.trim();
+        const refAudio = (document.getElementById('conv-ref-audio')?.value || '').trim();
+        const svEmb = (document.getElementById('conv-sv-emb')?.value || '').trim();
+        const allowTemplateSvEmb = Boolean(document.getElementById('conv-allow-template-sv')?.checked);
 
         if (!pth || !avatarId) return App.showToast('请选择 SoVITS 权重并填写音色 ID', 'error');
+        if (!isV1 && avatarId.toLowerCase() === 'default') {
+            return App.showToast('音色 ID "default" 为 V2/V5 共享基础模型模板目录保留，请使用其他名称', 'error');
+        }
         if (!isV5 && !ckpt) return App.showToast('请选择 GPT 权重文件 (.ckpt)', 'error');
         if (isV5 && !vocoder) return App.showToast('v5 转换需要选择 48 kHz 声码器权重 (.pth)', 'error');
+        if (isV2) {
+            const svSourceCount = (refAudio ? 1 : 0) + (svEmb ? 1 : 0) + (allowTemplateSvEmb ? 1 : 0);
+            if (svSourceCount === 0) {
+                return App.showToast('v2ProPlus 转换需要选择说话人参考音频 (.wav)、预计算 sv_emb.npy，或勾选模板嵌入回退', 'error');
+            }
+            if (svSourceCount > 1) {
+                return App.showToast('说话人参考音频、预计算 sv_emb.npy 与模板嵌入回退只能三选一', 'error');
+            }
+        }
 
         const startBtn = document.getElementById('conv-start-btn');
         const cancelBtn = document.getElementById('conv-cancel-btn');
@@ -417,6 +656,7 @@ const Converter = {
         document.getElementById('converter-log').textContent = '';
         document.getElementById('converter-timer').style.display = 'block';
         document.getElementById('conv-time-val').textContent = '00:00';
+        this.resetVerificationSummary();
         if (postActions) postActions.style.display = 'none';
         if (importHint) importHint.style.display = 'none';
 
@@ -438,6 +678,10 @@ const Converter = {
                 query.set('simplify', document.getElementById('conv-simplify').checked);
                 query.set('quantize', document.getElementById('conv-quantize').checked);
                 query.set('clean', document.getElementById('conv-clean').checked);
+            } else if (isV2) {
+                if (refAudio) query.set('refAudio', refAudio);
+                else if (svEmb) query.set('svEmb', svEmb);
+                else if (allowTemplateSvEmb) query.set('allowTemplateSvEmb', 'true');
             } else if (isV5) {
                 query.set('vocoder', vocoder);
                 query.set('modelVersion', sel);
@@ -453,6 +697,7 @@ const Converter = {
             this.activeController = controller;
             let verifiedSuccess = false;
             let sawError = false;
+            let sawDone = false;
 
             const onSseEvent = (payload) => {
                 try {
@@ -460,6 +705,7 @@ const Converter = {
                     const { type, data, status } = msg;
 
                     if (type === 'done') {
+                        sawDone = true;
                         controller.abort();
                         clearInterval(timerTask);
                         const isSuccess = status === 'success' || (status === undefined && verifiedSuccess && !sawError);
@@ -487,6 +733,17 @@ const Converter = {
                         verifiedSuccess = true;
                         this.appendLog(data, 'log-success');
                         App.showToast('模型转换成功');
+                    } else if (type === 'verification') {
+                        if (data) this.appendLog(data, msg.verification && msg.verification.valid ? 'log-info' : 'log-warn');
+                        if (msg.verification) {
+                            this.lastVerification = msg.verification;
+                            this.lastVerifiedModelId = avatarId;
+                            this.renderVerificationSummary(msg.verification, avatarId);
+                            if (typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
+                                Avatars.upsertModelCatalogEntry(msg.verification);
+                                Avatars.renderList();
+                            }
+                        }
                     } else if (type === 'refs_dir') {
                         // 后端返回的是绝对路径，前端保持记录以便打开
                         App.state.lastConverterRefsDir = data;
@@ -496,23 +753,42 @@ const Converter = {
                 }
             };
 
+            const reportStreamInterrupted = () => {
+                const disconnectMsg = '转换日志流意外中断（连接已关闭且未收到完成事件），请检查网络连接或后端日志。';
+                if (postActions) postActions.style.display = 'none';
+                if (importHint) importHint.style.display = 'none';
+                this.appendLog(disconnectMsg, 'log-err log-error');
+                App.showToast(disconnectMsg, 'error');
+            };
+
             try {
                 await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, {
                     method: 'POST',
                     signal: controller.signal
                 });
+                if (!sawDone && !this.cancelledByUser) {
+                    reportStreamInterrupted();
+                }
             } catch (err) {
                 if (err && err.name === 'AbortError') {
                     if (this.cancelledByUser) {
                         this.appendLog('转换任务已取消。', 'log-warn');
                         App.showToast('转换已取消', 'info');
+                    } else if (!sawDone) {
+                        reportStreamInterrupted();
                     }
                 } else {
                     throw err;
                 }
             }
         } catch (err) {
-            App.showToast(err && err.isAdminAuthError ? err.message : ('启动转换失败: ' + (err && err.message ? err.message : err)), 'error');
+            const errMsg = err && err.isAdminAuthError
+                ? err.message
+                : ('启动转换失败: ' + (err && err.message ? err.message : err));
+            if (postActions) postActions.style.display = 'none';
+            if (importHint) importHint.style.display = 'none';
+            this.appendLog(errMsg, 'log-err log-error');
+            App.showToast(errMsg, 'error');
         } finally {
             clearInterval(timerTask);
             this.isRunning = false;

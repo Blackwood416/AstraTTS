@@ -13,25 +13,29 @@ namespace AstraTTS.Tests
     {
         private readonly ChineseG2P? _g2p;
         private ChineseG2P G2P => _g2p ?? throw new InvalidOperationException("Chinese G2P resources unavailable");
-        private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
-        private static readonly string ProjectDir = Path.GetFullPath(Path.Combine(BaseDir, "..", "..", "..", ".."));
-        private static readonly string DictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "chinese");
 
         public ChineseG2PTests()
         {
-            string vocab = Path.Combine(DictDir, "opencpop-strict.txt");
-            string dict = Path.Combine(DictDir, "mandarin_pinyin.dict");
-            string poly = Path.Combine(DictDir, "polyphonic.json");
-            string jieba = Path.Combine(DictDir, "jieba");
+            string sharedDir = G2PTestResources.ResolveSharedDir();
+            string dictDir = Path.Combine(sharedDir, "g2p", "dicts", "chinese");
+            string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
+            string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
+            string poly = Path.Combine(dictDir, "polyphonic.json");
+            string jieba = Path.Combine(dictDir, "jieba");
             if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba))
                 return;
             _g2p = new ChineseG2P(vocab, dict, "", poly, jieba);
         }
 
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+        }
+
         [SkippableFact]
         public void TestBasicG2P()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = G2P.Process("你好");
             Assert.NotEmpty(res.Phones);
             // "你好" 触发三声变调: ni3 -> ni2
@@ -44,7 +48,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestToneSandhiIntegrate()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "一二三" 是数字序列，"一" 保持一声 (yi1)
             var digits = G2P.Process("一二三");
             Assert.Equal("i1", digits.Phones[1]); // Opencpop 'yi' -> 'i'
@@ -95,6 +99,139 @@ namespace AstraTTS.Tests
 
             // Cross-word consecutive third tones undergo ThreeSandhi
             Assert.Equal(new[] { "w", "o2", "h", "en2", "h", "ao3" }, g2p.Process("我很好").Phones);
+
+            // Partially unknown multi-character word ("你好": "你" is OOV in fixture, "好" is known)
+            // preserves known syllables instead of silencing the whole word.
+            var partialOov = g2p.Process("你好");
+            Assert.Equal(new[] { "SP", "h", "ao3" }, partialOov.Phones);
+            Assert.Equal(new[] { 1, 2 }, partialOov.Word2Ph);
+            Assert.NotNull(partialOov.PhoneSpans);
+            Assert.Equal(2, partialOov.PhoneSpans!.Length);
+            Assert.True(partialOov.PhoneSpans[0].ZeroBert);
+            Assert.False(partialOov.PhoneSpans[1].ZeroBert);
+
+            // Fully unknown multi-character word ("今天": neither char is in fixture) still emits SP per char.
+            var fullOov = g2p.Process("今天");
+            Assert.Equal(new[] { "SP", "SP" }, fullOov.Phones);
+            Assert.Equal(new[] { 1, 1 }, fullOov.Word2Ph);
+            Assert.NotNull(fullOov.PhoneSpans);
+            Assert.All(fullOov.PhoneSpans!, span => Assert.True(span.ZeroBert));
+        }
+
+        [Fact]
+        public void TestCustomDict_MultiCharPlaceNames_RegistersWithJiebaAndOverridesSplitReadings()
+        {
+            using var fixture = new MinimalChineseG2PFixture(
+                extraVocab: new[]
+                {
+                    "dan\td an",
+                    "shan\tsh an",
+                    "xian\tx ian",
+                    "hui\th ui",
+                    "kuai\tk uai",
+                    "ji\tj i",
+                    "zai\tz ai",
+                },
+                extraDict: new[]
+                {
+                    "单\tdan1",
+                    "县\txian4",
+                    "会\thui4",
+                    "稽\tji1",
+                    "山\tshan1",
+                    "在\tzai4",
+                });
+
+            // Without custom overrides, 单县 / 会稽山 read with default character pronunciations
+            var baselineG2p = fixture.CreateG2P();
+            Assert.Equal(new[] { "d", "an1", "x", "ian4" }, baselineG2p.Process("单县").Phones);
+            Assert.Equal(new[] { "h", "ui4", "j", "i1", "sh", "an1" }, baselineG2p.Process("会稽山").Phones);
+
+            // With shared custom_dict.txt containing Chinese place names plus English and Japanese entries
+            var customG2p = fixture.CreateG2P(customEntries: new[]
+            {
+                "单县\tshan4 xian4",
+                "会稽山\tkuai4 ji1 shan1",
+                "AI\tEY1 AY1",
+                "アストラ\ta s u",
+                "青\ta o",
+            });
+
+            Assert.Equal(new[] { "sh", "an4", "x", "ian4" }, customG2p.Process("单县").Phones);
+            Assert.Equal(new[] { "w", "o3", "z", "ai4", "sh", "an4", "x", "ian4" }, customG2p.Process("我在单县").Phones);
+            Assert.Equal(new[] { "k", "uai4", "j", "i1", "sh", "an1" }, customG2p.Process("会稽山").Phones);
+            Assert.Equal(new[] { "w", "o3", "q", "v4", "k", "uai4", "j", "i1", "sh", "an1" }, customG2p.Process("我去会稽山").Phones);
+        }
+
+        [Fact]
+        public void TestCustomDict_SupportsExplicitLanguagePrefixAndSectionMarkers()
+        {
+            using var fixture = new MinimalChineseG2PFixture(
+                extraVocab: new[] { "shan\tsh an", "xian\tx ian", "dan\td an" },
+                extraDict: new[] { "单\tdan1", "县\txian4" });
+
+            var g2p = fixture.CreateG2P(customEntries: new[]
+            {
+                "zh\t单县\tshan4 xian4",
+                "ja\t银行\tyin2 hang2",
+                "# [en]",
+                "不去\tbu4 qu4",
+                "# [zh]",
+                "土地\ttu1 di1",
+            });
+
+            // Explicit zh 3-column row and # [zh] section apply
+            Assert.Equal(new[] { "sh", "an4", "x", "ian4" }, g2p.Process("单县").Phones);
+            Assert.Equal(new[] { "t", "u1", "d", "i1" }, g2p.Process("土地").Phones);
+
+            // Entry under # [en] is ignored, so 不去 undergoes normal BuSandhi (bu2 qu4)
+            Assert.Equal(new[] { "b", "u2", "q", "v4" }, g2p.Process("不去").Phones);
+        }
+
+        [Fact]
+        public void TestExtraSpacesInDictionaries_AndSinglePhonemeNativeMode_DoNotThrow()
+        {
+            using var fixture = new MinimalChineseG2PFixture(
+                extraVocab: new[]
+                {
+                    "ni\tn  i ",
+                    "shan\tsh  an  ",
+                    "xian\t x  ian ",
+                },
+                extraDict: new[]
+                {
+                    "你\t ni3  ",
+                    "单县\t shan4   xian4  ",
+                });
+
+            var g2p = fixture.CreateG2P(customEntries: new[]
+            {
+                "单县\t shan4   xian4  ",
+                "银行\tyin2  hang2 ",
+            });
+
+            // Extra/trailing spaces in vocab, dict, and custom dict must not cause IndexOutOfRangeException
+            Assert.Equal(new[] { "sh", "an4", "x", "ian4" }, g2p.Process("单县").Phones);
+            Assert.Equal(new[] { "y", "in2", "h", "ang2" }, g2p.Process("银行").Phones);
+            Assert.Equal(new[] { "n", "i3" }, g2p.Process("你").Phones);
+
+            // Single-phoneme native mode syllables {e2} and {er2} must not throw IndexOutOfRangeException
+            long unkId = Symbols.GetId("UNK");
+
+            var e2 = g2p.Process("{e2}");
+            Assert.Equal(new[] { "e2" }, e2.Phones);
+            Assert.Equal(new[] { 1 }, e2.Word2Ph);
+            Assert.All(e2.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+            var er2 = g2p.Process("{er2}");
+            Assert.Equal(new[] { "er2" }, er2.Phones);
+            Assert.Equal(new[] { 1 }, er2.Word2Ph);
+            Assert.All(er2.PhoneIds, id => Assert.NotEqual(unkId, id));
+
+            var combined = g2p.Process("{e2}{er2}{ni3}");
+            Assert.Equal(new[] { "e2", "er2", "n", "i3" }, combined.Phones);
+            Assert.Equal(new[] { 1, 1, 2 }, combined.Word2Ph);
+            Assert.All(combined.PhoneIds, id => Assert.NotEqual(unkId, id));
         }
 
         private sealed class MinimalChineseG2PFixture : IDisposable
@@ -103,13 +240,13 @@ namespace AstraTTS.Tests
             private readonly string _vocabPath;
             private readonly string _dictPath;
 
-            public MinimalChineseG2PFixture()
+            public MinimalChineseG2PFixture(IEnumerable<string>? extraVocab = null, IEnumerable<string>? extraDict = null)
             {
                 _tempDir = Path.Combine(Path.GetTempPath(), "astratts_g2p_test_" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(_tempDir);
 
                 _vocabPath = Path.Combine(_tempDir, "opencpop-strict.txt");
-                File.WriteAllLines(_vocabPath, new[]
+                var vocabLines = new List<string>
                 {
                     "tu\tt u",
                     "di\td i",
@@ -137,10 +274,12 @@ namespace AstraTTS.Tests
                     "hao\th ao",
                     "yin\ty in",
                     "hang\th ang",
-                });
+                };
+                if (extraVocab != null) vocabLines.AddRange(extraVocab);
+                File.WriteAllLines(_vocabPath, vocabLines);
 
                 _dictPath = Path.Combine(_tempDir, "mandarin_pinyin.dict");
-                File.WriteAllLines(_dictPath, new[]
+                var dictLines = new List<string>
                 {
                     "土\ttu3",
                     "地\tdi4",
@@ -176,7 +315,9 @@ namespace AstraTTS.Tests
                     "好\thao3",
                     "银\tyin2",
                     "行\thang2",
-                });
+                };
+                if (extraDict != null) dictLines.AddRange(extraDict);
+                File.WriteAllLines(_dictPath, dictLines);
             }
 
             public ChineseG2P CreateG2P(IEnumerable<string>? customEntries = null, string polyphonicJson = "{}")
@@ -207,7 +348,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestPolyphonicCorrect()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "湖泊" -> "hu2 po1" (In dictionary)
             var res = G2P.Process("湖泊");
             Assert.Equal("hu2", GetPinyin(res, 0));
@@ -217,7 +358,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestErhuaIntegrate()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "小院儿" -> "xiao3 yuan4 er5" -> merged: "xiao3 yanr4" or something
             // In ErhuaProcessor: "er2"/"er5" merged with previous final.
             var res = G2P.Process("小院儿");
@@ -228,7 +369,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestNativeMode()
         {
-            Skip.If(_g2p == null, "Chinese G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Input: {ni3}{hao3}
             var res = G2P.Process("{ni3}{hao3}");
             Assert.Equal(4, res.Phones.Count);

@@ -35,6 +35,64 @@ namespace AstraTTS.Core.Frontend.G2P.English
         public bool HasWordSegmenter => _wordSegmenter != null;
         public bool HasNeuralG2P => _neuralG2P != null;
 
+        // 有效英文 ARPAbet 音素集合（排除 UNK）
+        private static readonly HashSet<string> ValidEnglishPhonemes = BuildValidEnglishPhonemes();
+
+        private static HashSet<string> BuildValidEnglishPhonemes()
+        {
+            string[] arpabet =
+            {
+                "AA", "AA0", "AA1", "AA2",
+                "AE0", "AE1", "AE2",
+                "AH0", "AH1", "AH2",
+                "AO0", "AO1", "AO2",
+                "AW0", "AW1", "AW2",
+                "AY0", "AY1", "AY2",
+                "B", "CH", "D", "DH",
+                "EH0", "EH1", "EH2",
+                "ER", "ER0", "ER1", "ER2",
+                "EY0", "EY1", "EY2",
+                "F", "G", "HH",
+                "IH", "IH0", "IH1", "IH2",
+                "IY0", "IY1", "IY2",
+                "JH", "K", "L", "M", "N", "NG",
+                "OW0", "OW1", "OW2",
+                "OY0", "OY1", "OY2",
+                "P", "R", "S", "SH", "T", "TH",
+                "UH0", "UH1", "UH2",
+                "UW0", "UW1", "UW2",
+                "V", "W", "Y", "Z", "ZH",
+                "SP"
+            };
+
+            int unkId = Symbols.GetId("UNK");
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var ph in arpabet)
+            {
+                if (Symbols.GetId(ph) != unkId)
+                {
+                    set.Add(ph);
+                }
+            }
+            return set;
+        }
+
+        private static bool IsValidEnglishPhonemeSequence(string[] phonemes)
+        {
+            if (phonemes.Length == 0)
+                return false;
+
+            int unkId = Symbols.GetId("UNK");
+            foreach (var ph in phonemes)
+            {
+                if (!ValidEnglishPhonemes.Contains(ph) || Symbols.GetId(ph) == unkId)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         // 单字母发音词典 (用于字母拼读保底)
         private static readonly Dictionary<string, string[]> _manualDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
@@ -121,18 +179,22 @@ namespace AstraTTS.Core.Frontend.G2P.English
             if (!string.IsNullOrEmpty(customDictPath) && File.Exists(customDictPath))
             {
                 Console.WriteLine($"[EnglishG2P] Loading custom dictionary from {customDictPath}...");
-                foreach (var line in File.ReadAllLines(customDictPath))
+                var parsed = CustomDictParser.ParseFile(customDictPath, "en");
+                int skipped = parsed.SkippedOtherLanguageCount;
+                foreach (var entry in parsed.Entries)
                 {
-                    if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#")) continue;
-                    var parts = line.Split('\t');
-                    if (parts.Length >= 2)
+                    if (!IsValidEnglishPhonemeSequence(entry.Tokens))
                     {
-                        string word = parts[0].Trim();
-                        string[] phonemes = parts[1].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        _customDict[word] = phonemes;
+                        skipped++;
+                        continue;
                     }
+                    _customDict[entry.Word] = entry.Tokens;
                 }
                 Console.WriteLine($"[EnglishG2P] Loaded {_customDict.Count} custom English words.");
+                if (skipped > 0)
+                {
+                    Console.WriteLine($"[EnglishG2P] Skipped {skipped} non-English custom dictionary entries from {customDictPath}.");
+                }
             }
 
             // Load Special Dict
@@ -173,11 +235,42 @@ namespace AstraTTS.Core.Frontend.G2P.English
             List<string> phones = new List<string>();
             List<int> word2ph = new List<int>();
 
-            // 2.5 词性标注 (仅针对字母词)
+            // 2.5 词性标注 (按句子分段，避免跨句标点污染上下文和过去时启发式)
             var alphabeticWords = words.Where(w => Regex.IsMatch(w, @"[a-zA-Z]", RegexOptions.IgnoreCase)).Select(w => w.Trim()).Where(w => !string.IsNullOrEmpty(w)).ToArray();
-            string[] tags = _posTagger != null && alphabeticWords.Length > 0
-                ? _posTagger.Tag(alphabeticWords)
-                : Array.Empty<string>();
+            string[] tags;
+            if (_posTagger != null && alphabeticWords.Length > 0)
+            {
+                var tagList = new List<string>(alphabeticWords.Length);
+                var currentSegment = new List<string>();
+                foreach (var w in words)
+                {
+                    if (w == "." || w == "!" || w == "?")
+                    {
+                        if (currentSegment.Count > 0)
+                        {
+                            tagList.AddRange(_posTagger.Tag(currentSegment.ToArray()));
+                            currentSegment.Clear();
+                        }
+                    }
+                    else if (Regex.IsMatch(w, @"[a-zA-Z]", RegexOptions.IgnoreCase))
+                    {
+                        string trimmed = w.Trim();
+                        if (!string.IsNullOrEmpty(trimmed))
+                        {
+                            currentSegment.Add(trimmed);
+                        }
+                    }
+                }
+                if (currentSegment.Count > 0)
+                {
+                    tagList.AddRange(_posTagger.Tag(currentSegment.ToArray()));
+                }
+                tags = tagList.ToArray();
+            }
+            else
+            {
+                tags = Array.Empty<string>();
+            }
 
             if (DebugMode)
             {
@@ -289,7 +382,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     case '（': case '）': case '【': case '】': case '(': case ')': case '[': case ']':
                         sb.Append(' ');
                         break;
-                    case '—': case '–':
+                    case '—': case '–': case '-':
                         sb.Append(' ');
                         break;
                     default:
@@ -408,6 +501,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             }
 
             if (lower == "a") return new List<string> { (word == "A" && tag != "DT") ? "EY1" : "AH0" };
+            if (word == "AM") return new List<string> { "EY1", "EH1", "M" };
+            if (word == "PM") return new List<string> { "P", "IY1", "EH1", "M" };
 
             // 5. CMUDict Lookup
             if (_cmuDict.TryGetValue(lower, out var phonemes))
@@ -416,7 +511,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                                          lower == "an" || lower == "am" || lower == "is" ||
                                          lower == "it" || lower == "in" || lower == "on" ||
                                          lower == "or" || lower == "at" || lower == "to";
-                if (phonemes.Length >= 2 || isCommonShortWord) return phonemes.ToList();
+                if (phonemes.Length > 0 && (phonemes.Length >= 2 || lower.Length >= 2 || isCommonShortWord)) return phonemes.ToList();
             }
 
             // 6. Manual Dict (Single Letters)

@@ -6,12 +6,29 @@
 #
 # 用法:
 #   ./pack-mac-dmg.sh [VERSION] [OUTPUT_DIR]
-#   默认 VERSION=v1.2.2, OUTPUT_DIR=releases
+#   默认从 VERSION 文件读取版本号并添加 v 前缀, OUTPUT_DIR=releases
 # ==========================================
 
 set -e
 
-VERSION="${1:-v1.2.2}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION_FILE="$SCRIPT_DIR/VERSION"
+
+RAW_VERSION="${1:-}"
+if [ -z "$RAW_VERSION" ]; then
+    if [ ! -f "$VERSION_FILE" ]; then
+        echo "❌ 错误: 未找到版本文件 $VERSION_FILE，请传入版本参数。" >&2
+        exit 1
+    fi
+    RAW_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+fi
+
+if [ -z "$RAW_VERSION" ]; then
+    echo "❌ 错误: 版本号不能为空。" >&2
+    exit 1
+fi
+
+VERSION="v${RAW_VERSION#v}"
 OUTPUT_DIR="${2:-releases}"
 APP_NAME="AstraTTS"
 BUNDLE_ID="com.astratts.app"

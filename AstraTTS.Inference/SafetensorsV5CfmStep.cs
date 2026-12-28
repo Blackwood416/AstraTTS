@@ -24,11 +24,48 @@ public interface IV5CfmStep
     float[] Step(float[] x, int frames, float t, float[] staticCond);
 
     /// <summary>
+    /// Runs one DiT step with optional pre-run cancellation and scheduling priority.
+    /// </summary>
+    float[] Step(
+        float[] x,
+        int frames,
+        float t,
+        float[] staticCond,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Step(x, frames, t, staticCond);
+    }
+
+    /// <summary>Registers an active CFM Euler loop for batch leader sizing.</summary>
+    void BeginCfmSession() { }
+
+    /// <summary>Unregisters a completed CFM Euler loop.</summary>
+    void EndCfmSession() { }
+
+    /// <summary>
     /// Runs a CFG positive/negative DiT step pair sharing the same (x, frames, t).
     /// Defaults to two sequential <see cref="Step"/> calls for backends without native batching.
     /// </summary>
     (float[] Positive, float[] Negative) StepPair(float[] x, int frames, float t, float[] positiveCond, float[] negativeCond)
         => (Step(x, frames, t, positiveCond), Step(x, frames, t, negativeCond));
+
+    /// <summary>
+    /// Runs a CFG positive/negative DiT step pair with optional pre-run cancellation and scheduling priority.
+    /// </summary>
+    (float[] Positive, float[] Negative) StepPair(
+        float[] x,
+        int frames,
+        float t,
+        float[] positiveCond,
+        float[] negativeCond,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return StepPair(x, frames, t, positiveCond, negativeCond);
+    }
 }
 
 /// <summary>
@@ -90,16 +127,17 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         public readonly CfmWorkspace Cfm = new();
         public readonly AttentionWorkspace Attn = new();
 
-        public void Ensure(int frames)
+        public void Ensure(int frames, int batch = 1)
         {
-            Cfm.Ensure(frames);
+            Cfm.Ensure(frames, batch);
             Attn.Ensure(frames);
         }
     }
 
     private sealed class CfmWorkspace
     {
-        public int Frames;
+        public int BranchFrames;
+        public int RowCapacity;
         public float[] XT = Array.Empty<float>();
         public float[] Hidden = Array.Empty<float>();
         public float[] ChannelMajor = Array.Empty<float>();
@@ -117,26 +155,36 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         public float[] ModOut = Array.Empty<float>();
         public float[] VelT = Array.Empty<float>();
 
-        public void Ensure(int frames)
+        public void Ensure(int frames, int batch = 1)
         {
-            if (frames <= Frames) return;
-            Frames = frames;
-            XT = new float[checked(frames * SafetensorsV5CfmStep.Mel)];
-            Hidden = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            ChannelMajor = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Conv1 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Conv2 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            RopeCos = new float[checked(frames * 32)];
-            RopeSin = new float[checked(frames * 32)];
-            Norm = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Qkv = new float[checked(frames * 3 * SafetensorsV5CfmStep.Hidden)];
-            AttnOut = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Proj = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Inter = new float[checked(frames * SafetensorsV5CfmStep.Ffn)];
-            FfOut = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
-            Mod = new float[6 * SafetensorsV5CfmStep.Hidden];
-            ModOut = new float[2 * SafetensorsV5CfmStep.Hidden];
-            VelT = new float[checked(frames * SafetensorsV5CfmStep.Mel)];
+            int rows = checked(frames * batch);
+            if (frames > BranchFrames)
+            {
+                BranchFrames = frames;
+                XT = new float[checked(frames * SafetensorsV5CfmStep.Mel)];
+                ChannelMajor = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+                Conv1 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+                Conv2 = new float[checked(frames * SafetensorsV5CfmStep.Hidden)];
+                RopeCos = new float[checked(frames * 32)];
+                RopeSin = new float[checked(frames * 32)];
+            }
+            if (rows > RowCapacity)
+            {
+                RowCapacity = rows;
+                Hidden = new float[checked(rows * SafetensorsV5CfmStep.Hidden)];
+                Norm = new float[checked(rows * SafetensorsV5CfmStep.Hidden)];
+                Qkv = new float[checked(rows * 3 * SafetensorsV5CfmStep.Hidden)];
+                AttnOut = new float[checked(rows * SafetensorsV5CfmStep.Hidden)];
+                Proj = new float[checked(rows * SafetensorsV5CfmStep.Hidden)];
+                Inter = new float[checked(rows * SafetensorsV5CfmStep.Ffn)];
+                FfOut = new float[checked(rows * SafetensorsV5CfmStep.Hidden)];
+                VelT = new float[checked(rows * SafetensorsV5CfmStep.Mel)];
+            }
+            if (Mod.Length == 0)
+            {
+                Mod = new float[6 * SafetensorsV5CfmStep.Hidden];
+                ModOut = new float[2 * SafetensorsV5CfmStep.Hidden];
+            }
         }
     }
 
@@ -261,6 +309,33 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public (float[] Positive, float[] Negative) StepPair(float[] x, int frames, float t, float[] positiveCond, float[] negativeCond)
+    {
+        if (x == null) throw new ArgumentNullException(nameof(x));
+        if (positiveCond == null) throw new ArgumentNullException(nameof(positiveCond));
+        if (negativeCond == null) throw new ArgumentNullException(nameof(negativeCond));
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        long expectedX = (long)Mel * frames;
+        if (x.Length != expectedX)
+            throw new ArgumentException($"x must have {expectedX} values, got {x.Length}", nameof(x));
+        long expectedCond = (long)Hidden * frames;
+        if (positiveCond.Length != expectedCond)
+            throw new ArgumentException($"positiveCond must have {expectedCond} values, got {positiveCond.Length}", nameof(positiveCond));
+        if (negativeCond.Length != expectedCond)
+            throw new ArgumentException($"negativeCond must have {expectedCond} values, got {negativeCond.Length}", nameof(negativeCond));
+
+        var ws = _workspacePool.TryTake(out var pooled) ? pooled : new StepWorkspace();
+        try
+        {
+            return StepPairWithWorkspace(x, frames, t, positiveCond, negativeCond, ws);
+        }
+        finally
+        {
+            ReturnWorkspace(ws);
+        }
+    }
+
     private void ReturnWorkspace(StepWorkspace ws)
     {
         lock (_workspacePoolGate)
@@ -308,16 +383,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         // Precompute the partial-RoPE cos/sin tables once per step.
         var ropeCos = ws.Cfm.RopeCos;
         var ropeSin = ws.Cfm.RopeSin;
-        for (int i = 0; i < frames; i++)
-        {
-            int off = i * 32;
-            for (int p = 0; p < 32; p++)
-            {
-                float angle = i * _ropeFreq[p];
-                ropeCos[off + p] = MathF.Cos(angle);
-                ropeSin[off + p] = MathF.Sin(angle);
-            }
-        }
+        FillRopeTables(frames, ropeCos, ropeSin);
 
         // Reusable per-step block workspace (avoids ~530 MB of per-block allocations).
         var norm = ws.Cfm.Norm;
@@ -334,7 +400,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         long tsBlocks = Stopwatch.GetTimestamp();
         var attnWs = ws.Attn;
         for (int n = 0; n < Blocks; n++)
-            ForwardBlock(hidden, frames, timeSiLU, _blocks[n], threads,
+            ForwardBlock(hidden, frames, batch: 1, timeSiLU, _blocks[n], threads,
                 norm, qkv, attnOut, proj, inter, ffOut, mod, ropeCos, ropeSin, attnWs, tm);
         if (tm != null)
             Console.WriteLine($"[cfm_step] T={frames} in={Stopwatch.GetElapsedTime(tIn0, tIn1).TotalMilliseconds:F1} conv={Stopwatch.GetElapsedTime(tIn1, tConv1).TotalMilliseconds:F1} timeRope={Stopwatch.GetElapsedTime(tConv1, tTime1).TotalMilliseconds:F1} blocks={Stopwatch.GetElapsedTime(tsBlocks).TotalMilliseconds:F1}ms " +
@@ -351,6 +417,112 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         for (int i = 0; i < frames; i++)
             for (int c = 0; c < Mel; c++) velocity[c * frames + i] = velT[i * Mel + c];
         return velocity;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private (float[] Positive, float[] Negative) StepPairWithWorkspace(
+        float[] x, int frames, float t, float[] positiveCond, float[] negativeCond, StepWorkspace ws)
+    {
+        const int batch = 2;
+        int totalRows = checked(batch * frames);
+        int branchLen = checked(frames * Hidden);
+        int threads = Math.Max(1, NativeBlas.Threads);
+        ws.Ensure(frames, batch);
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_CFM_TIMING") == "1";
+        long tIn0 = timing ? Stopwatch.GetTimestamp() : 0;
+
+        // 1. Shared input_embed: transpose x and project once, then add positive/negative cond into
+        //    the two halves of hidden [2 * frames, 1024].
+        var xT = ws.Cfm.XT;
+        for (int c = 0; c < Mel; c++)
+        {
+            int src = c * frames;
+            for (int i = 0; i < frames; i++) xT[i * Mel + c] = x[src + i];
+        }
+        var hidden = ws.Cfm.Hidden;
+        int st = Math.Min(threads, CfmSgemmThreads);
+        NativeBlas.SgemmPackedB(frames, Hidden, Mel, xT, Mel, _inputProjW, hidden, Hidden, maxThreads: st);
+        AddPairCond(hidden, positiveCond, negativeCond, branchLen, threads);
+        long tIn1 = timing ? Stopwatch.GetTimestamp() : 0;
+
+        // 2. conv_pos_embed independently per branch so k=31 grouped convs never leak across branches.
+        var channelMajor = ws.Cfm.ChannelMajor;
+        var conv1 = ws.Cfm.Conv1;
+        var conv2 = ws.Cfm.Conv2;
+        for (int b = 0; b < batch; b++)
+        {
+            int offset = b * branchLen;
+            TransposeTToC(hidden, frames, Hidden, channelMajor, threads, srcOffset: offset);
+            GroupedConv(channelMajor, frames, _conv0Taps, _conv0Bias, conv1, threads);
+            GroupedConv(conv1, frames, _conv2Taps, _conv2Bias, conv2, threads);
+            AddInPlace(conv2, channelMajor, branchLen, threads);
+            TransposeCToT(conv2, Hidden, frames, hidden, threads, dstOffset: offset);
+        }
+        long tConv1 = timing ? Stopwatch.GetTimestamp() : 0;
+
+        // 3. Shared time embedding + SiLU and partial-RoPE cos/sin tables (computed once).
+        var timeSiLU = ComputeTimeEmbedding(t);
+        var ropeCos = ws.Cfm.RopeCos;
+        var ropeSin = ws.Cfm.RopeSin;
+        FillRopeTables(frames, ropeCos, ropeSin);
+
+        var norm = ws.Cfm.Norm;
+        var qkv = ws.Cfm.Qkv;
+        var attnOut = ws.Cfm.AttnOut;
+        var proj = ws.Cfm.Proj;
+        var inter = ws.Cfm.Inter;
+        var ffOut = ws.Cfm.FfOut;
+        var mod = ws.Cfm.Mod;
+
+        // 4. 22 DiT blocks: shared AdaLN MatVec, M = 2 * frames SGEMMs, per-branch AttentionSgemm.
+        var tm = timing ? new CfmTiming() : null;
+        long tTime1 = timing ? Stopwatch.GetTimestamp() : 0;
+        long tsBlocks = Stopwatch.GetTimestamp();
+        var attnWs = ws.Attn;
+        for (int n = 0; n < Blocks; n++)
+            ForwardBlock(hidden, frames, batch, timeSiLU, _blocks[n], threads,
+                norm, qkv, attnOut, proj, inter, ffOut, mod, ropeCos, ropeSin, attnWs, tm);
+        if (tm != null)
+            Console.WriteLine($"[cfm_step_pair] T={frames} B=2 in={Stopwatch.GetElapsedTime(tIn0, tIn1).TotalMilliseconds:F1} conv={Stopwatch.GetElapsedTime(tIn1, tConv1).TotalMilliseconds:F1} timeRope={Stopwatch.GetElapsedTime(tConv1, tTime1).TotalMilliseconds:F1} blocks={Stopwatch.GetElapsedTime(tsBlocks).TotalMilliseconds:F1}ms " +
+                $"qkv={tm.Qkv:F1} attn={tm.Attn:F1} out={tm.Out:F1} ff={tm.Ff:F1}");
+
+        // 5. Shared norm_out AdaLN + batched proj_out -> split channel-major [100, T] velocities.
+        var modOut = ws.Cfm.ModOut;
+        MatVec(timeSiLU, _normOutW, 2 * Hidden, Hidden, _normOutB, modOut);
+        LayerNormModulate(hidden, hidden, totalRows, modOut, scaleOffset: 0, shiftOffset: Hidden, threads);
+        var velT = ws.Cfm.VelT;
+        NativeBlas.SgemmPackedB(totalRows, Mel, Hidden, hidden, Hidden, _projOutW, velT, Mel, maxThreads: st);
+        AddBiasRows(velT, totalRows, Mel, _projOutB, threads);
+
+        var positive = new float[Mel * frames];
+        var negative = new float[Mel * frames];
+        int negRowBase = frames * Mel;
+        for (int i = 0; i < frames; i++)
+        {
+            int posSrc = i * Mel;
+            int negSrc = negRowBase + posSrc;
+            for (int c = 0; c < Mel; c++)
+            {
+                int dst = c * frames + i;
+                positive[dst] = velT[posSrc + c];
+                negative[dst] = velT[negSrc + c];
+            }
+        }
+        return (positive, negative);
+    }
+
+    private void FillRopeTables(int frames, float[] ropeCos, float[] ropeSin)
+    {
+        for (int i = 0; i < frames; i++)
+        {
+            int off = i * 32;
+            for (int p = 0; p < 32; p++)
+            {
+                float angle = i * _ropeFreq[p];
+                ropeCos[off + p] = MathF.Cos(angle);
+                ropeSin[off + p] = MathF.Sin(angle);
+            }
+        }
     }
 
     /// <summary>
@@ -393,48 +565,52 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void ForwardBlock(float[] hidden, int frames, float[] timeSiLU, Block block, int threads,
+    private static void ForwardBlock(float[] hidden, int frames, int batch, float[] timeSiLU, Block block, int threads,
         float[] norm, float[] qkv, float[] attnOut, float[] proj,
         float[] inter, float[] ffOut, float[] mod, float[] ropeCos, float[] ropeSin,
         AttentionWorkspace attnWs, CfmTiming? tm)
     {
+        int totalRows = checked(batch * frames);
+
         // AdaLN modulation: 6 chunks of 1024 (shift_attn, scale_attn, gate_attn,
-        // shift_ff, scale_ff, gate_ff).
+        // shift_ff, scale_ff, gate_ff). Shared across all branches in the batch.
         tm?.Begin();
         MatVec(timeSiLU, block.AttnNormWeight, 6 * Hidden, Hidden, block.AttnNormBias, mod);
 
         // Attention path.
-        LayerNormModulate(hidden, norm, frames, mod, scaleOffset: Hidden, shiftOffset: 0, threads);
+        LayerNormModulate(hidden, norm, totalRows, mod, scaleOffset: Hidden, shiftOffset: 0, threads);
         int st = Math.Min(threads, CfmSgemmThreads);
-        NativeBlas.SgemmPackedB(frames, 3 * Hidden, Hidden, norm, Hidden, block.QKVWeight, qkv, 3 * Hidden, maxThreads: st);
-        AddBiasAndRope(qkv, frames, block.QKVBias, ropeCos, ropeSin, threads);
+        NativeBlas.SgemmPackedB(totalRows, 3 * Hidden, Hidden, norm, Hidden, block.QKVWeight, qkv, 3 * Hidden, maxThreads: st);
+        AddBiasAndRope(qkv, totalRows, frames, block.QKVBias, ropeCos, ropeSin, threads);
         if (tm != null) tm.Qkv += tm.End();
         tm?.Begin();
-        AttentionSgemm(qkv, attnOut, frames, threads, attnWs);
+        for (int b = 0; b < batch; b++)
+            AttentionSgemm(qkv, attnOut, frames, threads, attnWs, rowOffset: b * frames);
         if (tm != null) tm.Attn += tm.End();
         tm?.Begin();
-        NativeBlas.SgemmPackedB(frames, Hidden, Hidden, attnOut, Hidden, block.OutWeight, proj, Hidden, maxThreads: st);
+        NativeBlas.SgemmPackedB(totalRows, Hidden, Hidden, attnOut, Hidden, block.OutWeight, proj, Hidden, maxThreads: st);
         int gateA = 2 * Hidden;
-        BiasGateResidual(hidden, proj, block.OutBias, frames, Hidden, mod, gateA, threads);
+        BiasGateResidual(hidden, proj, block.OutBias, totalRows, Hidden, mod, gateA, threads);
         if (tm != null) tm.Out += tm.End();
         tm?.Begin();
         // Feed-forward path.
-        LayerNormModulate(hidden, norm, frames, mod, scaleOffset: 4 * Hidden, shiftOffset: 3 * Hidden, threads);
-        NativeBlas.SgemmPackedB(frames, Ffn, Hidden, norm, Hidden, block.Ff1Weight, inter, Ffn, maxThreads: st);
-        BiasGeluTanhInPlace(inter, block.Ff1Bias, frames, Ffn, threads);
-        NativeBlas.SgemmPackedB(frames, Hidden, Ffn, inter, Ffn, block.Ff2Weight, ffOut, Hidden, maxThreads: st);
+        LayerNormModulate(hidden, norm, totalRows, mod, scaleOffset: 4 * Hidden, shiftOffset: 3 * Hidden, threads);
+        NativeBlas.SgemmPackedB(totalRows, Ffn, Hidden, norm, Hidden, block.Ff1Weight, inter, Ffn, maxThreads: st);
+        BiasGeluTanhInPlace(inter, block.Ff1Bias, totalRows, Ffn, threads);
+        NativeBlas.SgemmPackedB(totalRows, Hidden, Ffn, inter, Ffn, block.Ff2Weight, ffOut, Hidden, maxThreads: st);
         int gateF = 5 * Hidden;
-        BiasGateResidual(hidden, ffOut, block.Ff2Bias, frames, Hidden, mod, gateF, threads);
+        BiasGateResidual(hidden, ffOut, block.Ff2Bias, totalRows, Hidden, mod, gateF, threads);
         if (tm != null) tm.Ff += tm.End();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void AddBiasAndRope(float[] qkv, int frames, float[] bias, float[] cosTable, float[] sinTable, int threads)
+    private static unsafe void AddBiasAndRope(float[] qkv, int totalRows, int frames, float[] bias, float[] cosTable, float[] sinTable, int threads)
     {
-        Parallel.For(0, frames, new ParallelOptions { MaxDegreeOfParallelism = threads }, i =>
+        Parallel.For(0, totalRows, new ParallelOptions { MaxDegreeOfParallelism = threads }, i =>
         {
             int baseIdx = i * 3 * Hidden;
-            int tableIdx = i * 32;
+            int pos = i < frames ? i : i % frames;
+            int tableIdx = pos * 32;
             if (MathOps.HasAvx2Fma)
             {
                 fixed (float* qp = qkv, bp = bias, csp = cosTable, snp = sinTable)
@@ -607,8 +783,9 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void AttentionSgemm(float[] qkv, float[] attnOut, int frames, int threads, AttentionWorkspace ws)
+    private static unsafe void AttentionSgemm(float[] qkv, float[] attnOut, int frames, int threads, AttentionWorkspace ws, int rowOffset = 0)
     {
+        long qkvOffset = (long)rowOffset * 3 * Hidden;
         Parallel.For(0, Heads, new ParallelOptions { MaxDegreeOfParallelism = threads }, head =>
         {
             var qh = ws.Q[head];
@@ -627,9 +804,10 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 var scaleV = Vector256.Create(0.125f);
                 fixed (float* qp = qh, qkvp = qkv)
                 {
+                    float* qkvBase = qkvp + qkvOffset;
                     for (int i = 0; i < frames; i++)
                     {
-                        float* src = qkvp + (long)i * 3 * Hidden + col;
+                        float* src = qkvBase + (long)i * 3 * Hidden + col;
                         float* d = qp + (long)i * HeadDim;
                         for (int d0 = 0; d0 < HeadDim; d0 += 8)
                             Avx.Store(d + d0, Avx.Multiply(Avx.LoadVector256(src + d0), scaleV));
@@ -640,7 +818,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
             {
                 for (int i = 0; i < frames; i++)
                 {
-                    int srcQ = i * 3 * Hidden + col;
+                    int srcQ = (rowOffset + i) * 3 * Hidden + col;
                     int dst = i * HeadDim;
                     for (int d = 0; d < HeadDim; d++)
                         qh[dst + d] = qkv[srcQ + d] * 0.125f;
@@ -653,6 +831,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 fixed (float* kpp = kp)
                 fixed (float* qkvp = qkv)
                 {
+                    float* qkvBase = qkvp + qkvOffset;
                     var zeroV = Vector256<float>.Zero;
                     for (int jp = 0; jp < nPanels; jp++)
                     {
@@ -661,14 +840,14 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                         for (int kk0 = 0; kk0 < HeadDim; kk0 += 8)
                         {
                             // First 8 rows of the panel.
-                            Vector256<float> r0 = j0 + 0 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 0) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r1 = j0 + 1 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 1) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r2 = j0 + 2 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 2) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r3 = j0 + 3 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 3) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r4 = j0 + 4 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 4) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r5 = j0 + 5 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 5) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r6 = j0 + 6 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 6) * 3 * Hidden + kCol + kk0) : zeroV;
-                            Vector256<float> r7 = j0 + 7 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 7) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r0 = j0 + 0 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 0) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r1 = j0 + 1 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 1) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r2 = j0 + 2 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 2) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r3 = j0 + 3 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 3) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r4 = j0 + 4 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 4) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r5 = j0 + 5 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 5) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r6 = j0 + 6 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 6) * 3 * Hidden + kCol + kk0) : zeroV;
+                            Vector256<float> r7 = j0 + 7 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 7) * 3 * Hidden + kCol + kk0) : zeroV;
                             Transpose8x8(r0, r1, r2, r3, r4, r5, r6, r7,
                                 out var c0, out var c1, out var c2, out var c3, out var c4, out var c5, out var c6, out var c7);
                             float* pBase = kpp + panelBase + kk0 * 16;
@@ -681,14 +860,14 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                             Avx.Store(pBase + 6 * 16, c6);
                             Avx.Store(pBase + 7 * 16, c7);
                             // Second 8 rows of the panel.
-                            r0 = j0 + 8 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 8) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r1 = j0 + 9 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 9) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r2 = j0 + 10 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 10) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r3 = j0 + 11 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 11) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r4 = j0 + 12 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 12) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r5 = j0 + 13 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 13) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r6 = j0 + 14 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 14) * 3 * Hidden + kCol + kk0) : zeroV;
-                            r7 = j0 + 15 < frames ? Avx.LoadVector256(qkvp + (long)(j0 + 15) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r0 = j0 + 8 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 8) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r1 = j0 + 9 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 9) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r2 = j0 + 10 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 10) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r3 = j0 + 11 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 11) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r4 = j0 + 12 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 12) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r5 = j0 + 13 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 13) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r6 = j0 + 14 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 14) * 3 * Hidden + kCol + kk0) : zeroV;
+                            r7 = j0 + 15 < frames ? Avx.LoadVector256(qkvBase + (long)(j0 + 15) * 3 * Hidden + kCol + kk0) : zeroV;
                             Transpose8x8(r0, r1, r2, r3, r4, r5, r6, r7,
                                 out c0, out c1, out c2, out c3, out c4, out c5, out c6, out c7);
                             Avx.Store(pBase + 0 * 16 + 8, c0);
@@ -715,7 +894,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                         long dst = panelBase + (long)kk * 16;
                         int lane = 0;
                         for (; lane < cols; lane++)
-                            kp[dst + lane] = qkv[(j0 + lane) * 3 * Hidden + kCol + kk];
+                            kp[dst + lane] = qkv[(rowOffset + j0 + lane) * 3 * Hidden + kCol + kk];
                         for (; lane < 16; lane++) kp[dst + lane] = 0f;
                     }
                 }
@@ -729,9 +908,10 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                     fixed (float* vpp = vp)
                     fixed (float* qkvp = qkv)
                     {
+                        float* qkvBase = qkvp + qkvOffset;
                         for (int kk = 0; kk < frames; kk++)
                         {
-                            float* src = qkvp + kk * 3 * Hidden + vCol + j0;
+                            float* src = qkvBase + (long)kk * 3 * Hidden + vCol + j0;
                             float* dst = vpp + panelBase + (long)kk * 16;
                             Avx.Store(dst, Avx.LoadVector256(src));
                             Avx.Store(dst + 8, Avx.LoadVector256(src + 8));
@@ -742,7 +922,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 {
                     for (int kk = 0; kk < frames; kk++)
                     {
-                        int src = kk * 3 * Hidden + vCol + j0;
+                        int src = (rowOffset + kk) * 3 * Hidden + vCol + j0;
                         long dst = panelBase + (long)kk * 16;
                         for (int lane = 0; lane < 16; lane++) vp[dst + lane] = qkv[src + lane];
                     }
@@ -808,7 +988,7 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 for (int i = 0; i < qRows; i++)
                 {
                     float inv = invSum[i];
-                    int dstRow = (q0 + i) * Hidden + col;
+                    int dstRow = (rowOffset + q0 + i) * Hidden + col;
                     if (MathOps.HasAvx2Fma)
                     {
                         var invV = Vector256.Create(inv);
@@ -1516,15 +1696,48 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         });
     }
 
-    private static unsafe void TransposeTToC(float[] src, int frames, int channels, float[] dst, int threads)
+    private static unsafe void AddPairCond(float[] hidden, float[] positiveCond, float[] negativeCond, int branchLen, int threads)
+    {
+        const int chunk = 16384;
+        int chunks = (branchLen + chunk - 1) / chunk;
+        bool avx = MathOps.HasAvx2Fma;
+        Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = threads }, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(branchLen, start + chunk);
+            fixed (float* hp = hidden, posp = positiveCond, negp = negativeCond)
+            {
+                float* negDst = hp + branchLen;
+                int i = start;
+                if (avx)
+                {
+                    for (; i + 8 <= end; i += 8)
+                    {
+                        var baseV = Avx.LoadVector256(hp + i);
+                        Avx.Store(hp + i, Avx.Add(baseV, Avx.LoadVector256(posp + i)));
+                        Avx.Store(negDst + i, Avx.Add(baseV, Avx.LoadVector256(negp + i)));
+                    }
+                }
+                for (; i < end; i++)
+                {
+                    float baseVal = hp[i];
+                    hp[i] = baseVal + posp[i];
+                    negDst[i] = baseVal + negp[i];
+                }
+            }
+        });
+    }
+
+    private static unsafe void TransposeTToC(float[] src, int frames, int channels, float[] dst, int threads, int srcOffset = 0)
     {
         int cBlocks = (channels + 7) / 8;
         bool avx = MathOps.HasAvx2Fma;
         Parallel.For(0, cBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, cb =>
         {
             int c0 = cb * 8;
-            fixed (float* sp = src, dp = dst)
+            fixed (float* spBase = src, dp = dst)
             {
+                float* sp = spBase + srcOffset;
                 if (avx && c0 + 8 <= channels && frames >= 8)
                 {
                     int t = 0;
@@ -1562,15 +1775,16 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         });
     }
 
-    private static unsafe void TransposeCToT(float[] src, int channels, int frames, float[] dst, int threads)
+    private static unsafe void TransposeCToT(float[] src, int channels, int frames, float[] dst, int threads, int dstOffset = 0)
     {
         int tBlocks = (frames + 7) / 8;
         bool avx = MathOps.HasAvx2Fma;
         Parallel.For(0, tBlocks, new ParallelOptions { MaxDegreeOfParallelism = threads }, tb =>
         {
             int t0 = tb * 8;
-            fixed (float* sp = src, dp = dst)
+            fixed (float* sp = src, dpBase = dst)
             {
+                float* dp = dpBase + dstOffset;
                 if (avx && t0 + 8 <= frames && channels >= 8)
                 {
                     int c = 0;

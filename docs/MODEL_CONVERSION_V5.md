@@ -372,8 +372,10 @@ fp16 转出的（`info: fp16 converted from ...`），这一转换对 `cfm_step`
 | `cfm_step` vs 上游 `DiT(static_cache)` | pos+neg 各两组 | 4.0e-7 ~ 1.5e-6 |
 | `vocoder_48k.audio` | `[1,1,28800]` / `[1,1,62880]` | 2.8e-5 / 3.3e-5 |
 
-> 权重先舍入到 fp16 **再导出**，所以 PyTorch 参考侧不需要做第二次独立舍入，
-> 门禁可以继续用 1e-6 级容差。
+> V5 导出校验与离线验证脚本（`tools/verify_v5_pipeline.py`、`tools/verify_v5_streaming.py`）
+> 默认均与**未舍入的原始 FP32 PyTorch 权重**对比，以真实暴露 FP32→FP16 权重量化漂移；
+> 如需仅隔离分块/流式算法差异，可在验证脚本中传入 `--reference-precision match-export`
+> 按 `config.json` 精度对参考模型做 FP16 舍入。
 
 导出器内置硬性校验，任一不过即转换失败（结果写入 `config.json` 的 `numeric_check`）。
 

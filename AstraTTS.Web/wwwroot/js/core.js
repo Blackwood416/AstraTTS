@@ -12,6 +12,7 @@ const App = {
         info: null,
         status: null,
         avatars: [],
+        modelCatalog: null,
         activeTab: 'dashboard',
         isDark: true,
         currentEditingAvatar: null,
@@ -178,6 +179,9 @@ const App = {
             if (/admin endpoints are disabled/i.test(text)) {
                 return '管理端点已被禁用（EnableAdminEndpoints=false），无法从 WebUI 调用管理接口。';
             }
+            if (/admin endpoints require adminapikey|require AdminApiKey|non-loopback or proxy-forwarded/i.test(text)) {
+                return '非本机或反向代理访问管理接口需在服务端配置 AdminApiKey（或环境变量 ASTRATTS_ADMIN_API_KEY），并在右上角「API Key」中填写后重试。';
+            }
         } catch { /* ignore body read errors */ }
         return null;
     },
@@ -186,9 +190,15 @@ const App = {
         if (window.__astrattsFetchWrapped) return;
         const nativeFetch = window.fetch.bind(window);
         window.fetch = async (input, init) => {
-            const requestInit = this.applyAdminKeyHeader(input, init);
+            const silentAdminAuth = !!(init && init.silentAdminAuth);
+            let cleanInit = init;
+            if (init && Object.prototype.hasOwnProperty.call(init, 'silentAdminAuth')) {
+                cleanInit = { ...init };
+                delete cleanInit.silentAdminAuth;
+            }
+            const requestInit = this.applyAdminKeyHeader(input, cleanInit);
             const response = await nativeFetch(input, requestInit);
-            if (this.isSameOriginApiTts(input) && (response.status === 401 || response.status === 403)) {
+            if (!silentAdminAuth && this.isSameOriginApiTts(input) && (response.status === 401 || response.status === 403)) {
                 const authMessage = await this.classifyAdminAuthFailure(response);
                 if (authMessage) {
                     const err = new Error(authMessage);
@@ -217,9 +227,45 @@ const App = {
             fetchInit.body = options.body;
         }
         const resp = await fetch(url, fetchInit);
-        if (!resp.ok || !resp.body) {
-            throw new Error('SSE 请求失败: HTTP ' + resp.status);
+        if (!resp.ok) {
+            let detail = '';
+            try {
+                const rawText = (await resp.text()).trim();
+                if (rawText) {
+                    try {
+                        const parsed = JSON.parse(rawText);
+                        if (parsed && typeof parsed === 'object') {
+                            const extracted = parsed.error || parsed.message;
+                            if (typeof extracted === 'string' && extracted.trim()) {
+                                detail = extracted.trim();
+                            }
+                        } else if (typeof parsed === 'string' && parsed.trim()) {
+                            detail = parsed.trim();
+                        }
+                    } catch {
+                        detail = rawText;
+                    }
+                    if (!detail) {
+                        detail = rawText;
+                    }
+                }
+            } catch { /* ignore error body read failures */ }
+            const err = new Error(detail ? `${detail} (HTTP ${resp.status})` : `SSE 请求失败: HTTP ${resp.status}`);
+            err.status = resp.status;
+            if (detail) err.detail = detail;
+            throw err;
         }
+        if (!resp.body) {
+            const err = new Error('SSE 请求失败: HTTP ' + resp.status);
+            err.status = resp.status;
+            throw err;
+        }
+        const extractEventData = (rawEvent) => {
+            const dataLines = rawEvent.split('\n')
+                .filter(line => line && !line.startsWith(':') && line.startsWith('data:'))
+                .map(line => line.slice(5).trimStart());
+            return dataLines.length > 0 ? dataLines.join('\n') : null;
+        };
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -232,19 +278,15 @@ const App = {
                 while ((idx = buffer.indexOf('\n\n')) >= 0) {
                     const rawEvent = buffer.slice(0, idx);
                     buffer = buffer.slice(idx + 2);
-                    const dataLines = rawEvent.split('\n')
-                        .filter(line => line.startsWith('data:'))
-                        .map(line => line.slice(5).trimStart());
-                    if (dataLines.length === 0) continue;
-                    if (onEvent) onEvent(dataLines.join('\n'));
+                    const eventData = extractEventData(rawEvent);
+                    if (eventData !== null && onEvent) onEvent(eventData);
                 }
             }
+            buffer += decoder.decode().replace(/\r\n/g, '\n');
             const tail = buffer.trim();
             if (tail && onEvent) {
-                const dataLines = tail.split('\n')
-                    .filter(line => line.startsWith('data:'))
-                    .map(line => line.slice(5).trimStart());
-                if (dataLines.length > 0) onEvent(dataLines.join('\n'));
+                const eventData = extractEventData(tail);
+                if (eventData !== null) onEvent(eventData);
             }
         } finally {
             try { reader.releaseLock(); } catch { /* ignore */ }
@@ -256,20 +298,39 @@ const App = {
     async fetchAll() {
         console.log('[App] Fetching all data...');
         try {
-            const [infoResp, configResp, statusResp] = await Promise.all([
+            const [infoResp, configResp, statusResp, modelsResp] = await Promise.all([
                 fetch('/api/tts/info', { cache: 'no-cache' }),
-                fetch('/api/tts/config', { cache: 'no-cache' }),
-                fetch('/api/tts/status', { cache: 'no-cache' }).catch(() => null)
+                fetch('/api/tts/config', { cache: 'no-cache', silentAdminAuth: true }).catch(() => null),
+                fetch('/api/tts/status', { cache: 'no-cache' }).catch(() => null),
+                fetch('/api/tts/models', { cache: 'no-cache' }).catch(() => null)
             ]);
 
-            if (!infoResp.ok || !configResp.ok) throw new Error('API request failed');
+            if (!infoResp.ok) throw new Error('API request failed');
 
             this.state.info = await infoResp.json();
-            this.state.config = await configResp.json();
+            if (configResp && configResp.ok) {
+                this.state.config = await configResp.json();
+            } else {
+                this.state.config = null;
+            }
             this.state.status = statusResp && statusResp.ok ? await statusResp.json() : null;
-            this.state.avatars = this.state.config.avatars || this.state.config.Avatars || [];
+            this.state.modelCatalog = modelsResp && modelsResp.ok ? await modelsResp.json() : null;
 
-            console.log('[App] Data loaded:', { info: this.state.info, avatarsCount: this.state.avatars.length });
+            if (this.state.config) {
+                this.state.avatars = this.getProp(this.state.config, 'avatars') || [];
+            } else {
+                let publicAvatars = null;
+                try {
+                    const avatarsResp = await fetch('/api/tts/avatars', { cache: 'no-cache' });
+                    if (avatarsResp && avatarsResp.ok) {
+                        const parsed = await avatarsResp.json();
+                        if (Array.isArray(parsed)) publicAvatars = parsed;
+                    }
+                } catch { /* fall back to info.avatars */ }
+                this.state.avatars = publicAvatars || this.getProp(this.state.info, 'avatars') || [];
+            }
+
+            console.log('[App] Data loaded:', { info: this.state.info, hasConfig: !!this.state.config, avatarsCount: this.state.avatars.length });
 
             // Dispatch to all modules
             if (typeof Dashboard !== 'undefined') Dashboard.update();

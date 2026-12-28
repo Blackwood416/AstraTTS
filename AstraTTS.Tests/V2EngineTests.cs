@@ -314,8 +314,180 @@ namespace AstraTTS.Tests
             Assert.Equal(1.3f, options.CfgRate);
 
             var config = new TTSConfig();
-            Assert.Equal(4, config.Inference.SampleSteps);
-            Assert.Equal(0.0f, config.Inference.CfgRate);
+            Assert.Null(config.Inference.SampleSteps);
+            Assert.Null(config.Inference.CfgRate);
+        }
+
+        [Fact]
+        public void TestResolveV5SamplingOptions_V5DevAndV5TurboDefaultsAndFallback()
+        {
+            // v5dev model export_options (32 / 1.30f) preserved when request and config are unset
+            var v5Dev = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: null,
+                requestCfgRate: null,
+                configSampleSteps: null,
+                configCfgRate: null,
+                modelSampleSteps: 32,
+                modelCfgRate: 1.30f);
+            Assert.Equal(32, v5Dev.SampleSteps);
+            Assert.Equal(1.30f, v5Dev.CfgRate);
+
+            // v5turbo model export_options (4 / 0.0f) preserved when request and config are unset
+            var v5Turbo = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: null,
+                requestCfgRate: null,
+                configSampleSteps: null,
+                configCfgRate: null,
+                modelSampleSteps: 4,
+                modelCfgRate: 0.0f);
+            Assert.Equal(4, v5Turbo.SampleSteps);
+            Assert.Equal(0.0f, v5Turbo.CfgRate);
+
+            // Missing export_options falls back to 4 / 0.0f
+            var fallback = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: null,
+                requestCfgRate: null,
+                configSampleSteps: null,
+                configCfgRate: null,
+                modelSampleSteps: null,
+                modelCfgRate: null);
+            Assert.Equal(4, fallback.SampleSteps);
+            Assert.Equal(0.0f, fallback.CfgRate);
+        }
+
+        [Fact]
+        public void TestResolveV5SamplingOptions_ExplicitConfigAndRequestOverrides()
+        {
+            // Global TTSConfig.Inference overrides model export_options
+            var fromConfig = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: null,
+                requestCfgRate: null,
+                configSampleSteps: 16,
+                configCfgRate: 0.8f,
+                modelSampleSteps: 32,
+                modelCfgRate: 1.30f);
+            Assert.Equal(16, fromConfig.SampleSteps);
+            Assert.Equal(0.8f, fromConfig.CfgRate);
+
+            // Explicit request overrides both global config and model export_options
+            var fromRequest = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: 8,
+                requestCfgRate: 0.5f,
+                configSampleSteps: 16,
+                configCfgRate: 0.8f,
+                modelSampleSteps: 32,
+                modelCfgRate: 1.30f);
+            Assert.Equal(8, fromRequest.SampleSteps);
+            Assert.Equal(0.5f, fromRequest.CfgRate);
+
+            // Partial override coalesces each field independently
+            var partial = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                requestSampleSteps: 8,
+                requestCfgRate: null,
+                configSampleSteps: null,
+                configCfgRate: null,
+                modelSampleSteps: 32,
+                modelCfgRate: 1.30f);
+            Assert.Equal(8, partial.SampleSteps);
+            Assert.Equal(1.30f, partial.CfgRate);
+        }
+
+        [Fact]
+        public void TestApplyConfig_V5SamplingOptions_PreservesNullForModelDefaults()
+        {
+            var configField = typeof(AstraTTS.Core.Core.InferenceEngineV2)
+                .GetField("_config", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(configField);
+
+            // Unset global config leaves request options null so v5dev export_options are not shadowed
+            using (var engine = new AstraTTS.Core.Core.InferenceEngineV2())
+            {
+                configField!.SetValue(engine, new TTSConfig());
+                var applied = engine.ApplyConfig(new AstraTTS.Core.Core.TtsOptions());
+                Assert.Null(applied.SampleSteps);
+                Assert.Null(applied.CfgRate);
+
+                var resolved = AstraTTS.Core.Core.InferenceEngineV2.ResolveV5SamplingOptions(
+                    applied.SampleSteps,
+                    applied.CfgRate,
+                    null,
+                    null,
+                    modelSampleSteps: 32,
+                    modelCfgRate: 1.30f);
+                Assert.Equal(32, resolved.SampleSteps);
+                Assert.Equal(1.30f, resolved.CfgRate);
+            }
+
+            // Explicit global config fills null request options, while explicit request options still win
+            using (var engine = new AstraTTS.Core.Core.InferenceEngineV2())
+            {
+                configField!.SetValue(engine, new TTSConfig
+                {
+                    Inference = new TTSConfig.InferenceConfig
+                    {
+                        SampleSteps = 16,
+                        CfgRate = 0.9f
+                    }
+                });
+
+                var fromGlobal = engine.ApplyConfig(new AstraTTS.Core.Core.TtsOptions());
+                Assert.Equal(16, fromGlobal.SampleSteps);
+                Assert.Equal(0.9f, fromGlobal.CfgRate);
+
+                var fromRequest = engine.ApplyConfig(new AstraTTS.Core.Core.TtsOptions
+                {
+                    SampleSteps = 8,
+                    CfgRate = 0.2f
+                });
+                Assert.Equal(8, fromRequest.SampleSteps);
+                Assert.Equal(0.2f, fromRequest.CfgRate);
+            }
+        }
+
+        [Fact]
+        public void TestTTSConfig_V5SamplingYamlRoundTripAndTemplates()
+        {
+            string tempPath = Path.Combine(Path.GetTempPath(), $"astratts_v5sampling_{Guid.NewGuid():N}.yaml");
+            try
+            {
+                // Unset values round-trip as null and stay null across Clone()
+                var unsetConfig = new TTSConfig();
+                var clonedUnset = unsetConfig.Clone();
+                Assert.Null(clonedUnset.Inference.SampleSteps);
+                Assert.Null(clonedUnset.Inference.CfgRate);
+
+                unsetConfig.Save(tempPath);
+                var loadedUnset = TTSConfig.Load(tempPath);
+                Assert.Null(loadedUnset.Inference.SampleSteps);
+                Assert.Null(loadedUnset.Inference.CfgRate);
+
+                // Explicit values round-trip unchanged and survive Clone()
+                var explicitConfig = new TTSConfig();
+                explicitConfig.Inference.SampleSteps = 16;
+                explicitConfig.Inference.CfgRate = 1.25f;
+                var clonedExplicit = explicitConfig.Clone();
+                Assert.Equal(16, clonedExplicit.Inference.SampleSteps);
+                Assert.Equal(1.25f, clonedExplicit.Inference.CfgRate);
+
+                explicitConfig.Save(tempPath);
+                var loadedExplicit = TTSConfig.Load(tempPath);
+                Assert.Equal(16, loadedExplicit.Inference.SampleSteps);
+                Assert.Equal(1.25f, loadedExplicit.Inference.CfgRate);
+            }
+            finally
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+
+            // Config templates leave V5 sampling overrides unset
+            foreach (var templateName in new[] { "config.template.yaml", "config.template.v1.yaml", "config.template.json" })
+            {
+                string templatePath = Path.Combine(ProjectDir, templateName);
+                Assert.True(File.Exists(templatePath), $"Template not found: {templatePath}");
+                var loadedTemplate = TTSConfig.Load(templatePath);
+                Assert.Null(loadedTemplate.Inference.SampleSteps);
+                Assert.Null(loadedTemplate.Inference.CfgRate);
+            }
         }
 
         [SkippableFact]

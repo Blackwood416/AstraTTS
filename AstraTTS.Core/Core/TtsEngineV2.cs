@@ -24,6 +24,8 @@ namespace AstraTTS.Core.Core
     public class TtsEngineV2 : ITtsEngine
     {
         private readonly InferenceEngineV2 _engine = new();
+        private readonly SharedVulkanRuntimeRegistry? _vulkanRegistry;
+        private readonly SharedBertRegistry? _bertRegistry;
         private RobertaFeatureExtractor? _bert;
         private ChineseG2P? _chineseG2p;
         private EnglishG2P? _englishG2p;
@@ -60,8 +62,28 @@ namespace AstraTTS.Core.Core
         public bool IsVulkanActive => _engine.HasActiveVulkanBackend;
         public string ActiveDevice => _engine.ActiveDevice;
 
-        public async Task LoadAsync(TTSConfig config)
+        internal InferenceEngineV2 InferenceEngine => _engine;
+        internal BertBatcher? BertBatcher => _bertBatcher;
+        internal IBertEncoder? BertEncoder => _engine.BertBackend;
+        internal bool SkipG2pAndReferenceForTest { get; set; }
+
+        public TtsEngineV2()
+            : this(null, null)
         {
+        }
+
+        internal TtsEngineV2(SharedVulkanRuntimeRegistry? vulkanRegistry, SharedBertRegistry? bertRegistry)
+        {
+            _vulkanRegistry = vulkanRegistry;
+            _bertRegistry = bertRegistry;
+        }
+
+        public Task LoadAsync(TTSConfig config)
+            => LoadAsync(config, CancellationToken.None);
+
+        public async Task LoadAsync(TTSConfig config, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             _config = config;
 
             // 验证 V2 模型目录
@@ -73,11 +95,13 @@ namespace AstraTTS.Core.Core
             }
 
             IBertEncoder? nativeBert = null;
+            SharedBertRegistry.SharedBertLease? bertLease = null;
             bool engineOwnsBert = false;
             try
             {
                 await Task.Run(() =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     // 加载模型配置与每实例符号表（不写入全局静态 Symbols._dynamicSymbolToId，避免多模型并发互相覆盖）
                     var modelConfigPath = Path.Combine(config.ModelsV2Dir, "config.json");
                     LoadModelConfig(modelConfigPath);
@@ -97,53 +121,116 @@ namespace AstraTTS.Core.Core
                             $"safetensors BERT 模型缺少权重（查找过 {sharedBertPath} 和 {modelBertPath}）；" +
                             "V2 引擎已移除 ONNX Runtime 路径，请先运行 tools/converter/bert_safetensors.py 转换 bert.onnx");
                     }
-                    nativeBert = SafetensorsBertEncoder.Load(weightsPath);
-                    _bertBatcher = new BertBatcher(nativeBert, maxThreadsProvider: ResolveBertMaxThreads);
-                    Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
-                    Parallel.Invoke(
-                        () =>
-                        {
-                            _engine.LoadModels(config.ModelsV2Dir, config, nativeBert);
-                            engineOwnsBert = true;
-                        },
-                        () =>
-                        {
-                            if (File.Exists(config.TokenizerJsonPath))
-                                _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
-                        },
-                        () => _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir),
-                        () => _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
-                            config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode),
-                        () =>
-                        {
-                            // 日语 G2P (可选 - 词典目录存在时加载)
-                            if (Directory.Exists(config.JapaneseDictDir))
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_bertRegistry != null)
+                    {
+                        bertLease = _bertRegistry.Acquire(weightsPath, ResolveBertMaxThreads);
+                        nativeBert = bertLease.Encoder;
+                        _bertBatcher = bertLease.Batcher;
+                        Console.WriteLine($"[V2] 复用共享 safetensors BERT (RoBERTa)（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
+                    }
+                    else
+                    {
+                        nativeBert = SafetensorsBertEncoder.Load(weightsPath);
+                        _bertBatcher = new BertBatcher(nativeBert, maxThreadsProvider: ResolveBertMaxThreads);
+                        Console.WriteLine($"[V2] safetensors BERT (RoBERTa) 已加载（{nativeBert.ComputeBackend}，batchSize={_bertBatcher.MaxBatchSize}, maxTokens={_bertBatcher.MaxBatchTokens}）");
+                    }
+
+                    var parallelOptions = new ParallelOptions { CancellationToken = cancellationToken };
+                    bool ownsBert = bertLease == null;
+                    if (SkipG2pAndReferenceForTest)
+                    {
+                        Parallel.Invoke(
+                            parallelOptions,
+                            () =>
                             {
-                                _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _engine.LoadModels(config.ModelsV2Dir, config, nativeBert, ownsBert, _vulkanRegistry, cancellationToken);
+                                engineOwnsBert = ownsBert;
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (File.Exists(config.TokenizerJsonPath))
+                                    _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
                             }
-                        }
-                    );
-                });
+                        );
+                    }
+                    else
+                    {
+                        Parallel.Invoke(
+                            parallelOptions,
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _engine.LoadModels(config.ModelsV2Dir, config, nativeBert, ownsBert, _vulkanRegistry, cancellationToken);
+                                engineOwnsBert = ownsBert;
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (File.Exists(config.TokenizerJsonPath))
+                                    _bert = new RobertaFeatureExtractor(config.BertModelPath, config.TokenizerJsonPath, null, nativeBert, _bertBatcher);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _chineseG2p = new ChineseG2P(config.ChineseG2PDict, config.PinyinDict, config.CustomDictFullPath ?? "", config.PolyphonicJson, config.JiebaDictDir);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                _englishG2p = new EnglishG2P(config.CmuDict, config.NeuralG2PModel, config.CustomDictFullPath,
+                                    config.EnglishPosTaggerDir, config.EnglishWordSegmentDir, config.EnglishSpecialDict, config.G2P.PriorityMode);
+                            },
+                            () =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                // 日语 G2P (可选 - 词典目录存在时加载)
+                                if (Directory.Exists(config.JapaneseDictDir))
+                                {
+                                    _japaneseG2p = new JapaneseG2P(config.JapaneseDictDir, config.CustomDictFullPath);
+                                }
+                            }
+                        );
+                    }
+                }, cancellationToken).ConfigureAwait(false);
 
-                if (_chineseG2p == null || _englishG2p == null)
-                    throw new Exception("G2P 核心初始化失败");
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!SkipG2pAndReferenceForTest)
+                {
+                    if (_chineseG2p == null || _englishG2p == null)
+                        throw new Exception("G2P 核心初始化失败");
 
-                _englishG2p.DebugMode = config.DebugMode;
-                if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
-                if (_bert != null) _bert.DebugMode = config.DebugMode;
+                    _englishG2p.DebugMode = config.DebugMode;
+                    if (_japaneseG2p != null) _japaneseG2p.DebugMode = config.DebugMode;
+                    if (_bert != null) _bert.DebugMode = config.DebugMode;
 
-                _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
-                _mixedG2p.DebugMode = config.DebugMode;
+                    _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
+                    _mixedG2p.DebugMode = config.DebugMode;
+                }
+                else if (_bert != null)
+                {
+                    _bert.DebugMode = config.DebugMode;
+                }
 
-                _frontendResources = new SharedFrontendResources(_bert, _bertBatcher, _japaneseG2p);
+                _frontendResources = new SharedFrontendResources(_bert, (IDisposable?)bertLease ?? _bertBatcher, _japaneseG2p);
                 _ownsFrontendResources = true;
 
-                // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
-                await Task.Run(PrepareDefaultReference);
+                if (!SkipG2pAndReferenceForTest)
+                {
+                    // 预处理默认参考音频（保留加载时准备默认参考的行为；配置缺失只告警不阻塞加载）
+                    await Task.Run(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        PrepareDefaultReference();
+                    }, cancellationToken).ConfigureAwait(false);
+                }
             }
             catch
             {
-                DisposeFailedLoad(nativeBert, engineOwnsBert);
+                DisposeFailedLoad(nativeBert, engineOwnsBert, bertLease);
                 throw;
             }
         }
@@ -168,7 +255,10 @@ namespace AstraTTS.Core.Core
                 : Symbols.GetIds(phones);
         }
 
-        private void DisposeFailedLoad(IBertEncoder? nativeBert, bool engineOwnsBert)
+        private void DisposeFailedLoad(
+            IBertEncoder? nativeBert,
+            bool engineOwnsBert,
+            SharedBertRegistry.SharedBertLease? bertLease)
         {
             var frontend = Interlocked.Exchange(ref _frontendResources, null);
             if (frontend != null)
@@ -178,7 +268,10 @@ namespace AstraTTS.Core.Core
             else
             {
                 _bert?.Dispose();
-                _bertBatcher?.Dispose();
+                if (bertLease != null)
+                    bertLease.Dispose();
+                else
+                    _bertBatcher?.Dispose();
                 _japaneseG2p?.Dispose();
             }
 
@@ -191,7 +284,7 @@ namespace AstraTTS.Core.Core
             _mixedG2p = null;
 
             _engine.Dispose();
-            if (!engineOwnsBert)
+            if (bertLease == null && !engineOwnsBert)
             {
                 try { (nativeBert as IDisposable)?.Dispose(); }
                 catch { /* best effort */ }
@@ -434,7 +527,17 @@ namespace AstraTTS.Core.Core
             ',', ';', ':', '、', '，', '；', '：', '—', '…'
         };
 
+        private static readonly char[] InnerTagSentencePunctuation =
+        {
+            '。', '！', '？', '!', '?'
+        };
+
         internal static bool TrySplitOversizedChunk(string text, out string left, out string right)
+        {
+            return TrySplitOversizedChunkCore(text, allowSentencePunctuation: false, out left, out right);
+        }
+
+        private static bool TrySplitOversizedChunkCore(string text, bool allowSentencePunctuation, out string left, out string right)
         {
             left = "";
             right = "";
@@ -449,7 +552,8 @@ namespace AstraTTS.Core.Core
 
             // 1. 优先在距离中点最近的次级标点后切分（保留标点在左半段，且不拆开 {...} 标签）
             int bestPuncIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: true,
-                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0);
+                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0 ||
+                     (allowSentencePunctuation && Array.IndexOf(InnerTagSentencePunctuation, c) >= 0));
             if (bestPuncIdx >= 0)
             {
                 left = trimmed[..(bestPuncIdx + 1)].Trim();
@@ -500,7 +604,65 @@ namespace AstraTTS.Core.Core
                     return true;
             }
 
+            // 4. 单个超长 {lang ...} 标签回退：拆分内部文本并为两侧重新包裹相同的 {lang ...} 标签
+            if (TryExtractSingleLanguageTag(trimmed, out string lang, out string innerContent) &&
+                TrySplitOversizedChunkCore(innerContent, allowSentencePunctuation: true, out string innerLeft, out string innerRight))
+            {
+                left = $"{{{lang} {innerLeft}}}";
+                right = $"{{{lang} {innerRight}}}";
+                return true;
+            }
+
             return false;
+        }
+
+        private static bool TryExtractSingleLanguageTag(string trimmed, out string lang, out string content)
+        {
+            lang = "";
+            content = "";
+            if (trimmed.Length < 6 || trimmed[0] != '{' || trimmed[^1] != '}')
+                return false;
+
+            // 确保整个字符串仅由这一对最外层花括号包裹
+            int depth = 0;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (trimmed[i] == '{') depth++;
+                else if (trimmed[i] == '}')
+                {
+                    depth--;
+                    if (depth == 0 && i < trimmed.Length - 1)
+                        return false;
+                    if (depth < 0)
+                        return false;
+                }
+            }
+            if (depth != 0)
+                return false;
+
+            // 解析 2-3 位 ASCII 语言代码 + 空白 + 非空内容（与 TaggedTextParser.UnifiedTagRegex 一致）
+            int langEnd = 1;
+            while (langEnd < trimmed.Length - 1 && char.IsAsciiLetter(trimmed[langEnd]))
+                langEnd++;
+
+            int langLen = langEnd - 1;
+            if (langLen < 2 || langLen > 3)
+                return false;
+
+            if (langEnd >= trimmed.Length - 1 || !char.IsWhiteSpace(trimmed[langEnd]))
+                return false;
+
+            int contentStart = langEnd;
+            while (contentStart < trimmed.Length - 1 && char.IsWhiteSpace(trimmed[contentStart]))
+                contentStart++;
+
+            string extracted = trimmed[contentStart..^1].Trim();
+            if (extracted.Length < 2)
+                return false;
+
+            lang = trimmed[1..langEnd];
+            content = extracted;
+            return true;
         }
 
         private static int FindBestSplitIndex(string text, int targetMid, bool includeDelimiterInLeft, Func<char, bool> isDelimiter)
@@ -691,7 +853,8 @@ namespace AstraTTS.Core.Core
                             res.LanguageTags,
                             options,
                             topK: options.TopK,
-                            temperature: options.Temperature
+                            temperature: options.Temperature,
+                            cancellationToken: cancellationToken
                         );
 
                         var chunkAudio = _engine.RunSoVITS(
@@ -703,7 +866,8 @@ namespace AstraTTS.Core.Core
                             options.Speed,
                             options.SampleSteps,
                             options.CfgRate,
-                            v5Prompt: reference.V5Prompt
+                            v5Prompt: reference.V5Prompt,
+                            cancellationToken: cancellationToken
                         );
 
                         if (chunkAudio.Length > 0)
@@ -765,37 +929,82 @@ namespace AstraTTS.Core.Core
                 _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
             float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-            foreach (var sentence in sentences)
+            var pendingTexts = new Stack<string>(sentences.Count);
+            for (int i = sentences.Count - 1; i >= 0; i--)
+                pendingTexts.Push(sentences[i]);
+
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            CancellationToken streamToken = streamCts.Token;
+
+            Task<PreparedStreamChunk?>? lookaheadTask = null;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                // 首块直接在当前流上准备，最小化首包音频延迟（TTFA）
+                PreparedStreamChunk? current = TryPrepareNextStreamChunk(
+                    pendingTexts, options, explicitLanguage: null, maxTargetPhones, streamToken);
 
-                long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones, cancellationToken);
-                _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
-
-                foreach (var (res, phoneIds, bertFeat) in preparedChunks)
+                while (current != null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    streamToken.ThrowIfCancellationRequested();
+
+                    _engine.Stats.FrontendMs += current.FrontendMs;
+
+                    // 在 InferStream 产出当前块音频的同时，后台至多预取下一块（子块或下一句）
+                    if (pendingTexts.Count > 0)
+                    {
+                        lookaheadTask = Task.Run(
+                            () => TryPrepareNextStreamChunk(
+                                pendingTexts, options, explicitLanguage: null, maxTargetPhones, streamToken),
+                            streamToken);
+                    }
 
                     // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
                     // 这里不再单独退化为整句合成。
                     await foreach (var chunk in _engine.InferStream(
                         reference.RefPhoneIds, refBert2D,
-                        phoneIds, ConvertTo2D(bertFeat),
+                        current.PhoneIds, ConvertTo2D(current.Bert),
                         reference.PromptCodes, reference.ReferSpec, reference.SvEmb,
-                        res.LanguageTags, options,
+                        current.Res.LanguageTags, options,
                         topK: options.TopK,
                         temperature: options.Temperature,
                         noiseScale: options.NoiseScale,
                         speed: options.Speed,
                         chunkSize: options.StreamingChunkSize,
-                        cancellationToken: cancellationToken,
-                        v5Prompt: reference.V5Prompt).WithCancellation(cancellationToken))
+                        cancellationToken: streamToken,
+                        v5Prompt: reference.V5Prompt).WithCancellation(streamToken))
                     {
                         if (chunk.Length > 0)
                         {
                             yield return chunk;
                         }
+                    }
+
+                    if (lookaheadTask == null)
+                    {
+                        current = null;
+                    }
+                    else
+                    {
+                        var pendingTask = lookaheadTask;
+                        lookaheadTask = null;
+                        current = await pendingTask.ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                streamCts.Cancel();
+                if (lookaheadTask != null)
+                {
+                    try
+                    {
+                        await lookaheadTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 吸收提前终止/取消或异常退出时的后台预取异常，避免未观察到的任务异常，
+                        // 同时确保后台任务已退出前端作用域后再返回。
                     }
                 }
             }
@@ -812,6 +1021,53 @@ namespace AstraTTS.Core.Core
         }
 
         private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
+
+        private sealed record PreparedStreamChunk(G2PResult Res, long[] PhoneIds, float[,] Bert, double FrontendMs);
+
+        private PreparedStreamChunk? TryPrepareNextStreamChunk(
+            Stack<string> pendingTexts,
+            TtsOptions options,
+            string? explicitLanguage,
+            int maxTargetPhones,
+            CancellationToken cancellationToken)
+        {
+            if (pendingTexts.Count == 0)
+                return null;
+
+            long ft0 = Stopwatch.GetTimestamp();
+            _bertBatcher?.EnterFrontendScope();
+            try
+            {
+                while (pendingTexts.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string current = pendingTexts.Pop();
+                    var (res, phoneIds, prepared, lockElapsedMs, timing) =
+                        PrepareFrontendUnencoded(current, options, explicitLanguage, cancellationToken);
+                    if (!HasSpeechPhonemes(res))
+                    {
+                        continue;
+                    }
+
+                    if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(current, out string left, out string right))
+                    {
+                        pendingTexts.Push(right);
+                        pendingTexts.Push(left);
+                        continue;
+                    }
+
+                    float[,] bertFeat = EncodeFrontend(res, prepared, lockElapsedMs, timing, cancellationToken);
+                    double frontendMs = Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
+                    return new PreparedStreamChunk(res, phoneIds, bertFeat, frontendMs);
+                }
+
+                return null;
+            }
+            finally
+            {
+                _bertBatcher?.ExitFrontendScope();
+            }
+        }
 
 private int ResolveBertMaxThreads()
         {
@@ -840,6 +1096,10 @@ private int ResolveBertMaxThreads()
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (res, phoneIds, prepared, lockElapsedMs, timing) = PrepareFrontendUnencoded(text, options, explicitLanguage, cancellationToken);
+                if (!HasSpeechPhonemes(res))
+                {
+                    return;
+                }
                 if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(text, out string left, out string right))
                 {
                     CollectBudgetedChunks(left, options, explicitLanguage, maxTargetPhones, output, cancellationToken);

@@ -111,7 +111,9 @@ public static unsafe class VulkanDeviceQuery
             };
             api.vkGetPhysicalDeviceFeatures2(dev, &f2);
             info.HasStorageBuffer16Bit = api12 && f11.storageBuffer16BitAccess;
+            info.HasUniformAndStorageBuffer16Bit = api12 && f11.uniformAndStorageBuffer16BitAccess;
             info.HasStorageBuffer8Bit = api12 && f12.storageBuffer8BitAccess;
+            info.HasUniformAndStorageBuffer8Bit = api12 && f12.uniformAndStorageBuffer8BitAccess;
             info.HasShaderFloat16 = api12 && f12.shaderFloat16;
             info.HasShaderInt8 = api12 && f12.shaderInt8;
             info.HasCooperativeMatrix = hasCoopExt && fcm.cooperativeMatrix;

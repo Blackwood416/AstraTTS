@@ -12,6 +12,7 @@ namespace AstraTTS.Core.Utils
     {
         private static readonly object _initLock = new();
         private readonly PosSegmenter _posSeg;
+        private readonly JiebaNet.Segmenter.JiebaSegmenter _wordSeg;
 
         public JiebaSegmenter(string dictDir)
         {
@@ -22,11 +23,26 @@ namespace AstraTTS.Core.Utils
                     ConfigManager.ConfigFileBaseDir = dictDir;
                 }
                 _posSeg = new PosSegmenter();
+                _wordSeg = new JiebaNet.Segmenter.JiebaSegmenter();
                 // Force JiebaNet's process-wide static singletons to finish loading
                 // while holding the lock so concurrent constructions with different
                 // dictDir paths cannot interleave ConfigFileBaseDir mid-load.
                 _ = WordDictionary.Instance;
                 _ = JiebaNet.Segmenter.PosSeg.Viterbi.Instance;
+            }
+        }
+
+        /// <summary>
+        /// 线程安全地向 Jieba 词典注册自定义词组，确保分词时保留为单个词元。
+        /// </summary>
+        public void AddWord(string word, int freq = 0, string? tag = null)
+        {
+            if (string.IsNullOrWhiteSpace(word))
+                return;
+
+            lock (_initLock)
+            {
+                _wordSeg.AddWord(word, freq, tag);
             }
         }
 

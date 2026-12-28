@@ -1,7 +1,7 @@
 # AstraTTS
 
 <p align="center">
-  <img src="images/banner.png" alt="AstraTTS Banner" width="400">
+  <img src="images/banner.svg" alt="AstraTTS Banner" width="400">
 </p>
 
 <p align="center">
@@ -176,12 +176,15 @@ docker build -t astratts-server:latest .
 sudo chown -R 1654:1654 ./resources-minimal
 docker run -d --name astratts \
   -p 5000:5000 \
+  -e ASTRATTS_ADMIN_API_KEY=<your-strong-key> \
   -v ./resources-minimal:/app/resources \
   astratts-server:latest
 
 # For read-only inference (no WebUI writes to the resources folder), mount with :ro instead of changing ownership:
-# docker run -d --name astratts -p 5000:5000 -v ./resources-minimal:/app/resources:ro astratts-server:latest
+# docker run -d --name astratts -p 5000:5000 -e ASTRATTS_ADMIN_API_KEY=<your-strong-key> -v ./resources-minimal:/app/resources:ro astratts-server:latest
 # For a full V2/V5 resources directory, replace ./resources-minimal with ./resources and mount your config.yaml.
+# If you bind-mount a single config.yaml and want WebUI edits to persist, grant UID 1654 write access (e.g. sudo chown 1654:1654 ./config.yaml).
+# For atomic temp-file config saves in Docker, mount a UID 1654-writable config directory and set ASTRATTS_CONFIG (e.g. -e ASTRATTS_CONFIG=/app/config/config.yaml).
 ```
 
 #### Optional Mainland China Mirror Overrides
@@ -202,16 +205,32 @@ docker build --target full \
   -t astratts-server:full .
 ```
 
-After the container starts, access `http://localhost:5000` in your browser to see the Web management dashboard; Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
+After the container starts, open `http://localhost:5000` in your browser and enter the same `ASTRATTS_ADMIN_API_KEY` value in the WebUI top-right **API Key** dialog to use the full Web management dashboard (traffic routed through Docker bridge networking arrives from a non-loopback address inside the container, so admin endpoints return HTTP `403` when no admin key is configured). Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. If you bind-mount a single `config.yaml` file and want WebUI config edits to persist, ensure UID 1654 has write access (`sudo chown 1654:1654 ./config.yaml`); operators who want atomic temp-file saves in Docker can mount a writable config directory and point `ASTRATTS_CONFIG` to it (for example `-e ASTRATTS_CONFIG=/app/config/config.yaml`). Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
 
 ### 3. LAN Access (Cross-Device Usage)
 
-If you want to access the Web dashboard from other phones or computers on the same local network, you can use ASP.NET's built-in command-line argument `--urls` to specify listening on all network interfaces:
+If you want to access the Web dashboard from other phones or computers on the same local network, configure an admin key first (via `ASTRATTS_ADMIN_API_KEY` or `AdminApiKey` in `config.yaml`), then use ASP.NET's built-in `--urls` argument to bind all network interfaces (when `AdminApiKey` is empty, non-loopback or proxy-forwarded requests to admin endpoints return HTTP `403`):
 
-- **Windows**: Open a terminal (PowerShell or CMD) and run `.\astra-server.exe --urls "http://0.0.0.0:5000"`
-- **Linux / macOS**: Run `./astra-server --urls "http://0.0.0.0:5000"`
+- **Windows (PowerShell)**:
+  ```powershell
+  $env:ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+  .\astra-server.exe --urls "http://0.0.0.0:5000"
+  ```
+- **Linux / macOS**:
+  ```bash
+  ASTRATTS_ADMIN_API_KEY="<your-strong-key>" ./astra-server --urls "http://0.0.0.0:5000"
+  ```
 
-After starting, simply enter the LAN IP address of this computer in the browser of other devices to access it (for example, `http://192.168.1.100:5000`).
+After starting, open this computer's LAN IP address in the browser on another device (for example, `http://192.168.1.100:5000`) and enter the same key in the top-right **API Key** dialog.
+
+### 4. Runtime Environment Variables
+
+| Variable | Description | Precedence & Behavior |
+| :--- | :--- | :--- |
+| `ASTRATTS_ADMIN_API_KEY` | Admin endpoint API key (used by WebUI and `/api/tts/*` admin endpoints) | When non-empty (trimmed), overrides `AdminApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_ADMIN_API_KEY` > `config.yaml` `AdminApiKey` > empty (direct loopback only; Docker bridge, LAN, and proxy-forwarded requests receive HTTP 403). |
+| `ASTRATTS_OPENAI_API_KEY` | API key for OpenAI-compatible endpoints (`/v1/audio/speech`, `/v1/models`) | When non-empty (trimmed), overrides `OpenAIApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_OPENAI_API_KEY` > `config.yaml` `OpenAIApiKey` > empty (unauthenticated). |
+| `ASTRATTS_CONFIG` | Path to the configuration file (auto-created with defaults if missing) | Precedence: CLI `-c` / `--config` > `ASTRATTS_CONFIG` > `./config.yaml` / `./config.json` (current working directory) > `<AppDir>/config.yaml` / `<AppDir>/config.json`. |
+| `ASTRATTS_PORT` | Fallback loopback port (integer `1-65535`, binds `http://127.0.0.1:<port>`) | Precedence: CLI `--urls` > `ASPNETCORE_URLS` (note: the Docker image sets `ASPNETCORE_URLS=http://+:5000`) > `ASTRATTS_PORT` > ASP.NET Core default (`http://localhost:5000`). |
 
 ---
 

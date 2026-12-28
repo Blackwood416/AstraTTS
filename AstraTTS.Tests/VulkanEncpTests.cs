@@ -117,13 +117,10 @@ namespace AstraTTS.Tests
             var cachedFeaRef = new float[512 * tp * 4];
             for (int i = 0; i < cachedFeaRef.Length; i++) cachedFeaRef[i] = -1.5f + i * 1e-4f;
 
-            SetField(encp, "_cacheLock", new object());
-            SetField(encp, "_cachedRefSpec", (float[])spec.Clone());
-            SetField(encp, "_cachedRefSpecLen", tr);
-            SetField(encp, "_cachedGe", cachedGe);
-            SetField(encp, "_cachedPromptSem", (long[])promptSem.Clone());
-            SetField(encp, "_cachedPromptPhones", (long[])promptPh.Clone());
-            SetField(encp, "_cachedFeaRef", cachedFeaRef);
+            var cache = new V5EncpCache();
+            var promptKey = V5PromptKey.Compute(spec, tr, promptSem, promptPh);
+            cache.SetPrompt(promptKey, cachedGe, cachedFeaRef);
+            SetField(encp, "_cache", cache);
 
             // 1) Reference-equal duplicate inputs short-circuit DecodeEncp and return distinct clones.
             var rSameRef = encp.Compute(promptSem, promptPh, promptSem, promptPh, spec, tr);

@@ -113,6 +113,71 @@ namespace AstraTTS.Web.Tests
             Assert.False(WebInputValidation.IsPathWithinRoot(root, value));
         }
 
+        [Fact]
+        public void IsSamePath_MatchesNormalizedAndRelativePaths_AndRejectsDifferentPaths()
+        {
+            var baseDir = Path.Combine(Path.GetTempPath(), "astratts-samepath-tests-" + Guid.NewGuid().ToString("N"));
+            var target = Path.Combine(baseDir, "models_v2", "default");
+            var withTrailing = target + Path.DirectorySeparatorChar;
+            var withRelative = Path.Combine(baseDir, "models_v2", "other", "..", "default");
+            var sibling = Path.Combine(baseDir, "models_v2", "default_copy");
+
+            Assert.True(WebInputValidation.IsSamePath(target, target));
+            Assert.True(WebInputValidation.IsSamePath(withTrailing, target));
+            Assert.True(WebInputValidation.IsSamePath(withRelative, target));
+            Assert.False(WebInputValidation.IsSamePath(sibling, target));
+            Assert.False(WebInputValidation.IsSamePath(null, target));
+            Assert.False(WebInputValidation.IsSamePath(target, ""));
+            Assert.False(WebInputValidation.IsSamePath("   ", target));
+        }
+
+        [Fact]
+        public void IsSamePath_RespectsIgnoreCaseFlag()
+        {
+            var baseDir = Path.Combine(Path.GetTempPath(), "astratts-samepath-case-" + Guid.NewGuid().ToString("N"));
+            var lower = Path.Combine(baseDir, "models_v2", "default");
+            var mixed = Path.Combine(baseDir, "models_v2", "Default");
+
+            Assert.True(WebInputValidation.IsSamePath(mixed, lower, ignoreCase: true));
+            Assert.False(WebInputValidation.IsSamePath(mixed, lower, ignoreCase: false));
+        }
+
+        [SkippableFact]
+        public void IsSamePath_ResolvesSymlinkToTargetDirectory()
+        {
+            var baseDir = Path.Combine(Path.GetTempPath(), "astratts-samepath-sym-" + Guid.NewGuid().ToString("N"));
+            var target = Path.Combine(baseDir, "models_v2", "default");
+            var link = Path.Combine(baseDir, "models_v2", "alias_default");
+            Directory.CreateDirectory(target);
+            try
+            {
+                try
+                {
+                    Directory.CreateSymbolicLink(link, target);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+                {
+                    Skip.If(true, $"无符号链接权限的环境跳过: {ex.Message}");
+                }
+
+                Assert.True(WebInputValidation.IsSamePath(link, target));
+                Assert.True(WebInputValidation.IsSamePath(link + Path.DirectorySeparatorChar, target));
+                Assert.False(WebInputValidation.IsSamePath(Path.Combine(baseDir, "models_v2", "other"), target));
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(link)) Directory.Delete(link);
+                    if (Directory.Exists(baseDir)) Directory.Delete(baseDir, recursive: true);
+                }
+                catch
+                {
+                    // best effort cleanup
+                }
+            }
+        }
+
         [Theory]
         [InlineData("a\0b", true)]
         [InlineData("abc", false)]

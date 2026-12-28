@@ -27,12 +27,203 @@ const Avatars = {
         document.getElementById('save-avatar-btn').addEventListener('click', () => this.save());
     },
 
+    getEffectiveUseV2(avatarObj) {
+        const useV2 = avatarObj ? App.getProp(avatarObj, 'useEngineV2') : null;
+        if (useV2 === true) return true;
+        if (useV2 === false) return false;
+        return !!App.getProp(App.state.config, 'useEngineV2');
+    },
+
+    getModelCatalogEntry(modelId, useV2) {
+        if (!modelId || !App.state.modelCatalog) return null;
+        const models = App.getProp(App.state.modelCatalog, 'models');
+        if (!Array.isArray(models)) return null;
+        const expectedSource = useV2 ? 'models_v2' : 'models_v1';
+        return models.find(m => App.getProp(m, 'id') === modelId && App.getProp(m, 'source') === expectedSource) || null;
+    },
+
+    upsertModelCatalogEntry(entry) {
+        if (!entry) return;
+        const id = App.getProp(entry, 'id');
+        const source = App.getProp(entry, 'source');
+        if (!id) return;
+        if (!App.state.modelCatalog) {
+            App.state.modelCatalog = { models: [], verifierAvailable: true, verifierError: null };
+        }
+        const models = App.getProp(App.state.modelCatalog, 'models');
+        const list = Array.isArray(models) ? models : [];
+        const idx = list.findIndex(m => App.getProp(m, 'id') === id && (!source || App.getProp(m, 'source') === source));
+        if (idx >= 0) list[idx] = entry;
+        else list.push(entry);
+        App.state.modelCatalog.models = list;
+    },
+
+    async fetchModelCatalog() {
+        try {
+            const resp = await fetch('/api/tts/models', { cache: 'no-cache' });
+            if (resp.ok) {
+                App.state.modelCatalog = await resp.json();
+            }
+        } catch (err) {
+            console.warn('[Avatars] Failed to load model catalog:', err);
+        }
+        return App.state.modelCatalog;
+    },
+
+    classifyVerification(entry, useV2, hasModelDir = true) {
+        const expectedSource = useV2 ? 'models_v2' : 'models_v1';
+        const catalog = App.state.modelCatalog;
+        const verifierAvailable = catalog ? App.getProp(catalog, 'verifierAvailable') : null;
+        const verifierError = catalog ? App.getProp(catalog, 'verifierError') : null;
+
+        if (!hasModelDir) {
+            return {
+                state: 'missing',
+                label: '缺少模型',
+                title: `未找到模型目录 (${expectedSource})`,
+                format: useV2 ? 'v2' : 'v1',
+                source: expectedSource,
+                errorCount: 0,
+                warningCount: 0,
+                errors: [],
+                warnings: [],
+                validationError: null
+            };
+        }
+
+        if (!entry) {
+            if (!catalog) {
+                return {
+                    state: 'unavailable',
+                    label: '未校验',
+                    title: '模型未校验（尚未获取校验目录）',
+                    format: useV2 ? 'v2' : 'v1',
+                    source: expectedSource,
+                    errorCount: 0,
+                    warningCount: 0,
+                    errors: [],
+                    warnings: [],
+                    validationError: '尚未获取模型校验结果，请点击重新校验。'
+                };
+            }
+            if (useV2 && verifierAvailable === false) {
+                return {
+                    state: 'unavailable',
+                    label: '未校验',
+                    title: '模型未校验（校验器不可用）',
+                    format: 'v2',
+                    source: expectedSource,
+                    errorCount: 0,
+                    warningCount: 0,
+                    errors: [],
+                    warnings: [],
+                    validationError: verifierError || 'verify_model_dir.py 或 Python 解释器不可用。'
+                };
+            }
+            return {
+                state: 'missing',
+                label: '缺少模型',
+                title: `未找到模型目录 (${expectedSource})`,
+                format: useV2 ? 'v2' : 'v1',
+                source: expectedSource,
+                errorCount: 0,
+                warningCount: 0,
+                errors: [],
+                warnings: [],
+                validationError: null
+            };
+        }
+
+        const format = App.getProp(entry, 'format') || (useV2 ? 'v2' : 'v1');
+        const source = App.getProp(entry, 'source') || expectedSource;
+        const valid = !!App.getProp(entry, 'valid');
+        const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
+        const validationError = App.getProp(entry, 'validationError') || verifierError || null;
+        const errors = App.getProp(entry, 'errors') || [];
+        const warnings = App.getProp(entry, 'warnings') || [];
+        const errorCount = App.getProp(entry, 'errorCount') ?? errors.length;
+        const warningCount = App.getProp(entry, 'warningCount') ?? warnings.length;
+
+        if (!validationAvailable) {
+            return {
+                state: 'unavailable',
+                label: '未校验',
+                title: `模型未校验 (${source} / ${format})`,
+                format,
+                source,
+                errorCount: 0,
+                warningCount: 0,
+                errors: [],
+                warnings: [],
+                validationError: validationError || '模型校验器不可用。'
+            };
+        }
+
+        if (!valid) {
+            return {
+                state: 'fail',
+                label: errorCount > 0 ? `校验失败 (${errorCount} 错)` : '校验失败',
+                title: `模型校验未通过 (${source} / ${format})`,
+                format,
+                source,
+                errorCount,
+                warningCount,
+                errors,
+                warnings,
+                validationError: null
+            };
+        }
+
+        if (warningCount > 0) {
+            return {
+                state: 'warn',
+                label: `存在警告 (${warningCount})`,
+                title: `模型校验通过，存在警告 (${source} / ${format})`,
+                format,
+                source,
+                errorCount,
+                warningCount,
+                errors,
+                warnings,
+                validationError: null
+            };
+        }
+
+        return {
+            state: 'valid',
+            label: `已校验 · ${format}`,
+            title: `模型校验通过 (${source} / ${format})`,
+            format,
+            source,
+            errorCount: 0,
+            warningCount: 0,
+            errors: [],
+            warnings: [],
+            validationError: null
+        };
+    },
+
+    createVerificationBadge(info) {
+        const span = document.createElement('span');
+        span.className = `verify-badge verify-${info.state}`;
+        const tooltipParts = [info.title];
+        if (info.validationError) tooltipParts.push(info.validationError);
+        else if (info.errors && info.errors.length) tooltipParts.push(info.errors[0]);
+        else if (info.warnings && info.warnings.length) tooltipParts.push(info.warnings[0]);
+        span.title = tooltipParts.join(' — ');
+
+        const dot = document.createElement('span');
+        dot.className = 'verify-dot';
+        span.append(dot, document.createTextNode(info.label));
+        return span;
+    },
+
     renderList() {
         const body = document.getElementById('avatar-list-body');
         if (!Array.isArray(App.state.avatars)) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
-            td.colSpan = 5;
+            td.colSpan = 6;
             td.textContent = '音色列表格式错误';
             tr.appendChild(td);
             body.replaceChildren(tr);
@@ -45,6 +236,7 @@ const Avatars = {
             const id = App.getProp(a, 'id') ?? '';
             const name = App.getProp(a, 'name');
             const useV2 = App.getProp(a, 'useEngineV2');
+            const effectiveUseV2 = this.getEffectiveUseV2(a);
             const refs = App.getProp(a, 'references') || [];
 
             const engineLabel = useV2 === true ? 'V2' : (useV2 === false ? 'V1' : 'AUTO');
@@ -67,6 +259,12 @@ const Avatars = {
             badge.textContent = engineLabel;
             engineTd.appendChild(badge);
 
+            const verifyTd = document.createElement('td');
+            const modelId = App.getProp(a, 'modelId') || id;
+            const modelEntry = this.getModelCatalogEntry(modelId, effectiveUseV2);
+            const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
+            verifyTd.appendChild(this.createVerificationBadge(verifyInfo));
+
             const refsTd = document.createElement('td');
             refsTd.textContent = `${refs.length} 个`;
 
@@ -86,7 +284,7 @@ const Avatars = {
             deleteBtn.addEventListener('click', () => this.delete(deleteBtn.dataset.id));
 
             actionsTd.append(editBtn, ' ', deleteBtn);
-            tr.append(idTd, nameTd, engineTd, refsTd, actionsTd);
+            tr.append(idTd, nameTd, engineTd, verifyTd, refsTd, actionsTd);
             rows.push(tr);
         });
 
@@ -127,8 +325,12 @@ const Avatars = {
         engineSelect.onchange = onEngineChange;
 
         const idSelect = document.getElementById('edit-avatar-id');
-        idSelect.onchange = () => this.renderReferences();
+        idSelect.onchange = () => {
+            this.renderReferences();
+            this.renderEditorVerification();
+        };
 
+        this.renderEditorVerification();
         this.renderReferences();
         this.updateDefaultRefDropdown();
 
@@ -136,24 +338,43 @@ const Avatars = {
         editor.scrollIntoView({ behavior: 'smooth' });
     },
 
+    getEditorUseV2() {
+        const engineVal = document.getElementById('avatar-form').elements.UseEngineV2.value;
+        return engineVal === 'null' ? !!App.getProp(App.state.config, 'useEngineV2') : engineVal === 'true';
+    },
+
+    formatIdOptionLabel(entry, useV2) {
+        if (!entry.hasModel) return `${entry.id} · ⚠ 缺少模型`;
+        if (!entry.hasAvatar) return `${entry.id} · ⚠ 缺少音色目录`;
+        const modelEntry = this.getModelCatalogEntry(entry.id, useV2);
+        const info = this.classifyVerification(modelEntry, useV2, true);
+        if (info.state === 'valid') return `${entry.id} · 已校验 ✓`;
+        if (info.state === 'warn') return `${entry.id} · 存在警告 (${info.warningCount})`;
+        if (info.state === 'fail') return `${entry.id} · 校验失败 (${info.errorCount} 错)`;
+        return `${entry.id} · 未校验`;
+    },
+
     async loadIdOptions(currentId, isNew) {
         const idSelect = document.getElementById('edit-avatar-id');
-        const engineVal = document.getElementById('avatar-form').elements.UseEngineV2.value;
-        let useV2 = engineVal === 'null' ? !!App.getProp(App.state.config, 'useEngineV2') : engineVal === 'true';
+        const useV2 = this.getEditorUseV2();
 
         try {
-            const resp = await fetch(`/api/tts/fs/avatars?useV2=${useV2}`, { cache: 'no-cache' });
+            const [resp] = await Promise.all([
+                fetch(`/api/tts/fs/avatars?useV2=${useV2}`, { cache: 'no-cache' }),
+                App.state.modelCatalog ? Promise.resolve(App.state.modelCatalog) : this.fetchModelCatalog()
+            ]);
             const entries = await resp.json();
             const registeredIds = new Set(App.state.avatars.map(a => App.getProp(a, 'id')));
+            this.lastFsAvatarEntries = Array.isArray(entries) ? entries : [];
 
             const options = [];
             if (isNew) {
                 options.push(new Option('— 请选择 —', ''));
             }
             let hasCurrentId = false;
-            entries.forEach(e => {
+            this.lastFsAvatarEntries.forEach(e => {
                 if (isNew && registeredIds.has(e.id) && e.id !== currentId) return;
-                const label = e.id + (e.valid ? ' ✓' : (!e.hasModel ? ' ⚠ 缺少模型' : ' ⚠ 缺少音色目录'));
+                const label = this.formatIdOptionLabel(e, useV2);
                 const selected = e.id === currentId;
                 if (selected) hasCurrentId = true;
                 options.push(new Option(label, e.id, selected, selected));
@@ -164,11 +385,174 @@ const Avatars = {
             }
             idSelect.replaceChildren(...options);
             idSelect.disabled = !isNew;
+            this.renderEditorVerification();
         } catch (err) {
             const fallback = currentId
                 ? new Option(currentId, currentId, true, true)
                 : new Option('加载失败', '');
             idSelect.replaceChildren(fallback);
+            this.renderEditorVerification();
+        }
+    },
+
+    renderEditorVerification() {
+        const banner = document.getElementById('avatar-verification-banner');
+        if (!banner) return;
+
+        const idSelect = document.getElementById('edit-avatar-id');
+        const modelId = idSelect ? idSelect.value.trim() : '';
+        if (!modelId) {
+            banner.style.display = 'none';
+            banner.replaceChildren();
+            return;
+        }
+
+        const useV2 = this.getEditorUseV2();
+        const fsEntry = Array.isArray(this.lastFsAvatarEntries)
+            ? this.lastFsAvatarEntries.find(e => e.id === modelId)
+            : null;
+        const hasModelDir = fsEntry ? !!fsEntry.hasModel : true;
+        const avatarObj = (App.state.avatars || []).find(a => App.getProp(a, 'id') === modelId);
+        const effectiveModelId = App.getProp(avatarObj, 'modelId') || modelId;
+        const modelEntry = this.getModelCatalogEntry(effectiveModelId, useV2);
+        const info = this.classifyVerification(modelEntry, useV2, hasModelDir);
+
+        banner.className = `verify-banner verify-${info.state}`;
+        banner.style.display = 'block';
+
+        const header = document.createElement('div');
+        header.className = 'verify-banner-header';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'verify-banner-title';
+        const iconText = info.state === 'valid' ? '✓' : (info.state === 'fail' || info.state === 'missing' ? '✕' : '⚠');
+        const iconSpan = document.createElement('span');
+        iconSpan.textContent = iconText;
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = info.title;
+        titleWrap.append(iconSpan, titleSpan);
+
+        if (info.state !== 'missing' && info.state !== 'unavailable') {
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'verify-banner-meta';
+            metaSpan.textContent = `· ${info.errorCount} 错误 / ${info.warningCount} 警告`;
+            titleWrap.appendChild(metaSpan);
+        }
+
+        const reverifyBtn = document.createElement('button');
+        reverifyBtn.type = 'button';
+        reverifyBtn.id = 'avatar-reverify-btn';
+        reverifyBtn.className = 'verify-reverify-btn';
+        reverifyBtn.textContent = '↻ 重新校验';
+        reverifyBtn.addEventListener('click', () => this.reverifyModel(modelId, reverifyBtn));
+
+        header.append(titleWrap, reverifyBtn);
+
+        const fragment = document.createDocumentFragment();
+        fragment.appendChild(header);
+
+        const messages = document.createElement('div');
+        messages.className = 'verify-banner-messages';
+        let hasMessages = false;
+
+        if (info.state === 'unavailable' && info.validationError) {
+            const line = document.createElement('div');
+            line.className = 'verify-msg-warn';
+            line.textContent = info.validationError;
+            messages.appendChild(line);
+            hasMessages = true;
+        } else {
+            const topErrors = (info.errors || []).slice(0, 5);
+            topErrors.forEach(err => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-error';
+                line.textContent = err;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (info.errorCount > topErrors.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${info.errorCount - topErrors.length} 条错误`;
+                messages.appendChild(more);
+            }
+
+            const topWarnings = (info.warnings || []).slice(0, 5);
+            topWarnings.forEach(warn => {
+                const line = document.createElement('div');
+                line.className = 'verify-msg-warn';
+                line.textContent = `⚠ ${warn}`;
+                messages.appendChild(line);
+                hasMessages = true;
+            });
+            if (info.warningCount > topWarnings.length) {
+                const more = document.createElement('div');
+                more.className = 'verify-msg-more';
+                more.textContent = `... 另有 ${info.warningCount - topWarnings.length} 条警告`;
+                messages.appendChild(more);
+            }
+        }
+
+        if (hasMessages) fragment.appendChild(messages);
+        banner.replaceChildren(fragment);
+    },
+
+    async reverifyModel(modelId, btn) {
+        if (!modelId) return;
+        const origText = btn ? btn.textContent : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = '校验中...';
+        }
+        try {
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+                method: 'POST',
+                cache: 'no-cache'
+            });
+            if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try {
+                    const errBody = await resp.json();
+                    errMsg = errBody.message || errBody.error || errMsg;
+                } catch (_) { /* ignore */ }
+                throw new Error(errMsg);
+            }
+
+            const entry = await resp.json();
+            this.upsertModelCatalogEntry(entry);
+            this.renderList();
+
+            const idSelect = document.getElementById('edit-avatar-id');
+            const isNew = document.getElementById('edit-avatar-is-new')?.value === 'true';
+            if (idSelect && Array.isArray(this.lastFsAvatarEntries)) {
+                const useV2 = this.getEditorUseV2();
+                const fsEntry = this.lastFsAvatarEntries.find(e => e.id === modelId);
+                if (fsEntry) {
+                    const opt = Array.from(idSelect.options).find(o => o.value === modelId);
+                    if (opt) opt.textContent = this.formatIdOptionLabel(fsEntry, useV2);
+                }
+            }
+            this.renderEditorVerification();
+
+            const valid = !!App.getProp(entry, 'valid');
+            const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
+            const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            if (!validationAvailable) {
+                App.showToast('校验器不可用，无法完成模型校验', 'info');
+            } else if (valid) {
+                App.showToast(`模型 [${modelId}] 校验通过`);
+            } else {
+                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+            }
+        } catch (err) {
+            if (!err || !err.isAdminAuthError) {
+                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+            }
+        } finally {
+            if (btn && btn.isConnected) {
+                btn.disabled = false;
+                btn.textContent = origText || '↻ 重新校验';
+            }
         }
     },
 
@@ -382,6 +766,21 @@ const Avatars = {
             defaultReferenceId: elements['DefaultReferenceId'].value || 'default',
             references: App.state.currentEditingAvatar.references
         };
+
+        const effectiveUseV2 = this.getEditorUseV2();
+        const effectiveModelId = App.getProp(App.state.currentEditingAvatar, 'modelId') || updated.id;
+        const modelEntry = this.getModelCatalogEntry(effectiveModelId, effectiveUseV2);
+        const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
+        if (verifyInfo.state === 'unavailable') {
+            const reason = verifyInfo.validationError ? `\n原因: ${verifyInfo.validationError}` : '';
+            if (!confirm(`模型校验器当前不可用，无法确认音色 [${updated.id}] 的模型目录是否完整。${reason}\n\n确定仍要保存此音色配置吗？`)) {
+                return;
+            }
+        } else if (verifyInfo.state === 'fail') {
+            if (!confirm(`音色 [${updated.id}] 的模型校验未通过（${verifyInfo.errorCount} 个错误），合成时可能会失败。\n\n确定仍要保存此音色配置吗？`)) {
+                return;
+            }
+        }
 
         App.showLoading('正在保存音色并重载配置...');
         try {

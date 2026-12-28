@@ -83,24 +83,60 @@ namespace AstraTTS.Web.Middleware
                 return;
             }
 
+            ClearStaleStreamingHeaders(context.Response.Headers);
+
             if (retryAfterSeconds.HasValue)
             {
                 context.Response.Headers.RetryAfter = retryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
             }
 
+            bool redactInternalError = code == HttpStatusCode.InternalServerError && !_environment.IsDevelopment();
+            string message = redactInternalError ? GenericInternalServerErrorMessage : exception.Message;
+
+            if (OpenAIErrorResponses.IsOpenAIRoute(context))
+            {
+                await OpenAIErrorResponses.WriteAsync(
+                    context,
+                    (int)code,
+                    message,
+                    OpenAIErrorResponses.ResolveErrorType((int)code));
+                return;
+            }
+
             context.Response.ContentType = "application/json";
             context.Response.StatusCode = (int)code;
-
-            bool redactInternalError = code == HttpStatusCode.InternalServerError && !_environment.IsDevelopment();
 
             var result = JsonSerializer.Serialize(new
             {
                 success = false,
-                message = redactInternalError ? GenericInternalServerErrorMessage : exception.Message,
+                message,
                 type = redactInternalError ? GenericInternalServerErrorType : exception.GetType().Name
             });
 
             await context.Response.WriteAsync(result);
+        }
+
+        private static void ClearStaleStreamingHeaders(IHeaderDictionary headers)
+        {
+            headers.Remove("Content-Disposition");
+
+            List<string>? audioHeaderKeys = null;
+            foreach (var key in headers.Keys)
+            {
+                if (key.StartsWith("X-Audio-", StringComparison.OrdinalIgnoreCase))
+                {
+                    audioHeaderKeys ??= new List<string>();
+                    audioHeaderKeys.Add(key);
+                }
+            }
+
+            if (audioHeaderKeys != null)
+            {
+                foreach (var key in audioHeaderKeys)
+                {
+                    headers.Remove(key);
+                }
+            }
         }
     }
 }

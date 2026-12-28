@@ -5,7 +5,7 @@ namespace AstraTTS.Web.Models
         /// <summary>
         /// 待合成的文本。
         /// </summary>
-        public string Text { get; set; } = "";
+        public string? Text { get; set; }
 
         /// <summary>
         /// 音色 ID。不指定则使用默认音色。
@@ -75,6 +75,6 @@ namespace AstraTTS.Web.Models
     /// <summary>POST /api/tts/batch 请求体。</summary>
     public class TtsBatchRequest
     {
-        public List<TtsBatchItemRequest> Items { get; set; } = new();
+        public List<TtsBatchItemRequest>? Items { get; set; }
     }
 }

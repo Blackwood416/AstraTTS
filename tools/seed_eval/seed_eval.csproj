@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\AstraTTS.Core\AstraTTS.Core.csproj" />
+    <InternalsVisibleTo Include="AstraTTS.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

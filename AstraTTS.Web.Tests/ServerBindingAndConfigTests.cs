@@ -7,10 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
-    [CollectionDefinition(nameof(ConfigStateCollection), DisableParallelization = true)]
-    public class ConfigStateCollection { }
-
-    [Collection(nameof(ConfigStateCollection))]
+    [Collection(nameof(WebSharedStateCollection))]
     public class ServerBindingAndConfigTests
     {
         private sealed class FakeEngine : ITtsEngine

@@ -52,24 +52,101 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             { "w", new[] { "w" } }, { "y", new[] { "y" } }, { "v", new[] { "v" } }, { "vy", new[] { "v", "y" } },
         };
 
-        public JapaneseG2P(string dictPath, string? customDictPath = null)
+        // 有效日语音素集合（来源于 PhonemeMapping 映射结果及模型标点，并排除 UNK）
+        private static readonly HashSet<string> ValidJapanesePhonemes = BuildValidJapanesePhonemes();
+
+        private static HashSet<string> BuildValidJapanesePhonemes()
         {
-            _api = new OpenJTalkAPI();
-            _labelProvider = segment => _api.GetLabels(segment);
+            int unkId = Symbols.GetId("UNK");
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var mapped in PhonemeMapping.Values)
+            {
+                foreach (var ph in mapped)
+                {
+                    if (Symbols.GetId(ph) != unkId)
+                    {
+                        set.Add(ph);
+                    }
+                }
+            }
+            foreach (var punc in new[] { "!", "?", "…", ",", "." })
+            {
+                if (Symbols.GetId(punc) != unkId)
+                {
+                    set.Add(punc);
+                }
+            }
+            return set;
+        }
+
+        private static bool IsValidJapanesePhonemeSequence(string[] phones)
+        {
+            if (phones.Length == 0)
+                return false;
+
+            int unkId = Symbols.GetId("UNK");
+            foreach (var phone in phones)
+            {
+                if (!ValidJapanesePhonemes.Contains(phone) || Symbols.GetId(phone) == unkId)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public JapaneseG2P(string dictPath, string? customDictPath = null)
+            : this(
+                dictPath,
+                customDictPath,
+                openJTalkInitializer: path =>
+                {
+                    var api = new OpenJTalkAPI();
+                    // Note: userDictPath is for OpenJTalk's internal binary user dict, we use our own text-based dict
+                    bool initialized = api.Initialize(path, string.Empty);
+                    return (api, initialized, segment => api.GetLabels(segment));
+                })
+        {
+        }
+
+        internal JapaneseG2P(
+            string dictPath,
+            string? customDictPath,
+            Func<string, (OpenJTalkAPI? Api, bool Initialized, Func<string, IEnumerable<string>?> LabelProvider)> openJTalkInitializer)
+        {
+            ArgumentNullException.ThrowIfNull(openJTalkInitializer);
+
+            _api = null;
+            _labelProvider = _ => null;
             _dictPath = dictPath;
             _customDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
-            if (!Directory.Exists(dictPath))
+            if (string.IsNullOrWhiteSpace(dictPath) || !Directory.Exists(dictPath))
             {
                 Console.WriteLine($"[JapaneseG2P] Warning: Dictionary not found at {dictPath}");
                 LoadCustomDictionary(customDictPath);
                 return;
             }
 
-            lock (_lock)
+            try
             {
-                // Note: userDictPath is for OpenJTalk's internal binary user dict, we use our own text-based dict
-                _initialized = _api.Initialize(dictPath, string.Empty);
+                lock (_lock)
+                {
+                    var (api, initialized, labelProvider) = openJTalkInitializer(dictPath);
+                    _api = api;
+                    _initialized = initialized;
+                    _labelProvider = labelProvider ?? (_ => null);
+                }
+            }
+            catch (Exception ex) when (IsNativeLoadException(ex, out var rootCause))
+            {
+                Console.WriteLine(
+                    $"[JapaneseG2P] Warning: Failed to load OpenJTalk native library ({rootCause.GetType().Name}: {rootCause.Message}). Japanese G2P will be disabled.");
+                _api = null;
+                _initialized = false;
+                _labelProvider = _ => null;
+                LoadCustomDictionary(customDictPath);
+                return;
             }
 
             if (_initialized)
@@ -82,6 +159,21 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             }
 
             LoadCustomDictionary(customDictPath);
+        }
+
+        private static bool IsNativeLoadException(Exception ex, out Exception rootCause)
+        {
+            Exception current = ex;
+            while (current is TypeInitializationException tie && tie.InnerException != null)
+            {
+                current = tie.InnerException;
+            }
+
+            rootCause = current;
+            return ex is TypeInitializationException
+                || current is DllNotFoundException
+                || current is BadImageFormatException
+                || current is EntryPointNotFoundException;
         }
 
         internal JapaneseG2P(Func<string, IEnumerable<string>?> labelProvider, string? customDictPath = null, bool initialized = true)
@@ -101,26 +193,24 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
 
             try
             {
+                var parsed = CustomDictParser.ParseFile(path, "ja");
                 int count = 0;
-                foreach (var line in File.ReadAllLines(path))
+                int skipped = parsed.SkippedOtherLanguageCount;
+                foreach (var entry in parsed.Entries)
                 {
-                    if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#")) continue;
-                    var parts = line.Split('\t');
-                    if (parts.Length >= 2)
+                    if (!IsValidJapanesePhonemeSequence(entry.Tokens))
                     {
-                        string word = parts[0].Trim();
-                        string[] phones = parts[1].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (!string.IsNullOrEmpty(word) && phones.Length > 0)
-                        {
-                            _customDict[word] = phones;
-                            string normalizedWord = JapaneseTextNormalizer.Normalize(word);
-                            if (!string.IsNullOrEmpty(normalizedWord) && !_customDict.ContainsKey(normalizedWord))
-                            {
-                                _customDict[normalizedWord] = phones;
-                            }
-                            count++;
-                        }
+                        skipped++;
+                        continue;
                     }
+
+                    _customDict[entry.Word] = entry.Tokens;
+                    string normalizedWord = JapaneseTextNormalizer.Normalize(entry.Word);
+                    if (!string.IsNullOrEmpty(normalizedWord) && !_customDict.ContainsKey(normalizedWord))
+                    {
+                        _customDict[normalizedWord] = entry.Tokens;
+                    }
+                    count++;
                 }
                 _customDictKeys = _customDict.Keys
                     .OrderByDescending(k => k.Length)
@@ -128,6 +218,8 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                     .ToArray();
                 if (count > 0)
                     Console.WriteLine($"[JapaneseG2P] Loaded {count} custom Japanese words from {path}");
+                if (skipped > 0)
+                    Console.WriteLine($"[JapaneseG2P] Skipped {skipped} non-Japanese custom dictionary entries from {path}");
             }
             catch (Exception ex)
             {
@@ -220,7 +312,8 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                 foreach (var key in _customDictKeys)
                 {
                     if (key.Length <= text.Length - pos &&
-                        string.Compare(text, pos, key, 0, key.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                        string.Compare(text, pos, key, 0, key.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
+                        MatchesAsciiWordBoundaries(text, pos, key))
                     {
                         matchedKey = key;
                         break;
@@ -249,6 +342,21 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
             }
 
             return segments;
+        }
+
+        private static bool IsAsciiAlphanumeric(char c) =>
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+
+        private static bool MatchesAsciiWordBoundaries(string text, int pos, string key)
+        {
+            if (IsAsciiAlphanumeric(key[0]) && pos > 0 && IsAsciiAlphanumeric(text[pos - 1]))
+                return false;
+
+            int end = pos + key.Length;
+            if (IsAsciiAlphanumeric(key[^1]) && end < text.Length && IsAsciiAlphanumeric(text[end]))
+                return false;
+
+            return true;
         }
 
         private bool ProcessPlainSpan(string spanText, List<string> targetPhones)

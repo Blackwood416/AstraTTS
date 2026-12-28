@@ -42,7 +42,7 @@
     "MinTokenMultiplierJapanese": 1.7,
     "MinTokenMultiplierEnglish": 1.3,
     "MinTokenMultiplierOther": 0.5,
-    "SampleSteps": 4,
-    "CfgRate": 0.0
+    "SampleSteps": null,
+    "CfgRate": null
   }
 }

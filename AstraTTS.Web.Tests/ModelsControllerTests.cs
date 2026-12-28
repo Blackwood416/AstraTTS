@@ -308,5 +308,26 @@ namespace AstraTTS.Web.Tests
 
             Assert.NotNull(controller);
         }
+
+        [Fact]
+        public async Task Constructor_UsesRegisteredModelCatalogCache_WhenAvailableInDependencyInjection()
+        {
+            using var fixture = new ControllerFixture();
+            var cache = new ModelCatalogCache();
+            var services = new ServiceCollection();
+            services.AddSingleton(fixture.Sdk);
+            services.AddSingleton(cache);
+            services.AddLogging();
+            using var provider = services.BuildServiceProvider();
+
+            var controller = ActivatorUtilities.CreateInstance<ModelsController>(provider);
+            var result = await controller.GetModels(CancellationToken.None);
+
+            Assert.IsType<OkObjectResult>(result);
+            Assert.NotEmpty(cache.Entries);
+
+            cache.Clear();
+            Assert.Empty(cache.Entries);
+        }
     }
 }

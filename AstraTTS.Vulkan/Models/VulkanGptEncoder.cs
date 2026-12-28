@@ -270,7 +270,8 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
             }
             ulong cap = Math.Max(dlNeed, 32UL << 20);
             _downloadStaging = _runtime.Context.CreateBuffer(cap, VkBufferUsageFlags.TransferDst,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent | VkMemoryPropertyFlags.HostCached);
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostCached);
             _downloadPtr = _downloadStaging.Map();
         }
     }

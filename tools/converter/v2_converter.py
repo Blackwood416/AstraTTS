@@ -104,9 +104,9 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def load_checkpoint(path: str, desc: str = "Model") -> dict:
-    if torch is None:
-        raise ImportError("PyTorch (torch) is required to load model checkpoints.")
+def load_checkpoint(path: str, desc: str = "Model", *, allow_unsafe_pickle: bool = False) -> dict:
+    from _safe_torch_load import safe_torch_load
+
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{desc} file not found: {path}")
 
@@ -114,18 +114,14 @@ def load_checkpoint(path: str, desc: str = "Model") -> dict:
     logger.info(f"Loading {desc}: {os.path.basename(path)} ({size_mb:.2f} MB)...")
 
     try:
-        with open(path, "rb") as f:
-            header = f.read(2)
-        if header != b"PK":
-            logger.warning(f"  Missing 'PK' zip header in {desc}. Attempting memory patch...")
-            with open(path, "rb") as f:
-                data = b"PK" + f.read()
-            ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
-        else:
-            try:
-                ckpt = torch.load(path, map_location="cpu", weights_only=True)
-            except Exception:
-                ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        ckpt = safe_torch_load(
+            path,
+            map_location="cpu",
+            allow_unsafe_pickle=allow_unsafe_pickle,
+            patch_pk_header=True,
+            logger_obj=logger,
+            desc=desc,
+        )
     except Exception as e:
         logger.error(f"Failed to load checkpoint {path}: {e}")
         raise e
@@ -133,9 +129,7 @@ def load_checkpoint(path: str, desc: str = "Model") -> dict:
     return ckpt
 
 
-def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
-    if torch is None:
-        raise ImportError("PyTorch (torch) is required to extract checkpoint state_dicts.")
+def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, Any]:
     if isinstance(ckpt, dict):
         if "weight" in ckpt:
             weights = ckpt["weight"]
@@ -146,15 +140,22 @@ def extract_state_dict(ckpt: dict, prefix: str = "") -> dict[str, torch.Tensor]:
     else:
         weights = ckpt
 
-    cleaned: dict[str, torch.Tensor] = {}
+    torch_mod = sys.modules.get("torch")
+    tensor_type = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    cleaned: dict[str, Any] = {}
     for k, v in weights.items():
-        if isinstance(v, torch.Tensor):
-            clean_k = k
-            if clean_k.startswith("module."):
-                clean_k = clean_k[7:]
-            if clean_k.startswith("_orig_mod."):
-                clean_k = clean_k[10:]
-            cleaned[clean_k] = v.detach().cpu()
+        if isinstance(v, np.ndarray):
+            arr: Any = v
+        elif tensor_type is not None and isinstance(v, tensor_type):
+            arr = v.detach().cpu()
+        else:
+            continue
+        clean_k = k
+        if clean_k.startswith("module."):
+            clean_k = clean_k[7:]
+        if clean_k.startswith("_orig_mod."):
+            clean_k = clean_k[10:]
+        cleaned[clean_k] = arr
     return cleaned
 
 
@@ -379,6 +380,18 @@ def _build_graph_node_specs(
             raise ValueError(f"sovits.onnx node {PRELU_NODE_NAME}: slope input is not an initializer")
         anonymous_specs[prelu_node.input[1]] = (PRELU_WEIGHT_KEY, None, False, "prelu")
 
+        for codebook_init in (
+            "vq_model.quantizer.vq.layers.0._codebook.embed",
+            "quantizer.vq.layers.0._codebook.embed",
+        ):
+            if codebook_init in initializers:
+                explicit_named_specs[codebook_init] = (
+                    "quantizer.vq.layers.0._codebook.embed",
+                    (1024, 768),
+                    False,
+                    "codebook",
+                )
+
     elif graph_kind == "vq_encoder":
         from vq_encoder_safetensors import resolve_vq_encoder_initializers
 
@@ -484,6 +497,7 @@ def inject_weights_into_model(
 
     # 3. Remaining named initializers.
     unmatched_trainable: list[str] = []
+    non_trainable_skipped = 0
     for init in graph.initializer:
         init_name = init.name
         if init_name in handled:
@@ -494,6 +508,8 @@ def inject_weights_into_model(
             is_trainable = init.data_type in _TRAINABLE_DTYPES or init_name.startswith("onnx::")
             if is_trainable:
                 unmatched_trainable.append(init_name)
+            else:
+                non_trainable_skipped += 1
             continue
 
         target_dtype = np.float16 if init.data_type == TensorProto.FLOAT16 else np.float32
@@ -519,11 +535,12 @@ def inject_weights_into_model(
             f"{unmatched_trainable[:10]}"
         )
 
-    total_inits = len(graph.initializer)
+    total_inits = len(graph.initializer) - non_trainable_skipped
     stats = {
         "matched": matched,
         "anonymous_matched": anonymous_matched,
         "quantized_matched": quantized_matched,
+        "non_trainable_skipped": non_trainable_skipped,
         "total": total_inits,
         "unmatched": 0,
     }
@@ -981,6 +998,39 @@ def copy_or_link_base_models(template_dir: Path, out_dir: Path):
             shutil.copy2(str(src), str(dst))
 
 
+def _normalize_canonical_path(path: str | Path) -> str:
+    """Resolve symlinks and normalize path case on case-insensitive platforms."""
+    resolved = os.path.realpath(os.path.abspath(os.fspath(path)))
+    normalized = os.path.normcase(resolved)
+    if sys.platform == "darwin":
+        normalized = normalized.casefold()
+    return normalized
+
+
+def is_same_directory_path(path_a: str | Path | None, path_b: str | Path | None) -> bool:
+    """Return True when two directory paths resolve to the same canonical target."""
+    if not path_a or not path_b:
+        return False
+    real_a = os.path.realpath(os.path.abspath(os.fspath(path_a)))
+    real_b = os.path.realpath(os.path.abspath(os.fspath(path_b)))
+    if os.path.exists(real_a) and os.path.exists(real_b):
+        try:
+            if os.path.samefile(real_a, real_b):
+                return True
+        except OSError:
+            pass
+    return _normalize_canonical_path(real_a) == _normalize_canonical_path(real_b)
+
+
+def ensure_output_not_templates_dir(out_dir: str | Path, templates_dir: str | Path | None) -> None:
+    """Reject conversions whose output directory resolves to the shared template directory."""
+    if templates_dir and is_same_directory_path(out_dir, templates_dir):
+        raise ValueError(
+            f"输出目录 ({out_dir}) 不能与共享模板目录 ({templates_dir}) 相同，"
+            "请指定其他输出目录以免覆盖共享基础模型。"
+        )
+
+
 def convert_v2(
     gpt_path: str,
     sovits_path: str,
@@ -991,7 +1041,9 @@ def convert_v2(
     sv_emb_path: str | None = None,
     sv_model_path: str | None = None,
     allow_template_sv_emb: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> dict[str, Any]:
+    ensure_output_not_templates_dir(out_dir, templates_dir)
     out = Path(out_dir)
     tmpl = Path(templates_dir)
 
@@ -999,8 +1051,8 @@ def convert_v2(
         raise FileNotFoundError(f"V2 ONNX templates directory not found: {tmpl}")
 
     # 1. Load and strictly validate checkpoints before touching out_dir.
-    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint")
-    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint")
+    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
+    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
 
     gpt_sd = extract_state_dict(gpt_raw)
     sovits_sd = extract_state_dict(sovits_raw)
@@ -1128,6 +1180,10 @@ def main(argv: list[str] | None = None):
                         help="显式声明 v5 变体（v5 checkpoint 一般不声明 model.version）")
     parser.add_argument("--upstream", type=str, default=None,
                         help="GPT-SoVITS 上游 checkout 路径（默认自动探测 %%TEMP%%/GPT-SoVITS-upstream）")
+    parser.add_argument("--strict-upstream", action="store_true",
+                        help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
     parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
@@ -1149,7 +1205,11 @@ def main(argv: list[str] | None = None):
         from v5_export import detect_version, load_checkpoint as load_v5_checkpoint
 
         try:
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
             detect_version(preloaded, None)
             is_v5 = True
             logger.info("检测到 v5 SoVITS 结构，进入真实导出路径")
@@ -1166,6 +1226,11 @@ def main(argv: list[str] | None = None):
             "找不到共享基础模型目录（--templates）。v2/v5 都需要其中的 "
             "bert/ssl/gpt_encoder/gpt_step 等子图，否则产出的模型目录无法加载。"
         )
+    if is_same_directory_path(args.out, templates):
+        parser.error(
+            f"输出目录 (--out) 不能与共享模板目录 (--templates) 相同: {templates}。"
+            "请指定其他输出目录（如 resources/models_v2/<avatar_id>），以免覆盖共享基础模型。"
+        )
 
     if is_v5:
         if not args.vocoder:
@@ -1175,7 +1240,11 @@ def main(argv: list[str] | None = None):
         if preloaded is None:
             from v5_export import load_checkpoint as load_v5_checkpoint
 
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
 
         export_v5(
             sovits_path=args.sovits,
@@ -1188,6 +1257,8 @@ def main(argv: list[str] | None = None):
             ckpt=preloaded,
             precision=args.precision or "fp16-weights",
             gpt_path=args.gpt,
+            strict_upstream=args.strict_upstream,
+            allow_unsafe_pickle=args.allow_unsafe_pickle,
         )
         if not args.no_native:
             from native_safetensors import convert_model as convert_native
@@ -1198,6 +1269,7 @@ def main(argv: list[str] | None = None):
                 fmt="v5",
                 vocoder=Path(args.vocoder),
                 verify=not args.skip_verify,
+                allow_unsafe_pickle=args.allow_unsafe_pickle,
             )
         return
 
@@ -1212,6 +1284,7 @@ def main(argv: list[str] | None = None):
         sv_emb_path=args.sv_emb,
         sv_model_path=args.sv_model,
         allow_template_sv_emb=args.allow_template_sv_emb,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
     )
     if not args.no_native:
         from native_safetensors import convert_model as convert_native

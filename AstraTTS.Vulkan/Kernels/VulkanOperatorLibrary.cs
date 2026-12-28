@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-
 namespace AstraTTS.Vulkan;
 
 public enum VulkanActivation : uint
@@ -24,6 +22,7 @@ public sealed class VulkanOperatorLibrary : IDisposable
     private readonly VulkanPipelineCache _cache;
     private readonly bool _ownsCache;
     private readonly Dictionary<(string Shader, uint PushSize, int Bindings), VulkanComputePipeline> _pipelines = new();
+    private readonly Func<string, uint, int, VulkanComputePipeline>? _pipelineFactory;
     private bool _disposed;
 
     public VulkanOperatorLibrary(VulkanContext context, VulkanPipelineCache? cache = null)
@@ -41,115 +40,129 @@ public sealed class VulkanOperatorLibrary : IDisposable
         }
     }
 
+    internal VulkanOperatorLibrary(VulkanContext context, Func<string, uint, int, VulkanComputePipeline> pipelineFactory)
+    {
+        Context = context ?? throw new ArgumentNullException(nameof(context));
+        _cache = null!;
+        _ownsCache = false;
+        _pipelineFactory = pipelineFactory ?? throw new ArgumentNullException(nameof(pipelineFactory));
+    }
+
     public VulkanComputePipeline GetPipeline(string shader, uint pushConstantSize, int bindingCount)
     {
         var key = (shader, pushConstantSize, bindingCount);
-        if (_pipelines.TryGetValue(key, out var pipe)) return pipe;
-        pipe = new VulkanComputePipeline(Context, shader, pushConstantSize, bindingCount, _cache);
-        _pipelines[key] = pipe;
-        return pipe;
-    }
-
-    public void Dispatch(string shader, uint pushConstantSize, int bindingCount,
-        VulkanBufferSlice[] slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1)
-    {
-        if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
-        if (pushConstants.Length != pushConstantSize)
-            throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
-        var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
-        var pc = pushConstants.ToArray();
         lock (Context.SyncRoot)
         {
-            pipe.SetBufferSlices(slices);
-            Context.ResetCommandBuffer();
-            Context.BeginCommandBuffer();
-            pipe.Record(Context.CommandBuffer, gx, gy, gz, pc);
-            Context.EndCommandBuffer();
-            Context.SubmitAndWait();
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
+            if (_pipelines.TryGetValue(key, out var pipe)) return pipe;
+            pipe = _pipelineFactory != null
+                ? _pipelineFactory(shader, pushConstantSize, bindingCount)
+                : new VulkanComputePipeline(Context, shader, pushConstantSize, bindingCount, _cache);
+            _pipelines[key] = pipe;
+            return pipe;
         }
     }
 
-    private static byte[] MakePush(params uint[] words)
+    public void Dispatch(string shader, uint pushConstantSize, int bindingCount,
+        ReadOnlySpan<VulkanBufferSlice> slices, ReadOnlySpan<byte> pushConstants, uint gx, uint gy = 1, uint gz = 1)
     {
-        var bytes = new byte[words.Length * 4];
-        for (int i = 0; i < words.Length; i++)
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), words[i]);
-        return bytes;
+        if (pushConstants.Length != pushConstantSize)
+            throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
+        lock (Context.SyncRoot)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
+            var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
+            pipe.SetBufferSlices(slices);
+            Context.ResetCommandBuffer();
+            Context.BeginCommandBuffer();
+            pipe.Record(Context.CommandBuffer, gx, gy, gz, pushConstants);
+            Context.EndCommandBuffer();
+            Context.SubmitAndWait();
+        }
     }
 
     private static uint F32Bits(float v) => BitConverter.SingleToUInt32Bits(v);
 
     public void Fill(VulkanBufferSlice output, uint count, float value)
     {
-        Dispatch("fill_f32", 8, 1, new[] { output }, MakePush(count, F32Bits(value)), (count + 255) / 256);
+        Dispatch("fill_f32", 8, 1, [output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count, F32Bits(value) }), (count + 255) / 256);
     }
 
     public void Copy(VulkanBufferSlice src, VulkanBufferSlice dst, uint count)
     {
-        Dispatch("copy_f32", 4, 2, new[] { src, dst }, MakePush(count), (count + 255) / 256);
+        Dispatch("copy_f32", 4, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (count + 255) / 256);
     }
 
     public void Transpose2D(VulkanBufferSlice src, VulkanBufferSlice dst, uint rows, uint cols)
     {
         uint gx = (cols + 31) / 32;
         uint gy = (rows + 31) / 32;
-        Dispatch("transpose2d_f32", 8, 2, new[] { src, dst }, MakePush(rows, cols), gx, gy);
+        Dispatch("transpose2d_f32", 8, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { rows, cols }), gx, gy);
     }
 
     public void ConvertF32ToBf16(VulkanBufferSlice src, VulkanBufferSlice dst, uint count)
     {
         uint pairs = (count + 1) / 2;
-        Dispatch("convert_f32_to_bf16", 4, 2, new[] { src, dst }, MakePush(count), (pairs + 255) / 256);
+        Dispatch("convert_f32_to_bf16", 4, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (pairs + 255) / 256);
     }
 
     public void ConvertF32ToFp16(VulkanBufferSlice src, VulkanBufferSlice dst, uint count)
     {
         uint pairs = (count + 1) / 2;
-        Dispatch("convert_f32_to_fp16", 4, 2, new[] { src, dst }, MakePush(count), (pairs + 255) / 256);
+        Dispatch("convert_f32_to_fp16", 4, 2, [src, dst],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (pairs + 255) / 256);
     }
 
     public void LayerNorm(VulkanBufferSlice x, VulkanBufferSlice gamma, VulkanBufferSlice beta,
         VulkanBufferSlice output, uint rows, uint cols, float eps)
     {
-        Dispatch("layernorm_f32", 16, 4, new[] { x, gamma, beta, output },
-            MakePush(rows, cols, F32Bits(eps), 0), rows);
+        Dispatch("layernorm_f32", 16, 4, [x, gamma, beta, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { rows, cols, F32Bits(eps), 0 }), rows);
     }
 
     public void Modulate(VulkanBufferSlice x, VulkanBufferSlice shift, VulkanBufferSlice scale,
         VulkanBufferSlice output, uint rows, uint cols)
     {
         uint total = checked(rows * cols);
-        Dispatch("modulate_f32", 8, 4, new[] { x, shift, scale, output },
-            MakePush(rows, cols), (total + 255) / 256);
+        Dispatch("modulate_f32", 8, 4, [x, shift, scale, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { rows, cols }), (total + 255) / 256);
     }
 
     public void BiasAct(VulkanBufferSlice x, VulkanBufferSlice bias, VulkanBufferSlice output,
         uint rows, uint cols, VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
         uint total = checked(rows * cols);
-        Dispatch("bias_act_f32", 16, 3, new[] { x, bias, output },
-            MakePush(rows, cols, (uint)activation, F32Bits(param)), (total + 255) / 256);
+        Dispatch("bias_act_f32", 16, 3, [x, bias, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { rows, cols, (uint)activation, F32Bits(param) }), (total + 255) / 256);
     }
 
     public void Axpy(VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice output, uint count, float alpha = 1f)
     {
-        Dispatch("axpy_f32", 8, 3, new[] { a, b, output }, MakePush(count, F32Bits(alpha)), (count + 255) / 256);
+        Dispatch("axpy_f32", 8, 3, [a, b, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count, F32Bits(alpha) }), (count + 255) / 256);
     }
 
     public void MatVec(VulkanBufferSlice w, VulkanBufferSlice x, VulkanBufferSlice y, uint n, uint k)
     {
-        Dispatch("matvec_f32", 8, 3, new[] { w, x, y }, MakePush(n, k), (n + 255) / 256);
+        Dispatch("matvec_f32", 8, 3, [w, x, y],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { n, k }), (n + 255) / 256);
     }
 
     public void DenormMel(VulkanBufferSlice input, VulkanBufferSlice output, uint count)
     {
-        Dispatch("denorm_mel_f32", 4, 2, new[] { input, output }, MakePush(count), (count + 255) / 256);
+        Dispatch("denorm_mel_f32", 4, 2, [input, output],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { count }), (count + 255) / 256);
     }
 
     /// <summary>Row-major C[M,N] = A[M,K] * B[K,N]; arbitrary M/N/K with bounds checks.</summary>
     public void GemmF32(VulkanBufferSlice a, VulkanBufferSlice b, VulkanBufferSlice c, uint m, uint n, uint k)
     {
-        Dispatch("gemm_f32", 12, 3, new[] { a, b, c }, MakePush(m, n, k), (n + 63) / 64, (m + 63) / 64);
+        Dispatch("gemm_f32", 12, 3, [a, b, c],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { m, n, k }), (n + 63) / 64, (m + 63) / 64);
     }
 
     /// <summary>Padded row-major FP16 cooperative-matrix GEMM: M,N multiples of 64; K multiple of 16.</summary>
@@ -157,7 +170,8 @@ public sealed class VulkanOperatorLibrary : IDisposable
     {
         if ((mPadded % 64) != 0 || (nPadded % 64) != 0 || (kPadded % 16) != 0)
             throw new ArgumentException("Cooperative matrix GEMM requires M,N multiples of 64 and K multiple of 16");
-        Dispatch("gemm_fp16_cm", 12, 3, new[] { a, b, c }, MakePush(mPadded, nPadded, kPadded), nPadded / 64, mPadded / 64);
+        Dispatch("gemm_fp16_cm", 12, 3, [a, b, c],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { mPadded, nPadded, kPadded }), nPadded / 64, mPadded / 64);
     }
 
     /// <summary>Padded row-major BF16 cooperative-matrix GEMM: M,N multiples of 64; K multiple of 16.</summary>
@@ -165,15 +179,19 @@ public sealed class VulkanOperatorLibrary : IDisposable
     {
         if ((mPadded % 64) != 0 || (nPadded % 64) != 0 || (kPadded % 16) != 0)
             throw new ArgumentException("Cooperative matrix GEMM requires M,N multiples of 64 and K multiple of 16");
-        Dispatch("gemm_bf16_cm", 12, 3, new[] { a, b, c }, MakePush(mPadded, nPadded, kPadded), nPadded / 64, mPadded / 64);
+        Dispatch("gemm_bf16_cm", 12, 3, [a, b, c],
+            VulkanCfmOps.AsPushBytes(stackalloc uint[] { mPadded, nPadded, kPadded }), nPadded / 64, mPadded / 64);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        foreach (var p in _pipelines.Values) p.Dispose();
-        _pipelines.Clear();
-        if (_ownsCache) _cache.Dispose();
+        lock (Context.SyncRoot)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var p in _pipelines.Values) p.Dispose();
+            _pipelines.Clear();
+            if (_ownsCache) _cache.Dispose();
+        }
     }
 }

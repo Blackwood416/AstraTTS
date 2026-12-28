@@ -70,18 +70,26 @@ namespace AstraTTS.Core.Config
         public string GetModelsV2Dir(string avatarId) => Path.Combine(ModelsV2BaseDir, avatarId);
 
         /// <summary>
+        /// 运行时模型目录 ID 覆盖（仅由多模型路由器按池设置，不持久化到配置文件）。
+        /// 非空时 <see cref="ModelsV1Dir"/> 与 <see cref="ModelsV2Dir"/> 使用该值，否则回退到 <see cref="DefaultAvatarId"/>。
+        /// </summary>
+        [JsonIgnore]
+        [YamlIgnore]
+        internal string? RuntimeModelId { get; set; }
+
+        /// <summary>
         /// 获取默认 Avatar 的 V1 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
         [YamlIgnore]
-        public string ModelsV1Dir => GetModelsV1Dir(DefaultAvatarId);
+        public string ModelsV1Dir => GetModelsV1Dir(string.IsNullOrWhiteSpace(RuntimeModelId) ? DefaultAvatarId : RuntimeModelId!);
 
         /// <summary>
         /// 获取默认 Avatar 的 V2 模型目录 (兼容旧代码)
         /// </summary>
         [JsonIgnore]
         [YamlIgnore]
-        public string ModelsV2Dir => GetModelsV2Dir(DefaultAvatarId);
+        public string ModelsV2Dir => GetModelsV2Dir(string.IsNullOrWhiteSpace(RuntimeModelId) ? DefaultAvatarId : RuntimeModelId!);
 
         // ============================================================
         // V1 引擎模型路径
@@ -373,6 +381,9 @@ namespace AstraTTS.Core.Config
         /// <summary>Vulkan 物理设备索引；-1 = 自动选择（优先独显 + 显存 + cooperative matrix）。</summary>
         public int VulkanDeviceIndex { get; set; } = -1;
 
+        /// <summary>是否允许在自动选择 Vulkan 设备时使用软件 CPU 驱动（如 llvmpipe / SwiftShader，默认 false）。显式指定 VulkanDeviceIndex >= 0 或设置环境变量 ASTRATTS_VK_ALLOW_SOFTWARE=1 也可启用。</summary>
+        public bool VulkanAllowSoftwareDevice { get; set; } = false;
+
         /// <summary>是否启用 Vulkan Validation Layer（开发/测试用，默认 false）。</summary>
         public bool VulkanValidation { get; set; } = false;
 
@@ -442,10 +453,23 @@ namespace AstraTTS.Core.Config
         public int PoolCapacity { get; set; } = 1;
 
         /// <summary>
-        /// 单个模型池等待队列的最大长度（High + Normal 合计）。默认 64。
+        /// 单个模型池等待队列的最大长度（未分别设置 <see cref="MaxHighQueueDepth"/> / <see cref="MaxNormalQueueDepth"/> 时的总上限）。默认 64。
         /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// 仅设置本字段时，默认会为 High 优先级保留一部分队列配额（约 25%，至少 1），避免 Normal 批处理打满队列导致交互式流式请求被拒。
         /// </summary>
         public int MaxQueueDepth { get; set; } = 64;
+
+        /// <summary>
+        /// High 优先级（交互式流式）等待队列的最大长度。留空时从 <see cref="MaxQueueDepth"/> 自动派生预留配额。
+        /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int? MaxHighQueueDepth { get; set; }
+
+        /// <summary>
+        /// Normal 优先级（非流式/批量）等待队列的最大长度。留空时从 <see cref="MaxQueueDepth"/> 扣除 High 预留配额后派生。
+        /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int? MaxNormalQueueDepth { get; set; }
 
         /// <summary>
         /// 等待引擎租约（及 ffmpeg 编码槽位）的超时时间（毫秒）。默认 30000（30 秒）。
@@ -584,14 +608,16 @@ namespace AstraTTS.Core.Config
             public float MinTokenMultiplierOther { get; set; } = 0.5f;
 
             /// <summary>
-            /// V5 条件流匹配 (CFM) ODE 积分步数 (默认 4 步)。
+            /// V5 条件流匹配 (CFM) ODE 积分步数（合法值 4/8/16/32）。
+            /// 留空时使用模型 config.json 的 export_options.sample_steps（缺省回退 4）。
             /// </summary>
-            public int SampleSteps { get; set; } = 4;
+            public int? SampleSteps { get; set; }
 
             /// <summary>
-            /// V5 条件流匹配 (CFM) CFG 系数 (默认 0.0)。
+            /// V5 条件流匹配 (CFM) CFG 系数（合法范围 [0, 2]）。
+            /// 留空时使用模型 config.json 的 export_options.cfg_rate（缺省回退 0.0）。
             /// </summary>
-            public float CfgRate { get; set; } = 0.0f;
+            public float? CfgRate { get; set; }
 
             /// <summary>
             /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
@@ -673,6 +699,12 @@ namespace AstraTTS.Core.Config
         /// 同时作为 converter/probe 与 converter/run 的 python 参数白名单来源。
         /// </summary>
         public string? ConverterPython { get; set; }
+
+        /// <summary>
+        /// V5 模型转换器使用的 GPT-SoVITS 上游源码目录。仅允许通过磁盘 config.yaml 修改，
+        /// 同时作为 converter/run 的 upstream 参数白名单来源（与环境变量 GPT_SOVITS_UPSTREAM 并列）。
+        /// </summary>
+        public string? ConverterUpstream { get; set; }
 
         // ============================================================
         // 环境变量密钥覆盖（不持久化回磁盘）
@@ -784,7 +816,12 @@ namespace AstraTTS.Core.Config
         public static TTSConfig DeserializeFile(string path)
         {
             var fullPath = Path.GetFullPath(path);
-            var content = File.ReadAllText(fullPath);
+            string content;
+            using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+            {
+                content = reader.ReadToEnd();
+            }
             if (string.IsNullOrWhiteSpace(content))
                 throw new InvalidDataException($"Config file '{fullPath}' is empty.");
 
@@ -850,7 +887,7 @@ namespace AstraTTS.Core.Config
         {
             var fullPath = Path.GetFullPath(path);
             var dir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(dir))
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
             }
@@ -884,28 +921,70 @@ namespace AstraTTS.Core.Config
 
             try
             {
-                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                WriteAllTextFlush(tempPath, FileMode.CreateNew, content);
+                // Retry atomic replacement briefly when a concurrent reader temporarily holds the target
+                // on Windows (sharing violation); fall back to in-place write only if replacement still fails.
+                for (int attempt = 1; ; attempt++)
                 {
-                    writer.Write(content);
-                    writer.Flush();
-                    fs.Flush(flushToDisk: true);
+                    try
+                    {
+                        File.Move(tempPath, fullPath, overwrite: true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 20)
+                    {
+                        Thread.Sleep(5);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                TryDeleteFile(tempPath);
+
+                // In hardened containers (e.g. root-owned /app with app-owned /app/config.yaml)
+                // or Linux single-file bind mounts (rename -> EBUSY), fall back to truncating and
+                // overwriting the existing target file in place.
+                if (File.Exists(fullPath))
+                {
+                    try
+                    {
+                        WriteAllTextFlush(fullPath, FileMode.Truncate, content);
+                        return;
+                    }
+                    catch
+                    {
+                        // Rethrow the original exception below if the in-place write fails.
+                    }
                 }
 
-                File.Move(tempPath, fullPath, overwrite: true);
+                throw;
             }
             catch
             {
-                try
-                {
-                    if (File.Exists(tempPath))
-                        File.Delete(tempPath);
-                }
-                catch
-                {
-                    // best effort cleanup
-                }
+                TryDeleteFile(tempPath);
                 throw;
+            }
+        }
+
+        private static void WriteAllTextFlush(string path, FileMode mode, string content)
+        {
+            using var fs = new FileStream(path, mode, FileAccess.Write, FileShare.None);
+            using var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            writer.Write(content);
+            writer.Flush();
+            fs.Flush(flushToDisk: true);
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch
+            {
+                // best effort cleanup
             }
         }
 
@@ -922,6 +1001,7 @@ namespace AstraTTS.Core.Config
                 _openAIApiKeyFromEnv = _openAIApiKeyFromEnv,
                 _persistedOpenAIApiKey = _persistedOpenAIApiKey,
                 DefaultAvatarId = DefaultAvatarId,
+                RuntimeModelId = RuntimeModelId,
                 Avatars = Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
                 UseEngineV2 = UseEngineV2,
 
@@ -954,6 +1034,7 @@ namespace AstraTTS.Core.Config
                     : null,
                 V2Accelerator = V2Accelerator,
                 VulkanDeviceIndex = VulkanDeviceIndex,
+                VulkanAllowSoftwareDevice = VulkanAllowSoftwareDevice,
                 VulkanValidation = VulkanValidation,
                 VulkanModules = VulkanModules != null
                     ? new List<string>(VulkanModules)
@@ -969,6 +1050,8 @@ namespace AstraTTS.Core.Config
                 IntraOpAllowSpinning = IntraOpAllowSpinning,
                 PoolCapacity = PoolCapacity,
                 MaxQueueDepth = MaxQueueDepth,
+                MaxHighQueueDepth = MaxHighQueueDepth,
+                MaxNormalQueueDepth = MaxNormalQueueDepth,
                 QueueTimeoutMs = QueueTimeoutMs,
                 QueueRetryAfterSeconds = QueueRetryAfterSeconds,
                 MaxConsecutiveHighPriorityLeases = MaxConsecutiveHighPriorityLeases,
@@ -1003,6 +1086,7 @@ namespace AstraTTS.Core.Config
                     ? new List<string>(AllowedBrowseRoots)
                     : null,
                 ConverterPython = ConverterPython,
+                ConverterUpstream = ConverterUpstream,
             };
         }
 

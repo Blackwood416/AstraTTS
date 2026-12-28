@@ -11,7 +11,8 @@ public sealed class VulkanRuntime : IDisposable
     public VulkanOperatorLibrary Ops { get; }
     /// <summary>Serializes Vulkan model execution across shared engine instances (single command buffer/graph recorder).</summary>
     public object ExecutionLock { get; } = new();
-    private bool _disposed;
+    private int _disposed;
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public VulkanRuntime(VulkanContext context, VulkanPipelineCache cache, VulkanOperatorLibrary ops)
     {
@@ -20,9 +21,9 @@ public sealed class VulkanRuntime : IDisposable
         Ops = ops;
     }
 
-    public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false)
+    public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false, bool allowSoftwareDevice = false)
     {
-        var ctx = VulkanContext.Create(deviceIndex, validation, requirePushDescriptors: true);
+        var ctx = VulkanContext.Create(deviceIndex, validation, requirePushDescriptors: true, allowSoftwareDevice: allowSoftwareDevice);
         VulkanPipelineCache? cache = null;
         try
         {
@@ -45,8 +46,7 @@ public sealed class VulkanRuntime : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { Ops?.Dispose(); } catch { }
         try { PipelineCache?.Dispose(); } catch { }
         try { Context?.Dispose(); } catch { }

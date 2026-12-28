@@ -521,15 +521,102 @@ class VerifyModelDirTests(unittest.TestCase):
             )
 
     def test_export_options_precision_and_numeric_check(self) -> None:
-        # Valid precision and numeric_check.
+        full_v5_numeric_check = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+        }
+
+        # Valid precision, verified=True, and full 7-subgraph V5 ORT parity numeric_check.
         cfg_ok = make_v5_config()
         cfg_ok["export_options"]["precision"] = "fp16-weights"
-        cfg_ok["export_options"]["numeric_check"] = {"cfm_step_80": 1.2e-5, "vocoder_60": 3.0e-3}
+        cfg_ok["export_options"]["verified"] = True
+        cfg_ok["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
         ok_dir = make_model_dir(self.root / "cfg_ok", "v5", config=cfg_ok)
         report = self._verify(ok_dir, strict=True)
         self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["files"]["config.json"]["warnings"], [])
         self.assertEqual(report["files"]["config.json"].get("precision"), "fp16-weights")
-        self.assertEqual(report["files"]["config.json"].get("numeric_check_count"), 2)
+        self.assertIs(report["files"]["config.json"].get("verified"), True)
+        self.assertEqual(report["files"]["config.json"].get("numeric_check_count"), 7)
+
+        # export_options.verified=False must fail even if numeric_check is populated.
+        cfg_unverified = make_v5_config()
+        cfg_unverified["export_options"]["precision"] = "fp16-weights"
+        cfg_unverified["export_options"]["verified"] = False
+        cfg_unverified["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
+        unverified_dir = make_model_dir(self.root / "cfg_unverified", "v5", config=cfg_unverified)
+        for strict in (False, True):
+            report = self._verify(unverified_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("export_options.verified is false" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Non-boolean export_options.verified must fail when present.
+        for label, bad_verified in (("str", "true"), ("int", 1), ("none", None)):
+            cfg_bad_ver = make_v5_config()
+            cfg_bad_ver["export_options"]["verified"] = bad_verified
+            cfg_bad_ver["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
+            bad_ver_dir = make_model_dir(self.root / f"cfg_bad_ver_{label}", "v5", config=cfg_bad_ver)
+            report = self._verify(bad_ver_dir)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("export_options.verified must be a boolean" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Legacy 11-key --no_verify V5 config (no verified field, only pre-FP16 PyTorch wrapper keys)
+        # must fail in both default and --strict modes.
+        legacy_wrapper_only_nc = {
+            "cfm_upstream_eq_80_pos": 1.0e-6,
+            "cfm_upstream_eq_80_neg": 1.0e-6,
+            "cfm_upstream_eq_173_pos": 1.0e-6,
+            "cfm_upstream_eq_173_neg": 1.0e-6,
+            "cfm_masked_ones_80": 1.0e-6,
+            "cfm_masked_ones_173": 1.0e-6,
+            "cfm_masked_ones_440": 1.0e-6,
+            "cfm_pad_80_to_128": 1.0e-6,
+            "cfm_pad_173_to_192": 1.0e-6,
+            "cfm_pad_173_to_256": 1.0e-6,
+            "cfm_pad_440_to_512": 1.0e-6,
+        }
+        cfg_legacy = make_v5_config()
+        cfg_legacy["export_options"]["precision"] = "fp16-weights"
+        cfg_legacy["export_options"]["numeric_check"] = legacy_wrapper_only_nc
+        legacy_dir = make_model_dir(self.root / "cfg_legacy_no_verify", "v5", config=cfg_legacy)
+        for strict in (False, True):
+            report = self._verify(legacy_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("contains no V5 ONNX Runtime parity keys" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Partial V5 ORT parity coverage: warning in default mode, error in --strict mode.
+        # Specifically verify cfm_step_masked_ does NOT satisfy unmasked cfm_step.
+        cfg_partial = make_v5_config()
+        cfg_partial["export_options"]["numeric_check"] = {
+            k: v for k, v in full_v5_numeric_check.items() if k != "cfm_step_80"
+        }
+        partial_dir = make_model_dir(self.root / "cfg_partial_nc", "v5", config=cfg_partial)
+        default_partial = self._verify(partial_dir, strict=False)
+        self.assertTrue(default_partial["valid"], default_partial["errors"])
+        self.assertTrue(
+            any("missing V5 ONNX Runtime parity keys" in w and "cfm_step" in w for w in default_partial["warnings"]),
+            default_partial["warnings"],
+        )
+        strict_partial = self._verify(partial_dir, strict=True)
+        self.assertFalse(strict_partial["valid"])
+        self.assertTrue(
+            any("missing V5 ONNX Runtime parity keys" in e and "cfm_step" in e for e in strict_partial["errors"]),
+            strict_partial["errors"],
+        )
 
         # Invalid precision.
         cfg_prec = make_v5_config()
@@ -621,6 +708,20 @@ class VerifyModelDirTests(unittest.TestCase):
             native_safetensors.convert_model(model_dir, fmt="v2", verify=True)
         self.assertTrue(captured_kwargs.get("check_sources"))
         self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertTrue(captured_kwargs.get("strict"))
+
+        # Legacy V2 directory without provenance should keep non-strict verification mode.
+        legacy_dir = make_model_dir(self.root / "src_hash_legacy", "v2", include_bert=True, include_v2_provenance=False)
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(legacy_dir, fmt="v2", verify=True)
+        self.assertTrue(captured_kwargs.get("check_sources"))
+        self.assertTrue(captured_kwargs.get("check_values"))
+        self.assertFalse(captured_kwargs.get("strict"))
 
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib
@@ -648,6 +749,7 @@ class VerifyModelDirTests(unittest.TestCase):
                 return _Arr([v < other for v in self._vals])
 
         fake_np = types.ModuleType("numpy")
+        fake_np.ndarray = _Arr
         fake_np.isfinite = lambda a: _Arr([math.isfinite(x) for x in (a._vals if isinstance(a, _Arr) else [v for row in a for v in row])])
         fake_np.diff = lambda a: _Arr([a._vals[i + 1] - a._vals[i] for i in range(len(a._vals) - 1)])
         fake_np.all = lambda seq: all(seq._vals if isinstance(seq, _Arr) else seq)
@@ -657,9 +759,10 @@ class VerifyModelDirTests(unittest.TestCase):
         fake_onnx = types.ModuleType("onnx")
         fake_onnx.numpy_helper = types.SimpleNamespace()
 
-        fake_st = types.ModuleType("safetensors")
-        fake_st_np = types.ModuleType("safetensors.numpy")
-        fake_st_np.save_file = lambda *args, **kwargs: None
+        fake_safetensors = types.ModuleType("safetensors")
+        fake_safetensors_np = types.ModuleType("safetensors.numpy")
+        fake_safetensors_np.save_file = lambda *args, **kwargs: None
+        fake_safetensors.numpy = fake_safetensors_np
 
         with mock.patch.dict(
             sys.modules,
@@ -667,67 +770,110 @@ class VerifyModelDirTests(unittest.TestCase):
                 "numpy": fake_np,
                 "onnx": fake_onnx,
                 "onnx.numpy_helper": fake_onnx.numpy_helper,
-                "safetensors": fake_st,
-                "safetensors.numpy": fake_st_np,
+                "safetensors": fake_safetensors,
+                "safetensors.numpy": fake_safetensors_np,
             },
         ):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
-            cfm_mod = importlib.import_module("cfm_step_safetensors")
-            gpt_mod = importlib.import_module("gpt_step_safetensors")
+            try:
+                cfm_mod = importlib.import_module("cfm_step_safetensors")
+                gpt_mod = importlib.import_module("gpt_step_safetensors")
 
-            # cfm_step: valid decreasing frequencies consumed by Mul pass.
-            mul_node = types.SimpleNamespace(op_type="Mul", input=["t", "/freq_out"], output=["scaled"], name="/Mul")
-            consumers = cfm_mod._build_consumers([mul_node])
-            cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/freq_out", consumers)
+                # cfm_step: valid decreasing frequencies consumed by Mul pass.
+                mul_node = types.SimpleNamespace(op_type="Mul", input=["t", "/freq_out"], output=["scaled"], name="/Mul")
+                consumers = cfm_mod._build_consumers([mul_node])
+                cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/freq_out", consumers)
 
-            # cfm_step: non-decreasing frequencies or unconsumed constant fail.
-            with self.assertRaises(ValueError):
-                cfm_mod._validate_frequency_constant("rope_freq", _Arr([0.25, 0.5, 1.0]), "/freq_out", consumers)
-            with self.assertRaises(ValueError):
-                cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/dangling", consumers)
+                # cfm_step: non-decreasing frequencies or unconsumed constant fail.
+                with self.assertRaises(ValueError):
+                    cfm_mod._validate_frequency_constant("rope_freq", _Arr([0.25, 0.5, 1.0]), "/freq_out", consumers)
+                with self.assertRaises(ValueError):
+                    cfm_mod._validate_frequency_constant("rope_freq", _Arr([1.0, 0.5, 0.25]), "/dangling", consumers)
 
-            # cfm_step: MatMul consumer chain must reach Add with matching bias.
-            mm_node = types.SimpleNamespace(op_type="MatMul", input=["x", "w"], output=["mm_out"], name="/to_q/MatMul")
-            add_node = types.SimpleNamespace(op_type="Add", input=["mm_out", "bias_cast"], output=["y"], name="/to_q/Add")
-            c_map = cfm_mod._build_consumers([mm_node, add_node])
-            cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
-            with self.assertRaises(ValueError):
-                cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.wrong_bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+                # cfm_step: MatMul consumer chain must reach Add with matching bias.
+                mm_node = types.SimpleNamespace(op_type="MatMul", input=["x", "w"], output=["mm_out"], name="/to_q/MatMul")
+                add_node = types.SimpleNamespace(op_type="Add", input=["mm_out", "bias_cast"], output=["y"], name="/to_q/Add")
+                c_map = cfm_mod._build_consumers([mm_node, add_node])
+                cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
+                with self.assertRaises(ValueError):
+                    cfm_mod._verify_matmul_bias_consumer(mm_node, "dit.wrong_bias__fp16", c_map, {"bias_cast": "dit.bias__fp16"})
 
-            # gpt_step: position table range and consumer checks.
-            class _Pos2D(list):
-                @property
-                def shape(self):
-                    return (len(self), len(self[0]))
+                # gpt_step: position table range and consumer checks.
+                class _Pos2D(list):
+                    @property
+                    def shape(self):
+                        return (len(self), len(self[0]))
 
-            gather = types.SimpleNamespace(op_type="Gather", input=["/Constant_52_output_0", "idx"], output=["p"], name="/Gather")
-            gpt_consumers = gpt_mod._build_consumers([gather])
-            valid_pos = _Pos2D([[0.0, 1.0], [0.84, 0.54]])
-            gpt_mod._validate_position_table(valid_pos, "/Constant_52_output_0", gpt_consumers)
-            with self.assertRaises(ValueError):
-                gpt_mod._validate_position_table(_Pos2D([[0.0, 2.5], [0.1, 0.2]]), "/Constant_52_output_0", gpt_consumers)
-            with self.assertRaises(ValueError):
-                gpt_mod._validate_position_table(valid_pos, "/dangling_pos", gpt_consumers)
+                gather = types.SimpleNamespace(op_type="Gather", input=["/Constant_52_output_0", "idx"], output=["p"], name="/Gather")
+                gpt_consumers = gpt_mod._build_consumers([gather])
+                valid_pos = _Pos2D([[0.0, 1.0], [0.84, 0.54]])
+                gpt_mod._validate_position_table(valid_pos, "/Constant_52_output_0", gpt_consumers)
+                with self.assertRaises(ValueError):
+                    gpt_mod._validate_position_table(_Pos2D([[0.0, 2.5], [0.1, 0.2]]), "/Constant_52_output_0", gpt_consumers)
+                with self.assertRaises(ValueError):
+                    gpt_mod._validate_position_table(valid_pos, "/dangling_pos", gpt_consumers)
 
-            # gpt_step: MatMulInteger -> Cast -> Mul -> Add(bias) consumer chain check.
-            mmi = types.SimpleNamespace(op_type="MatMulInteger", input=["x", "w_q"], output=["mmi_out"], name="/MatMul_quant")
-            cast = types.SimpleNamespace(op_type="Cast", input=["mmi_out"], output=["c_out"], name="/Cast")
-            mul = types.SimpleNamespace(op_type="Mul", input=["c_out", "scale"], output=["m_out"], name="/Mul")
-            add = types.SimpleNamespace(op_type="Add", input=["m_out", "layer.0.bias"], output=["y"], name="/Add")
-            g_cons = gpt_mod._build_consumers([mmi, cast, mul, add])
-            gpt_mod._verify_linear_consumer(mmi, "layer.0.bias", g_cons, set())
-            with self.assertRaises(ValueError):
-                gpt_mod._verify_linear_consumer(mmi, "layer.1.bias", g_cons, set())
+                # gpt_step: MatMulInteger -> Cast -> Mul -> Add(bias) consumer chain check.
+                mmi = types.SimpleNamespace(op_type="MatMulInteger", input=["x", "w_q"], output=["mmi_out"], name="/MatMul_quant")
+                cast = types.SimpleNamespace(op_type="Cast", input=["mmi_out"], output=["c_out"], name="/Cast")
+                mul = types.SimpleNamespace(op_type="Mul", input=["c_out", "scale"], output=["m_out"], name="/Mul")
+                add = types.SimpleNamespace(op_type="Add", input=["m_out", "layer.0.bias"], output=["y"], name="/Add")
+                g_cons = gpt_mod._build_consumers([mmi, cast, mul, add])
+                gpt_mod._verify_linear_consumer(mmi, "layer.0.bias", g_cons, set())
+                with self.assertRaises(ValueError):
+                    gpt_mod._verify_linear_consumer(mmi, "layer.1.bias", g_cons, set())
+            finally:
+                sys.modules.pop("cfm_step_safetensors", None)
+                sys.modules.pop("gpt_step_safetensors", None)
 
-            sys.modules.pop("cfm_step_safetensors", None)
-            sys.modules.pop("gpt_step_safetensors", None)
-
-    def test_v2_missing_provenance_rejected(self) -> None:
+    def test_v2_missing_provenance_warns_by_default_and_fails_strict(self) -> None:
         model_dir = make_model_dir(self.root / "v2_no_prov", "v2", include_v2_provenance=False)
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("missing required V2ProPlus 'provenance'" in e for e in report["errors"]), report["errors"])
+
+        # Default mode: legacy V2 directory without provenance passes with a warning.
+        default_report = self._verify(model_dir, strict=False)
+        self.assertTrue(default_report["valid"], default_report["errors"])
+        self.assertEqual(default_report["errors"], [])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in w for w in default_report["warnings"]),
+            default_report["warnings"],
+        )
+        self.assertFalse((default_report.get("provenance") or {}).get("verified", False))
+
+        # CLI without --strict exits 0.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_default = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--json"])
+        self.assertEqual(rc_default, 0)
+        cli_default = json.loads(stdout.getvalue())
+        self.assertTrue(cli_default["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in w for w in cli_default["warnings"]))
+
+        # Strict mode: missing V2 provenance is a hard error.
+        strict_report = self._verify(model_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("V2ProPlus 'provenance'" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+        self.assertFalse((strict_report.get("provenance") or {}).get("verified", False))
+
+        # CLI with --strict exits 1.
+        stdout_strict = io.StringIO()
+        with contextlib.redirect_stdout(stdout_strict):
+            rc_strict = verifier.main([str(model_dir), "--shared-bert", str(self.shared_bert), "--strict", "--json"])
+        self.assertEqual(rc_strict, 1)
+        cli_strict = json.loads(stdout_strict.getvalue())
+        self.assertFalse(cli_strict["valid"])
+        self.assertTrue(any("V2ProPlus 'provenance'" in e for e in cli_strict["errors"]))
+
+        # Malformed (non-object) provenance block must fail even in default mode.
+        bad_cfg = make_v2_config(include_provenance=False)
+        bad_cfg["provenance"] = "not-an-object"
+        bad_prov_dir = make_model_dir(self.root / "v2_malformed_prov", "v2", config=bad_cfg, include_v2_provenance=False)
+        bad_report = self._verify(bad_prov_dir, strict=False)
+        self.assertFalse(bad_report["valid"])
+        self.assertTrue(any("provenance must be an object" in e for e in bad_report["errors"]), bad_report["errors"])
 
     def test_v2_ref_audio_feature_pipeline_provenance_warnings(self) -> None:
         # 1. Valid Kaldi-stamped ref_audio passes with zero warnings
@@ -795,9 +941,10 @@ class VerifyModelDirTests(unittest.TestCase):
         data = bytearray(sv_path.read_bytes())
         data[-1] ^= 0xFF
         sv_path.write_bytes(bytes(data))
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(any("SHA-256 mismatch" in e for e in report["errors"]), report["errors"])
 
     def test_v2_mismatched_checkpoint_metadata_rejected(self) -> None:
         model_dir = make_model_dir(self.root / "v2_bad_ckpt_meta", "v2")
@@ -807,12 +954,13 @@ class VerifyModelDirTests(unittest.TestCase):
             "sovits",
             extra_metadata={"checkpoint_sha256": "f" * 64, "injected_tensors": "542"},
         )
-        report = self._verify(model_dir)
-        self.assertFalse(report["valid"])
-        self.assertTrue(
-            any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
-            report["errors"],
-        )
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("checkpoint_sha256" in e and "does not match" in e for e in report["errors"]),
+                report["errors"],
+            )
 
     def test_native_ensure_sv_emb_blocks_silent_template_fallback(self) -> None:
         import native_safetensors
@@ -872,6 +1020,127 @@ class VerifyModelDirTests(unittest.TestCase):
         bad_report = self._verify(model_dir, check_sources=True)
         self.assertFalse(bad_report["valid"])
         self.assertEqual(bad_report["sources"]["vocoder.safetensors"]["status"], "mismatch")
+
+    def _write_vocoder_safetensors(self, model_dir: Path, fmt: str, digest: str) -> None:
+        spec = verifier.COMPONENT_SPECS["vocoder"]
+        schema = "astratts-v5-vocoder-inference-v1"
+        schema_spec = spec["schemas"][schema]
+        tensors = [(name, dtype, list(shape)) for name, (shape, dtype) in schema_spec["key_tensors"].items()]
+        index = 0
+        while len(tensors) < schema_spec["tensor_count"]:
+            tensors.append((f"filler.{index}", "F32", [0]))
+            index += 1
+        write_safetensors(
+            model_dir / "vocoder.safetensors",
+            {
+                "schema": schema,
+                "component": "vocoder_48k",
+                "format": fmt,
+                "source_sha256": digest,
+            },
+            tensors,
+        )
+
+    def test_check_sources_pt_vocoder_ignores_onnx_in_model_dir(self) -> None:
+        model_dir = make_model_dir(self.root / "check_sources_pt_only_onnx", "v5")
+        (model_dir / "vocoder_48k.onnx").write_bytes(b"fake-vocoder-onnx-bytes")
+        pt_digest = hashlib.sha256(b"external-vocoder-pth-bytes").hexdigest()
+        self._write_vocoder_safetensors(model_dir, "pt", pt_digest)
+
+        report = self._verify(model_dir, check_sources=True)
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "missing")
+        self.assertEqual(voc_source["expected"], ["vocoder.pth", "vocoder.pt"])
+        self.assertTrue(
+            any("vocoder.safetensors" in w and "source file not found" in w for w in report["warnings"]),
+            report["warnings"],
+        )
+
+    def test_check_sources_onnx_vocoder_ignores_pth_in_model_dir(self) -> None:
+        model_dir = make_model_dir(self.root / "check_sources_onnx_only_pth", "v5")
+        (model_dir / "vocoder.pth").write_bytes(b"fake-vocoder-pth-bytes")
+        onnx_digest = hashlib.sha256(b"external-vocoder-onnx-bytes").hexdigest()
+        self._write_vocoder_safetensors(model_dir, "onnx", onnx_digest)
+
+        report = self._verify(model_dir, check_sources=True)
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "missing")
+        self.assertEqual(voc_source["expected"], ["vocoder_48k.onnx"])
+        self.assertTrue(
+            any("vocoder.safetensors" in w and "source file not found" in w for w in report["warnings"]),
+            report["warnings"],
+        )
+
+    def test_check_sources_external_vocoder_via_source_overrides(self) -> None:
+        import native_safetensors
+
+        model_dir = make_model_dir(self.root / "check_sources_external_vocoder", "v5")
+        (model_dir / "vocoder_48k.onnx").write_bytes(b"different-onnx-bytes")
+
+        external_dir = self.root / "external_checkpoints"
+        external_dir.mkdir(parents=True, exist_ok=True)
+        external_pth = external_dir / "custom_vocoder_48k.pth"
+        external_pth.write_bytes(b"real-external-vocoder-checkpoint-bytes")
+        pt_digest = hashlib.sha256(external_pth.read_bytes()).hexdigest()
+        self._write_vocoder_safetensors(model_dir, "pt", pt_digest)
+
+        report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_pth},
+        )
+        self.assertTrue(report["valid"], report["errors"])
+        voc_source = report["sources"]["vocoder.safetensors"]
+        self.assertEqual(voc_source["status"], "verified")
+        self.assertEqual(Path(voc_source["source"]), external_pth.resolve())
+
+        # Nonexistent override path must be ignored and fall back to filtered model_dir candidates.
+        missing_override_report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_dir / "does_not_exist.pth"},
+        )
+        self.assertTrue(missing_override_report["valid"], missing_override_report["errors"])
+        self.assertEqual(
+            missing_override_report["sources"]["vocoder.safetensors"],
+            {"status": "missing", "expected": ["vocoder.pth", "vocoder.pt"]},
+        )
+
+        # Tampering with the external override checkpoint must fail --check-sources.
+        external_pth.write_bytes(b"tampered-external-vocoder-checkpoint-bytes")
+        bad_report = self._verify(
+            model_dir,
+            check_sources=True,
+            source_overrides={"vocoder": external_pth},
+        )
+        self.assertFalse(bad_report["valid"])
+        self.assertEqual(bad_report["sources"]["vocoder.safetensors"]["status"], "mismatch")
+
+        # Verify native_safetensors.convert_model forwards resolved source_overrides to verify_model_dir.
+        captured_kwargs: dict = {}
+
+        def spy_verify(path, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"valid": True, "errors": [], "warnings": [], "files": {}, "sources": {}}
+
+        def fake_resolve(part, model_dir_arg, templates, vocoder):
+            if part == "vocoder":
+                return external_pth.resolve()
+            return (model_dir_arg / f"{part}.onnx").resolve()
+
+        with mock.patch.object(native_safetensors, "resolve_source", side_effect=fake_resolve), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(model_dir, fmt="v5", vocoder=external_pth, verify=True)
+
+        overrides = captured_kwargs.get("source_overrides")
+        self.assertIsInstance(overrides, dict)
+        self.assertEqual(overrides["vocoder"], external_pth.resolve())
+        self.assertEqual(set(overrides.keys()), set(native_safetensors.V5_PARTS))
 
 
 class _FakeDtype:
@@ -1064,7 +1333,12 @@ class V5VocoderConverterTests(unittest.TestCase):
         fake_torch.load = fake_load
 
         with mock.patch.dict(sys.modules, {"torch": fake_torch}):
-            state = voc.load_state(self.root / "dummy.pth")
+            with self.assertRaises(pickle.UnpicklingError):
+                voc.load_state(self.root / "dummy.pth")
+            self.assertEqual(calls, [True])
+
+            calls.clear()
+            state = voc.load_state(self.root / "dummy.pth", allow_unsafe_pickle=True)
         self.assertEqual(calls, [True, False])
         self.assertIn("conv_pre.bias", state)
         self.assertTrue(state["conv_pre.bias"].contiguous_flag)

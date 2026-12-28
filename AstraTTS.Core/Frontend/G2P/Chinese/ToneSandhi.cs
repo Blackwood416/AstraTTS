@@ -212,6 +212,11 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             {
                 return finals;
             }
+            // 1b. 逐位读年份中的 "一" 不变调 (如 二零二一年、九一年)，保留 一年 变调
+            if (word.Contains('一') && word.Length >= 3 && word[^1] == '年' && word[..^1].All(IsChineseSerialDigit))
+            {
+                return finals;
+            }
             // 2. 叠词中间的 "一" 读轻声, e.g. 看一看
             if (word.Length == 3 && word[1] == '一' && word[0] == word[2])
             {
@@ -229,6 +234,12 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             {
                 if (word[i] == '一' && i + 1 < word.Length)
                 {
+                    // 复合日期数词中的 "一" 不变调 (如 十一月、二十一日、三十一号、十一年)
+                    if (i > 0 && word[i - 1] == '十' && "月日号年".Contains(word[i + 1]))
+                    {
+                        continue;
+                    }
+
                     char nextTone = GetTone(finals[i + 1]);
                     // 4. "一" 在四声前读二声, e.g. 一段
                     if (nextTone == '4')
@@ -272,11 +283,21 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             }
             else if (word.Length == 4)
             {
-                // 四字词通常拆分为 2+2
+                // 四字词通常拆分为 2+2，随后再检查中间 (1, 2) 对以覆盖 一举两得/不可理喻/无理取闹
                 if (GetTone(finals[0]) == '3' && GetTone(finals[1]) == '3')
                     finals[0] = ReplaceTone(finals[0], '2');
                 if (GetTone(finals[2]) == '3' && GetTone(finals[3]) == '3')
                     finals[2] = ReplaceTone(finals[2], '2');
+                if (GetTone(finals[1]) == '3' && GetTone(finals[2]) == '3')
+                    finals[1] = ReplaceTone(finals[1], '2');
+            }
+            else if (word.Length >= 5)
+            {
+                for (int i = 0; i < finals.Count - 1; i++)
+                {
+                    if (GetTone(finals[i]) == '3' && GetTone(finals[i + 1]) == '3')
+                        finals[i] = ReplaceTone(finals[i], '2');
+                }
             }
             return finals;
         }
@@ -292,7 +313,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
         private string ReplaceTone(string pinyin, char newTone)
         {
-            if (string.IsNullOrEmpty(pinyin)) return pinyin;
+            if (string.IsNullOrEmpty(pinyin) || pinyin == "SP") return pinyin;
             if (char.IsDigit(pinyin[^1]))
                 return pinyin[..^1] + newTone;
             return pinyin + newTone;
@@ -369,8 +390,21 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             var result = new List<ToneSandhiSegment>();
             for (int i = 0; i < segments.Count; i++)
             {
+                // 第 + 一 -> 第一（避免拆分后的序数词 "一" 向右合并并破坏 第一 豁免）
+                if (result.Count > 0 && segments[i].Word == "一" && result[^1].Word == "第")
+                {
+                    if (!IsMergeBoundary(result[^1]) && !IsMergeBoundary(segments[i]))
+                    {
+                        var last = result[^1];
+                        result[^1] = CombineSegments(last, segments[i], last.Pos);
+                    }
+                    else
+                    {
+                        result.Add(segments[i]);
+                    }
+                }
                 // V + 一 + V -> V一V
-                if (result.Count > 0 && segments[i].Word == "一" && i + 1 < segments.Count &&
+                else if (result.Count > 0 && segments[i].Word == "一" && i + 1 < segments.Count &&
                     !IsMergeBoundary(result[^1]) && !IsMergeBoundary(segments[i]) && !IsMergeBoundary(segments[i + 1]) &&
                     result[^1].Word == segments[i + 1].Word && result[^1].Pos.StartsWith("v"))
                 {

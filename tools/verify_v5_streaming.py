@@ -61,12 +61,43 @@ def should_round_reference_to_fp16(export_precision: str, reference_precision: s
     return export_precision == "fp16-weights" and reference_precision == "match-export"
 
 
+def read_model_config(models_dir: str | Path) -> dict:
+    cfg_path = Path(models_dir) / "config.json"
+    if not cfg_path.exists():
+        return {}
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def resolve_model_version(
+    ckpt: dict,
+    models_dir: str | Path,
+    cli_version: str | None = None,
+    *,
+    config: dict | None = None,
+    detect_version=None,
+) -> str:
+    cfg = read_model_config(models_dir) if config is None else config
+    config_version = (cfg.get("model") or {}).get("version") or None
+    explicit_version = cli_version or config_version
+    if detect_version is None:
+        import v5_export as V
+        detect_version = V.detect_version
+    return detect_version(ckpt, explicit_version)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="V5 流式合成等价性验证")
     ap.add_argument("--models", default="resources/models_v2/v5turbo")
     ap.add_argument("--sovits", default="test_models/gsv-v5-pretrained/s2Gv5turbo.pth")
     ap.add_argument("--vocoder", default="test_models/gsv-v5-pretrained/vocoder.pth")
     ap.add_argument("--upstream", default=None)
+    ap.add_argument(
+        "--model-version", "--model_version",
+        dest="model_version",
+        default=None,
+        choices=("v5dev", "v5turbo"),
+        help="显式指定 V5 模型版本（默认从 config.json model.version 或 checkpoint 元数据自动识别）",
+    )
     ap.add_argument("--target_tokens", type=int, default=260)
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--cfg", type=float, default=0.0)
@@ -92,18 +123,18 @@ def main(argv=None) -> int:
     V.bootstrap_upstream(args.upstream)
     stream_v5_windows = load_upstream_streaming(V.find_upstream(args.upstream))
 
+    cfg = read_model_config(args.models)
     ckpt = V.load_checkpoint(args.sovits)
-    vits, _ = V.build_vits(ckpt, "v5turbo")
+    version = resolve_model_version(
+        ckpt, args.models, args.model_version, config=cfg, detect_version=V.detect_version
+    )
+    vits, _ = V.build_vits(ckpt, version)
     gen = V.build_vocoder(args.vocoder)
     W = V._make_wrappers()
     torch = W["torch"]
     torch.set_num_threads(8)
 
-    cfg_path = Path(args.models) / "config.json"
-    precision = "fp32"
-    if cfg_path.exists():
-        precision = (json.loads(cfg_path.read_text(encoding="utf-8"))
-                     .get("export_options", {}).get("precision") or "fp32")
+    precision = (cfg.get("export_options") or {}).get("precision") or "fp32"
     round_ref = should_round_reference_to_fp16(precision, args.reference_precision)
     if round_ref:
         V.round_modules_to_fp16(vits)
