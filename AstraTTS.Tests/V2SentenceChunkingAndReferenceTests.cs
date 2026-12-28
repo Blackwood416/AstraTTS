@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -8,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
+using AstraTTS.Core.Frontend.BERT;
 using AstraTTS.Core.Frontend.G2P;
 using AstraTTS.Core.Frontend.G2P.Chinese;
 using AstraTTS.Core.Frontend.G2P.Common;
@@ -800,6 +802,361 @@ namespace AstraTTS.Tests
                 Assert.Same(stateAlice, tts.EnsureReference("alice", "calm"));
                 Assert.Same(stateBob, tts.EnsureReference("bob", "bright"));
                 Assert.Equal(2, GetPrivateField<ReferenceCache>(tts, "_referenceCache").Count);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        // ============================================================
+        // 4. Lazy oversized-chunk splitting & one-step lookahead streaming tests
+        // ============================================================
+
+        private static string WriteMinimalTestTokenizer(string tempDir)
+        {
+            string path = Path.Combine(tempDir, "tokenizer.json");
+            const string json = """
+            {
+              "version": "1.0",
+              "truncation": null,
+              "padding": null,
+              "added_tokens": [
+                { "id": 0, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 101, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 102, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+              ],
+              "normalizer": {
+                "type": "BertNormalizer",
+                "clean_text": true,
+                "handle_chinese_chars": true,
+                "strip_accents": null,
+                "lowercase": true
+              },
+              "pre_tokenizer": { "type": "BertPreTokenizer" },
+              "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                  { "SpecialToken": { "id": "[CLS]", "type_id": 0 } },
+                  { "Sequence": { "id": "A", "type_id": 0 } },
+                  { "SpecialToken": { "id": "[SEP]", "type_id": 0 } }
+                ],
+                "pair": [
+                  { "SpecialToken": { "id": "[CLS]", "type_id": 0 } },
+                  { "Sequence": { "id": "A", "type_id": 0 } },
+                  { "SpecialToken": { "id": "[SEP]", "type_id": 0 } },
+                  { "Sequence": { "id": "B", "type_id": 1 } },
+                  { "SpecialToken": { "id": "[SEP]", "type_id": 1 } }
+                ],
+                "special_tokens": {
+                  "[CLS]": { "id": "[CLS]", "ids": [101], "tokens": ["[CLS]"] },
+                  "[SEP]": { "id": "[SEP]", "ids": [102], "tokens": ["[SEP]"] }
+                }
+              },
+              "decoder": { "type": "WordPiece", "prefix": "##", "cleanup": true },
+              "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {
+                  "[UNK]": 0, "[CLS]": 101, "[SEP]": 102,
+                  "你": 1001, "好": 1002, "世": 1003, "界": 1004,
+                  "测": 1005, "试": 1006, "中": 1007, "文": 1008,
+                  "，": 1009, "。": 1010, "！": 1011, ",": 1012
+                }
+              }
+            }
+            """;
+            File.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            return path;
+        }
+
+        private sealed class HookableBertEncoder : IBertEncoder
+        {
+            private readonly Action<int>? _onCall;
+            private int _callCount;
+            public int CallCount => Volatile.Read(ref _callCount);
+            public string ComputeBackend => "fake-hookable-bert";
+
+            public HookableBertEncoder(Action<int>? onCall = null) => _onCall = onCall;
+
+            public float[] Encode(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
+            {
+                int idx = Interlocked.Increment(ref _callCount);
+                _onCall?.Invoke(idx);
+                return new float[inputIds.Length * 1024];
+            }
+
+            public float[] EncodePhoneFeatures(long[] inputIds, long[] attentionMask, long[] repeats)
+            {
+                int idx = Interlocked.Increment(ref _callCount);
+                _onCall?.Invoke(idx);
+                long total = repeats.Sum();
+                return new float[total * 1024];
+            }
+        }
+
+        private sealed class HookableGptEncoder : IGptEncoder
+        {
+            private readonly Action<int>? _onEncode;
+            private int _callCount;
+            public int CallCount => Volatile.Read(ref _callCount);
+            public readonly List<int> RecordedTextLengths = new();
+            public string ComputeBackend => "fake-hookable-gpt";
+
+            public HookableGptEncoder(Action<int>? onEncode = null) => _onEncode = onEncode;
+
+            public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
+            {
+                int idx = Interlocked.Increment(ref _callCount);
+                RecordedTextLengths.Add(phonemeIds.Length);
+                _onEncode?.Invoke(idx);
+
+                var topkVals = new float[50];
+                Array.Fill(topkVals, -1e9f);
+                var topkIdx = new long[50];
+                topkVals[0] = 10.0f;
+                topkIdx[0] = 10;
+
+                return new GptEncoderOutput
+                {
+                    TopkValues = topkVals,
+                    TopkIndices = topkIdx,
+                    KCache = new float[24 * 1024 * 512],
+                    VCache = new float[24 * 1024 * 512],
+                    XLen = new long[] { phonemeIds.Length },
+                    YLen = new long[] { prompts.Length }
+                };
+            }
+        }
+
+        private static (TtsEngineV2 Tts, BertBatcher Batcher, RecordingSovits Sovits) CreatePipelineWithBert(
+            string tempDir,
+            IBertEncoder bertEncoder,
+            IGptEncoder gptEncoder,
+            int refPhoneLen = 10,
+            int promptCodeLen = 20,
+            int tokensPerChunk = 12,
+            double batchWaitMs = 20.0)
+        {
+            var (tts, _, sovits) = CreateFakePipelineEngine(tempDir, refPhoneLen, promptCodeLen, tokensPerChunk);
+            var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+            SetPrivateField(inner, "_gptEncoderBackend", gptEncoder);
+
+            string tokenizerPath = WriteMinimalTestTokenizer(tempDir);
+            var batcher = new BertBatcher(bertEncoder, maxBatchSize: 4, batchWaitMs: batchWaitMs, maxBatchTokens: 256);
+            var bert = new RobertaFeatureExtractor("unused.onnx", tokenizerPath, null, bertEncoder, batcher);
+
+            SetPrivateField(tts, "_bertBatcher", batcher);
+            SetPrivateField(tts, "_bert", bert);
+            SetPrivateField(tts, "_frontendResources", new SharedFrontendResources(bert, batcher));
+            SetPrivateField(tts, "_ownsFrontendResources", true);
+
+            return (tts, batcher, sovits);
+        }
+
+        [Fact]
+        public async Task PredictStreamAsync_OversizedSentence_StartsInferStreamForSubChunk0BeforeEncodingSubChunk1()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_lazy_split_{Guid.NewGuid():N}");
+            try
+            {
+                using var releaseSubChunk1Bert = new ManualResetEventSlim(false);
+                int bertCallsAtFirstAudio = -1;
+                int gptCallsAtFirstAudio = -1;
+
+                var bertEncoder = new HookableBertEncoder(idx =>
+                {
+                    if (idx == 2)
+                    {
+                        // Gate sub-chunk 1's BERT completion until sub-chunk 0 has already entered
+                        // InferStream and yielded audio. Eager up-front encoding would deadlock here.
+                        releaseSubChunk1Bert.Wait(TimeSpan.FromSeconds(5));
+                    }
+                });
+                var gptEncoder = new HookableGptEncoder();
+
+                // promptCodeLen=850 -> maxTargetPhones = 31; oversized sentence splits into >= 4 sub-chunks.
+                var (tts, batcher, sovits) = CreatePipelineWithBert(
+                    tempDir, bertEncoder, gptEncoder, refPhoneLen: 10, promptCodeLen: 850, tokensPerChunk: 10);
+
+                try
+                {
+                    using (tts)
+                    {
+                        string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
+                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+
+                        var streamChunks = new List<float[]>();
+                        await foreach (var c in tts.PredictStreamAsync(longSentence, options))
+                        {
+                            streamChunks.Add(c);
+                            if (streamChunks.Count == 1)
+                            {
+                                gptCallsAtFirstAudio = gptEncoder.CallCount;
+                                bertCallsAtFirstAudio = bertEncoder.CallCount;
+                                releaseSubChunk1Bert.Set();
+                            }
+                        }
+
+                        Assert.True(gptEncoder.CallCount >= 4, $"Expected oversized sentence to split into >= 4 sub-chunks, got {gptEncoder.CallCount}");
+                        Assert.Equal(gptEncoder.CallCount, bertEncoder.CallCount);
+                        Assert.Equal(1, gptCallsAtFirstAudio);
+                        // At first audio, only sub-chunk 0 (and at most 1 background lookahead for sub-chunk 1) may have touched BERT.
+                        Assert.InRange(bertCallsAtFirstAudio, 1, 2);
+                        Assert.Equal(0, batcher.ActiveFrontendCalls);
+                        Assert.Equal(gptEncoder.CallCount * 10 * 4, streamChunks.Sum(c => c.Length));
+                        // Verify chunk order is strictly preserved (1f .. N)
+                        Assert.Equal(1f, streamChunks.First()[0]);
+                        Assert.Equal((float)sovits.CallCount, streamChunks.Last()[^1]);
+                    }
+                }
+                finally
+                {
+                    releaseSubChunk1Bert.Set();
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictStreamAsync_MultiSentence_OverlapsNextSentenceFrontendWithCurrentInferStreamAndPreservesOrder()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_overlap_{Guid.NewGuid():N}");
+            try
+            {
+                using var bert2Started = new ManualResetEventSlim(false);
+                bool overlapped = false;
+
+                var bertEncoder = new HookableBertEncoder(idx =>
+                {
+                    if (idx == 2)
+                        bert2Started.Set();
+                });
+
+                var gptEncoder = new HookableGptEncoder(idx =>
+                {
+                    if (idx == 1)
+                    {
+                        // While InferStream for sentence 0 is still inside GptEncoder.Encode,
+                        // wait for the background lookahead task to invoke BERT for sentence 1.
+                        overlapped = bert2Started.Wait(TimeSpan.FromSeconds(5));
+                    }
+                });
+
+                var (tts, batcher, sovits) = CreatePipelineWithBert(
+                    tempDir, bertEncoder, gptEncoder, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+
+                using (tts)
+                {
+                    string text = "你好世界。测试中文。你好世界。";
+                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+
+                    var chunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(text, options))
+                        chunks.Add(c);
+
+                    Assert.True(overlapped, "Expected BERT for sentence 1 to run while InferStream for sentence 0 was active");
+                    Assert.Equal(3, gptEncoder.CallCount);
+                    Assert.Equal(3, bertEncoder.CallCount);
+                    Assert.Equal(3, sovits.CallCount);
+                    Assert.Equal(0, batcher.ActiveFrontendCalls);
+
+                    // Verify exact sentence ordering: 1f, 2f, 3f
+                    var distinctTags = chunks.Select(c => c[0]).Distinct().ToArray();
+                    Assert.Equal(new[] { 1f, 2f, 3f }, distinctTags);
+
+                    var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                    Assert.True(inner.Stats.FrontendMs > 0, $"Expected FrontendMs > 0, got {inner.Stats.FrontendMs}");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictStreamAsync_CancelledMidStream_CancelsLookaheadAndLeavesFrontendScopeBalanced()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_cancel_lookahead_{Guid.NewGuid():N}");
+            try
+            {
+                using var lookaheadEntered = new ManualResetEventSlim(false);
+                using var releaseLookahead = new ManualResetEventSlim(false);
+
+                var bertEncoder = new HookableBertEncoder(idx =>
+                {
+                    if (idx == 2)
+                    {
+                        lookaheadEntered.Set();
+                        releaseLookahead.Wait(TimeSpan.FromSeconds(5));
+                    }
+                });
+                var gptEncoder = new HookableGptEncoder();
+
+                var (tts, batcher, _) = CreatePipelineWithBert(
+                    tempDir, bertEncoder, gptEncoder, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+
+                var unobservedExceptions = new ConcurrentQueue<Exception>();
+                EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+                {
+                    unobservedExceptions.Enqueue(e.Exception);
+                    e.SetObserved();
+                };
+                TaskScheduler.UnobservedTaskException += handler;
+
+                try
+                {
+                    using (tts)
+                    {
+                        string text = "你好世界。测试中文。你好世界。测试中文。";
+                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+
+                        using var cts = new CancellationTokenSource();
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                        {
+                            await foreach (var _ in tts.PredictStreamAsync(text, options, cts.Token))
+                            {
+                                // Wait until the lookahead task for sentence 1 has entered BERT, then cancel mid-stream.
+                                Assert.True(lookaheadEntered.Wait(TimeSpan.FromSeconds(5)));
+                                cts.Cancel();
+                                releaseLookahead.Set();
+                            }
+                        });
+
+                        // By the time PredictStreamAsync unwinds, the lookahead task must have completed
+                        // and exited its frontend scope cleanly.
+                        Assert.Equal(0, batcher.ActiveFrontendCalls);
+                        Assert.Equal(0, batcher.QueuedCount);
+
+                        // Also test early break out of await foreach (DisposeAsync path).
+                        lookaheadEntered.Reset();
+                        releaseLookahead.Set();
+                        int seen = 0;
+                        await foreach (var _ in tts.PredictStreamAsync(text, options))
+                        {
+                            seen++;
+                            break;
+                        }
+                        Assert.Equal(1, seen);
+                        Assert.Equal(0, batcher.ActiveFrontendCalls);
+                        Assert.Equal(0, batcher.QueuedCount);
+                    }
+
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    Assert.Empty(unobservedExceptions);
+                }
+                finally
+                {
+                    releaseLookahead.Set();
+                    TaskScheduler.UnobservedTaskException -= handler;
+                }
             }
             finally
             {

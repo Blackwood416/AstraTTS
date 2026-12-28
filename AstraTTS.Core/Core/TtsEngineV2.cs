@@ -765,37 +765,82 @@ namespace AstraTTS.Core.Core
                 _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
             float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-            foreach (var sentence in sentences)
+            var pendingTexts = new Stack<string>(sentences.Count);
+            for (int i = sentences.Count - 1; i >= 0; i--)
+                pendingTexts.Push(sentences[i]);
+
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            CancellationToken streamToken = streamCts.Token;
+
+            Task<PreparedStreamChunk?>? lookaheadTask = null;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                // 首块直接在当前流上准备，最小化首包音频延迟（TTFA）
+                PreparedStreamChunk? current = TryPrepareNextStreamChunk(
+                    pendingTexts, options, explicitLanguage: null, maxTargetPhones, streamToken);
 
-                long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones, cancellationToken);
-                _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
-
-                foreach (var (res, phoneIds, bertFeat) in preparedChunks)
+                while (current != null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    streamToken.ThrowIfCancellationRequested();
+
+                    _engine.Stats.FrontendMs += current.FrontendMs;
+
+                    // 在 InferStream 产出当前块音频的同时，后台至多预取下一块（子块或下一句）
+                    if (pendingTexts.Count > 0)
+                    {
+                        lookaheadTask = Task.Run(
+                            () => TryPrepareNextStreamChunk(
+                                pendingTexts, options, explicitLanguage: null, maxTargetPhones, streamToken),
+                            streamToken);
+                    }
 
                     // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
                     // 这里不再单独退化为整句合成。
                     await foreach (var chunk in _engine.InferStream(
                         reference.RefPhoneIds, refBert2D,
-                        phoneIds, ConvertTo2D(bertFeat),
+                        current.PhoneIds, ConvertTo2D(current.Bert),
                         reference.PromptCodes, reference.ReferSpec, reference.SvEmb,
-                        res.LanguageTags, options,
+                        current.Res.LanguageTags, options,
                         topK: options.TopK,
                         temperature: options.Temperature,
                         noiseScale: options.NoiseScale,
                         speed: options.Speed,
                         chunkSize: options.StreamingChunkSize,
-                        cancellationToken: cancellationToken,
-                        v5Prompt: reference.V5Prompt).WithCancellation(cancellationToken))
+                        cancellationToken: streamToken,
+                        v5Prompt: reference.V5Prompt).WithCancellation(streamToken))
                     {
                         if (chunk.Length > 0)
                         {
                             yield return chunk;
                         }
+                    }
+
+                    if (lookaheadTask == null)
+                    {
+                        current = null;
+                    }
+                    else
+                    {
+                        var pendingTask = lookaheadTask;
+                        lookaheadTask = null;
+                        current = await pendingTask.ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                streamCts.Cancel();
+                if (lookaheadTask != null)
+                {
+                    try
+                    {
+                        await lookaheadTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 吸收提前终止/取消或异常退出时的后台预取异常，避免未观察到的任务异常，
+                        // 同时确保后台任务已退出前端作用域后再返回。
                     }
                 }
             }
@@ -812,6 +857,49 @@ namespace AstraTTS.Core.Core
         }
 
         private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
+
+        private sealed record PreparedStreamChunk(G2PResult Res, long[] PhoneIds, float[,] Bert, double FrontendMs);
+
+        private PreparedStreamChunk? TryPrepareNextStreamChunk(
+            Stack<string> pendingTexts,
+            TtsOptions options,
+            string? explicitLanguage,
+            int maxTargetPhones,
+            CancellationToken cancellationToken)
+        {
+            if (pendingTexts.Count == 0)
+                return null;
+
+            long ft0 = Stopwatch.GetTimestamp();
+            _bertBatcher?.EnterFrontendScope();
+            try
+            {
+                while (pendingTexts.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string current = pendingTexts.Pop();
+                    var (res, phoneIds, prepared, lockElapsedMs, timing) =
+                        PrepareFrontendUnencoded(current, options, explicitLanguage, cancellationToken);
+
+                    if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(current, out string left, out string right))
+                    {
+                        pendingTexts.Push(right);
+                        pendingTexts.Push(left);
+                        continue;
+                    }
+
+                    float[,] bertFeat = EncodeFrontend(res, prepared, lockElapsedMs, timing, cancellationToken);
+                    double frontendMs = Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
+                    return new PreparedStreamChunk(res, phoneIds, bertFeat, frontendMs);
+                }
+
+                return null;
+            }
+            finally
+            {
+                _bertBatcher?.ExitFrontendScope();
+            }
+        }
 
 private int ResolveBertMaxThreads()
         {

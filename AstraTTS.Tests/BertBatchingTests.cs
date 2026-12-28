@@ -455,5 +455,91 @@ namespace AstraTTS.Tests
             Assert.Throws<ObjectDisposedException>(() =>
                 batcher.EncodePhoneFeatures(inp.InputIds, inp.AttentionMask, inp.Repeats));
         }
+
+        [Fact]
+        public void BertBatcher_NestedEnterFrontendScope_CountsOnceAndDispatchesWithoutWait()
+        {
+            var fake = new RecordingFakeBertEncoder();
+            using var batcher = new BertBatcher(fake, maxBatchSize: 4, batchWaitMs: 20.0, maxBatchTokens: 256);
+            var inp = MakePhoneInput(8, 140);
+
+            // Warm up JIT
+            batcher.EncodePhoneFeatures(inp.InputIds, inp.AttentionMask, inp.Repeats);
+
+            // Unbalanced exit at depth 0 is a safe no-op
+            batcher.ExitFrontendScope();
+            Assert.Equal(0, batcher.ActiveFrontendCalls);
+
+            batcher.EnterFrontendScope();
+            Assert.Equal(1, batcher.ActiveFrontendCalls);
+
+            // Re-entering on the same execution flow must not increment _activeFrontendCalls
+            batcher.EnterFrontendScope();
+            Assert.Equal(1, batcher.ActiveFrontendCalls);
+
+            var sw = Stopwatch.StartNew();
+            batcher.EncodePhoneFeatures(inp.InputIds, inp.AttentionMask, inp.Repeats);
+            sw.Stop();
+
+            Assert.True(sw.Elapsed.TotalMilliseconds < 10.0,
+                $"Nested single-caller dispatch waited {sw.Elapsed.TotalMilliseconds:F2} ms (expected ~0 ms, batchWaitMs=20)");
+
+            // Exiting inner scope keeps outer scope active
+            batcher.ExitFrontendScope();
+            Assert.Equal(1, batcher.ActiveFrontendCalls);
+
+            // Exiting outer scope restores active count to 0
+            batcher.ExitFrontendScope();
+            Assert.Equal(0, batcher.ActiveFrontendCalls);
+        }
+
+        [Fact]
+        public async Task BertBatcher_NestedScopeDoesNotAffectDistinctConcurrentFlows()
+        {
+            var encoder = SyntheticEncoder.Value;
+            var inp1 = MakePhoneInput(10, 150);
+            var inp2 = MakePhoneInput(12, 151);
+
+            using var batcher = new BertBatcher(encoder, maxBatchSize: 4, batchWaitMs: 15.0, maxBatchTokens: 256);
+            using var bothEntered = new Barrier(2);
+            int observedWhileNested = 0;
+
+            var t1 = Task.Run(() =>
+            {
+                batcher.EnterFrontendScope();
+                batcher.EnterFrontendScope();
+                try
+                {
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(5));
+                    Interlocked.Exchange(ref observedWhileNested, batcher.ActiveFrontendCalls);
+                    return batcher.EncodePhoneFeatures(inp1.InputIds, inp1.AttentionMask, inp1.Repeats);
+                }
+                finally
+                {
+                    batcher.ExitFrontendScope();
+                    batcher.ExitFrontendScope();
+                }
+            });
+
+            var t2 = Task.Run(() =>
+            {
+                batcher.EnterFrontendScope();
+                try
+                {
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(5));
+                    return batcher.EncodePhoneFeatures(inp2.InputIds, inp2.AttentionMask, inp2.Repeats);
+                }
+                finally
+                {
+                    batcher.ExitFrontendScope();
+                }
+            });
+
+            var results = await Task.WhenAll(t1, t2);
+            Assert.Equal(2, observedWhileNested);
+            Assert.Equal(0, batcher.ActiveFrontendCalls);
+            Assert.Equal(inp1.Repeats.Sum() * 1024, results[0].Length);
+            Assert.Equal(inp2.Repeats.Sum() * 1024, results[1].Length);
+        }
     }
 }
