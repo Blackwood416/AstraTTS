@@ -10,7 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AstraTTS.Web.Tests
 {
-    [Collection("ConverterRun")]
+    [Collection(nameof(ConfigStateCollection))]
     public class TtsConverterLifecycleTests
     {
         private static readonly string[] V2RequiredSafetensors =
