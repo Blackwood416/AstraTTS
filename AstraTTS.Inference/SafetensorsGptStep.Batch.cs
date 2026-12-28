@@ -134,6 +134,9 @@ public sealed partial class SafetensorsGptStep
         } while (Interlocked.CompareExchange(ref _activeSessions, next, current) != current);
     }
 
+    public bool IsActive => Volatile.Read(ref _activeStepCalls) > 0 || _pool.IsActive;
+    public int WorkerThreads => _pool.ThreadCount;
+
     private void InitBatch(int? batchSize)
     {
         int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_SIZE"), out int eb) ? eb : 0;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
@@ -21,7 +22,10 @@ namespace AstraTTS.Core.Frontend.BERT
         private readonly Tokenizers.HuggingFace.Tokenizer.Tokenizer _tokenizer;
         private readonly InferenceSession? _session;
         private readonly IBertEncoder? _nativeBert;
+        private readonly BertBatcher? _batcher;
+        private readonly bool _ownsBatcher;
         public bool DebugMode { get; set; } = false;
+        public BertBatcher? Batcher => _batcher;
 
         public readonly record struct PhonePlacement(int TokenIndex, int DestPhoneStart, int PhoneCount);
 
@@ -44,13 +48,26 @@ namespace AstraTTS.Core.Frontend.BERT
             public BertChunk[] Chunks { get; init; } = Array.Empty<BertChunk>();
         }
 
-        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null)
+        public RobertaFeatureExtractor(string modelPath, string tokenizerJsonPath, SessionOptions? options = null, IBertEncoder? nativeBert = null, BertBatcher? batcher = null)
         {
             if (!File.Exists(tokenizerJsonPath)) throw new FileNotFoundException(tokenizerJsonPath);
 
             _tokenizer = Tokenizers.HuggingFace.Tokenizer.Tokenizer.FromFile(tokenizerJsonPath);
             _nativeBert = nativeBert;
-            if (nativeBert == null)
+            if (nativeBert != null)
+            {
+                if (batcher != null)
+                {
+                    _batcher = batcher;
+                    _ownsBatcher = false;
+                }
+                else
+                {
+                    _batcher = new BertBatcher(nativeBert);
+                    _ownsBatcher = true;
+                }
+            }
+            else
             {
                 if (!File.Exists(modelPath)) throw new FileNotFoundException(modelPath);
                 options ??= new SessionOptions();
@@ -463,14 +480,16 @@ namespace AstraTTS.Core.Frontend.BERT
 
         /// <summary>
         /// Run the native/ONNX encoder for a prepared input. Thread-safe for the native
-        /// encoder (readonly weights + ThreadStatic scratch); maxThreads caps internal parallelism.
+        /// encoder (readonly weights + coalescing batcher); maxThreads caps internal parallelism.
         /// </summary>
-        public float[,] ExtractPrepared(BertInput input, int maxThreads = 0)
+        public float[,] ExtractPrepared(BertInput input, int maxThreads = 0, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Backward compatibility if a caller manually constructed BertInput without Chunks
             if (input.Chunks.Length == 0 && input.Ids.Length > 0 && input.Repeats.Length > 0)
             {
-                return ExtractLegacyDirect(input.Ids, input.Mask, input.Repeats, maxThreads);
+                return ExtractLegacyDirect(input.Ids, input.Mask, input.Repeats, maxThreads, cancellationToken);
             }
 
             int totalPhones = input.TotalPhones;
@@ -486,7 +505,7 @@ namespace AstraTTS.Core.Frontend.BERT
                 if (single.TotalRows == 0)
                     return new float[totalPhones, DefaultHiddenSize];
 
-                var (flat, hidden) = EncodeChunk(single.Ids, single.Mask, single.Repeats, maxThreads);
+                var (flat, hidden) = EncodeChunk(single.Ids, single.Mask, single.Repeats, maxThreads, cancellationToken);
                 float[,] result = new float[totalPhones, hidden];
                 int copyFloats = Math.Min(flat.Length, totalPhones * hidden);
                 if (copyFloats > 0)
@@ -503,30 +522,10 @@ namespace AstraTTS.Core.Frontend.BERT
                 var chunk = input.Chunks[c];
                 if (chunk.TotalRows == 0 || chunk.Placements.Length == 0) continue;
 
-                var (flat, hidden) = EncodeChunk(chunk.Ids, chunk.Mask, chunk.Repeats, maxThreads);
+                var (flat, hidden) = EncodeChunk(chunk.Ids, chunk.Mask, chunk.Repeats, maxThreads, cancellationToken);
                 hiddenSize = hidden;
                 output ??= new float[totalPhones, hiddenSize];
-
-                int srcRow = 0;
-                int encodedRows = hiddenSize > 0 ? flat.Length / hiddenSize : 0;
-                for (int p = 0; p < chunk.Placements.Length; p++)
-                {
-                    var pl = chunk.Placements[p];
-                    int count = pl.PhoneCount;
-                    if (count <= 0) continue;
-
-                    int copyRows = Math.Min(count, Math.Min(encodedRows - srcRow, totalPhones - pl.DestPhoneStart));
-                    if (copyRows > 0 && pl.DestPhoneStart >= 0)
-                    {
-                        Buffer.BlockCopy(
-                            flat,
-                            srcRow * hiddenSize * sizeof(float),
-                            output,
-                            pl.DestPhoneStart * hiddenSize * sizeof(float),
-                            copyRows * hiddenSize * sizeof(float));
-                    }
-                    srcRow += count;
-                }
+                ScatterChunkPlacements(flat, hiddenSize, chunk, output, totalPhones);
             }
 
             output ??= new float[totalPhones, hiddenSize];
@@ -534,9 +533,33 @@ namespace AstraTTS.Core.Frontend.BERT
             return output;
         }
 
-        private float[,] ExtractLegacyDirect(long[] ids, long[] mask, long[] repeats, int maxThreads)
+        private static void ScatterChunkPlacements(float[] flat, int hiddenSize, BertChunk chunk, float[,] output, int totalPhones)
         {
-            var (flat, hidden) = EncodeChunk(ids, mask, repeats, maxThreads);
+            int srcRow = 0;
+            int encodedRows = hiddenSize > 0 ? flat.Length / hiddenSize : 0;
+            for (int p = 0; p < chunk.Placements.Length; p++)
+            {
+                var pl = chunk.Placements[p];
+                int count = pl.PhoneCount;
+                if (count <= 0) continue;
+
+                int copyRows = Math.Min(count, Math.Min(encodedRows - srcRow, totalPhones - pl.DestPhoneStart));
+                if (copyRows > 0 && pl.DestPhoneStart >= 0)
+                {
+                    Buffer.BlockCopy(
+                        flat,
+                        srcRow * hiddenSize * sizeof(float),
+                        output,
+                        pl.DestPhoneStart * hiddenSize * sizeof(float),
+                        copyRows * hiddenSize * sizeof(float));
+                }
+                srcRow += count;
+            }
+        }
+
+        private float[,] ExtractLegacyDirect(long[] ids, long[] mask, long[] repeats, int maxThreads, CancellationToken cancellationToken = default)
+        {
+            var (flat, hidden) = EncodeChunk(ids, mask, repeats, maxThreads, cancellationToken);
             int rows = hidden > 0 ? flat.Length / hidden : 0;
             float[,] features = new float[rows, hidden];
             if (flat.Length > 0)
@@ -545,13 +568,16 @@ namespace AstraTTS.Core.Frontend.BERT
             return features;
         }
 
-        private (float[] Flat, int Hidden) EncodeChunk(long[] ids, long[] mask, long[] repeats, int maxThreads)
+        private (float[] Flat, int Hidden) EncodeChunk(long[] ids, long[] mask, long[] repeats, int maxThreads, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_nativeBert != null)
             {
-                float[] flat = _nativeBert is SafetensorsBertEncoder nativeBert
-                    ? nativeBert.EncodePhoneFeatures(ids, mask, repeats, maxThreads)
-                    : _nativeBert.EncodePhoneFeatures(ids, mask, repeats);
+                float[] flat = _batcher != null
+                    ? _batcher.EncodePhoneFeatures(ids, mask, repeats, maxThreads, cancellationToken)
+                    : (_nativeBert is SafetensorsBertEncoder nativeBert
+                        ? nativeBert.EncodePhoneFeatures(ids, mask, repeats, maxThreads)
+                        : _nativeBert.EncodePhoneFeatures(ids, mask, repeats));
                 return (flat, DefaultHiddenSize);
             }
 
@@ -603,6 +629,123 @@ namespace AstraTTS.Core.Frontend.BERT
             Console.WriteLine($"[BERT] {backend} Output Shape: ({rows}, {hidden}), mean={mean}, std={std}");
         }
 
+        /// <summary>
+        /// Run the encoder for multiple prepared inputs, coalescing through the shared
+        /// <see cref="BertBatcher"/> when using the native safetensors backend.
+        /// </summary>
+        public float[][,] ExtractPreparedBatch(IReadOnlyList<BertInput> inputs, int maxThreads = 0, CancellationToken cancellationToken = default)
+        {
+            if (inputs == null) throw new ArgumentNullException(nameof(inputs));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (inputs.Count == 0) return Array.Empty<float[,]>();
+            if (inputs.Count == 1)
+                return new[] { ExtractPrepared(inputs[0], maxThreads, cancellationToken) };
+
+            if (_nativeBert != null)
+            {
+                var results = new float[inputs.Count][,];
+                var jobs = new List<(int InputIndex, BertChunk? Chunk, BertPhoneFeaturesInput Payload)>(inputs.Count);
+
+                for (int i = 0; i < inputs.Count; i++)
+                {
+                    var item = inputs[i] ?? throw new ArgumentNullException(nameof(inputs), "batch item is null");
+                    if (item.Chunks.Length == 0 && item.Ids.Length > 0 && item.Repeats.Length > 0)
+                    {
+                        jobs.Add((i, null, new BertPhoneFeaturesInput(item.Ids, item.Mask, item.Repeats)));
+                        continue;
+                    }
+
+                    int totalPhones = item.TotalPhones;
+                    if (totalPhones <= 0 || item.Chunks.Length == 0)
+                    {
+                        results[i] = new float[Math.Max(0, totalPhones), DefaultHiddenSize];
+                        continue;
+                    }
+
+                    for (int c = 0; c < item.Chunks.Length; c++)
+                    {
+                        var chunk = item.Chunks[c];
+                        if (chunk.TotalRows == 0 || (chunk.Placements.Length == 0 && !chunk.IsContiguous))
+                            continue;
+                        jobs.Add((i, chunk, new BertPhoneFeaturesInput(chunk.Ids, chunk.Mask, chunk.Repeats)));
+                    }
+                }
+
+                if (jobs.Count > 0)
+                {
+                    var batchInputs = new BertPhoneFeaturesInput[jobs.Count];
+                    for (int j = 0; j < jobs.Count; j++)
+                        batchInputs[j] = jobs[j].Payload;
+
+                    float[][] flatBatch = _batcher != null
+                        ? _batcher.EncodePhoneFeaturesBatch(batchInputs, maxThreads, cancellationToken)
+                        : (_nativeBert is SafetensorsBertEncoder nativeBert
+                            ? nativeBert.EncodePhoneFeaturesBatch(batchInputs, maxThreads)
+                            : _nativeBert.EncodePhoneFeaturesBatch(batchInputs));
+
+                    for (int j = 0; j < jobs.Count; j++)
+                    {
+                        var (inputIdx, chunk, _) = jobs[j];
+                        var flat = flatBatch[j];
+                        if (chunk == null)
+                        {
+                            results[inputIdx] = ToFeatureMatrix(flat);
+                        }
+                        else
+                        {
+                            var item = inputs[inputIdx];
+                            int totalPhones = item.TotalPhones;
+                            if (item.Chunks.Length == 1 && chunk.IsContiguous && chunk.TotalRows == totalPhones)
+                            {
+                                float[,] mat = new float[totalPhones, DefaultHiddenSize];
+                                int copyFloats = Math.Min(flat.Length, totalPhones * DefaultHiddenSize);
+                                if (copyFloats > 0)
+                                    Buffer.BlockCopy(flat, 0, mat, 0, copyFloats * sizeof(float));
+                                results[inputIdx] = mat;
+                            }
+                            else
+                            {
+                                results[inputIdx] ??= new float[totalPhones, DefaultHiddenSize];
+                                ScatterChunkPlacements(flat, DefaultHiddenSize, chunk, results[inputIdx], totalPhones);
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < inputs.Count; i++)
+                {
+                    results[i] ??= new float[Math.Max(0, inputs[i].TotalPhones), DefaultHiddenSize];
+                    LogDebugStats(results[i]);
+                }
+                return results;
+            }
+
+            var onnxResults = new float[inputs.Count][,];
+            for (int i = 0; i < inputs.Count; i++)
+                onnxResults[i] = ExtractPrepared(inputs[i], maxThreads, cancellationToken);
+            return onnxResults;
+        }
+
+        private float[,] ToFeatureMatrix(float[] flat)
+        {
+            int nativeRows = flat.Length / 1024;
+            float[,] nativeFeatures = new float[nativeRows, 1024];
+            if (flat.Length > 0)
+            {
+                Buffer.BlockCopy(flat, 0, nativeFeatures, 0, flat.Length * sizeof(float));
+            }
+            if (DebugMode)
+            {
+                float sum = 0, sumSq = 0;
+                int total = flat.Length;
+                foreach (var f in flat) { sum += f; sumSq += f * f; }
+                float mean = total > 0 ? sum / total : 0;
+                float std = total > 0 ? (float)Math.Sqrt(Math.Max(0, sumSq / total - mean * mean)) : 0;
+                Console.WriteLine($"[BERT] Native Output Shape: ({nativeRows}, 1024), mean={mean}, std={std}");
+            }
+            return nativeFeatures;
+        }
+
         public float[,] Extract(string text, int[] word2ph)
             => ExtractPrepared(Prepare(text, word2ph));
 
@@ -611,9 +754,10 @@ namespace AstraTTS.Core.Frontend.BERT
 
         public void Dispose()
         {
-            // _nativeBert 归 InferenceEngineV2 的共享资源持有者所有，这里只释放本类自有的 ONNX session，
-            // 避免与引擎 Dispose 重复释放 native BERT。
+            // _nativeBert 归 InferenceEngineV2 的共享资源持有者所有，这里只释放本类自有的 ONNX session
+            // 和内部创建的 batcher（外部共享 batcher 由 TtsEngineV2 的 SharedFrontendResources 释放）。
             _session?.Dispose();
+            if (_ownsBatcher) _batcher?.Dispose();
         }
     }
 }
