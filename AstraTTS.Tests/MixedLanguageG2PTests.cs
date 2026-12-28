@@ -20,37 +20,33 @@ namespace AstraTTS.Tests
         private readonly string? _jpDictDir;
         private MixedLanguageG2P Mixed => _mixed ?? throw new InvalidOperationException("G2P resources unavailable");
 
-        private static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
-        private static readonly string ProjectDir = Path.GetFullPath(Path.Combine(BaseDir, "..", "..", "..", ".."));
-        private static readonly string DictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "chinese");
-        private static readonly string EngDictDir = Path.Combine(ProjectDir, "AstraTTS.Core");
-        private static readonly string EngModelDir = Path.Combine(ProjectDir, "AstraTTS.Core", "models");
-
         public MixedLanguageG2PTests()
         {
-            string vocab = Path.Combine(DictDir, "opencpop-strict.txt");
-            string dict = Path.Combine(DictDir, "mandarin_pinyin.dict");
-            string poly = Path.Combine(DictDir, "polyphonic.json");
-            string jieba = Path.Combine(DictDir, "jieba");
-            string customDict = Path.Combine(ProjectDir, "resources", "shared", "custom_dict.txt");
+            string shared = G2PTestResources.ResolveSharedDir();
+            string dictDir = Path.Combine(shared, "g2p", "dicts", "chinese");
+            string vocab = Path.Combine(dictDir, "opencpop-strict.txt");
+            string dict = Path.Combine(dictDir, "mandarin_pinyin.dict");
+            string poly = Path.Combine(dictDir, "polyphonic.json");
+            string jieba = Path.Combine(dictDir, "jieba");
+            string customDict = Path.Combine(shared, "custom_dict.txt");
 
-            string cmu = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "english", "cmudict.dict");
-            string g2pBase = Path.Combine(ProjectDir, "resources", "shared", "g2p", "models", "english");
-            string g2pModel = Path.Combine(g2pBase, "checkpoint20.npz");
+            string cmu = Path.Combine(shared, "g2p", "dicts", "english", "cmudict.dict");
+            string g2pBase = Path.Combine(shared, "g2p", "models", "english");
+            string? g2pModel = G2PTestResources.ResolveNeuralG2PModelPath(shared);
 
             string posDir = Path.Combine(g2pBase, "taggers", "averaged_perceptron_tagger_eng");
             string segDir = Path.Combine(g2pBase, "wordsegment");
 
-            string special = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "english", "en_special_words.txt");
+            string special = Path.Combine(shared, "g2p", "dicts", "english", "en_special_words.txt");
             if (!File.Exists(vocab) || !File.Exists(dict) || !File.Exists(poly) || !Directory.Exists(jieba) ||
-                !File.Exists(cmu) || !File.Exists(special) || !File.Exists(g2pModel) ||
+                !File.Exists(cmu) || !File.Exists(special) || g2pModel == null ||
                 !Directory.Exists(posDir) || !Directory.Exists(segDir))
                 return;
 
             _chinese = new ChineseG2P(vocab, dict, customDict, poly, jieba);
             _english = new EnglishG2P(cmu, g2pModel, customDict, posDir, segDir, special);
 
-            string jpDictDir = Path.Combine(ProjectDir, "resources", "shared", "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
+            string jpDictDir = Path.Combine(shared, "g2p", "dicts", "japanese", "open_jtalk_dic_utf_8-1.11");
             if (Directory.Exists(jpDictDir))
             {
                 _jpDictDir = jpDictDir;
@@ -64,10 +60,21 @@ namespace AstraTTS.Tests
             Assert.True(_english.HasWordSegmenter, "EnglishWordSegmenter failed to load.");
         }
 
+        private void EnsureResources()
+        {
+            G2PTestResources.RequireOrSkip(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+        }
+
+        private void EnsureJapaneseResources()
+        {
+            EnsureResources();
+            G2PTestResources.RequireOrSkip(_japanese == null || _jpDictDir == null, "Japanese dictionary unavailable (resources/shared/g2p)");
+        }
+
         [SkippableFact]
         public void TestNumericRoutingInheritance()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Case 1: Numbers following Chinese
             var res1 = Mixed.Process("你好123");
             Assert.Contains(res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
@@ -82,7 +89,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestLanguageTag()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("{en 123}");
             Assert.Contains(res.Segments ?? new System.Collections.Generic.List<LanguageSegment>(),
                 s => s.Text.ToLower().Contains("one hundred twenty three") && s.Language == PhoneLanguage.English);
@@ -90,7 +97,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestReportedIssue()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // GPT{zh 5.3}-Codex should not be split inside the tag
             var res = Mixed.Process("GPT{zh 5.3}-Codex");
             var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
@@ -108,7 +115,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestNumericDominantLanguage()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Case 1: 主体为中文的句子，数字应被正规化为中文
             var res1 = Mixed.Process("GPT 5.3 Codex 刚刚发布");
             var seg1 = res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
@@ -127,7 +134,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestLanguageRestriction()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // 默认构造，仅允许 zh, en
             var restrictedMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
 
@@ -142,7 +149,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestNativeModeTag()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             var res = Mixed.Process("你好 {ni3}{hao3}");
             Assert.Contains("n", res.Phones);
             Assert.Contains("i3", res.Phones);
@@ -151,7 +158,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestComplexEnglish()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Test Currency
             var res1 = Mixed.Process("$5.20");
             string s1 = string.Join(" | ", (res1.Segments ?? new System.Collections.Generic.List<LanguageSegment>()).Select(s => $"{s.Text} ({s.Language})"));
@@ -182,7 +189,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestSpecialDictCase()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "OpenAI" should match "openai" in specialDict despite camelCase splitting
             var res = Mixed.Process("OpenAI");
             // openai in special dict is: OW1 P AH0 N EY0 AY1
@@ -194,7 +201,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestAcronymsAndAlphanumeric()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // AI should match specialDict and NOT be split into A I
             var resAI = Mixed.Process("AI is helpful");
             Assert.Contains("ey1", resAI.Phones.Select(p => p.ToLower()));
@@ -214,7 +221,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestHomographs()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // Test "read"
             // "I will read" -> read (VB) -> /riːd/ (IY1)
             var res1 = Mixed.Process("I will read it");
@@ -303,7 +310,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestCompoundWords()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureResources();
             // "overload" -> over + load
             var res1 = Mixed.Process("overload");
             // "over" -> OW1 V ER0, "load" -> L OW1 D
@@ -319,8 +326,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestJapaneseCustomDict()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
-            Skip.If(_japanese == null || _jpDictDir == null, "Japanese dictionary unavailable");
+            EnsureJapaneseResources();
 
             // Use a self-contained test dictionary instead of relying on optional entries
             // in resources/shared/custom_dict.txt (the shipped minimal resources may comment them out).
@@ -328,7 +334,7 @@ namespace AstraTTS.Tests
             try
             {
                 File.WriteAllText(tempDict, "TEST_JP\tv i d e o\nこんにちは\ta k i b a r a\n");
-                using var jp = new JapaneseG2P(_jpDictDir, tempDict);
+                using var jp = new JapaneseG2P(_jpDictDir!, tempDict);
                 var mixed = new MixedLanguageG2P(_chinese, _english, jp, new[] { "zh", "en", "ja" });
 
                 // "TEST_JP" is ASCII, so force Japanese routing to exercise the Japanese custom dict.
@@ -353,7 +359,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestJapaneseLanguageSwitching()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
+            EnsureJapaneseResources();
             // "我刚才在听《さくら》，旋律非常优美。"
             // Expected Segments:
             // 1. "我刚才在听" (ZH)
@@ -381,8 +387,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestIssue5_ChineseJapaneseMixedWithKanaDoesNotTurnWholeSentenceToJapanese()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
-            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+            EnsureJapaneseResources();
 
             var res = Mixed.Process("今天天气真好，我们去吃ラーメン吧。");
             var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
@@ -520,8 +525,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestKatakanaAdjacentKanjiCompoundRoutesToJapanese()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
-            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+            EnsureJapaneseResources();
 
             var zhJaMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "ja" });
             var res = zhJaMixed.Process("東京タワー");
@@ -535,8 +539,7 @@ namespace AstraTTS.Tests
         [SkippableFact]
         public void TestExplicitLanguageAndInlineTagsStillOverride()
         {
-            Skip.If(_mixed == null, "G2P resources unavailable (resources/shared/g2p)");
-            Skip.If(_japanese == null, "Japanese dictionary unavailable");
+            EnsureJapaneseResources();
 
             var zhJaMixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "ja" });
 

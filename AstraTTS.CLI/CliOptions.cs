@@ -17,6 +17,8 @@ namespace AstraTTS.CLI
         public int BenchRuns { get; set; } = 3;
         public bool JsonOutput { get; set; }
         public string? BenchJsonPath { get; set; }
+        public bool G2pDump { get; set; }
+        public string? ExplicitLanguage { get; set; }
 
         // CLI 合成参数覆盖值（未指定时沿用 TtsOptions 默认值）
         public string? AvatarOverride { get; set; }
@@ -185,6 +187,18 @@ namespace AstraTTS.CLI
 
                         case "--json":
                             options.JsonOutput = true;
+                            break;
+
+                        case "--g2p-dump":
+                            options.G2pDump = true;
+                            break;
+
+                        case "--lang":
+                            if (!TryReadOptionValue(flag, value, args, ref i, out var langValue, out var langError))
+                                return CliParseResult.Fail(langError!, showUsage: true);
+                            if (string.IsNullOrWhiteSpace(langValue))
+                                return CliParseResult.Fail("Missing value for --lang.", showUsage: true);
+                            options.ExplicitLanguage = langValue!.Trim();
                             break;
 
                         case "--bench-json":

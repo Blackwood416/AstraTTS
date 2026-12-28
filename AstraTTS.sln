@@ -16,6 +16,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AstraTTS.Web.Tests", "Astra
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AstraTTS.CLI.Tests", "AstraTTS.CLI.Tests\AstraTTS.CLI.Tests.csproj", "{209EBA24-8176-432D-A60F-154D0C64A822}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E-EAC7-C090-1BA3-A61EC2A24D84}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "seed_eval", "tools\seed_eval\seed_eval.csproj", "{AB69C87E-A845-4874-804F-D612DC21431B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -122,8 +126,23 @@ Global
 		{209EBA24-8176-432D-A60F-154D0C64A822}.Release|x64.Build.0 = Release|Any CPU
 		{209EBA24-8176-432D-A60F-154D0C64A822}.Release|x86.ActiveCfg = Release|Any CPU
 		{209EBA24-8176-432D-A60F-154D0C64A822}.Release|x86.Build.0 = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|x64.Build.0 = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Debug|x86.Build.0 = Debug|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|x64.ActiveCfg = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|x64.Build.0 = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|x86.ActiveCfg = Release|Any CPU
+		{AB69C87E-A845-4874-804F-D612DC21431B}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{AB69C87E-A845-4874-804F-D612DC21431B} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 	EndGlobalSection
 EndGlobal

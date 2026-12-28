@@ -8,7 +8,7 @@ AstraTTS ASR 内容验收脚本
     python tools/verify_asr.py --audio test_outputs/v5_real_02.wav \
         --text "今天天气很不错，我们一起去公园散步吧。" [--model medium]
 
-退出码: 0 = 通过 (CER <= --max_cer), 1 = 失败
+退出码: 0 = 通过 (gated CER <= --max_cer), 1 = 失败
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import json
 import re
 import sys
 import unicodedata
-import wave
 
 
 def read_wav(path: str) -> tuple[float, int, int]:
@@ -28,10 +27,11 @@ def read_wav(path: str) -> tuple[float, int, int]:
     return info.duration, info.samplerate, info.frames
 
 
-# 只保留中日韩文字、拉丁字母和数字；去掉标点、空格与语气助词差异
+# 只保留中日韩文字、假名、拉丁字母和数字；去掉标点、空格与语气助词差异
 _KEEP = re.compile(r"[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9]")
 _CJK = re.compile(r"[^\u4e00-\u9fff]")
 _LATIN = re.compile(r"[^A-Za-z]")
+_KANA = re.compile(r"[^\u3040-\u30ff]")
 
 
 def normalize(text: str) -> str:
@@ -60,6 +60,10 @@ def latin_only(text: str) -> str:
     return _LATIN.sub("", text)
 
 
+def kana_only(text: str) -> str:
+    return _KANA.sub("", text)
+
+
 def cer_of(ref: str, hyp: str) -> float:
     return edit_distance(ref, hyp) / max(len(ref), 1)
 
@@ -74,6 +78,46 @@ def edit_distance(ref: str, hyp: str) -> int:
             cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (rc != hc)))
         prev = cur
     return prev[-1]
+
+
+def compute_script_cers(ref: str, hyp: str) -> dict[str, float]:
+    """分别计算 full / cjk / latin / kana 的 CER，仅对参考文本中存在的脚本计分。"""
+    cers: dict[str, float] = {"full": cer_of(ref, hyp)}
+    ref_cjk, hyp_cjk = cjk_only(ref), cjk_only(hyp)
+    if ref_cjk:
+        cers["cjk"] = cer_of(ref_cjk, hyp_cjk)
+    ref_lat, hyp_lat = latin_only(ref), latin_only(hyp)
+    if ref_lat:
+        cers["latin"] = cer_of(ref_lat, hyp_lat)
+    ref_kana, hyp_kana = kana_only(ref), kana_only(hyp)
+    if ref_kana:
+        cers["kana"] = cer_of(ref_kana, hyp_kana)
+    return cers
+
+
+def evaluate_candidates(candidates: list[str], hyp_raw: str) -> dict:
+    """对期望文本候选列表评分。
+
+    每个候选按 full CER 与所有激活脚本子集 CER 的最大值门禁（避免混合语种中
+    一个无错脚本掩盖另一脚本的回归）；多个 --accept 等价候选之间取最优。
+    """
+    hyp = normalize(hyp_raw)
+    best = None
+    for cand in candidates:
+        ref = normalize(cand)
+        cers = compute_script_cers(ref, hyp)
+        score = max(cers.values()) if cers else 1.0
+        entry = {
+            "expected": cand,
+            "normalized_expected": ref,
+            "normalized_asr": hyp,
+            "cers": cers,
+            "score": score,
+        }
+        if best is None or score < best["score"]:
+            best = entry
+    assert best is not None
+    return best
 
 
 def transcribe(path: str, model_size: str, language: str | None) -> str:
@@ -93,39 +137,35 @@ def transcribe(path: str, model_size: str, language: str | None) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="AstraTTS 生成音频 ASR 内容验收")
-    ap.add_argument("--audio", required=True)
+    ap.add_argument("--audio", required=False, default=None)
     ap.add_argument("--text", required=True, help="期望的输入文本")
     ap.add_argument("--model", default="medium", help="faster-whisper 模型 (medium/small/...)")
     ap.add_argument("--language", default="zh")
     ap.add_argument("--max_cer", type=float, default=0.30)
     ap.add_argument("--accept", action="append", default=[],
                     help="可选的等价期望文本（例如 Whisper 会把“百分之五十”写成“50%”），可重复")
+    ap.add_argument("--asr_text", default=None,
+                    help="可选：直接提供转写文本（跳过 Whisper 推理，用于离线复核与单测）")
     ap.add_argument("--json_out", default=None)
     args = ap.parse_args(argv)
 
-    duration, sr, n = read_wav(args.audio)
-    hyp_raw = transcribe(args.audio, args.model, args.language)
+    if args.asr_text is not None:
+        hyp_raw = args.asr_text
+        if args.audio:
+            duration, sr, n = read_wav(args.audio)
+        else:
+            duration, sr, n = 0.0, 0, 0
+    else:
+        if not args.audio:
+            ap.error("--audio is required unless --asr_text is provided")
+        duration, sr, n = read_wav(args.audio)
+        hyp_raw = transcribe(args.audio, args.model, args.language)
 
     candidates = [args.text] + list(args.accept or [])
-    best = None
-    for cand in candidates:
-        ref = normalize(cand)
-        hyp = normalize(hyp_raw)
-        cers = {"full": cer_of(ref, hyp)}
-        # 分文种比较：避免 Whisper 把中文数字/英文缩写转写方式差异无限放大
-        ref_cjk, hyp_cjk = cjk_only(ref), cjk_only(hyp)
-        if ref_cjk:
-            cers["cjk"] = cer_of(ref_cjk, hyp_cjk)
-        ref_lat, hyp_lat = latin_only(ref), latin_only(hyp)
-        if len(ref_lat) >= 4:
-            cers["latin"] = cer_of(ref_lat, hyp_lat)
-        score = min(cers.values()) if cers else 1.0
-        entry = {"expected": cand, "normalized_expected": ref, "cers": cers, "score": score}
-        if best is None or score < best["score"]:
-            best = entry
+    best = evaluate_candidates(candidates, hyp_raw)
 
     ref = best["normalized_expected"]
-    hyp = normalize(hyp_raw)
+    hyp = best["normalized_asr"]
     dist = edit_distance(ref, hyp)
     cer = best["score"]
 
