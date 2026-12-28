@@ -816,7 +816,12 @@ namespace AstraTTS.Core.Config
         public static TTSConfig DeserializeFile(string path)
         {
             var fullPath = Path.GetFullPath(path);
-            var content = ExecuteWithWindowsFileSharingRetry(fullPath, () => ReadAllTextSharedDelete(fullPath));
+            // File.Replace/ReplaceFileW on Windows can briefly make the path look absent to a
+            // concurrent reader between rename steps; retry FileNotFoundException for reads only.
+            var content = ExecuteWithWindowsFileSharingRetry(
+                fullPath,
+                () => ReadAllTextSharedDelete(fullPath),
+                retryFileNotFound: true);
             if (string.IsNullOrWhiteSpace(content))
                 throw new InvalidDataException($"Config file '{fullPath}' is empty.");
 
@@ -849,9 +854,18 @@ namespace AstraTTS.Core.Config
         public static TTSConfig Load(string path)
         {
             _loadedPath = Path.GetFullPath(path);
-            TTSConfig config = !File.Exists(_loadedPath)
-                ? new TTSConfig()
-                : DeserializeFile(_loadedPath);
+            TTSConfig config;
+            try
+            {
+                // Always go through the retrying reader: on Windows File.Exists can transiently
+                // return false while File.Replace is swapping the file; DeserializeFile retries
+                // both absent and sharing-violation windows before reporting a genuinely missing file.
+                config = DeserializeFile(_loadedPath);
+            }
+            catch (FileNotFoundException)
+            {
+                config = new TTSConfig();
+            }
             config.ApplyEnvironmentOverrides();
             return config;
         }
@@ -917,7 +931,17 @@ namespace AstraTTS.Core.Config
             try
             {
                 WriteAllTextFlush(tempPath, FileMode.CreateNew, content);
-                ExecuteWithWindowsFileSharingRetry(fullPath, () => File.Move(tempPath, fullPath, overwrite: true));
+                ExecuteWithWindowsFileSharingRetry(fullPath, () =>
+                {
+                    // File.Replace is atomic on Windows even while another handle holds the target
+                    // open with FileShare.Delete (e.g. concurrent TTSConfig.Load readers); File.Move
+                    // overwrite fails with access denied in that situation. On Unix/bind mounts where
+                    // rename is not supported, the catch below falls back to an in-place rewrite.
+                    if (File.Exists(fullPath))
+                        File.Replace(tempPath, fullPath, destinationBackupFileName: null);
+                    else
+                        File.Move(tempPath, fullPath);
+                });
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
@@ -954,7 +978,8 @@ namespace AstraTTS.Core.Config
             string targetPath,
             Func<T> operation,
             Func<bool>? isWindows = null,
-            Action<int>? sleep = null)
+            Action<int>? sleep = null,
+            bool retryFileNotFound = false)
         {
             bool enableRetry = isWindows?.Invoke() ?? OperatingSystem.IsWindows();
             var sleepAction = sleep ?? Thread.Sleep;
@@ -967,7 +992,7 @@ namespace AstraTTS.Core.Config
                 }
                 catch (Exception ex) when (enableRetry
                     && attempt < WindowsSharingRetryDelaysMs.Length
-                    && IsTransientWindowsSharingException(ex, targetPath))
+                    && IsTransientWindowsSharingException(ex, targetPath, retryFileNotFound))
                 {
                     sleepAction(WindowsSharingRetryDelaysMs[attempt]);
                 }
@@ -978,7 +1003,8 @@ namespace AstraTTS.Core.Config
             string targetPath,
             Action operation,
             Func<bool>? isWindows = null,
-            Action<int>? sleep = null)
+            Action<int>? sleep = null,
+            bool retryFileNotFound = false)
         {
             ExecuteWithWindowsFileSharingRetry<object?>(
                 targetPath,
@@ -988,13 +1014,17 @@ namespace AstraTTS.Core.Config
                     return null;
                 },
                 isWindows,
-                sleep);
+                sleep,
+                retryFileNotFound);
         }
 
-        private static bool IsTransientWindowsSharingException(Exception ex, string targetPath)
+        private static bool IsTransientWindowsSharingException(Exception ex, string targetPath, bool retryFileNotFound = false)
         {
-            if (ex is FileNotFoundException or DirectoryNotFoundException)
+            if (ex is DirectoryNotFoundException)
                 return false;
+
+            if (ex is FileNotFoundException)
+                return retryFileNotFound;
 
             if (ex is not IOException and not UnauthorizedAccessException)
                 return false;

@@ -415,13 +415,20 @@ namespace AstraTTS.Tests
 
                     var writerTask = Task.Run(() =>
                     {
-                        for (int i = 1; i <= 30; i++)
+                        try
                         {
-                            var next = initial.Clone();
-                            next.DefaultAvatarId = $"v{i}";
-                            next.Save(configPath);
+                            for (int i = 1; i <= 30; i++)
+                            {
+                                var next = initial.Clone();
+                                next.DefaultAvatarId = $"v{i}";
+                                next.Save(configPath);
+                            }
                         }
-                        cts.Cancel();
+                        finally
+                        {
+                            // Always stop the reader loops so a failed Save fails the test instead of hanging.
+                            cts.Cancel();
+                        }
                     });
 
                     var loadTask = Task.Run(() =>
