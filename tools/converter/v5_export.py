@@ -92,28 +92,34 @@ OUT_SR = 48000
 # ---------------------------------------------------------------------------
 # upstream checkout plumbing
 # ---------------------------------------------------------------------------
-def find_upstream(explicit: str | None = None) -> Path:
+def find_upstream(explicit: str | None = None, *, strict: bool = False) -> Path:
     candidates = []
     if explicit:
         candidates.append(Path(explicit))
     if os.environ.get("GPT_SOVITS_UPSTREAM"):
         candidates.append(Path(os.environ["GPT_SOVITS_UPSTREAM"]))
-    for env_name in ("TEMP", "TMP", "TMPDIR"):
-        base = os.environ.get(env_name)
-        if base:
-            candidates.append(Path(base) / "GPT-SoVITS-upstream")
-    candidates.append(Path.cwd() / "GPT-SoVITS-upstream")
+    if not strict:
+        for env_name in ("TEMP", "TMP", "TMPDIR"):
+            base = os.environ.get(env_name)
+            if base:
+                candidates.append(Path(base) / "GPT-SoVITS-upstream")
+        candidates.append(Path.cwd() / "GPT-SoVITS-upstream")
 
     for cand in candidates:
         if (cand / "GPT_SoVITS" / "module" / "models.py").is_file():
             return cand.resolve()
+    if strict:
+        raise FileNotFoundError(
+            "找不到 GPT-SoVITS 上游 checkout（严格模式已禁用临时目录与当前目录自动探测）。"
+            "请用 --upstream 指定，或设置 GPT_SOVITS_UPSTREAM 环境变量。"
+        )
     raise FileNotFoundError(
         "找不到 GPT-SoVITS 上游 checkout。请用 --upstream 指定，或设置 GPT_SOVITS_UPSTREAM 环境变量。"
     )
 
 
-def bootstrap_upstream(explicit: str | None = None) -> Path:
-    repo = find_upstream(explicit)
+def bootstrap_upstream(explicit: str | None = None, *, strict: bool = False) -> Path:
+    repo = find_upstream(explicit, strict=strict)
     for p in (str(repo / "GPT_SoVITS"), str(repo)):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -134,22 +140,21 @@ def _import_upstream():
 # ---------------------------------------------------------------------------
 # checkpoint loading / version detection
 # ---------------------------------------------------------------------------
-def load_checkpoint(path: str):
-    import torch
+def load_checkpoint(path: str, *, allow_unsafe_pickle: bool = False):
+    from _safe_torch_load import safe_torch_load
 
     if not os.path.isfile(path):
         raise FileNotFoundError(f"SoVITS checkpoint 不存在: {path}")
     size_mb = os.path.getsize(path) / (1024 * 1024)
     log.info("加载 SoVITS checkpoint: %s (%.1f MB)", os.path.basename(path), size_mb)
-    try:
-        ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    except Exception as exc:  # pragma: no cover - corrupt zip header fallback
-        log.warning("直接加载失败 (%s)，尝试补 PK 头", exc)
-        from io import BytesIO
-
-        with open(path, "rb") as fh:
-            data = b"PK" + fh.read()
-        ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
+    ckpt = safe_torch_load(
+        path,
+        map_location="cpu",
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        patch_pk_header=True,
+        logger_obj=log,
+        desc="SoVITS checkpoint",
+    )
     if isinstance(ckpt, dict) and "weight" in ckpt:
         return ckpt
     return {"weight": ckpt, "config": {}}
@@ -245,15 +250,23 @@ def build_vits(ckpt: dict, version: str):
     return vits, hps
 
 
-def build_vocoder(vocoder_path: str):
+def build_vocoder(vocoder_path: str, *, allow_unsafe_pickle: bool = False):
     """Real 48 kHz Generator: remove_weight_norm() first, then load the flat state dict."""
+    from _safe_torch_load import safe_torch_load
+
     up = _import_upstream()
-    torch = up["torch"]
 
     if not os.path.isfile(vocoder_path):
         raise FileNotFoundError(f"vocoder checkpoint 不存在: {vocoder_path}")
     log.info("加载 vocoder: %s", os.path.basename(vocoder_path))
-    sd = torch.load(vocoder_path, map_location="cpu", weights_only=False)
+    sd = safe_torch_load(
+        vocoder_path,
+        map_location="cpu",
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        patch_pk_header=False,
+        logger_obj=log,
+        desc="vocoder checkpoint",
+    )
     if isinstance(sd, dict) and "weight" in sd and isinstance(sd["weight"], dict):
         sd = sd["weight"]
 
@@ -677,9 +690,8 @@ GPT_LAYERS = 24
 _QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear", "QLinearMatMul"})
 
 
-def _load_gpt_checkpoint(path: str) -> dict:
-    from io import BytesIO
-    import torch
+def _load_gpt_checkpoint(path: str, *, allow_unsafe_pickle: bool = False) -> dict:
+    from _safe_torch_load import safe_torch_load
 
     if not os.path.isfile(path):
         raise FileNotFoundError(f"GPT checkpoint file not found: {path}")
@@ -687,18 +699,14 @@ def _load_gpt_checkpoint(path: str) -> dict:
     size_mb = os.path.getsize(path) / (1024 * 1024)
     log.info("加载自定义 GPT checkpoint: %s (%.2f MB)", os.path.basename(path), size_mb)
 
-    with open(path, "rb") as fh:
-        header = fh.read(2)
-    if header != b"PK":
-        log.warning("GPT checkpoint 缺少 'PK' zip 头，尝试内存修补加载: %s", path)
-        with open(path, "rb") as fh:
-            data = b"PK" + fh.read()
-        ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
-    else:
-        try:
-            ckpt = torch.load(path, map_location="cpu", weights_only=True)
-        except Exception:
-            ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    ckpt = safe_torch_load(
+        path,
+        map_location="cpu",
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        patch_pk_header=True,
+        logger_obj=log,
+        desc="GPT checkpoint",
+    )
 
     if not isinstance(ckpt, dict):
         raise ValueError(f"GPT checkpoint 格式无效（期望 dict，收到 {type(ckpt).__name__}）: {path}")
@@ -930,6 +938,8 @@ def prepare_custom_gpt(
     templates_dir: str | None,
     sovits_ckpt: dict | None = None,
     min_match_ratio: float = MIN_GPT_MATCH_RATIO,
+    *,
+    allow_unsafe_pickle: bool = False,
 ) -> dict:
     """Validate custom GPT checkpoint and inject weights into template graphs in memory."""
     if not templates_dir:
@@ -939,7 +949,7 @@ def prepare_custom_gpt(
     if not templates.is_dir():
         raise FileNotFoundError(f"共享模型目录不存在: {templates}")
 
-    gpt_raw = _load_gpt_checkpoint(gpt_path)
+    gpt_raw = _load_gpt_checkpoint(gpt_path, allow_unsafe_pickle=allow_unsafe_pickle)
     gpt_sd = _extract_gpt_state_dict(gpt_raw)
     gpt_symbols = _validate_gpt_symbols(gpt_raw, sovits_ckpt, templates)
 
@@ -973,6 +983,8 @@ def export_v5(
     ckpt: dict | None = None,
     precision: str = DEFAULT_PRECISION,
     gpt_path: str | None = None,
+    strict_upstream: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> dict:
     if precision not in PRECISION_CHOICES:
         raise ValueError(f"precision 必须是 {PRECISION_CHOICES} 之一，收到 {precision!r}")
@@ -980,16 +992,21 @@ def export_v5(
     gpt_path = gpt_path.strip() if isinstance(gpt_path, str) and gpt_path.strip() else None
     prepared_gpt = None
     if gpt_path is not None:
-        prepared_gpt = prepare_custom_gpt(gpt_path, templates_dir, sovits_ckpt=ckpt)
+        prepared_gpt = prepare_custom_gpt(
+            gpt_path,
+            templates_dir,
+            sovits_ckpt=ckpt,
+            allow_unsafe_pickle=allow_unsafe_pickle,
+        )
 
-    repo = bootstrap_upstream(upstream_dir)
+    repo = bootstrap_upstream(upstream_dir, strict=strict_upstream)
     log.info("上游 checkout: %s", repo)
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     if ckpt is None:
-        ckpt = load_checkpoint(sovits_path)
+        ckpt = load_checkpoint(sovits_path, allow_unsafe_pickle=allow_unsafe_pickle)
         if prepared_gpt is not None and prepared_gpt["gpt_symbols"] is not None:
             sovits_symbols = _extract_symbol_to_id(ckpt)
             if sovits_symbols is not None:
@@ -1001,7 +1018,7 @@ def export_v5(
 
     vits, hps = build_vits(ckpt, version)
     log.info("SynthesizerTrnV3 加载完成 (%.1fM 参数)", sum(p.numel() for p in vits.parameters()) / 1e6)
-    gen = build_vocoder(vocoder_path)
+    gen = build_vocoder(vocoder_path, allow_unsafe_pickle=allow_unsafe_pickle)
 
     # 保持 PyTorch 参考模型为原始 FP32，不提前就地舍入权重，
     # 以便后续等价性校验与 ORT 数值门禁能真实反映 fp16-weights 压缩引入的量化漂移。
@@ -1480,6 +1497,10 @@ def main(argv=None) -> int:
     parser.add_argument("--templates", default=None,
                         help="共享基础模型目录（默认 resources/models_v2/default 存在时使用）")
     parser.add_argument("--upstream", default=None, help="GPT-SoVITS 上游 checkout 路径")
+    parser.add_argument("--strict-upstream", action="store_true",
+                        help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
     parser.add_argument("--no_verify", action="store_true", help="跳过 ORT/PyTorch 数值对齐")
     parser.add_argument("--precision", default=DEFAULT_PRECISION, choices=list(PRECISION_CHOICES),
                         help="导出精度：fp16-weights（默认，权重存 fp16、计算 fp32，体积约减半）"
@@ -1503,6 +1524,8 @@ def main(argv=None) -> int:
         verify=not args.no_verify,
         precision=args.precision,
         gpt_path=args.gpt,
+        strict_upstream=args.strict_upstream,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
     )
     return 0
 

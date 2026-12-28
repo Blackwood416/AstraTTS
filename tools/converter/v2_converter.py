@@ -97,7 +97,9 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def load_checkpoint(path: str, desc: str = "Model") -> dict:
+def load_checkpoint(path: str, desc: str = "Model", *, allow_unsafe_pickle: bool = False) -> dict:
+    from _safe_torch_load import safe_torch_load
+
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{desc} file not found: {path}")
 
@@ -105,18 +107,14 @@ def load_checkpoint(path: str, desc: str = "Model") -> dict:
     logger.info(f"Loading {desc}: {os.path.basename(path)} ({size_mb:.2f} MB)...")
 
     try:
-        with open(path, "rb") as f:
-            header = f.read(2)
-        if header != b"PK":
-            logger.warning(f"  Missing 'PK' zip header in {desc}. Attempting memory patch...")
-            with open(path, "rb") as f:
-                data = b"PK" + f.read()
-            ckpt = torch.load(BytesIO(data), map_location="cpu", weights_only=False)
-        else:
-            try:
-                ckpt = torch.load(path, map_location="cpu", weights_only=True)
-            except Exception:
-                ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        ckpt = safe_torch_load(
+            path,
+            map_location="cpu",
+            allow_unsafe_pickle=allow_unsafe_pickle,
+            patch_pk_header=True,
+            logger_obj=logger,
+            desc=desc,
+        )
     except Exception as e:
         logger.error(f"Failed to load checkpoint {path}: {e}")
         raise e
@@ -826,6 +824,7 @@ def convert_v2(
     sv_emb_path: str | None = None,
     sv_model_path: str | None = None,
     allow_template_sv_emb: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> dict[str, Any]:
     out = Path(out_dir)
     tmpl = Path(templates_dir)
@@ -834,8 +833,8 @@ def convert_v2(
         raise FileNotFoundError(f"V2 ONNX templates directory not found: {tmpl}")
 
     # 1. Load and strictly validate checkpoints before touching out_dir.
-    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint")
-    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint")
+    gpt_raw = load_checkpoint(gpt_path, "GPT checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
+    sovits_raw = load_checkpoint(sovits_path, "SoVITS checkpoint", allow_unsafe_pickle=allow_unsafe_pickle)
 
     gpt_sd = extract_state_dict(gpt_raw)
     sovits_sd = extract_state_dict(sovits_raw)
@@ -963,6 +962,10 @@ def main(argv: list[str] | None = None):
                         help="显式声明 v5 变体（v5 checkpoint 一般不声明 model.version）")
     parser.add_argument("--upstream", type=str, default=None,
                         help="GPT-SoVITS 上游 checkout 路径（默认自动探测 %%TEMP%%/GPT-SoVITS-upstream）")
+    parser.add_argument("--strict-upstream", action="store_true",
+                        help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
     parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
@@ -984,7 +987,11 @@ def main(argv: list[str] | None = None):
         from v5_export import detect_version, load_checkpoint as load_v5_checkpoint
 
         try:
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
             detect_version(preloaded, None)
             is_v5 = True
             logger.info("检测到 v5 SoVITS 结构，进入真实导出路径")
@@ -1010,7 +1017,11 @@ def main(argv: list[str] | None = None):
         if preloaded is None:
             from v5_export import load_checkpoint as load_v5_checkpoint
 
-            preloaded = load_v5_checkpoint(args.sovits)
+            preloaded = (
+                load_v5_checkpoint(args.sovits, allow_unsafe_pickle=True)
+                if args.allow_unsafe_pickle
+                else load_v5_checkpoint(args.sovits)
+            )
 
         export_v5(
             sovits_path=args.sovits,
@@ -1023,6 +1034,8 @@ def main(argv: list[str] | None = None):
             ckpt=preloaded,
             precision=args.precision or "fp16-weights",
             gpt_path=args.gpt,
+            strict_upstream=args.strict_upstream,
+            allow_unsafe_pickle=args.allow_unsafe_pickle,
         )
         if not args.no_native:
             from native_safetensors import convert_model as convert_native
@@ -1033,6 +1046,7 @@ def main(argv: list[str] | None = None):
                 fmt="v5",
                 vocoder=Path(args.vocoder),
                 verify=not args.skip_verify,
+                allow_unsafe_pickle=args.allow_unsafe_pickle,
             )
         return
 
@@ -1047,6 +1061,7 @@ def main(argv: list[str] | None = None):
         sv_emb_path=args.sv_emb,
         sv_model_path=args.sv_model,
         allow_template_sv_emb=args.allow_template_sv_emb,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
     )
     if not args.no_native:
         from native_safetensors import convert_model as convert_native
