@@ -46,6 +46,25 @@ public interface IGptStep
     GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest)
         => Step(token, kCache, vCache, xLen, yLen, idx);
+
+    /// <summary>
+    /// Runs one decoding step with pre-run cancellation and scheduling priority.
+    /// </summary>
+    GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, cancellationToken, priority);
+
+    /// <summary>
+    /// Runs one decoding step with optional caller-owned K/V output buffers, pre-run cancellation,
+    /// and scheduling priority.
+    /// </summary>
+    GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest, float[]? vNewDest,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest);
+    }
 }
 
 /// <summary>

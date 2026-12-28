@@ -1,5 +1,5 @@
 using System.Buffers;
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using AstraTTS.Inference;
@@ -55,28 +55,108 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     }
 
     public const int MaxBatchSize = 4;
+    public const int DefaultMaxBatchFramesF32 = 1536;
+    public const int DefaultMaxBatchFramesFp16 = 2560;
+    public const int DefaultMaxConsecutiveHighBatches = 4;
+
+    private enum PendingState
+    {
+        Queued = 0,
+        Running = 1,
+        Completed = 2,
+        Cancelled = 3,
+    }
 
     private sealed class PendingCfmStep
     {
-        public PendingCfmStep(V5CfmStepInput input) => Input = input;
+        public PendingCfmStep(V5CfmStepInput input, BatchPriority priority)
+        {
+            Input = input;
+            Priority = priority;
+        }
+
         public V5CfmStepInput Input { get; }
-        public volatile bool Done;
+        public BatchPriority Priority { get; }
+        public LinkedListNode<PendingCfmStep>? Node;
+        public PendingState State = PendingState.Queued;
         public float[]? Result;
         public Exception? Error;
-        public void Complete(float[] result) { Result = result; Done = true; }
-        public void Fail(Exception error) { Error = error; Done = true; }
     }
 
     private readonly object _stepBatchLock = new();
-    private readonly ConcurrentQueue<PendingCfmStep> _pendingStepCalls = new();
-    private int _maxStepBatchSize = 4;
+    private readonly LinkedList<PendingCfmStep> _highQueue = new();
+    private readonly LinkedList<PendingCfmStep> _normalQueue = new();
+    private int _maxStepBatchSize = MaxBatchSize;
+    private int _maxBatchFrames = DefaultMaxBatchFramesF32;
+    private int _maxConsecutiveHighBatches = DefaultMaxConsecutiveHighBatches;
+    private int _consecutiveHighBatches;
     private bool _stepBatchEnabled;
     private int _stepBatchDisposed;
     private int _activeStepCalls;
+    private int _activeCfmSessions;
     private int _stepLeader;
     private double _stepBatchWaitMs = 2.0;
-    private long _lastMultiStepBatchTicks;
     private bool _stepBatchDebug;
+    private long _cancelledBeforeRun;
+    private int _lastLeaderTarget;
+    private int _lastLeaderWaitCount;
+    private double _lastLeaderWaitMs;
+
+    private readonly Func<V5CfmStepInput, float[]>? _singleExecutorOverride;
+    private readonly Func<IReadOnlyList<V5CfmStepInput>, float[][]>? _batchExecutorOverride;
+
+    public int MaxBatchFrames => _maxBatchFrames;
+    public long CancelledBeforeRun => Interlocked.Read(ref _cancelledBeforeRun);
+
+    internal double StepBatchWaitMs
+    {
+        get => _stepBatchWaitMs;
+        set => _stepBatchWaitMs = Math.Clamp(value, 0.0, 50.0);
+    }
+
+    internal int MaxConsecutiveHighBatches
+    {
+        get => _maxConsecutiveHighBatches;
+        set => _maxConsecutiveHighBatches = Math.Max(1, value);
+    }
+
+    internal int ActiveCfmSessions
+    {
+        get
+        {
+            lock (_stepBatchLock) return _activeCfmSessions;
+        }
+    }
+
+    internal int QueuedCount
+    {
+        get
+        {
+            lock (_stepBatchLock) return _highQueue.Count + _normalQueue.Count;
+        }
+    }
+
+    internal int LastLeaderTarget => Volatile.Read(ref _lastLeaderTarget);
+    internal int LastLeaderWaitCount => Volatile.Read(ref _lastLeaderWaitCount);
+    internal double LastLeaderWaitMs => Volatile.Read(ref _lastLeaderWaitMs);
+    internal long BatchWaitSpins => 0;
+
+    public void BeginCfmSession()
+    {
+        lock (_stepBatchLock)
+        {
+            _activeCfmSessions++;
+        }
+    }
+
+    public void EndCfmSession()
+    {
+        lock (_stepBatchLock)
+        {
+            if (_activeCfmSessions > 0) _activeCfmSessions--;
+            Monitor.PulseAll(_stepBatchLock);
+        }
+    }
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
@@ -250,12 +330,42 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         return taps;
     }
 
+    internal static VulkanV5CfmStep CreateForBatcherTesting(
+        Func<V5CfmStepInput, float[]> singleExecutor,
+        Func<IReadOnlyList<V5CfmStepInput>, float[][]> batchExecutor,
+        bool useFp16 = false,
+        int? batchSize = null,
+        int? maxBatchFrames = null,
+        double? batchWaitMs = null,
+        int? maxConsecutiveHighBatches = null)
+        => new VulkanV5CfmStep(singleExecutor, batchExecutor, useFp16, batchSize, maxBatchFrames, batchWaitMs, maxConsecutiveHighBatches);
+
+    private VulkanV5CfmStep(
+        Func<V5CfmStepInput, float[]> singleExecutor,
+        Func<IReadOnlyList<V5CfmStepInput>, float[][]> batchExecutor,
+        bool useFp16,
+        int? batchSize,
+        int? maxBatchFrames,
+        double? batchWaitMs,
+        int? maxConsecutiveHighBatches)
+    {
+        _singleExecutorOverride = singleExecutor ?? throw new ArgumentNullException(nameof(singleExecutor));
+        _batchExecutorOverride = batchExecutor ?? throw new ArgumentNullException(nameof(batchExecutor));
+        _useFp16 = useFp16;
+        _runtime = null!;
+        _weights = null!;
+        _workspace = null!;
+        _recorder = null!;
+        _timeFreq = Array.Empty<float>();
+        InitStepBatch(batchSize, maxBatchFrames, batchWaitMs, maxConsecutiveHighBatches);
+    }
+
     private VulkanV5CfmStep(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime, bool useFp16, int? batchSize)
     {
         _runtime = runtime;
-        InitStepBatch(batchSize);
         _ownsRuntime = ownsRuntime;
         _useFp16 = useFp16;
+        InitStepBatch(batchSize);
         var info = runtime.Context.DeviceInfo;
         _subgroupSize = info.SubgroupSize;
         _useSubgroup32Attn = info.SubgroupSize == 32 && info.MaxComputeWorkGroupInvocations >= 512;
@@ -553,14 +663,31 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             VulkanCfmOps.GemmF32(rec, a, b, c, m, n, k, barrierAfter);
     }
 
-    private void InitStepBatch(int? batchSize)
+    private void InitStepBatch(
+        int? batchSize,
+        int? maxBatchFrames = null,
+        double? batchWaitMs = null,
+        int? maxConsecutiveHighBatches = null)
     {
         int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_CFM_STEP_BATCH_SIZE"), out int eb) ? eb : 0;
         int requested = batchSize ?? (env > 0 ? env : MaxBatchSize);
         _maxStepBatchSize = Math.Clamp(requested, 1, MaxBatchSize);
-        if (double.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_CFM_STEP_BATCH_WAIT_MS"),
-                System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double waitMs))
+
+        int defaultFrames = _useFp16 ? DefaultMaxBatchFramesFp16 : DefaultMaxBatchFramesF32;
+        int envFrames = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_CFM_MAX_BATCH_FRAMES"), out int ef) && ef > 0 ? ef : 0;
+        _maxBatchFrames = Math.Max(1, maxBatchFrames ?? (envFrames > 0 ? envFrames : defaultFrames));
+
+        if (batchWaitMs.HasValue)
+        {
+            _stepBatchWaitMs = Math.Clamp(batchWaitMs.Value, 0.0, 50.0);
+        }
+        else if (double.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_CFM_STEP_BATCH_WAIT_MS"),
+                     System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double waitMs))
+        {
             _stepBatchWaitMs = Math.Clamp(waitMs, 0.0, 10.0);
+        }
+
+        _maxConsecutiveHighBatches = Math.Max(1, maxConsecutiveHighBatches ?? DefaultMaxConsecutiveHighBatches);
         _stepBatchEnabled = _maxStepBatchSize > 1;
         _stepBatchDebug = Environment.GetEnvironmentVariable("ASTRATTS_CFM_STEP_BATCH_DEBUG") == "1";
     }
@@ -568,11 +695,39 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private void DisposeStepBatch()
     {
         if (Interlocked.Exchange(ref _stepBatchDisposed, 1) != 0) return;
+        var disposedEx = new ObjectDisposedException(nameof(VulkanV5CfmStep));
         lock (_stepBatchLock)
         {
-            while (_pendingStepCalls.TryDequeue(out var pending))
-                pending.Fail(new ObjectDisposedException(nameof(VulkanV5CfmStep)));
+            FailQueueLocked(_highQueue, disposedEx);
+            FailQueueLocked(_normalQueue, disposedEx);
             Monitor.PulseAll(_stepBatchLock);
+        }
+    }
+
+    private static void FailQueueLocked(LinkedList<PendingCfmStep> queue, Exception ex)
+    {
+        while (queue.First != null)
+        {
+            var pending = queue.First.Value;
+            queue.RemoveFirst();
+            pending.Node = null;
+            pending.Error = ex;
+            pending.State = PendingState.Completed;
+        }
+    }
+
+    private void CancelQueuedItemLocked(PendingCfmStep pending)
+    {
+        if (pending.State == PendingState.Queued)
+        {
+            if (pending.Node != null)
+            {
+                var q = pending.Priority == BatchPriority.High ? _highQueue : _normalQueue;
+                q.Remove(pending.Node);
+                pending.Node = null;
+            }
+            pending.State = PendingState.Cancelled;
+            Interlocked.Increment(ref _cancelledBeforeRun);
         }
     }
 
@@ -590,22 +745,53 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
 
     /// <summary>
     /// Single CFM Euler step. Concurrent callers on a shared model automatically collect into a
-    /// ragged batch (up to 4) and execute one StepBatchCore, sharing the 1.3 GB weights.
+    /// ragged batch (up to 4, bounded by <see cref="MaxBatchFrames"/>) and execute one StepBatchCore,
+    /// sharing the 1.3 GB weights.
     /// </summary>
     public float[] Step(float[] x, int frames, float t, float[] staticCond)
+        => Step(x, frames, t, staticCond, default, BatchPriority.Normal);
+
+    public float[] Step(
+        float[] x,
+        int frames,
+        float t,
+        float[] staticCond,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
     {
         ValidateStepArgs(x, frames, staticCond);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!_stepBatchEnabled)
-            return StepCore(x, frames, t, staticCond);
+        {
+            return _singleExecutorOverride != null
+                ? _singleExecutorOverride(new V5CfmStepInput(x, frames, t, staticCond))
+                : StepCore(x, frames, t, staticCond);
+        }
         if (Volatile.Read(ref _stepBatchDisposed) != 0)
             throw new ObjectDisposedException(nameof(VulkanV5CfmStep));
 
-        var pending = new PendingCfmStep(new V5CfmStepInput(x, frames, t, staticCond));
-        _pendingStepCalls.Enqueue(pending);
+        var pending = new PendingCfmStep(new V5CfmStepInput(x, frames, t, staticCond), priority);
         lock (_stepBatchLock)
         {
+            if (Volatile.Read(ref _stepBatchDisposed) != 0)
+                throw new ObjectDisposedException(nameof(VulkanV5CfmStep));
             _activeStepCalls++;
+            var queue = priority == BatchPriority.High ? _highQueue : _normalQueue;
+            pending.Node = queue.AddLast(pending);
             Monitor.PulseAll(_stepBatchLock);
+        }
+
+        CancellationTokenRegistration registration = default;
+        if (cancellationToken.CanBeCanceled)
+        {
+            registration = cancellationToken.Register(() =>
+            {
+                lock (_stepBatchLock)
+                {
+                    CancelQueuedItemLocked(pending);
+                    Monitor.PulseAll(_stepBatchLock);
+                }
+            });
         }
 
         try
@@ -615,10 +801,21 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 bool lead = false;
                 lock (_stepBatchLock)
                 {
-                    if (pending.Done) break;
-                    if (Volatile.Read(ref _stepBatchDisposed) != 0)
+                    if (pending.State == PendingState.Completed) break;
+                    if (pending.State == PendingState.Cancelled)
+                        throw new OperationCanceledException(cancellationToken);
+
+                    if (cancellationToken.IsCancellationRequested && pending.State == PendingState.Queued)
+                    {
+                        CancelQueuedItemLocked(pending);
+                        Monitor.PulseAll(_stepBatchLock);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    if (Volatile.Read(ref _stepBatchDisposed) != 0 && pending.State == PendingState.Queued)
                         throw new ObjectDisposedException(nameof(VulkanV5CfmStep));
-                    if (_stepLeader == 0)
+
+                    if (_stepLeader == 0 && (_highQueue.Count > 0 || _normalQueue.Count > 0))
                     {
                         _stepLeader = 1;
                         lead = true;
@@ -634,7 +831,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 {
                     try
                     {
-                        ProcessStepLeader();
+                        ProcessStepLeader(pending, cancellationToken);
                     }
                     finally
                     {
@@ -649,9 +846,12 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         }
         finally
         {
+            registration.Dispose();
             lock (_stepBatchLock)
             {
+                CancelQueuedItemLocked(pending);
                 if (_activeStepCalls > 0) _activeStepCalls--;
+                Monitor.PulseAll(_stepBatchLock);
             }
         }
 
@@ -660,59 +860,196 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         return pending.Result!;
     }
 
-    private void ProcessStepLeader()
+    private void ComputeEligibleLocked(bool preferNormal, out int count, out int frames, out bool budgetBlocked)
     {
-        var batch = new List<PendingCfmStep>(_maxStepBatchSize);
-        while (batch.Count < _maxStepBatchSize && _pendingStepCalls.TryDequeue(out var pending))
-            batch.Add(pending);
+        count = 0;
+        frames = 0;
+        budgetBlocked = false;
+        var firstQ = preferNormal ? _normalQueue : _highQueue;
+        var secondQ = preferNormal ? _highQueue : _normalQueue;
+
+        ScanQueueLocked(firstQ, ref count, ref frames, ref budgetBlocked);
+        if (!budgetBlocked && count < _maxStepBatchSize)
+            ScanQueueLocked(secondQ, ref count, ref frames, ref budgetBlocked);
+    }
+
+    private void ScanQueueLocked(LinkedList<PendingCfmStep> queue, ref int count, ref int frames, ref bool budgetBlocked)
+    {
+        for (var node = queue.First; node != null && count < _maxStepBatchSize; node = node.Next)
+        {
+            int itemFrames = node.Value.Input.Frames;
+            if (count > 0 && frames + itemFrames > _maxBatchFrames)
+            {
+                budgetBlocked = true;
+                break;
+            }
+            count++;
+            frames += itemFrames;
+        }
+    }
+
+    private void ProcessStepLeader(PendingCfmStep leaderPending, CancellationToken leaderCt)
+    {
+        List<PendingCfmStep> batch;
+        double waitedMs = 0.0;
+        int activeSnapshot;
+        int sessionsSnapshot;
+        int target = 1;
+        int waitCount = 0;
+        double freq = Stopwatch.Frequency;
+
+        lock (_stepBatchLock)
+        {
+            if (_highQueue.Count == 0 && _normalQueue.Count == 0) return;
+
+            long waitStart = Stopwatch.GetTimestamp();
+
+            // Coalesce while keeping items in queues so any cancelled caller (including the leader)
+            // can remove its queued node in O(1) before execution begins.
+            while ((_highQueue.Count > 0 || _normalQueue.Count > 0) && Volatile.Read(ref _stepBatchDisposed) == 0)
+            {
+                if (leaderCt.IsCancellationRequested && leaderPending.State == PendingState.Queued)
+                {
+                    CancelQueuedItemLocked(leaderPending);
+                    return;
+                }
+
+                bool preferNormal = _consecutiveHighBatches >= _maxConsecutiveHighBatches && _normalQueue.Count > 0;
+                ComputeEligibleLocked(preferNormal, out int eligibleCount, out int eligibleFrames, out bool budgetBlocked);
+                int expectedCallers = Math.Max(_activeStepCalls, _activeCfmSessions);
+                target = Math.Min(_maxStepBatchSize, Math.Max(eligibleCount, expectedCallers));
+
+                // Zero idle-latency overhead: dispatch immediately when no other active session/caller
+                // is expected, or when batch size / frame budget is already reached.
+                if (eligibleCount >= target || budgetBlocked || eligibleFrames >= _maxBatchFrames || _stepBatchWaitMs <= 0.0)
+                    break;
+
+                double elapsedMs = (Stopwatch.GetTimestamp() - waitStart) * 1000.0 / freq;
+                double remainingMs = _stepBatchWaitMs - elapsedMs;
+                if (remainingMs <= 0.0) break;
+
+                int sleepMs = Math.Max(1, (int)Math.Ceiling(remainingMs));
+                waitCount++;
+                Monitor.Wait(_stepBatchLock, sleepMs);
+            }
+
+            if (leaderCt.IsCancellationRequested && leaderPending.State == PendingState.Queued)
+            {
+                CancelQueuedItemLocked(leaderPending);
+                return;
+            }
+
+            if ((_highQueue.Count == 0 && _normalQueue.Count == 0) || Volatile.Read(ref _stepBatchDisposed) != 0)
+                return;
+
+            waitedMs = waitCount == 0 ? 0.0 : (Stopwatch.GetTimestamp() - waitStart) * 1000.0 / freq;
+            activeSnapshot = _activeStepCalls;
+            sessionsSnapshot = _activeCfmSessions;
+            Volatile.Write(ref _lastLeaderTarget, target);
+            Volatile.Write(ref _lastLeaderWaitCount, waitCount);
+            Volatile.Write(ref _lastLeaderWaitMs, waitedMs);
+
+            bool claimPreferNormal = _consecutiveHighBatches >= _maxConsecutiveHighBatches && _normalQueue.Count > 0;
+            bool hadNormal = _normalQueue.Count > 0;
+            var firstQ = claimPreferNormal ? _normalQueue : _highQueue;
+            var secondQ = claimPreferNormal ? _highQueue : _normalQueue;
+
+            batch = new List<PendingCfmStep>(_maxStepBatchSize);
+            int batchFrames = 0;
+            bool tookHigh = false;
+            bool tookNormal = false;
+            bool budgetStopped = false;
+
+            DrainQueueIntoBatchLocked(firstQ, batch, ref batchFrames, ref tookHigh, ref tookNormal, ref budgetStopped);
+            if (!budgetStopped && batch.Count < _maxStepBatchSize)
+                DrainQueueIntoBatchLocked(secondQ, batch, ref batchFrames, ref tookHigh, ref tookNormal, ref budgetStopped);
+
+            if (claimPreferNormal || tookNormal || !hadNormal)
+                _consecutiveHighBatches = 0;
+            else if (tookHigh)
+                _consecutiveHighBatches++;
+        }
+
         if (batch.Count == 0) return;
 
-        int active;
-        lock (_stepBatchLock) active = _activeStepCalls;
-        double freq = System.Diagnostics.Stopwatch.Frequency;
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool recentlyMulti = Volatile.Read(ref _lastMultiStepBatchTicks) != 0 &&
-                             (nowTicks - Volatile.Read(ref _lastMultiStepBatchTicks)) * 1000.0 / freq < 250.0;
-        int target = recentlyMulti
-            ? _maxStepBatchSize
-            : Math.Min(_maxStepBatchSize, Math.Max(1, active));
-        if (batch.Count < target && _stepBatchWaitMs > 0)
-        {
-            long start = nowTicks;
-            while (batch.Count < target && Volatile.Read(ref _stepBatchDisposed) == 0)
-            {
-                if (_pendingStepCalls.TryDequeue(out var extra)) batch.Add(extra);
-                else if ((System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / freq >= _stepBatchWaitMs) break;
-                else Thread.SpinWait(64);
-            }
-        }
-        if (batch.Count > 1)
-            Volatile.Write(ref _lastMultiStepBatchTicks, System.Diagnostics.Stopwatch.GetTimestamp());
-
-        long execStart = _stepBatchDebug ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        long execStart = _stepBatchDebug ? Stopwatch.GetTimestamp() : 0;
         try
         {
             if (batch.Count == 1)
             {
                 var p = batch[0];
-                p.Complete(StepCore(p.Input.X, p.Input.Frames, p.Input.T, p.Input.StaticCond));
+                var output = _singleExecutorOverride != null
+                    ? _singleExecutorOverride(p.Input)
+                    : StepCore(p.Input.X, p.Input.Frames, p.Input.T, p.Input.StaticCond);
+                lock (_stepBatchLock)
+                {
+                    p.Result = output;
+                    p.State = PendingState.Completed;
+                    Monitor.PulseAll(_stepBatchLock);
+                }
             }
             else
             {
                 var inputs = new V5CfmStepInput[batch.Count];
                 for (int i = 0; i < batch.Count; i++) inputs[i] = batch[i].Input;
-                var outputs = StepBatchCore(inputs);
-                for (int i = 0; i < batch.Count; i++) batch[i].Complete(outputs[i]);
+                var outputs = _batchExecutorOverride != null
+                    ? _batchExecutorOverride(inputs)
+                    : StepBatchCore(inputs);
+                lock (_stepBatchLock)
+                {
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        batch[i].Result = outputs[i];
+                        batch[i].State = PendingState.Completed;
+                    }
+                    Monitor.PulseAll(_stepBatchLock);
+                }
             }
             if (_stepBatchDebug)
             {
-                double execMs = (System.Diagnostics.Stopwatch.GetTimestamp() - execStart) * 1000.0 / freq;
-                Console.WriteLine($"[cfm_batch] count={batch.Count} active={active} target={target} recent={recentlyMulti} execMs={execMs:F2}");
+                int sumFrames = 0;
+                foreach (var it in batch) sumFrames += it.Input.Frames;
+                double execMs = (Stopwatch.GetTimestamp() - execStart) * 1000.0 / freq;
+                Console.WriteLine($"[cfm_batch] count={batch.Count} frames={sumFrames} active={activeSnapshot} sessions={sessionsSnapshot} target={target} waitMs={waitedMs:F2} execMs={execMs:F2}");
             }
         }
         catch (Exception ex)
         {
-            foreach (var p in batch) p.Fail(ex);
+            lock (_stepBatchLock)
+            {
+                foreach (var p in batch)
+                {
+                    p.Error = ex;
+                    p.State = PendingState.Completed;
+                }
+                Monitor.PulseAll(_stepBatchLock);
+            }
+        }
+    }
+
+    private void DrainQueueIntoBatchLocked(
+        LinkedList<PendingCfmStep> queue,
+        List<PendingCfmStep> batch,
+        ref int batchFrames,
+        ref bool tookHigh,
+        ref bool tookNormal,
+        ref bool budgetStopped)
+    {
+        while (batch.Count < _maxStepBatchSize && queue.First != null)
+        {
+            var item = queue.First.Value;
+            if (batch.Count > 0 && batchFrames + item.Input.Frames > _maxBatchFrames)
+            {
+                budgetStopped = true;
+                break;
+            }
+            queue.RemoveFirst();
+            item.Node = null;
+            item.State = PendingState.Running;
+            batch.Add(item);
+            batchFrames += item.Input.Frames;
+            if (item.Priority == BatchPriority.High) tookHigh = true;
+            else tookNormal = true;
         }
     }
 
@@ -928,7 +1265,13 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     /// </summary>
     public (float[] Positive, float[] Negative) StepPair(
         float[] x, int frames, float t, float[] positiveCond, float[] negativeCond)
+        => StepPair(x, frames, t, positiveCond, negativeCond, default, BatchPriority.Normal);
+
+    public (float[] Positive, float[] Negative) StepPair(
+        float[] x, int frames, float t, float[] positiveCond, float[] negativeCond,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var pair = StepBatch(new[]
         {
             new V5CfmStepInput(x, frames, t, positiveCond),
@@ -1280,6 +1623,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         if (_disposed) return;
         DisposeStepBatch();
         _disposed = true;
+        if (_runtime == null) return;
         try
         {
             if (_uploadStaging != null)

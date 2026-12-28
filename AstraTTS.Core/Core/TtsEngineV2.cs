@@ -691,7 +691,8 @@ namespace AstraTTS.Core.Core
                             res.LanguageTags,
                             options,
                             topK: options.TopK,
-                            temperature: options.Temperature
+                            temperature: options.Temperature,
+                            cancellationToken: cancellationToken
                         );
 
                         var chunkAudio = _engine.RunSoVITS(
@@ -703,7 +704,8 @@ namespace AstraTTS.Core.Core
                             options.Speed,
                             options.SampleSteps,
                             options.CfgRate,
-                            v5Prompt: reference.V5Prompt
+                            v5Prompt: reference.V5Prompt,
+                            cancellationToken: cancellationToken
                         );
 
                         if (chunkAudio.Length > 0)

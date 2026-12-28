@@ -1207,7 +1207,7 @@ namespace AstraTTS.Core.Core
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         generatedTokens.Add(currentToken);
@@ -1242,12 +1242,12 @@ namespace AstraTTS.Core.Core
                                     if (streamPipeline)
                                     {
                                         // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads);
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
                                     {
-                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS);
+                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
                                         foreach (var block in blocks)
                                         {
                                             if (block.Length > 0) yield return block;
@@ -1357,7 +1357,7 @@ namespace AstraTTS.Core.Core
                             else if (validTokens.Count > 0)
                             {
                                 var tokensForVocoder = validTokens.ToArray();
-                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState);
+                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState, cancellationToken);
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
                                 {
@@ -1454,7 +1454,7 @@ namespace AstraTTS.Core.Core
                         if (validTokens.Count > 0)
                         {
                             var tailTokens = validTokens.ToArray();
-                            foreach (var block in v5Stream.Push(tailTokens, true))
+                            foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
                             {
                                 if (block.Length > 0) yield return block;
                             }
@@ -1560,8 +1560,10 @@ namespace AstraTTS.Core.Core
             long[] phonemeIds, float[,] bertFeature,
             long[] promptCodes,
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
-            int topK = 15, float temperature = 1.0f)
+            int topK = 15, float temperature = 1.0f,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
             if (_gptEncoderBackend == null || _gptStepBackend == null)
                 throw new InvalidOperationException("模型未加载");
@@ -1614,7 +1616,8 @@ namespace AstraTTS.Core.Core
 
                     for (int step = 0; step < maxSteps; step++)
                     {
-                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
 
                         currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature);
                         if (currentToken >= EOS_TOKEN) break;
@@ -1659,8 +1662,9 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // SoVITS 音频合成
         // ============================================================
-        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null)
+        public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Math.Abs(speed - 1.0f) > 0.01f)
             {
                 DebugLog($"执行语义 Token 插值变速: {speed}x");
@@ -1670,7 +1674,7 @@ namespace AstraTTS.Core.Core
             // V5: 使用真实的 decode_encp + 条件流匹配 + 48kHz 声码器链路
             if (_isV5)
             {
-                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate, v5Prompt);
+                return RunV5Synthesis(predSemantic, textSeq, sampleSteps, cfgRate, v5Prompt, cancellationToken);
             }
 
             if (_sovitsBackend == null)
@@ -1743,8 +1747,10 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public float[] RunV5Synthesis(long[] targetSemantic, long[] targetPhones,
                                       int? sampleSteps = null, float? cfgRate = null,
-                                      V5PromptState? promptState = null)
+                                      V5PromptState? promptState = null,
+                                      CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_isV5)
                 throw new InvalidOperationException("当前模型不是 V5 版本");
             if (_v5EncpBackend == null || _v5CfmStepBackend == null || _v5VocoderBackend == null || _cfmCondBackend == null)
@@ -1829,7 +1835,8 @@ namespace AstraTTS.Core.Core
                 var muChannelsFirst = ConcatFrames(features, keptFrames, target, len);
                 var condition = ChannelsToFrames(muChannelsFirst, feaCh, muFrames);
 
-                var generatedFull = RunV5CfmInference(condition, muFrames, prompt, keptFrames, steps, cfg);
+                var generatedFull = RunV5CfmInference(condition, muFrames, prompt, keptFrames, steps, cfg,
+                                                      cancellationToken: cancellationToken, priority: BatchPriority.Normal);
                 // 上游: generated = cfm(...)[..., prompt.shape[-1]:]
                 var generated = TakeFrames(generatedFull, muFrames, keptFrames, len);
 
@@ -2191,8 +2198,11 @@ namespace AstraTTS.Core.Core
         /// 条件外提（cfm_cond）在真实长度上把 text_embed(ConvNeXtV2)+proj 算一次，steps 内共用。
         /// </summary>
         internal float[] RunV5CfmInference(float[] condition, int frames, float[] prompt, int promptLen,
-                                          int steps, float cfg, int padToFrames = 0)
+                                          int steps, float cfg, int padToFrames = 0,
+                                          CancellationToken cancellationToken = default,
+                                          BatchPriority priority = BatchPriority.Normal)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int melCh = _v5Config.MelChannels;
             float stepSize = 1.0f / steps;
             if (_cfmCondBackend == null)
@@ -2207,55 +2217,72 @@ namespace AstraTTS.Core.Core
             var (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition);
             Stats.CfmCondCalls++;
             Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
-            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize);
+            return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, cancellationToken, priority);
         }
 
         internal float[] RunV5CfmInferenceStatic(float[] stat, float[] negative,
                                                 int frames, int promptLen, int steps, float cfg,
-                                                int melCh, float stepSize)
+                                                int melCh, float stepSize,
+                                                CancellationToken cancellationToken = default,
+                                                BatchPriority priority = BatchPriority.Normal)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var x = GenerateGaussianNoise(melCh * frames, _v5Config.Temperature);
             for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
 
-            for (int index = 0; index < steps; index++)
+            var backend = _v5CfmStepBackend
+                ?? throw new InvalidOperationException("cfm_step 后端未加载");
+            backend.BeginCfmSession();
+            try
             {
-                float t = index * stepSize;
-                float[] velocity;
-                if (cfg > 1e-5f)
+                for (int index = 0; index < steps; index++)
                 {
-                    var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames);
-                    velocity = vpos;
-                    for (int i = 0; i < velocity.Length; i++)
-                        velocity[i] += cfg * (velocity[i] - vneg[i]);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    float t = index * stepSize;
+                    float[] velocity;
+                    if (cfg > 1e-5f)
+                    {
+                        var (vpos, vneg) = RunV5CfmStepPairNative(x, t, stat, negative, melCh, frames, cancellationToken, priority);
+                        velocity = vpos;
+                        for (int i = 0; i < velocity.Length; i++)
+                            velocity[i] += cfg * (velocity[i] - vneg[i]);
+                    }
+                    else
+                    {
+                        velocity = RunV5CfmStepNative(x, t, stat, melCh, frames, cancellationToken, priority);
+                    }
+                    for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
+                    for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
                 }
-                else
-                {
-                    velocity = RunV5CfmStepNative(x, t, stat, melCh, frames);
-                }
-                for (int i = 0; i < x.Length; i++) x[i] += stepSize * velocity[i];
-                for (int c = 0; c < melCh; c++) Array.Clear(x, c * frames, promptLen);
+            }
+            finally
+            {
+                backend.EndCfmSession();
             }
             return x;
         }
 
-        private float[] RunV5CfmStepNative(float[] x, float t, float[] staticCond, int channels, int frames)
+        private float[] RunV5CfmStepNative(
+            float[] x, float t, float[] staticCond, int channels, int frames,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             var backend = _v5CfmStepBackend
                 ?? throw new InvalidOperationException("cfm_step 后端未加载");
             long t0 = Stopwatch.GetTimestamp();
-            var velocity = backend.Step(x, frames, t, staticCond);
+            var velocity = backend.Step(x, frames, t, staticCond, cancellationToken, priority);
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return velocity;
         }
 
         private (float[] Positive, float[] Negative) RunV5CfmStepPairNative(
-            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames)
+            float[] x, float t, float[] positiveCond, float[] negativeCond, int channels, int frames,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             var backend = _v5CfmStepBackend
                 ?? throw new InvalidOperationException("cfm_step 后端未加载");
             long t0 = Stopwatch.GetTimestamp();
-            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond);
+            var pair = backend.StepPair(x, frames, t, positiveCond, negativeCond, cancellationToken, priority);
             Stats.CfmStepCalls++;
             Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return pair;
@@ -2521,8 +2548,9 @@ namespace AstraTTS.Core.Core
                 _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData, ownsBuffers);
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
-                => _nativeCache.Step(token, xLen, yLen, step);
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+                => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority);
 
             public void Dispose() => _nativeCache.Dispose();
         }
@@ -2591,14 +2619,15 @@ namespace AstraTTS.Core.Core
                 return dst;
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step)
+            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
             {
                 var k = _k ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 var v = _v ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 long xl = xLen.Length > 0 ? xLen[0] : 0;
                 long yl = yLen.Length > 0 ? yLen[0] : 0;
                 long t0 = Stopwatch.GetTimestamp();
-                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew);
+                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, cancellationToken, priority);
                 _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 _owner.Stats.GptSteps++;
 
@@ -2709,7 +2738,8 @@ namespace AstraTTS.Core.Core
         private interface IGptStepCache : IDisposable
         {
             /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布。</summary>
-            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step);
+            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal);
         }
 
         /// <summary>

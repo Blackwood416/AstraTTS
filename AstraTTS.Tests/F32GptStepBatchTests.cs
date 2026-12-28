@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -301,6 +302,139 @@ namespace AstraTTS.Tests
             batched.EndDecodeSession();
             batched.EndDecodeSession();
             Assert.Equal(0, batched.ActiveSessions);
+        }
+
+        [Fact]
+        public void Synthetic_QueuedCancellation_RemovesBeforeRun_AndCompletesPeersNormally()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var batched = new SafetensorsGptStepF32(tensors, 4);
+            batched.BatchWaitMs = 0.0;
+
+            var executedTokens = new ConcurrentQueue<long>();
+            using var firstEntered = new ManualResetEventSlim(false);
+            using var releaseFirst = new ManualResetEventSlim(false);
+            int callIdx = 0;
+
+            batched.OnBatchExecutingForTest = inputs =>
+            {
+                foreach (var inp in inputs) executedTokens.Enqueue(inp.Token);
+                if (Interlocked.Increment(ref callIdx) == 1)
+                {
+                    firstEntered.Set();
+                    releaseFirst.Wait(5000);
+                }
+            };
+
+            var blocker = MakeInput(0, 17);   // token 100
+            var cancelled = MakeInput(1, 17); // token 101
+            var peer = MakeInput(2, 17);      // token 102
+
+            var tBlocker = new Thread(() =>
+                batched.Step(blocker.Token, blocker.KCache, blocker.VCache, blocker.XLen, blocker.YLen, blocker.Idx));
+            tBlocker.Start();
+            Assert.True(firstEntered.Wait(5000));
+
+            using var cts = new CancellationTokenSource();
+            Exception? cancelEx = null;
+            GptStepOutput? peerOut = null;
+
+            var tCancel = new Thread(() =>
+            {
+                try
+                {
+                    batched.Step(cancelled.Token, cancelled.KCache, cancelled.VCache,
+                        cancelled.XLen, cancelled.YLen, cancelled.Idx, cts.Token, BatchPriority.Normal);
+                }
+                catch (Exception ex) { cancelEx = ex; }
+            });
+            var tPeer = new Thread(() =>
+                peerOut = batched.Step(peer.Token, peer.KCache, peer.VCache,
+                    peer.XLen, peer.YLen, peer.Idx, default, BatchPriority.Normal));
+
+            tCancel.Start();
+            tPeer.Start();
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount >= 2, 5000));
+
+            cts.Cancel();
+            Assert.True(tCancel.Join(5000));
+            Assert.IsAssignableFrom<OperationCanceledException>(cancelEx);
+            Assert.Equal(1L, batched.CancelledBeforeRun);
+            Assert.Equal(1, batched.QueuedCount);
+
+            releaseFirst.Set();
+            tBlocker.Join();
+            tPeer.Join();
+
+            Assert.NotNull(peerOut);
+            Assert.DoesNotContain(cancelled.Token, executedTokens);
+            Assert.Contains(peer.Token, executedTokens);
+        }
+
+        [Fact]
+        public void Synthetic_HighPriorityDequeuesAheadOfNormal_AndAntiStarvationRunsNormalAfterCap()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var batched = new SafetensorsGptStepF32(tensors, 2);
+            batched.BatchWaitMs = 0.0;
+            batched.MaxConsecutiveHighBatches = 2;
+
+            var batchTokens = new ConcurrentQueue<long[]>();
+            using var firstEntered = new ManualResetEventSlim(false);
+            using var releaseFirst = new ManualResetEventSlim(false);
+            int callIdx = 0;
+
+            batched.OnBatchExecutingForTest = inputs =>
+            {
+                batchTokens.Enqueue(inputs.Select(x => x.Token).ToArray());
+                if (Interlocked.Increment(ref callIdx) == 1)
+                {
+                    firstEntered.Set();
+                    releaseFirst.Wait(5000);
+                }
+            };
+
+            var blocker = MakeInput(0, 17); // 100
+            var tBlocker = new Thread(() =>
+                batched.Step(blocker.Token, blocker.KCache, blocker.VCache, blocker.XLen, blocker.YLen, blocker.Idx));
+            tBlocker.Start();
+            Assert.True(firstEntered.Wait(5000));
+
+            var normals = new[] { MakeInput(10, 17), MakeInput(11, 17) };
+            var highs = Enumerable.Range(20, 6).Select(i => MakeInput(i, 17)).ToArray();
+
+            var threads = new List<Thread>();
+            int queued = 0;
+            foreach (var n in normals)
+            {
+                var inp = n;
+                var t = new Thread(() => batched.Step(inp.Token, inp.KCache, inp.VCache, inp.XLen, inp.YLen, inp.Idx, default, BatchPriority.Normal));
+                t.Start();
+                threads.Add(t);
+                queued++;
+                Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount >= queued, 5000));
+            }
+            foreach (var h in highs)
+            {
+                var inp = h;
+                var t = new Thread(() => batched.Step(inp.Token, inp.KCache, inp.VCache, inp.XLen, inp.YLen, inp.Idx, default, BatchPriority.High));
+                t.Start();
+                threads.Add(t);
+                queued++;
+                Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount >= queued, 5000));
+            }
+
+            releaseFirst.Set();
+            tBlocker.Join();
+            foreach (var t in threads) t.Join();
+
+            var batches = batchTokens.ToArray();
+            Assert.Equal(5, batches.Length);
+            Assert.Equal(new[] { 100L }, batches[0]);
+            Assert.Equal(new[] { 120L, 121L }, batches[1]);
+            Assert.Equal(new[] { 122L, 123L }, batches[2]);
+            Assert.Equal(new[] { 110L, 111L }, batches[3]);
+            Assert.Equal(new[] { 124L, 125L }, batches[4]);
         }
     }
 }
