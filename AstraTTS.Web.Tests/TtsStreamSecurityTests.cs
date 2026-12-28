@@ -25,18 +25,28 @@ namespace AstraTTS.Web.Tests
 
         private sealed class FakeEngine : ITtsEngine
         {
+            private int _predictCalls;
+            private int _predictStreamCalls;
+
+            public int PredictCalls => Volatile.Read(ref _predictCalls);
+            public int PredictStreamCalls => Volatile.Read(ref _predictStreamCalls);
+
             public int SamplingRate => 32000;
 
             public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
 
             public Task<TtsResult> PredictAsync(string text, TtsOptions options)
-                => Task.FromResult(new TtsResult { Audio = new float[16], TokenCount = 1, SampleRate = SamplingRate });
+            {
+                Interlocked.Increment(ref _predictCalls);
+                return Task.FromResult(new TtsResult { Audio = new float[16], TokenCount = 1, SampleRate = SamplingRate });
+            }
 
             public async IAsyncEnumerable<float[]> PredictStreamAsync(
                 string text,
                 TtsOptions options,
                 [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
             {
+                Interlocked.Increment(ref _predictStreamCalls);
                 await Task.Yield();
                 yield return new float[16];
             }
@@ -49,14 +59,16 @@ namespace AstraTTS.Web.Tests
             public string Root { get; }
             public TTSConfig Config { get; }
             public AstraTtsSdk Sdk { get; }
+            public FakeEngine Engine { get; }
             public StreamSessionManager SessionManager { get; }
             public AdminEndpointGuard AdminGuard { get; }
 
-            private TestFixture(string root, TTSConfig config, AstraTtsSdk sdk, StreamSessionManager sessionManager)
+            private TestFixture(string root, TTSConfig config, AstraTtsSdk sdk, FakeEngine engine, StreamSessionManager sessionManager)
             {
                 Root = root;
                 Config = config;
                 Sdk = sdk;
+                Engine = engine;
                 SessionManager = sessionManager;
                 AdminGuard = new AdminEndpointGuard(sdk, NullLogger<AdminEndpointGuard>.Instance);
             }
@@ -78,9 +90,10 @@ namespace AstraTTS.Web.Tests
                     AdminApiKey = adminApiKey,
                     Avatars = new List<Avatar> { new() { Id = "default" } }
                 };
-                var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+                var engine = new FakeEngine();
+                var sdk = new AstraTtsSdk(config, _ => engine);
                 await sdk.InitializeAsync();
-                return new TestFixture(root, config, sdk, new StreamSessionManager(maxSessions));
+                return new TestFixture(root, config, sdk, engine, new StreamSessionManager(maxSessions));
             }
 
             public (TtsController Controller, DefaultHttpContext Http, MemoryStream Body) CreateController(
@@ -335,6 +348,58 @@ namespace AstraTTS.Web.Tests
             var (cValid, _, _) = fixture.CreateController(r => r.Headers["X-Stream-Token"] = created.SessionToken);
             Assert.IsType<OkObjectResult>(cValid.CancelStreamSession(created.SessionId));
             Assert.Null(fixture.SessionManager.GetSession(created.SessionId));
+        }
+
+        [Fact]
+        public async Task Predict_EnforcesMaxSynthesisTextLengthBoundary()
+        {
+            Assert.Equal(20000, TtsController.MaxSynthesisTextLength);
+            Assert.Equal(TtsController.MaxSynthesisTextLength, TtsController.MaxStreamTextLength);
+
+            using var fixture = await TestFixture.CreateAsync();
+            var (controller, _, _) = fixture.CreateController();
+
+            // 超过上限 -> 400，且不触发引擎合成
+            var tooLong = new string('a', TtsController.MaxSynthesisTextLength + 1);
+            var badResult = await controller.Predict(new TtsRequest { Text = tooLong });
+            var badRequest = Assert.IsType<BadRequestObjectResult>(badResult);
+            var message = Assert.IsType<string>(badRequest.Value);
+            Assert.Contains(TtsController.MaxSynthesisTextLength.ToString(), message, StringComparison.Ordinal);
+            Assert.Equal(0, fixture.Engine.PredictCalls);
+
+            // 恰好等于上限 -> 200 返回 WAV 文件并调用引擎一次
+            var atLimit = new string('a', TtsController.MaxSynthesisTextLength);
+            var okResult = await controller.Predict(new TtsRequest { Text = atLimit });
+            var fileResult = Assert.IsType<FileContentResult>(okResult);
+            Assert.Equal("audio/wav", fileResult.ContentType);
+            Assert.True(fileResult.FileContents.Length > 0);
+            Assert.Equal(1, fixture.Engine.PredictCalls);
+        }
+
+        [Fact]
+        public async Task PredictStream_EnforcesMaxSynthesisTextLengthBoundary()
+        {
+            using var fixture = await TestFixture.CreateAsync();
+
+            // 超过上限 -> 400，且不触发流式合成或设置音频响应头
+            var (cTooLong, httpTooLong, bodyTooLong) = fixture.CreateController();
+            var tooLong = new string('a', TtsController.MaxSynthesisTextLength + 1);
+            await cTooLong.PredictStream(tooLong);
+            Assert.Equal(StatusCodes.Status400BadRequest, httpTooLong.Response.StatusCode);
+            Assert.NotEqual("audio/pcm", httpTooLong.Response.ContentType);
+            bodyTooLong.Position = 0;
+            var errorBody = await new StreamReader(bodyTooLong).ReadToEndAsync();
+            Assert.Contains(TtsController.MaxSynthesisTextLength.ToString(), errorBody, StringComparison.Ordinal);
+            Assert.Equal(0, fixture.Engine.PredictStreamCalls);
+
+            // 恰好等于上限 -> 200 返回 PCM 数据流并调用引擎一次
+            var (cAtLimit, httpAtLimit, bodyAtLimit) = fixture.CreateController();
+            var atLimit = new string('a', TtsController.MaxSynthesisTextLength);
+            await cAtLimit.PredictStream(atLimit);
+            Assert.Equal(StatusCodes.Status200OK, httpAtLimit.Response.StatusCode);
+            Assert.Equal("audio/pcm", httpAtLimit.Response.ContentType);
+            Assert.True(bodyAtLimit.Length > 0);
+            Assert.Equal(1, fixture.Engine.PredictStreamCalls);
         }
     }
 }
