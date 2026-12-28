@@ -312,9 +312,91 @@ def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
     return vits, gen, wrappers
 
 
+class WriteConfigVerificationTests(unittest.TestCase):
+    def test_write_config_records_verified_numeric_check_and_wrapper_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_write_cfg_") as tmp:
+            tmp_path = Path(tmp)
+            sovits = tmp_path / "sovits.pth"
+            vocoder = tmp_path / "vocoder.pth"
+            sovits.write_bytes(b"sovits")
+            vocoder.write_bytes(b"vocoder")
+            out_dir = tmp_path / "out"
+            out_dir.mkdir()
+
+            wrapper_reports = {
+                "cfm_upstream_eq_80_pos": 1e-6,
+                "cfm_upstream_eq_80_neg": 1e-6,
+                "cfm_upstream_eq_173_pos": 1e-6,
+                "cfm_upstream_eq_173_neg": 1e-6,
+                "cfm_masked_ones_80": 1e-6,
+                "cfm_masked_ones_173": 1e-6,
+                "cfm_masked_ones_440": 1e-6,
+                "cfm_pad_80_to_128": 1e-6,
+                "cfm_pad_173_to_192": 1e-6,
+                "cfm_pad_173_to_256": 1e-6,
+                "cfm_pad_440_to_512": 1e-6,
+            }
+
+            cfg_unverified = V.write_config(
+                out_dir,
+                {},
+                {"data": {"sampling_rate": 32000}},
+                "v5turbo",
+                str(sovits),
+                str(vocoder),
+                {},
+                precision="fp16-weights",
+                verify=False,
+                wrapper_reports=wrapper_reports,
+            )
+            eo = cfg_unverified["export_options"]
+            self.assertIs(eo["verified"], False)
+            self.assertEqual(eo["numeric_check"], {})
+            self.assertEqual(set(eo["wrapper_check"].keys()), set(wrapper_reports.keys()))
+            self.assertEqual(len(eo["wrapper_check"]), 11)
+
+            cfg_verified = V.write_config(
+                out_dir,
+                {},
+                {"data": {"sampling_rate": 32000}},
+                "v5turbo",
+                str(sovits),
+                str(vocoder),
+                {"cfm_step_80": 1.2e-5},
+                precision="fp16-weights",
+                verify=True,
+                wrapper_reports=wrapper_reports,
+            )
+            eo_ok = cfg_verified["export_options"]
+            self.assertIs(eo_ok["verified"], True)
+            self.assertEqual(eo_ok["numeric_check"], {"cfm_step_80": 1.2e-5})
+            self.assertEqual(set(eo_ok["wrapper_check"].keys()), set(wrapper_reports.keys()))
+
+
+EXPECTED_WRAPPER_CHECK_KEYS = {
+    "cfm_upstream_eq_80_pos",
+    "cfm_upstream_eq_80_neg",
+    "cfm_upstream_eq_173_pos",
+    "cfm_upstream_eq_173_neg",
+    "cfm_masked_ones_80",
+    "cfm_masked_ones_173",
+    "cfm_masked_ones_440",
+    "cfm_pad_80_to_128",
+    "cfm_pad_173_to_192",
+    "cfm_pad_173_to_256",
+    "cfm_pad_440_to_512",
+}
+
+
 @unittest.skipUnless(HAS_TORCH and HAS_ONNXRUNTIME, "requires torch and onnxruntime")
 class ExportV5IntegrationTests(unittest.TestCase):
-    def _run_synthetic_export(self, tmp_dir: Path, precision: str, cancel_perturbation: bool = False):
+    def _run_synthetic_export(
+        self,
+        tmp_dir: Path,
+        precision: str,
+        cancel_perturbation: bool = False,
+        verify: bool = True,
+    ):
         vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
         param_snap = {k: v.detach().clone() for k, v in vits.named_parameters()}
         buf_snap = {k: v.detach().clone() for k, v in vits.named_buffers()}
@@ -323,7 +405,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
         vocoder_file = tmp_dir / "dummy_vocoder.pth"
         sovits_file.write_bytes(b"synthetic-sovits")
         vocoder_file.write_bytes(b"synthetic-vocoder")
-        out_dir = tmp_dir / f"out_{precision}"
+        out_dir = tmp_dir / f"out_{precision}_{'verified' if verify else 'noverify'}"
 
         ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": "v5turbo"}}}
         hps = ckpt["config"]
@@ -339,7 +421,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 vocoder_path=str(vocoder_file),
                 out_dir=str(out_dir),
                 model_version="v5turbo",
-                verify=True,
+                verify=verify,
                 ckpt=ckpt,
                 precision=precision,
             )
@@ -363,6 +445,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
 
             # 2. config.json contains ORT parity metrics for cfm_step_masked (all-ones + padded) and all subgraphs
             cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertIs(cfg["export_options"]["verified"], True)
             nc = cfg["export_options"]["numeric_check"]
             for required_key in (
                 "v5_frontend_32000",
@@ -377,6 +460,11 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 "vocoder_60",
             ):
                 self.assertIn(required_key, nc, f"missing numeric_check key: {required_key}")
+
+            # Pre-FP16 PyTorch wrapper checks are kept separate in wrapper_check, not numeric_check
+            wc = cfg["export_options"]["wrapper_check"]
+            self.assertEqual(set(wc.keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+            self.assertTrue(set(nc.keys()).isdisjoint(EXPECTED_WRAPPER_CHECK_KEYS))
 
             # 3. Deliberate FP32-only perturbation produces measurable non-zero drift in fp16-weights mode
             self.assertGreater(nc["cfm_step_80"], 0.0)
@@ -394,6 +482,23 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 self.assertIn("skipped", entry, name)
                 self.assertGreaterEqual(entry["converted"], 0)
                 self.assertGreaterEqual(entry["skipped"], 0)
+
+    def test_export_v5_no_verify_leaves_numeric_check_empty_and_records_wrapper_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_no_verify_test_") as tmp:
+            result, out_dir, _, _, _ = self._run_synthetic_export(
+                Path(tmp), precision="fp16-weights", cancel_perturbation=False, verify=False
+            )
+
+            self.assertIs(result["verified"], False)
+            self.assertEqual(result["reports"], {})
+            self.assertEqual(set(result["wrapper_reports"].keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            eo = cfg["export_options"]
+            self.assertIs(eo["verified"], False)
+            self.assertEqual(eo["numeric_check"], {})
+            self.assertEqual(set(eo["wrapper_check"].keys()), EXPECTED_WRAPPER_CHECK_KEYS)
+            self.assertEqual(len(eo["wrapper_check"]), 11)
 
     def test_export_v5_fp16_drift_failure_recommends_fp32_and_fp32_passes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v5_drift_fail_") as tmp:

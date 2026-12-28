@@ -519,15 +519,102 @@ class VerifyModelDirTests(unittest.TestCase):
             )
 
     def test_export_options_precision_and_numeric_check(self) -> None:
-        # Valid precision and numeric_check.
+        full_v5_numeric_check = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+        }
+
+        # Valid precision, verified=True, and full 7-subgraph V5 ORT parity numeric_check.
         cfg_ok = make_v5_config()
         cfg_ok["export_options"]["precision"] = "fp16-weights"
-        cfg_ok["export_options"]["numeric_check"] = {"cfm_step_80": 1.2e-5, "vocoder_60": 3.0e-3}
+        cfg_ok["export_options"]["verified"] = True
+        cfg_ok["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
         ok_dir = make_model_dir(self.root / "cfg_ok", "v5", config=cfg_ok)
         report = self._verify(ok_dir, strict=True)
         self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["files"]["config.json"]["warnings"], [])
         self.assertEqual(report["files"]["config.json"].get("precision"), "fp16-weights")
-        self.assertEqual(report["files"]["config.json"].get("numeric_check_count"), 2)
+        self.assertIs(report["files"]["config.json"].get("verified"), True)
+        self.assertEqual(report["files"]["config.json"].get("numeric_check_count"), 7)
+
+        # export_options.verified=False must fail even if numeric_check is populated.
+        cfg_unverified = make_v5_config()
+        cfg_unverified["export_options"]["precision"] = "fp16-weights"
+        cfg_unverified["export_options"]["verified"] = False
+        cfg_unverified["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
+        unverified_dir = make_model_dir(self.root / "cfg_unverified", "v5", config=cfg_unverified)
+        for strict in (False, True):
+            report = self._verify(unverified_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("export_options.verified is false" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Non-boolean export_options.verified must fail when present.
+        for label, bad_verified in (("str", "true"), ("int", 1), ("none", None)):
+            cfg_bad_ver = make_v5_config()
+            cfg_bad_ver["export_options"]["verified"] = bad_verified
+            cfg_bad_ver["export_options"]["numeric_check"] = dict(full_v5_numeric_check)
+            bad_ver_dir = make_model_dir(self.root / f"cfg_bad_ver_{label}", "v5", config=cfg_bad_ver)
+            report = self._verify(bad_ver_dir)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("export_options.verified must be a boolean" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Legacy 11-key --no_verify V5 config (no verified field, only pre-FP16 PyTorch wrapper keys)
+        # must fail in both default and --strict modes.
+        legacy_wrapper_only_nc = {
+            "cfm_upstream_eq_80_pos": 1.0e-6,
+            "cfm_upstream_eq_80_neg": 1.0e-6,
+            "cfm_upstream_eq_173_pos": 1.0e-6,
+            "cfm_upstream_eq_173_neg": 1.0e-6,
+            "cfm_masked_ones_80": 1.0e-6,
+            "cfm_masked_ones_173": 1.0e-6,
+            "cfm_masked_ones_440": 1.0e-6,
+            "cfm_pad_80_to_128": 1.0e-6,
+            "cfm_pad_173_to_192": 1.0e-6,
+            "cfm_pad_173_to_256": 1.0e-6,
+            "cfm_pad_440_to_512": 1.0e-6,
+        }
+        cfg_legacy = make_v5_config()
+        cfg_legacy["export_options"]["precision"] = "fp16-weights"
+        cfg_legacy["export_options"]["numeric_check"] = legacy_wrapper_only_nc
+        legacy_dir = make_model_dir(self.root / "cfg_legacy_no_verify", "v5", config=cfg_legacy)
+        for strict in (False, True):
+            report = self._verify(legacy_dir, strict=strict)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("contains no V5 ONNX Runtime parity keys" in err for err in report["errors"]),
+                report["errors"],
+            )
+
+        # Partial V5 ORT parity coverage: warning in default mode, error in --strict mode.
+        # Specifically verify cfm_step_masked_ does NOT satisfy unmasked cfm_step.
+        cfg_partial = make_v5_config()
+        cfg_partial["export_options"]["numeric_check"] = {
+            k: v for k, v in full_v5_numeric_check.items() if k != "cfm_step_80"
+        }
+        partial_dir = make_model_dir(self.root / "cfg_partial_nc", "v5", config=cfg_partial)
+        default_partial = self._verify(partial_dir, strict=False)
+        self.assertTrue(default_partial["valid"], default_partial["errors"])
+        self.assertTrue(
+            any("missing V5 ONNX Runtime parity keys" in w and "cfm_step" in w for w in default_partial["warnings"]),
+            default_partial["warnings"],
+        )
+        strict_partial = self._verify(partial_dir, strict=True)
+        self.assertFalse(strict_partial["valid"])
+        self.assertTrue(
+            any("missing V5 ONNX Runtime parity keys" in e and "cfm_step" in e for e in strict_partial["errors"]),
+            strict_partial["errors"],
+        )
 
         # Invalid precision.
         cfg_prec = make_v5_config()

@@ -269,6 +269,15 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
 SV_EMB_ELEMENTS = 20480
 SUPPORTED_EXPORT_PRECISIONS = ("fp32", "fp16-weights")
 NUMERIC_CHECK_MAX_TOL = 5e-3
+V5_REQUIRED_ORT_PARITY_SUBGRAPHS: tuple[tuple[str, str], ...] = (
+    ("v5_frontend", "v5_frontend_"),
+    ("vq_encoder", "vq_encoder_"),
+    ("encp", "encp_"),
+    ("cfm_cond", "cfm_cond_"),
+    ("cfm_step", "cfm_step_"),
+    ("cfm_step_masked", "cfm_step_masked_"),
+    ("vocoder", "vocoder_"),
+)
 VALUE_CHECK_CHUNK_BYTES = 1024 * 1024
 FLOAT_DTYPES = frozenset({"F32", "F16", "BF16", "F64"})
 
@@ -550,6 +559,19 @@ def _validate_v5_block(v5: dict[str, Any], report: dict[str, Any]) -> None:
             _err(report, "config.json", f"v5.spec_min ({spec_min}) must be < v5.spec_max ({spec_max})")
 
 
+def _match_v5_ort_parity_subgraph(key: str) -> str | None:
+    if key.startswith("cfm_step_masked_"):
+        return "cfm_step_masked"
+    if key.startswith("cfm_step_"):
+        return "cfm_step"
+    for name, prefix in V5_REQUIRED_ORT_PARITY_SUBGRAPHS:
+        if name in ("cfm_step", "cfm_step_masked"):
+            continue
+        if key.startswith(prefix):
+            return name
+    return None
+
+
 def _validate_numeric_check(
     export_options: dict[str, Any],
     fmt: str,
@@ -558,6 +580,23 @@ def _validate_numeric_check(
     *,
     strict: bool = False,
 ) -> None:
+    if "verified" in export_options:
+        verified = export_options["verified"]
+        if not isinstance(verified, bool):
+            _err(
+                report,
+                "config.json",
+                f"export_options.verified must be a boolean, got {type(verified).__name__}",
+            )
+        else:
+            entry["verified"] = verified
+            if not verified:
+                _err(
+                    report,
+                    "config.json",
+                    "export_options.verified is false (model was exported without numeric verification)",
+                )
+
     if "numeric_check" not in export_options or export_options["numeric_check"] is None:
         if fmt == "v5":
             msg = "export_options.numeric_check is missing (export parity was not recorded)"
@@ -600,6 +639,34 @@ def _validate_numeric_check(
     entry["numeric_check_count"] = len(numeric_check)
     if valid_count > 0:
         entry["numeric_check_max"] = max_err
+
+    if fmt == "v5":
+        matched_subgraphs: set[str] = set()
+        for check_name in numeric_check:
+            if isinstance(check_name, str):
+                subgraph = _match_v5_ort_parity_subgraph(check_name)
+                if subgraph is not None:
+                    matched_subgraphs.add(subgraph)
+        entry["ort_parity_subgraphs"] = sorted(matched_subgraphs)
+        missing_subgraphs = [
+            name for name, _ in V5_REQUIRED_ORT_PARITY_SUBGRAPHS if name not in matched_subgraphs
+        ]
+        if not matched_subgraphs:
+            _err(
+                report,
+                "config.json",
+                "export_options.numeric_check contains no V5 ONNX Runtime parity keys "
+                f"(missing all required subgraphs: {', '.join(missing_subgraphs)})",
+            )
+        elif missing_subgraphs:
+            msg = (
+                "export_options.numeric_check is missing V5 ONNX Runtime parity keys for subgraph(s): "
+                + ", ".join(missing_subgraphs)
+            )
+            if strict:
+                _err(report, "config.json", msg)
+            else:
+                _warn(report, "config.json", msg)
 
 
 def _find_non_finite_in_chunk(chunk: bytes, dtype: str, base_index: int) -> tuple[int, str] | None:
@@ -1429,7 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="treat missing V5 export_options.numeric_check as an error instead of a warning",
+        help="treat missing or incomplete V5 export_options.numeric_check as an error instead of a warning",
     )
     parser.add_argument(
         "--shared-bert",
