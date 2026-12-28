@@ -896,6 +896,7 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("reload")]
         public async Task<IActionResult> Reload()
         {
+            await _configMutationLock.WaitAsync();
             try
             {
                 await _sdk.ReloadConfigAsync();
@@ -906,6 +907,10 @@ namespace AstraTTS.Web.Controllers
             catch (Exception ex)
             {
                 return StatusCode(500, new { success = false, message = ex.Message });
+            }
+            finally
+            {
+                _configMutationLock.Release();
             }
         }
 
@@ -1012,11 +1017,9 @@ namespace AstraTTS.Web.Controllers
                 PreserveFrozenConfigFields(newConfig, current);
                 newConfig.ApplyEnvironmentOverrides();
 
+                var previousConfig = current.Clone();
                 var updatedConfig = newConfig.Clone();
-                updatedConfig.Save(TTSConfig.LoadedPath);
-                await _sdk.ApplyConfigAsync(updatedConfig);
-                ModelCatalogService.InvalidateSharedCache();
-                ClearConverterDepCache();
+                await ApplyAndSaveConfigAsync(updatedConfig, previousConfig, TTSConfig.LoadedPath);
                 return Ok(new { success = true, message = "Configuration updated and saved successfully." });
             }
             catch (Exception ex)
@@ -1070,12 +1073,11 @@ namespace AstraTTS.Web.Controllers
                     return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {primaryPath} or {fallbackPath}." });
                 }
 
+                var previousConfig = _sdk.Config.Clone();
                 var resetConfig = TTSConfig.DeserializeFile(templatePath);
-                PreserveFrozenConfigFields(resetConfig, _sdk.Config);
-                resetConfig.Save(TTSConfig.LoadedPath);
-                await _sdk.ReloadConfigAsync();
-                ModelCatalogService.InvalidateSharedCache();
-                ClearConverterDepCache();
+                PreserveFrozenConfigFields(resetConfig, previousConfig);
+                resetConfig.ApplyEnvironmentOverrides();
+                await ApplyAndSaveConfigAsync(resetConfig, previousConfig, TTSConfig.LoadedPath);
 
                 return Ok(new { success = true, message = "Configuration reset to default successfully." });
             }
@@ -1493,15 +1495,42 @@ namespace AstraTTS.Web.Controllers
                 if (string.IsNullOrEmpty(TTSConfig.LoadedPath))
                     return StatusCode(500, new { success = false, message = "Config path is null." });
 
-                updatedConfig.Save(TTSConfig.LoadedPath);
-                await _sdk.ApplyConfigAsync(updatedConfig);
-                ModelCatalogService.InvalidateSharedCache();
-                ClearConverterDepCache();
+                var previousConfig = _sdk.Config.Clone();
+                await ApplyAndSaveConfigAsync(updatedConfig, previousConfig, TTSConfig.LoadedPath);
                 return Ok(new { success = true, message = "Changes saved and reloaded." });
             }
             catch (Exception ex)
             {
                 return StatusCode(500, new { success = false, message = ex.Message });
+            }
+        }
+
+        private async Task ApplyAndSaveConfigAsync(TTSConfig updatedConfig, TTSConfig previousConfig, string configPath)
+        {
+            await _sdk.ApplyConfigAsync(updatedConfig);
+            try
+            {
+                updatedConfig.Save(configPath);
+            }
+            catch
+            {
+                await TryRollbackConfigAsync(previousConfig);
+                throw;
+            }
+
+            ModelCatalogService.InvalidateSharedCache();
+            ClearConverterDepCache();
+        }
+
+        private async Task TryRollbackConfigAsync(TTSConfig previousConfig)
+        {
+            try
+            {
+                await _sdk.ApplyConfigAsync(previousConfig);
+            }
+            catch
+            {
+                // Best-effort rollback: preserve the original disk-save exception for the caller.
             }
         }
 
