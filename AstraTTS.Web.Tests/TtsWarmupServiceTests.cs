@@ -4,6 +4,7 @@ using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AstraTTS.Web.Tests
@@ -184,12 +185,34 @@ namespace AstraTTS.Web.Tests
             Assert.False(root.TryGetProperty("startupError", out _));
         }
 
+        private sealed class CallbackLogger<T> : ILogger<T>
+        {
+            private readonly Action<string> _onLog;
+
+            public CallbackLogger(Action<string> onLog) => _onLog = onLog;
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                _onLog(formatter(state, exception));
+            }
+        }
+
         [Fact]
         public async Task StopAsync_CancelsWarmupWaitCleanlyWithoutRecordingStartupError()
         {
             using var res = new TempResources();
             var holderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseHolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var warmupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new DelegateEngine(async _ =>
             {
@@ -201,11 +224,16 @@ namespace AstraTTS.Web.Tests
             var holderTask = sdk.InitializeAsync();
             await holderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            using var warmup = new TtsWarmupService(sdk, NullLogger<TtsWarmupService>.Instance);
+            var logger = new CallbackLogger<TtsWarmupService>(msg =>
+            {
+                if (msg.Contains("Starting SDK warmup initialization", StringComparison.Ordinal))
+                    warmupEntered.TrySetResult();
+            });
+            using var warmup = new TtsWarmupService(sdk, logger);
             await warmup.StartAsync(CancellationToken.None);
 
-            // Give the background warmup task a moment to enter EnsureInitializedAsync and wait on InitGate.
-            await Task.Delay(50);
+            // Wait deterministically for ExecuteAsync to start and enter its try block before calling StopAsync.
+            await warmupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             // Shutdown cancels stoppingToken; StopAsync must complete promptly even while holderTask is still blocked.
             await warmup.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));

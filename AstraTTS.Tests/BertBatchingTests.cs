@@ -366,7 +366,13 @@ namespace AstraTTS.Tests
             var leaderInput = MakePhoneInput(8, 91);
             var leaderTask = Task.Factory.StartNew(
                 () => batcher.EncodePhoneFeatures(leaderInput.InputIds, leaderInput.AttentionMask, leaderInput.Repeats),
+<<<<<<< HEAD
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+=======
+                TaskCreationOptions.LongRunning);
+            Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(15)));
+
+>>>>>>> origin/pr/59
             using var cancelCts = new CancellationTokenSource();
             var cancelledInput = MakePhoneInput(8, 92);
             var peer1Input = MakePhoneInput(9, 93);
@@ -377,6 +383,7 @@ namespace AstraTTS.Tests
             {
                 Assert.True(fake.FirstCallEntered.Wait(TimeSpan.FromSeconds(15)));
 
+<<<<<<< HEAD
                 var cancelledTask = Task.Factory.StartNew(
                     () => batcher.EncodePhoneFeatures(cancelledInput.InputIds, cancelledInput.AttentionMask, cancelledInput.Repeats, cancellationToken: cancelCts.Token),
                     CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -389,6 +396,20 @@ namespace AstraTTS.Tests
 
                 // Wait deterministically for all 3 followers to enqueue behind the running leader.
                 Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 3, TimeSpan.FromSeconds(15)));
+=======
+            var cancelledTask = Task.Factory.StartNew(
+                () => batcher.EncodePhoneFeatures(cancelledInput.InputIds, cancelledInput.AttentionMask, cancelledInput.Repeats, cancellationToken: cancelCts.Token),
+                TaskCreationOptions.LongRunning);
+            var peer1Task = Task.Factory.StartNew(
+                () => batcher.EncodePhoneFeatures(peer1Input.InputIds, peer1Input.AttentionMask, peer1Input.Repeats),
+                TaskCreationOptions.LongRunning);
+            var peer2Task = Task.Factory.StartNew(
+                () => batcher.EncodePhoneFeatures(peer2Input.InputIds, peer2Input.AttentionMask, peer2Input.Repeats),
+                TaskCreationOptions.LongRunning);
+
+            // Wait deterministically for all 3 followers to enqueue behind the running leader.
+            Assert.True(SpinWait.SpinUntil(() => batcher.QueuedCount == 3, TimeSpan.FromSeconds(15)));
+>>>>>>> origin/pr/59
 
                 // Cancel the waiting follower before the leader finishes.
                 cancelCts.Cancel();
