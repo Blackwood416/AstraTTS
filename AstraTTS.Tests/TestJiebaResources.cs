@@ -16,6 +16,8 @@ namespace AstraTTS.Tests
         private static readonly object InitLock = new();
         private static string? _resolvedDir;
 
+        public static string ResolveDictDir() => ResolveJiebaDir();
+
         public static string ResolveJiebaDir()
         {
             lock (InitLock)
