@@ -105,7 +105,8 @@ namespace AstraTTS.Core.Core
             var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 _prompt.PromptSemantic, _prompt.PromptPhones,
-                _prompt.ReferSpec, _prompt.ReferSpecLen);
+                _prompt.ReferSpec, _prompt.ReferSpecLen,
+                _prompt.EncpCacheKey);
 
             int referMelFrames = _prompt.ReferMelFrames;
             int refFrames = Math.Min(feaRefFrames, referMelFrames);
@@ -226,10 +227,11 @@ namespace AstraTTS.Core.Core
             var targetTokens = new long[n];
             for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
 
-            var (_, _, feaTodo, feaTodoFrames, _) = _engine.RunV5Encp(
+            var (feaTodo, feaTodoFrames) = _engine.RunV5EncpTarget(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 targetTokens, _targetPhones,
-                _prompt.ReferSpec, _prompt.ReferSpecLen);
+                _prompt.ReferSpec, _prompt.ReferSpecLen,
+                _prompt.EncpCacheKey);
 
             int total = feaTodoFrames;
             int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);

@@ -23,6 +23,11 @@ namespace AstraTTS.Core.Core
             ReferSpecLen = referSpecLen;
             ReferMel = referMel ?? throw new ArgumentNullException(nameof(referMel));
             ReferMelFrames = referMelFrames;
+            if (referSpecLen > 0 && (long)referSpec.Length >= 1025L * referSpecLen &&
+                promptSemantic.Length > 0 && promptPhones.Length > 0)
+            {
+                EncpCacheKey = V5PromptKey.Compute(referSpec, referSpecLen, promptSemantic, promptPhones);
+            }
         }
 
         public long[] PromptSemantic { get; }
@@ -31,6 +36,7 @@ namespace AstraTTS.Core.Core
         public int ReferSpecLen { get; }
         public float[] ReferMel { get; }
         public int ReferMelFrames { get; }
+        internal V5PromptKey? EncpCacheKey { get; }
     }
 
     /// <summary>
@@ -1239,7 +1245,7 @@ namespace AstraTTS.Core.Core
                                 if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
                                 {
                                     var tokensForVocoder = validTokens.ToArray();
-                                    if (streamPipeline)
+                                    if (streamPipeline && v5Stream.Cursor > 0)
                                     {
                                         // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
                                         pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads);
@@ -1247,6 +1253,8 @@ namespace AstraTTS.Core.Core
                                     }
                                     else
                                     {
+                                        // Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
+                                        // 避免首窗被 v5OverlapThreads 限流导致首音延迟飙升。
                                         var blocks = v5Stream.Push(tokensForVocoder, isEOS);
                                         foreach (var block in blocks)
                                         {
@@ -1724,17 +1732,42 @@ namespace AstraTTS.Core.Core
             long[] promptSemantic, long[] promptPhones,
             long[] targetSemantic, long[] targetPhones,
             float[] referSpec, int referSpecLen)
+            => RunV5Encp(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null);
+
+        internal (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) RunV5Encp(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey)
         {
             if (_v5EncpBackend == null)
                 throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
 
             long t0 = Stopwatch.GetTimestamp();
             var (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe) = _v5EncpBackend.Compute(
-                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
             Stats.EncpCalls++;
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出（native）: fea_ref=[1,512,{nFeaRefFrames}], fea_todo=[1,512,{nFeaTodoFrames}]");
             return (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe);
+        }
+
+        internal (float[] FeaTodo, int FeaTodoFrames) RunV5EncpTarget(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey = null)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var (nFeaTodo, nFeaTodoFrames) = _v5EncpBackend.ComputeTarget(
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            DebugLog($"[V5] encp target 输出（native）: fea_todo=[1,512,{nFeaTodoFrames}]");
+            return (nFeaTodo, nFeaTodoFrames);
         }
 
         /// <summary>
@@ -1770,7 +1803,7 @@ namespace AstraTTS.Core.Core
             // ---------- 1. 条件编码 (decode_encp) ----------
             var (feaRef, feaRefFrames, feaTodo, feaTodoFrames, _) =
                 RunV5Encp(v5PromptState.PromptSemantic, v5PromptState.PromptPhones, targetSemantic, targetPhones,
-                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen);
+                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen, v5PromptState.EncpCacheKey);
 
             // ---------- 2. 参考 mel / 参考特征对齐并裁剪到 500 帧 ----------
             int refFrames = Math.Min(feaRefFrames, v5PromptState.ReferMelFrames);
