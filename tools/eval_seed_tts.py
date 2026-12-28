@@ -20,6 +20,7 @@ Seed-TTS-Eval 的口径计算 CER（中文/日文）或 WER（英文），同时
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 import string
@@ -44,12 +45,39 @@ _RE_NUM_DATE = re.compile(
     r"(\d|[%％￥¥$€£℃℉]|"
     r"[零〇一二两三四五六七八九十百千万亿]+(?:年|月|日|号|点|分|秒|元|块|%|％|パーセント|円|時)|"
     r"百分之|千分之|"
-    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"\b(?:january|february|march|april|june|july|august|september|october|november|december|"
     r"percent|dollars?|euros?|pounds?|zero|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"twenty|thirty|forty|fifty|hundred|thousand|million|billion)\b)",
+    r"twenty|thirty|forty|fifty|hundred|thousand|million|billion)\b|"
+    r"\bmay\s+\d{1,4}(?:st|nd|rd|th)?\b|"
+    r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?may\b)",
     re.IGNORECASE,
 )
 _RE_QUOTES_OR_SPECIAL_PUNCT = re.compile(r"[“”‘’\"'`《》「」『』【】()（）\[\]—…:：;；/\\\-]")
+
+# 常见中文同音字组（ASR 同音替换不应误判为多音字错误）
+_ZH_HOMOPHONE_GROUPS = (
+    frozenset("他她它牠"),
+    frozenset("公工功攻宫"),
+    frozenset("在再"),
+    frozenset("做作"),
+    frozenset("已以"),
+    frozenset("像象"),
+    frozenset("坐座"),
+    frozenset("需须"),
+    frozenset("帐账"),
+    frozenset("密秘"),
+    frozenset("园原元员圆"),
+    frozenset("明名鸣"),
+    frozenset("历厉励"),
+    frozenset("带代"),
+    frozenset("详祥"),
+    frozenset("竞竟"),
+    frozenset("即既"),
+)
+_ZH_HOMOPHONE_MAP: dict[str, set[str]] = {}
+for _grp in _ZH_HOMOPHONE_GROUPS:
+    for _ch in _grp:
+        _ZH_HOMOPHONE_MAP.setdefault(_ch, set()).update(_grp)
 
 ERROR_CATEGORIES = (
     "polyphone",
@@ -59,6 +87,18 @@ ERROR_CATEGORIES = (
     "acoustic_or_asr",
 )
 
+_ZH_DIGITS = "零一二三四五六七八九"
+_ZH_SMALL_UNITS = ("", "十", "百", "千")
+_ZH_LARGE_UNITS = ("", "万", "亿", "兆")
+
+_EN_ONES = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_EN_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_EN_SCALES = ("", "thousand", "million", "billion", "trillion")
+
 _JA_DIGITS = "〇一二三四五六七八九"
 _JA_SMALL_UNITS = ("", "十", "百", "千")
 _JA_LARGE_UNITS = ("", "万", "億", "兆")
@@ -66,6 +106,123 @@ _JA_LARGE_UNITS = ("", "万", "億", "兆")
 
 def remove_punctuation(text: str) -> str:
     return "".join(c for c in text if c not in _PUNCT)
+
+
+def _int_to_zh(n: int) -> str:
+    if n == 0:
+        return "零"
+    if n < 0:
+        return "负" + _int_to_zh(-n)
+
+    def _chunk_to_zh(chunk: int, is_highest: bool) -> str:
+        parts: list[str] = []
+        need_zero = False
+        for idx in range(3, -1, -1):
+            d = (chunk // (10 ** idx)) % 10
+            if d == 0:
+                if parts:
+                    need_zero = True
+                continue
+            if need_zero:
+                parts.append("零")
+                need_zero = False
+            if d == 1 and idx == 1 and is_highest and not parts:
+                parts.append("十")
+            else:
+                parts.append(_ZH_DIGITS[d] + _ZH_SMALL_UNITS[idx])
+        return "".join(parts)
+
+    chunks: list[int] = []
+    while n > 0:
+        chunks.append(n % 10000)
+        n //= 10000
+
+    parts: list[str] = []
+    need_zero = False
+    for i in range(len(chunks) - 1, -1, -1):
+        chunk = chunks[i]
+        if chunk == 0:
+            if parts:
+                need_zero = True
+            continue
+        if need_zero or (parts and chunk < 1000):
+            parts.append("零")
+        need_zero = False
+        is_highest = i == len(chunks) - 1
+        unit = _ZH_LARGE_UNITS[i] if i < len(_ZH_LARGE_UNITS) else ""
+        parts.append(_chunk_to_zh(chunk, is_highest=is_highest) + unit)
+    return "".join(parts)
+
+
+def _number_str_to_zh(raw: str) -> str:
+    raw = raw.strip().replace(",", "")
+    if raw.startswith("-"):
+        return "负" + _number_str_to_zh(raw[1:])
+    if "." in raw:
+        int_part, frac_part = raw.split(".", 1)
+        int_zh = _int_to_zh(int(int_part)) if int_part else "零"
+        frac_zh = "".join(_ZH_DIGITS[int(ch)] for ch in frac_part if ch.isdigit())
+        return f"{int_zh}点{frac_zh}"
+    return _int_to_zh(int(raw))
+
+
+def _int_to_en(n: int) -> str:
+    if n == 0:
+        return "zero"
+    if n < 0:
+        return "minus " + _int_to_en(-n)
+
+    def _chunk_to_en(chunk: int) -> str:
+        words: list[str] = []
+        hundreds, rem = divmod(chunk, 100)
+        if hundreds:
+            words.append(f"{_EN_ONES[hundreds]} hundred")
+        if rem:
+            if rem < 20:
+                words.append(_EN_ONES[rem])
+            else:
+                tens, ones = divmod(rem, 10)
+                words.append(_EN_TENS[tens] if ones == 0 else f"{_EN_TENS[tens]} {_EN_ONES[ones]}")
+        return " ".join(words)
+
+    groups: list[str] = []
+    scale_idx = 0
+    while n > 0:
+        n, chunk = divmod(n, 1000)
+        if chunk:
+            chunk_str = _chunk_to_en(chunk)
+            scale = _EN_SCALES[scale_idx] if scale_idx < len(_EN_SCALES) else ""
+            groups.append(f"{chunk_str} {scale}".strip())
+        scale_idx += 1
+    return " ".join(reversed(groups))
+
+
+def _number_str_to_en(raw: str) -> str:
+    raw = raw.strip().replace(",", "")
+    if raw.startswith("-"):
+        return "minus " + _number_str_to_en(raw[1:])
+    if "." in raw:
+        int_part, frac_part = raw.split(".", 1)
+        int_en = _int_to_en(int(int_part)) if int_part else "zero"
+        frac_en = " ".join(_EN_ONES[int(ch)] for ch in frac_part if ch.isdigit())
+        return f"{int_en} point {frac_en}".strip()
+    return _int_to_en(int(raw))
+
+
+def normalize_en_numbers(text: str) -> str:
+    """将英文文本中的阿拉伯数字与百分号归一化为英文读法。"""
+    def conv_pct(match: re.Match) -> str:
+        prefix = "minus " if match.group(1) else ""
+        return f" {prefix}{_number_str_to_en(match.group(2))} percent "
+
+    def conv_num(match: re.Match) -> str:
+        prefix = "minus " if match.group(1) else ""
+        return f" {prefix}{_number_str_to_en(match.group(2))} "
+
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", conv_num, text)
+    text = text.replace("%", " percent ").replace("％", " percent ")
+    return text
 
 
 def _int_to_ja_kanji(n: int) -> str:
@@ -99,6 +256,9 @@ def _int_to_ja_kanji(n: int) -> str:
 
 
 def _number_str_to_ja_kanji(raw: str) -> str:
+    raw = raw.strip().replace(",", "")
+    if raw.startswith("-"):
+        return "マイナス" + _number_str_to_ja_kanji(raw[1:])
     if "." in raw:
         int_part, frac_part = raw.split(".", 1)
         int_kanji = _int_to_ja_kanji(int(int_part)) if int_part else "〇"
@@ -110,13 +270,15 @@ def _number_str_to_ja_kanji(raw: str) -> str:
 def normalize_ja_numbers(text: str) -> str:
     """将日语文本中的阿拉伯数字与百分号归一化为统一的汉字数字 + パーセント 形式。"""
     def conv_pct(match: re.Match) -> str:
-        return _number_str_to_ja_kanji(match.group(1)) + "パーセント"
+        prefix = "マイナス" if match.group(1) else ""
+        return prefix + _number_str_to_ja_kanji(match.group(2)) + "パーセント"
 
     def conv_num(match: re.Match) -> str:
-        return _number_str_to_ja_kanji(match.group(0))
+        prefix = "マイナス" if match.group(1) else ""
+        return prefix + _number_str_to_ja_kanji(match.group(2))
 
-    text = re.sub(r"(\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
-    text = re.sub(r"\d+(?:\.\d+)?", conv_num, text)
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", conv_num, text)
     text = text.replace("%", "パーセント").replace("％", "パーセント")
     return text
 
@@ -129,35 +291,53 @@ def normalize_zh(text: str, normalize_numbers: bool) -> str:
         text = zhconv.convert(text, "zh-cn")
     except Exception:
         pass
-    text = remove_punctuation(text)
-    text = re.sub(r"\s+", "", text)
     if normalize_numbers:
         text = normalize_arabic_numbers(text)
+    text = remove_punctuation(text)
+    text = re.sub(r"\s+", "", text)
     return text
 
 
 def normalize_arabic_numbers(text: str) -> str:
+    cn2an_mod = None
     try:
-        import cn2an
+        import cn2an as cn2an_mod  # type: ignore[no-redef]
     except Exception:
-        return text
+        cn2an_mod = None
 
-    def conv(match: re.Match) -> str:
-        raw = match.group(0)
+    def to_zh_num(num_str: str) -> str:
+        clean = num_str.replace(",", "")
+        if cn2an_mod is not None:
+            try:
+                return cn2an_mod.an2cn(clean)
+            except Exception:
+                pass
+        return _number_str_to_zh(clean)
+
+    def conv_pct(match: re.Match) -> str:
+        prefix = "负" if match.group(1) else ""
         try:
-            if raw.endswith("%") or raw.endswith("％"):
-                return "百分之" + cn2an.an2cn(raw[:-1])
-            return cn2an.an2cn(raw)
+            return f"{prefix}百分之{to_zh_num(match.group(2))}"
         except Exception:
-            return raw
+            return match.group(0)
 
-    text = re.sub(r"\d+(?:\.\d+)?[%％]", conv, text)
-    text = re.sub(r"\d+(?:\.\d+)?", conv, text)
+    def conv_num(match: re.Match) -> str:
+        prefix = "负" if match.group(1) else ""
+        try:
+            return f"{prefix}{to_zh_num(match.group(2))}"
+        except Exception:
+            return match.group(0)
+
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
+    text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", conv_num, text)
     return text
 
 
-def normalize_en(text: str) -> str:
+def normalize_en(text: str, normalize_numbers: bool = False) -> str:
     text = unicodedata.normalize("NFKC", text).lower()
+    if normalize_numbers:
+        text = normalize_en_numbers(text)
+    text = re.sub(r"[-–—]", " ", text)
     text = remove_punctuation(text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -180,7 +360,7 @@ def normalize_text(text: str, language: str, normalize_numbers: bool) -> tuple[s
     if language == "ja":
         norm = normalize_ja(text, normalize_numbers)
         return norm, list(norm), "CER"
-    norm = normalize_en(text)
+    norm = normalize_en(text, normalize_numbers=normalize_numbers)
     return norm, norm.split(), "WER"
 
 
@@ -204,6 +384,67 @@ def _has_mixed_scripts(text: str) -> bool:
     return has_latin and (has_cjk or has_kana)
 
 
+def _are_homophones(r: str, h: str) -> bool:
+    if r == h:
+        return True
+    if h in _ZH_HOMOPHONE_MAP.get(r, ()):
+        return True
+    try:
+        from pypinyin import Style, pinyin
+
+        r_py = pinyin(r, style=Style.NORMAL, heteronym=True)[0]
+        h_py = pinyin(h, style=Style.NORMAL, heteronym=True)[0]
+        # 若两字共享无调拼音且参考字本身并非多音字，则属于同音字替换而非多音字误读
+        if len(set(r_py)) == 1 and (set(r_py) & set(h_py)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _punctuation_affects_edits(
+    ref_raw: str,
+    hyp_raw: str,
+    ref_norm: str,
+    hyp_norm: str,
+    opcodes: list[tuple[str, int, int, int, int]],
+) -> bool:
+    if not (_RE_QUOTES_OR_SPECIAL_PUNCT.search(ref_raw) or _RE_QUOTES_OR_SPECIAL_PUNCT.search(hyp_raw)):
+        return False
+
+    # 1. 仅由标点/空白差异导致的词边界合并或拆分（例如 well-known vs wellknown）
+    if ref_norm != hyp_norm and re.sub(r"\s+", "", ref_norm) == re.sub(r"\s+", "", hyp_norm):
+        return True
+
+    # 2. 将 ref_norm 的字符索引映射回 NFKC 后的 ref_raw，检查对齐误差区间是否紧邻或包裹特殊标点
+    ref_nfkc = unicodedata.normalize("NFKC", ref_raw).lower()
+    norm_to_raw: list[tuple[int, int]] = [(0, len(ref_nfkc))] * len(ref_norm)
+    sm_raw = difflib.SequenceMatcher(None, ref_nfkc, ref_norm.lower(), autojunk=False)
+    for tag, a1, a2, b1, b2 in sm_raw.get_opcodes():
+        if tag == "equal":
+            for offset in range(b2 - b1):
+                pos = a1 + offset
+                norm_to_raw[b1 + offset] = (pos, pos + 1)
+        elif tag == "replace":
+            for idx in range(b1, b2):
+                norm_to_raw[idx] = (a1, a2)
+        elif tag == "insert":
+            for idx in range(b1, b2):
+                norm_to_raw[idx] = (a1, a1)
+
+    for tag, i1, i2, _j1, _j2 in opcodes:
+        if tag == "equal":
+            continue
+        raw_lo = norm_to_raw[i1 - 1][1] if i1 > 0 and norm_to_raw else 0
+        raw_hi = norm_to_raw[i2][0] if i2 < len(norm_to_raw) else len(ref_nfkc)
+        if raw_lo > raw_hi:
+            raw_lo, raw_hi = raw_hi, raw_lo
+        if _RE_QUOTES_OR_SPECIAL_PUNCT.search(ref_nfkc[raw_lo:raw_hi]):
+            return True
+
+    return False
+
+
 def classify_error_categories(
     ref_raw: str,
     hyp_raw: str,
@@ -217,7 +458,8 @@ def classify_error_categories(
         return []
 
     categories: list[str] = []
-    combined_raw = f"{ref_raw} {hyp_raw}"
+    opcodes = difflib.SequenceMatcher(None, ref_norm, hyp_norm, autojunk=False).get_opcodes()
+    non_equal_ops = [op for op in opcodes if op[0] != "equal"]
 
     if _RE_NUM_DATE.search(ref_raw) or _RE_NUM_DATE.search(hyp_raw):
         categories.append("numbers_and_dates")
@@ -225,21 +467,26 @@ def classify_error_categories(
     if _has_mixed_scripts(ref_raw) or _has_mixed_scripts(hyp_raw):
         categories.append("mixed_language")
 
-    if _RE_QUOTES_OR_SPECIAL_PUNCT.search(ref_raw):
-        # 原文含引号/括号/特殊标点且出错时，记录标点相关风险
-        ref_no_punct = remove_punctuation(unicodedata.normalize("NFKC", ref_raw))
-        hyp_no_punct = remove_punctuation(unicodedata.normalize("NFKC", hyp_raw))
-        if ref_no_punct != ref_raw or hyp_no_punct != hyp_raw:
-            categories.append("punctuation")
+    if _punctuation_affects_edits(ref_raw, hyp_raw, ref_norm, hyp_norm, opcodes):
+        categories.append("punctuation")
 
-    # 多音字 / 汉字读音差异：中/日文同长度（或近同长度）替换且差异集中在汉字或假名
-    if language in ("zh", "ja") and abs(len(ref_norm) - len(hyp_norm)) <= 1:
+    # 多音字 / 汉字读音差异：中/日文经编辑对齐后全部为等长 CJK/假名替换（排除纯删/插与纯同音字替换）
+    if language in ("zh", "ja") and non_equal_ops and all(
+        tag == "replace" and (i2 - i1) == (j2 - j1)
+        for tag, i1, i2, j1, j2 in non_equal_ops
+    ):
         diff_chars = [
-            (r, h) for r, h in zip(ref_norm, hyp_norm) if r != h
+            (ref_norm[i1 + k], hyp_norm[j1 + k])
+            for _tag, i1, i2, j1, _j2 in non_equal_ops
+            for k in range(i2 - i1)
         ]
-        if diff_chars and all(
-            (_RE_CJK.match(r) or _RE_KANA.match(r)) and (_RE_CJK.match(h) or _RE_KANA.match(h))
-            for r, h in diff_chars
+        if (
+            diff_chars
+            and all(
+                (_RE_CJK.match(r) or _RE_KANA.match(r)) and (_RE_CJK.match(h) or _RE_KANA.match(h))
+                for r, h in diff_chars
+            )
+            and any(not _are_homophones(r, h) for r, h in diff_chars)
         ):
             categories.append("polyphone")
 

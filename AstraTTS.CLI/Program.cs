@@ -36,7 +36,7 @@ namespace AstraTTS.CLI
 
         static Task<int> Main(string[] args) => RunAsync(args);
 
-        internal static async Task<int> RunAsync(string[] args, TextWriter? stdout = null, TextWriter? stderr = null)
+        internal static async Task<int> RunAsync(string[] args, TextWriter? stdout = null, TextWriter? stderr = null, TextReader? stdin = null)
         {
             bool useConsole = stdout == null && stderr == null;
             var outWriter = stdout ?? Console.Out;
@@ -126,11 +126,14 @@ namespace AstraTTS.CLI
                 {
                     string dumpText = _options.RemainingArgs.Count > 0
                         ? string.Join(" ", _options.RemainingArgs)
-                        : (Console.IsInputRedirected ? Console.In.ReadToEnd().Trim() : "");
+                        : (stdin != null
+                            ? stdin.ReadToEnd().Trim()
+                            : (useConsole && Console.IsInputRedirected ? Console.In.ReadToEnd().Trim() : ""));
                     if (string.IsNullOrWhiteSpace(dumpText))
-                        return Fail("No input text provided for --g2p-dump.", showUsage: true);
+                        return Fail("No input text provided for --g2p-dump.", showUsage: true, errWriter);
 
-                    return RunG2PDump(config, dumpText, _options.ExplicitLanguage, _options.LangsOverride != null, _options.JsonOutput, realOut ?? Console.Out);
+                    var dumpOut = useConsole ? (realOut ?? Console.Out) : outWriter;
+                    return RunG2PDump(config, dumpText, _options.ExplicitLanguage, _options.LangsOverride != null, _options.JsonOutput, dumpOut, errWriter);
                 }
                 Console.WriteLine($"Loading config from: {TTSConfig.LoadedPath}");
 
@@ -859,14 +862,17 @@ namespace AstraTTS.CLI
             string? explicitLanguage,
             bool hasLangsOverride,
             bool jsonOutput,
-            TextWriter outWriter)
+            TextWriter outWriter,
+            TextWriter errWriter)
         {
             string? sharedDir = ResolveG2PSharedDir(config);
             if (sharedDir == null)
             {
                 return Fail(
                     "G2P resources not found. Expected 'resources/shared/g2p' in config ResourcesDir, " +
-                    "ASTRATTS_SHARED_DIR, or current repository directory.");
+                    "ASTRATTS_SHARED_DIR, or current repository directory.",
+                    showUsage: false,
+                    errWriter);
             }
 
             string zhDir = Path.Combine(sharedDir, "g2p", "dicts", "chinese");
@@ -886,7 +892,7 @@ namespace AstraTTS.CLI
             if (!File.Exists(vocab) || !File.Exists(pinyinDict) || !File.Exists(polyJson) || !Directory.Exists(jiebaDir) ||
                 !File.Exists(cmuDict) || !File.Exists(enSpecial) || !Directory.Exists(posDir) || !Directory.Exists(segDir))
             {
-                return Fail($"Incomplete G2P resources under '{sharedDir}'. Expected Chinese/English dictionaries and taggers.");
+                return Fail($"Incomplete G2P resources under '{sharedDir}'. Expected Chinese/English dictionaries and taggers.", showUsage: false, errWriter);
             }
 
             string customDict = "";
@@ -976,7 +982,7 @@ namespace AstraTTS.CLI
             }
             catch (Exception ex)
             {
-                return Fail($"G2P dump failed: {ex.Message}");
+                return Fail($"G2P dump failed: {ex.Message}", showUsage: false, errWriter);
             }
             finally
             {

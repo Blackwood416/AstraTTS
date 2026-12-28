@@ -164,9 +164,26 @@ namespace AstraTTS.CLI.Tests
         public void IsJsonCandidate_DetectsJsonAndBenchJsonFlags()
         {
             Assert.True(CliArgumentParser.IsJsonCandidate(new[] { "--bench", "--json" }));
+            Assert.True(CliArgumentParser.IsJsonCandidate(new[] { "--g2p-dump", "--json", "hello" }));
             Assert.True(CliArgumentParser.IsJsonCandidate(new[] { "--bench-json" }));
             Assert.True(CliArgumentParser.IsJsonCandidate(new[] { "--bench-json=out.json" }));
             Assert.False(CliArgumentParser.IsJsonCandidate(new[] { "--bench", "hello" }));
+            Assert.False(CliArgumentParser.IsJsonCandidate(new[] { "--g2p-dump", "hello" }));
+        }
+
+        [Fact]
+        public void Parse_G2pDumpFlags_PopulatesOptions()
+        {
+            var result = CliArgumentParser.Parse(new[] { "--g2p-dump", "--json", "--lang", "ja", "こんにちは" });
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.True(result.Options.G2pDump);
+            Assert.True(result.Options.JsonOutput);
+            Assert.Equal("ja", result.Options.ExplicitLanguage);
+            Assert.Equal(new[] { "こんにちは" }, result.Options.RemainingArgs);
+
+            var missingLang = CliArgumentParser.Parse(new[] { "--g2p-dump", "--lang" });
+            Assert.False(missingLang.Success);
+            Assert.Contains("Missing value", missingLang.ErrorMessage, StringComparison.OrdinalIgnoreCase);
         }
     }
 }
