@@ -1,7 +1,7 @@
 # AstraTTS
 
 <p align="center">
-  <img src="images/banner.png" alt="AstraTTS Banner" width="400">
+  <img src="images/banner.svg" alt="AstraTTS Banner" width="400">
 </p>
 
 <p align="center">
