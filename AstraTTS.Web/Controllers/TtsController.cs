@@ -493,19 +493,23 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
-            Response.ContentType = "audio/pcm";
-            Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
-            Response.Headers.Append("Cache-Control", "no-cache, no-transform");
-            Response.Headers.Append("X-Accel-Buffering", "no");
-            Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
-            Response.Headers.Append("X-Audio-Channels", "1");
-            Response.Headers.Append("X-Audio-Format", "f32le");
-            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
-
+            bool headersWritten = false;
             try
             {
                 await foreach (var chunk in _sdk.PredictStreamAsync(text, options, avatarId, referenceId, streamToken))
                 {
+                    if (!headersWritten)
+                    {
+                        headersWritten = true;
+                        Response.ContentType = "audio/pcm";
+                        Response.Headers.Append("Content-Disposition", "inline; filename=\"stream.pcm\"");
+                        Response.Headers.Append("Cache-Control", "no-cache, no-transform");
+                        Response.Headers.Append("X-Accel-Buffering", "no");
+                        Response.Headers.Append("X-Audio-Sample-Rate", sampleRate.ToString());
+                        Response.Headers.Append("X-Audio-Channels", "1");
+                        Response.Headers.Append("X-Audio-Format", "f32le");
+                        HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                    }
                     byte[] bytes = new byte[chunk.Length * 4];
                     Buffer.BlockCopy(chunk, 0, bytes, 0, bytes.Length);
                     await Response.Body.WriteAsync(bytes, streamToken);

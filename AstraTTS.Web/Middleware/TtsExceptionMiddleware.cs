@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using AstraTTS.Core.Core;
@@ -5,7 +6,7 @@ using AstraTTS.Core.Core;
 namespace AstraTTS.Web.Middleware
 {
     /// <summary>
-    /// TTS 异常处理中间件，将核心层抛出的语种限制等异常映射为 HTTP 400。
+    /// TTS 异常处理中间件，将核心层抛出的校验、背压、状态异常映射为对应 HTTP 状态码。
     /// </summary>
     public class TtsExceptionMiddleware
     {
@@ -31,6 +32,16 @@ namespace AstraTTS.Web.Middleware
             try
             {
                 await _next(context);
+            }
+            catch (TtsQueueFullException ex)
+            {
+                _logger.LogWarning("[AstraTTS.Web] Queue full: {Message}", ex.Message);
+                await HandleExceptionAsync(context, ex, HttpStatusCode.TooManyRequests, ex.RetryAfterSeconds);
+            }
+            catch (TtsQueueTimeoutException ex)
+            {
+                _logger.LogWarning("[AstraTTS.Web] Queue timeout: {Message}", ex.Message);
+                await HandleExceptionAsync(context, ex, HttpStatusCode.ServiceUnavailable);
             }
             catch (BadHttpRequestException ex)
             {
@@ -60,12 +71,21 @@ namespace AstraTTS.Web.Middleware
             }
         }
 
-        private async Task HandleExceptionAsync(HttpContext context, Exception exception, HttpStatusCode code)
+        private async Task HandleExceptionAsync(
+            HttpContext context,
+            Exception exception,
+            HttpStatusCode code,
+            int? retryAfterSeconds = null)
         {
             if (context.Response.HasStarted)
             {
                 // 响应（例如流式 PCM）已经发出，不能再改状态码或写 JSON。
                 return;
+            }
+
+            if (retryAfterSeconds.HasValue)
+            {
+                context.Response.Headers.RetryAfter = retryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
             }
 
             context.Response.ContentType = "application/json";

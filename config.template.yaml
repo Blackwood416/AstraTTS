@@ -119,6 +119,13 @@ CoreMLFlags: 2
 # 推理会话池容量：支持的最大并发合成请求数（配合 ReuseMemory=true 共享权重；
 # 4 可让 /api/tts/batch 与并发请求充分利用 gpt_step 自动批处理）
 PoolCapacity: 4
+# 调度与背压配置（均有安全默认值，可按需覆盖）：
+# MaxQueueDepth: 64                     # 单模型池最大等待队列深度（超限返回 HTTP 429）
+# QueueTimeoutMs: 30000                 # 等待租约/转码槽位超时毫秒数（超时返回 HTTP 503；<=0 不限时）
+# QueueRetryAfterSeconds: 1             # HTTP 429 响应的 Retry-After 秒数
+# MaxConsecutiveHighPriorityLeases: 4   # 防饥饿：Normal 非空时最多连续放行 High 的次数
+# MaxBatchConcurrency: 0                # 单次 batch 最大并发租约数（<=0 自动取 PoolCapacity）
+# MaxConcurrentFfmpeg: 2                # OpenAI 端点并发 ffmpeg 子进程上限
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
 # 多模型空闲池回收超时（秒）；0 = 不回收。启用后将定期回收空闲非默认模型以释放内存（默认模型始终保留）

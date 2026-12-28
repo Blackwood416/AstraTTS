@@ -1,9 +1,12 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Utils;
 using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Middleware;
+using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using NAudio.Wave;
@@ -49,6 +52,10 @@ namespace AstraTTS.Web.Controllers
 
         private readonly AstraTtsSdk _sdk;
         private readonly ILogger<OpenAIAudioController> _logger;
+        private readonly FfmpegProcessLimiter _ffmpegLimiter;
+        private readonly Func<int, string, ProcessStartInfo>? _ffmpegProcessStartInfoFactory;
+
+        private static readonly ConditionalWeakTable<AstraTtsSdk, FfmpegProcessLimiter> FallbackLimiters = new();
 
         internal TimeSpan FfmpegTimeout { get; set; } = DefaultFfmpegTimeout;
         internal Func<string?> FfmpegLocator { get; set; } = FindFfmpeg;
@@ -58,10 +65,24 @@ namespace AstraTTS.Web.Controllers
             "alloy", "echo", "fable", "onyx", "nova", "shimmer", "ash", "sage", "coral"
         };
 
-        public OpenAIAudioController(AstraTtsSdk sdk, ILogger<OpenAIAudioController> logger)
+        public OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            FfmpegProcessLimiter? ffmpegLimiter = null)
+            : this(sdk, logger, ffmpegLimiter, null)
+        {
+        }
+
+        internal OpenAIAudioController(
+            AstraTtsSdk sdk,
+            ILogger<OpenAIAudioController> logger,
+            FfmpegProcessLimiter? ffmpegLimiter,
+            Func<int, string, ProcessStartInfo>? ffmpegProcessStartInfoFactory)
         {
             _sdk = sdk;
             _logger = logger;
+            _ffmpegLimiter = ffmpegLimiter ?? FallbackLimiters.GetValue(sdk, s => new FfmpegProcessLimiter(s));
+            _ffmpegProcessStartInfoFactory = ffmpegProcessStartInfoFactory;
         }
 
         [HttpGet("models")]
@@ -128,8 +149,20 @@ namespace AstraTTS.Web.Controllers
             }
             catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
                 return new EmptyResult();
+            }
+            catch (TtsQueueFullException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                return OpenAIError(429, ex.Message, "rate_limit_error", null);
+            }
+            catch (TtsQueueTimeoutException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                return OpenAIError(503, ex.Message, "server_error", null);
             }
             catch (TtsValidationException ex)
             {
@@ -170,13 +203,7 @@ namespace AstraTTS.Web.Controllers
                         extension = "pcm";
                         break;
                     default:
-                        payload = await EncodeWithFfmpegAsync(
-                            audio24k,
-                            24000,
-                            format,
-                            HttpContext.RequestAborted,
-                            FfmpegTimeout,
-                            FfmpegLocator);
+                        payload = await EncodeWithFfmpegLimitedAsync(audio24k, 24000, format, HttpContext.RequestAborted);
                         contentType = format switch
                         {
                             "mp3" => "audio/mpeg",
@@ -191,17 +218,31 @@ namespace AstraTTS.Web.Controllers
             }
             catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
                 return new EmptyResult();
+            }
+            catch (TtsQueueFullException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                return OpenAIError(429, ex.Message, "rate_limit_error", null);
+            }
+            catch (TtsQueueTimeoutException ex)
+            {
+                if (Response.HasStarted) return new EmptyResult();
+                return OpenAIError(503, ex.Message, "server_error", null);
             }
             catch (TimeoutException ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] encoding timed out for format {Format}", format);
+                if (Response.HasStarted) return new EmptyResult();
                 return OpenAIError(504, ex.Message, "server_error", "response_format");
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] encoding failed for format {Format}", format);
+                if (Response.HasStarted) return new EmptyResult();
                 return OpenAIError(500, ex.Message, "server_error", "response_format");
             }
 
@@ -271,7 +312,23 @@ namespace AstraTTS.Web.Controllers
             return ms.ToArray();
         }
 
-        internal static async Task<byte[]> EncodeWithFfmpegAsync(
+        private async Task<byte[]> EncodeWithFfmpegLimitedAsync(
+            float[] samples,
+            int sampleRate,
+            string format,
+            CancellationToken cancellationToken)
+        {
+            ProcessStartInfo psi = _ffmpegProcessStartInfoFactory != null
+                ? _ffmpegProcessStartInfoFactory(sampleRate, format)
+                : BuildFfmpegStartInfo(sampleRate, format, FfmpegLocator);
+
+            using var slot = await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return await RunFfmpegProcessAsync(psi, samples, cancellationToken, FfmpegTimeout).ConfigureAwait(false);
+        }
+
+        internal static Task<byte[]> EncodeWithFfmpegAsync(
             float[] samples,
             int sampleRate,
             string format,
@@ -280,7 +337,15 @@ namespace AstraTTS.Web.Controllers
             Func<string?>? ffmpegLocator = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var psi = BuildFfmpegStartInfo(sampleRate, format, ffmpegLocator);
+            return RunFfmpegProcessAsync(psi, samples, cancellationToken, timeout);
+        }
 
+        private static ProcessStartInfo BuildFfmpegStartInfo(
+            int sampleRate,
+            string format,
+            Func<string?>? ffmpegLocator = null)
+        {
             string? ffmpeg = (ffmpegLocator ?? FindFfmpeg)();
             if (ffmpeg == null)
                 throw new InvalidOperationException(
@@ -320,7 +385,15 @@ namespace AstraTTS.Web.Controllers
                 CreateNoWindow = true
             };
             foreach (var a in args) psi.ArgumentList.Add(a);
+            return psi;
+        }
 
+        private static async Task<byte[]> RunFfmpegProcessAsync(
+            ProcessStartInfo psi,
+            float[] samples,
+            CancellationToken cancellationToken,
+            TimeSpan? timeout)
+        {
             var effectiveTimeout = timeout ?? DefaultFfmpegTimeout;
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("failed to start ffmpeg");
             using var timeoutCts = new CancellationTokenSource(effectiveTimeout);
@@ -335,17 +408,17 @@ namespace AstraTTS.Web.Controllers
             var stdoutTask = Task.Run(async () =>
             {
                 using var ms = new MemoryStream();
-                await proc.StandardOutput.BaseStream.CopyToAsync(ms, linkedToken);
+                await proc.StandardOutput.BaseStream.CopyToAsync(ms, linkedToken).ConfigureAwait(false);
                 return ms.ToArray();
-            }, linkedToken);
+            }, CancellationToken.None);
             var stderrTask = proc.StandardError.ReadToEndAsync(linkedToken);
 
             try
             {
                 try
                 {
-                    await proc.StandardInput.BaseStream.WriteAsync(f32, linkedToken);
-                    await proc.StandardInput.BaseStream.FlushAsync(linkedToken);
+                    await proc.StandardInput.BaseStream.WriteAsync(f32, linkedToken).ConfigureAwait(false);
+                    await proc.StandardInput.BaseStream.FlushAsync(linkedToken).ConfigureAwait(false);
                     proc.StandardInput.Close();
                 }
                 catch (OperationCanceledException) when (linkedToken.IsCancellationRequested)
@@ -366,11 +439,11 @@ namespace AstraTTS.Web.Controllers
                     throw;
                 }
 
-                await proc.WaitForExitAsync(linkedToken);
+                await proc.WaitForExitAsync(linkedToken).ConfigureAwait(false);
                 linkedToken.ThrowIfCancellationRequested();
 
-                var stderr = await stderrTask;
-                var output = await stdoutTask;
+                var stderr = await stderrTask.ConfigureAwait(false);
+                var output = await stdoutTask.ConfigureAwait(false);
                 if (proc.ExitCode != 0 || output.Length == 0)
                     throw new InvalidOperationException(
                         $"ffmpeg failed ({proc.ExitCode}): {(stderr.Length > 300 ? stderr[..300] : stderr)}");
@@ -379,11 +452,13 @@ namespace AstraTTS.Web.Controllers
             catch (Exception) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 TryKillProcessTree(proc);
+                try { proc.WaitForExit(1000); } catch { /* best effort */ }
                 throw new TimeoutException($"ffmpeg encoding timed out after {effectiveTimeout.TotalSeconds:F0}s");
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
                 TryKillProcessTree(proc);
+                try { proc.WaitForExit(1000); } catch { /* best effort */ }
                 throw new OperationCanceledException(cancellationToken);
             }
             catch

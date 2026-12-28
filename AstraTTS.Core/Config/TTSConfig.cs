@@ -442,6 +442,40 @@ namespace AstraTTS.Core.Config
         public int PoolCapacity { get; set; } = 1;
 
         /// <summary>
+        /// 单个模型池等待队列的最大长度（High + Normal 合计）。默认 64。
+        /// 设为 0 表示引擎全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int MaxQueueDepth { get; set; } = 64;
+
+        /// <summary>
+        /// 等待引擎租约（及 ffmpeg 编码槽位）的超时时间（毫秒）。默认 30000（30 秒）。
+        /// 超时后抛出 <see cref="TtsQueueTimeoutException"/>（HTTP 503）；小于等于 0 表示不设超时。
+        /// </summary>
+        public int QueueTimeoutMs { get; set; } = 30000;
+
+        /// <summary>
+        /// 队列满拒绝（HTTP 429）时返回的 Retry-After 响应头秒数。默认 1。
+        /// </summary>
+        public int QueueRetryAfterSeconds { get; set; } = 1;
+
+        /// <summary>
+        /// 防低优先级饥饿阈值：当 Normal 队列非空时，最多连续放行多少次 High 优先级租约后
+        /// 必须放行 1 次 Normal 租约。默认 4（最小 1）。
+        /// </summary>
+        public int MaxConsecutiveHighPriorityLeases { get; set; } = 4;
+
+        /// <summary>
+        /// 单次 PredictBatchAsync / PredictBatchStreamAsync 调用的最大并发租约扇出数。
+        /// 小于等于 0（默认）时自动取 PoolCapacity，避免单个 32 项批请求瞬间打满等待队列。
+        /// </summary>
+        public int MaxBatchConcurrency { get; set; } = 0;
+
+        /// <summary>
+        /// OpenAI Audio 端点（/v1/audio/speech）允许同时运行的 ffmpeg 子进程上限。默认 2（最小 1）。
+        /// </summary>
+        public int MaxConcurrentFfmpeg { get; set; } = 2;
+
+        /// <summary>
         /// 是否复用内存（共享模型 Session）。默认为 true。
         /// </summary>
         public bool ReuseMemory { get; set; } = true;

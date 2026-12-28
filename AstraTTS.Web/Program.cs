@@ -78,6 +78,9 @@ builder.Services.AddSingleton<AstraTtsSdk>(sp =>
     return sdk;
 });
 
+// OpenAI Audio ffmpeg 并发限流器
+builder.Services.AddSingleton<FfmpegProcessLimiter>();
+
 // 使用 BackgroundService 进行后台预热初始化，并注册为单例供健康检查读取启动错误状态
 builder.Services.AddSingleton<TtsWarmupService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TtsWarmupService>());
