@@ -816,7 +816,12 @@ namespace AstraTTS.Core.Config
         public static TTSConfig DeserializeFile(string path)
         {
             var fullPath = Path.GetFullPath(path);
-            var content = File.ReadAllText(fullPath);
+            string content;
+            using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+            {
+                content = reader.ReadToEnd();
+            }
             if (string.IsNullOrWhiteSpace(content))
                 throw new InvalidDataException($"Config file '{fullPath}' is empty.");
 
@@ -917,7 +922,20 @@ namespace AstraTTS.Core.Config
             try
             {
                 WriteAllTextFlush(tempPath, FileMode.CreateNew, content);
-                File.Move(tempPath, fullPath, overwrite: true);
+                // Retry atomic replacement briefly when a concurrent reader temporarily holds the target
+                // on Windows (sharing violation); fall back to in-place write only if replacement still fails.
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, fullPath, overwrite: true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 20)
+                    {
+                        Thread.Sleep(5);
+                    }
+                }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {

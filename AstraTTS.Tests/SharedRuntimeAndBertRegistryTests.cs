@@ -211,7 +211,7 @@ namespace AstraTTS.Tests
                         SkipG2pAndReferenceForTest = true
                     };
                     engine.InferenceEngine.TestSeams = MakeFakeModelSeams();
-                    createdEngines[cfg.DefaultAvatarId] = engine;
+                    createdEngines[cfg.RuntimeModelId ?? cfg.DefaultAvatarId] = engine;
                     return engine;
                 },
                 () => now,
@@ -346,7 +346,7 @@ namespace AstraTTS.Tests
                         SkipG2pAndReferenceForTest = true
                     };
                     engine.InferenceEngine.TestSeams = MakeFakeModelSeams();
-                    createdEngines[cfg.DefaultAvatarId] = engine;
+                    createdEngines[cfg.RuntimeModelId ?? cfg.DefaultAvatarId] = engine;
                     return engine;
                 },
                 () => now,
@@ -445,7 +445,7 @@ namespace AstraTTS.Tests
             var router = new TtsModelPoolRouter(config, cfg =>
             {
                 var engine = new CancellableFakeEngine();
-                if (cfg.DefaultAvatarId == "slow")
+                if ((cfg.RuntimeModelId ?? cfg.DefaultAvatarId) == "slow")
                 {
                     slowEngine = engine;
                     engine.OnDispose = () =>
@@ -509,7 +509,7 @@ namespace AstraTTS.Tests
             var router = new TtsModelPoolRouter(config, cfg =>
             {
                 var engine = new CancellableFakeEngine();
-                if (cfg.DefaultAvatarId == "m1")
+                if ((cfg.RuntimeModelId ?? cfg.DefaultAvatarId) == "m1")
                 {
                     m1Engine = engine;
                     engine.OnDispose = () =>
@@ -567,12 +567,12 @@ namespace AstraTTS.Tests
                 cfg =>
                 {
                     var engine = new CancellableFakeEngine();
-                    if (cfg.DefaultAvatarId == "bad")
+                    if ((cfg.RuntimeModelId ?? cfg.DefaultAvatarId) == "bad")
                     {
                         // TtsEnginePool catches per-engine exceptions; also verify AsyncDisposalQueue directly below.
                         engine.OnDispose = () => throw new InvalidOperationException("engine dispose boom");
                     }
-                    else if (cfg.DefaultAvatarId == "good")
+                    else if ((cfg.RuntimeModelId ?? cfg.DefaultAvatarId) == "good")
                     {
                         goodEngine = engine;
                     }
@@ -630,7 +630,7 @@ namespace AstraTTS.Tests
             using var router = new TtsModelPoolRouter(config, cfg =>
             {
                 var engine = new CancellableFakeEngine();
-                if (cfg.DefaultAvatarId == "alice")
+                if ((cfg.RuntimeModelId ?? cfg.DefaultAvatarId) == "alice")
                 {
                     lock (aliceEngines) aliceEngines.Add(engine);
                     engine.OnLoadAsync = async (_, ct) =>

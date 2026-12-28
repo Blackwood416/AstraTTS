@@ -260,7 +260,8 @@ const Avatars = {
             engineTd.appendChild(badge);
 
             const verifyTd = document.createElement('td');
-            const modelEntry = this.getModelCatalogEntry(id, effectiveUseV2);
+            const modelId = App.getProp(a, 'modelId') || id;
+            const modelEntry = this.getModelCatalogEntry(modelId, effectiveUseV2);
             const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
             verifyTd.appendChild(this.createVerificationBadge(verifyInfo));
 
@@ -411,7 +412,9 @@ const Avatars = {
             ? this.lastFsAvatarEntries.find(e => e.id === modelId)
             : null;
         const hasModelDir = fsEntry ? !!fsEntry.hasModel : true;
-        const modelEntry = this.getModelCatalogEntry(modelId, useV2);
+        const avatarObj = (App.state.avatars || []).find(a => App.getProp(a, 'id') === modelId);
+        const effectiveModelId = App.getProp(avatarObj, 'modelId') || modelId;
+        const modelEntry = this.getModelCatalogEntry(effectiveModelId, useV2);
         const info = this.classifyVerification(modelEntry, useV2, hasModelDir);
 
         banner.className = `verify-banner verify-${info.state}`;
@@ -765,7 +768,8 @@ const Avatars = {
         };
 
         const effectiveUseV2 = this.getEditorUseV2();
-        const modelEntry = this.getModelCatalogEntry(updated.id, effectiveUseV2);
+        const effectiveModelId = App.getProp(App.state.currentEditingAvatar, 'modelId') || updated.id;
+        const modelEntry = this.getModelCatalogEntry(effectiveModelId, effectiveUseV2);
         const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
         if (verifyInfo.state === 'unavailable') {
             const reason = verifyInfo.validationError ? `\n原因: ${verifyInfo.validationError}` : '';

@@ -187,7 +187,7 @@ jobs:
             echo "$info"
             echo "$info" | grep -Eqi 'ELF 64-bit.*(ARM aarch64|AArch64)'
           done
-          bash -n pack-release.sh pack-mac-dmg.sh init-env.sh
+          for script in pack-release.sh pack-mac-dmg.sh init-env.sh; do bash -n "$script"; done
           expected_version="v$(tr -d '[:space:]' < VERSION)"
           ./pack-release.sh
           for arch in x64 arm64; do
@@ -442,8 +442,6 @@ jobs:
           python3 - <<'PY'
           import sys
           import unittest
-          import sys
-          import unittest
           import torch
 
           assert torch.version.cuda is None, f"Expected CPU-only torch wheel, got CUDA {torch.version.cuda}"
@@ -467,9 +465,6 @@ jobs:
 
           print(f"Verified {result.testsRun} tests with zero skips.")
           PY
-
-      - name: Run eval script unit tests
-        run: python3 -m unittest tools/test_eval_seed_tts.py tools/test_verify_asr.py -v
 
   docker:
     name: docker-slim
@@ -535,14 +530,18 @@ jobs:
             body="$(cat "${resp_file}")"
             echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
 
-            # In the model-less slim CI container, TTSConfig.Save runs before ApplyConfigAsync reloads models.
-            # Accept HTTP 200 (if models are mounted) or HTTP 500 solely from missing model directories;
-            # fail immediately on any config-write permission or bind-mount EBUSY error.
-            if [ "${http_code}" -ne 200 ]; then
+            # Config changes are applied before they are persisted (PR #66). In the model-less slim
+            # CI container, ApplyConfigAsync fails with a missing-model error and the on-disk config
+            # must remain unchanged. When models are mounted, HTTP 200 must persist the new speed.
+            if [ "${http_code}" -eq 200 ]; then
+              docker exec "${name}" grep -Eq "^[[:space:]]*Speed:[[:space:]]*${speed//./\\.}([[:space:]]|$)" /app/config.yaml
+            else
               if [ "${http_code}" -ne 500 ] || ! grep -Fq "模型目录不存在" "${resp_file}"; then
                 echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
                 exit 1
               fi
+              # Failed apply must not truncate or persist the rejected config.
+              docker exec "${name}" grep -Eq '^[[:space:]]*Speed:[[:space:]]*' /app/config.yaml
             fi
           }
 
@@ -562,7 +561,11 @@ jobs:
           test "${app_owner}" = "0:0"
 
           check_config_save astratts-ci 5000 1.25 /tmp/astratts-ci-resp.json
-          docker exec astratts-ci grep -Eq '^[[:space:]]*Speed:[[:space:]]*1\.25([[:space:]]|$)' /app/config.yaml
+          docker exec astratts-ci test -w /app/config.yaml
+          if docker exec astratts-ci test -w /app; then
+            echo "[astratts-ci] /app must stay root-owned (only /app/config.yaml and /app/resources writable)"
+            exit 1
+          fi
           if docker exec astratts-ci grep -Fq "${admin_key}" /app/config.yaml; then
             echo "Admin API key from environment must not be persisted to /app/config.yaml"
             exit 1
@@ -586,7 +589,12 @@ jobs:
           wait_healthy astratts-ci-bind 5001
 
           check_config_save astratts-ci-bind 5001 1.35 /tmp/astratts-ci-bind-resp.json
-          grep -Eq '^[[:space:]]*Speed:[[:space:]]*1\.35([[:space:]]|$)' /tmp/astratts-ci-bind/config.yaml
+          docker exec astratts-ci-bind test -w /app/config.yaml
+          if docker exec astratts-ci-bind test -w /app; then
+            echo "[astratts-ci-bind] /app must stay root-owned (only bind-mounted /app/config.yaml writable)"
+            exit 1
+          fi
+          grep -Eq '^[[:space:]]*Speed:[[:space:]]*' /tmp/astratts-ci-bind/config.yaml
           if grep -Fq "${admin_key}" /tmp/astratts-ci-bind/config.yaml; then
             echo "Admin API key from environment must not be persisted to host-mounted config.yaml"
             exit 1

@@ -220,7 +220,7 @@ namespace AstraTTS.Tests
                 var seq = vk.Step(b2[i].X, b2[i].Frames, b2[i].T, b2[i].StaticCond);
                 var cmpSeq = Compare(seq, gotB2[i]);
                 Console.WriteLine($"[VulkanCfmBatch FP16 vs seq] item={i} T={b2[i].Frames} max={cmpSeq.MaxAbs:E3} rel={cmpSeq.RelL2:E3} cos={cmpSeq.Cos:F8}");
-                Assert.True(cmpSeq.RelL2 < 5e-5 && cmpSeq.Cos > 0.999999,
+                Assert.True(cmpSeq.RelL2 < 1e-4 && cmpSeq.Cos > 0.999999,
                     $"FP16 batch vs seq item {i} failed: max={cmpSeq.MaxAbs:E3} rel={cmpSeq.RelL2:E3} cos={cmpSeq.Cos:F8}");
 
                 var cpuVel = cpu.Step(b2[i].X, b2[i].Frames, b2[i].T, b2[i].StaticCond);

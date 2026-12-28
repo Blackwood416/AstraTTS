@@ -593,7 +593,7 @@ namespace AstraTTS.Web.Tests
 
             var (v2Controller, v2Sdk, _, v2Body, _) = env.CreateController();
             using var _2 = v2Sdk;
-            await v2Controller.ConverterRun(env.CkptFile, env.PthFile, "custom_voice", format: "v2");
+            await v2Controller.ConverterRun(env.CkptFile, env.PthFile, "custom_voice", format: "v2", allowTemplateSvEmb: true);
 
             Assert.True(File.Exists(env.PidFile), "V2 conversion with non-default avatarId must still launch Python.");
             var v2Sse = Encoding.UTF8.GetString(((MemoryStream)v2Body).ToArray());

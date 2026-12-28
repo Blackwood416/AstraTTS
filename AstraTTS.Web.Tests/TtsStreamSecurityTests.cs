@@ -433,7 +433,7 @@ namespace AstraTTS.Web.Tests
                 maxSessions: 1,
                 extraAvatars: new[] { new Avatar { Id = "broken", ModelId = "broken" } },
                 engineFactory: cfg => new FakeEngine(c =>
-                    string.Equals(c.DefaultAvatarId, "broken", StringComparison.Ordinal)
+                    string.Equals(c.RuntimeModelId ?? c.DefaultAvatarId, "broken", StringComparison.Ordinal)
                         ? Task.FromException(new InvalidOperationException("Simulated model load failure"))
                         : Task.CompletedTask));
 
@@ -463,7 +463,7 @@ namespace AstraTTS.Web.Tests
                 maxSessions: 1,
                 extraAvatars: new[] { new Avatar { Id = "invalid-model", ModelId = "invalid-model" } },
                 engineFactory: cfg => new FakeEngine(c =>
-                    string.Equals(c.DefaultAvatarId, "invalid-model", StringComparison.Ordinal)
+                    string.Equals(c.RuntimeModelId ?? c.DefaultAvatarId, "invalid-model", StringComparison.Ordinal)
                         ? Task.FromException(new TtsValidationException("Invalid model metadata"))
                         : Task.CompletedTask));
 

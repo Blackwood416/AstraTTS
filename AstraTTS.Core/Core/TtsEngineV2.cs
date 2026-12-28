@@ -1044,6 +1044,10 @@ namespace AstraTTS.Core.Core
                     string current = pendingTexts.Pop();
                     var (res, phoneIds, prepared, lockElapsedMs, timing) =
                         PrepareFrontendUnencoded(current, options, explicitLanguage, cancellationToken);
+                    if (!HasSpeechPhonemes(res))
+                    {
+                        continue;
+                    }
 
                     if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(current, out string left, out string right))
                     {

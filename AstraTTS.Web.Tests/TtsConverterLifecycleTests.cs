@@ -303,15 +303,25 @@ namespace AstraTTS.Web.Tests
                     format: "v2",
                     allowTemplateSvEmb: true);
 
-                // Wait until child process is spawned and PIDs are written
+                // Wait until child process is spawned and PIDs are written (retry while the file is still open).
                 var sw = Stopwatch.StartNew();
-                while (!File.Exists(childPidFile) && sw.Elapsed < TimeSpan.FromSeconds(10))
+                string? pidsText = null;
+                while (sw.Elapsed < TimeSpan.FromSeconds(10))
                 {
+                    if (File.Exists(childPidFile))
+                    {
+                        try
+                        {
+                            var text = File.ReadAllText(childPidFile).Trim();
+                            if (text.Contains(',')) { pidsText = text; break; }
+                        }
+                        catch (IOException) { }
+                    }
                     await Task.Delay(50);
                 }
-                Assert.True(File.Exists(childPidFile), "Converter script did not write PID file in time.");
+                Assert.True(pidsText != null, "Converter script did not write PID file in time.");
 
-                var pids = File.ReadAllText(childPidFile).Trim().Split(',');
+                var pids = pidsText!.Split(',');
                 int parentPid = int.Parse(pids[0]);
                 int childPid = int.Parse(pids[1]);
 
@@ -734,10 +744,11 @@ namespace AstraTTS.Web.Tests
 
             using var fixture = new ConverterTestFixture(script);
             using var sdk = new AstraTtsSdk(fixture.Config);
-            var (controller, body) = CreateController(sdk);
+            var catalogCache = new ModelCatalogCache();
+            var (controller, body) = CreateController(sdk, catalogCache: catalogCache);
 
             var sentinelKey = "sentinel-" + Guid.NewGuid().ToString("N");
-            ModelCatalogService.SharedCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
+            catalogCache.Entries[sentinelKey] = new ModelCatalogCache.CacheEntry(
                 new ModelCatalogEntry("sentinel", "v5", "models_v2", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), DateTimeOffset.UtcNow),
                 DateTimeOffset.UtcNow.AddMinutes(5));
 
@@ -761,11 +772,11 @@ namespace AstraTTS.Web.Tests
 
                 var refsDir = Path.Combine(fixture.Config.AvatarsDir, "missing_sv_emb_v5", "references");
                 Assert.True(Directory.Exists(refsDir));
-                Assert.False(ModelCatalogService.SharedCache.Entries.ContainsKey(sentinelKey));
+                Assert.False(catalogCache.Entries.ContainsKey(sentinelKey));
             }
             finally
             {
-                ModelCatalogService.SharedCache.Entries.TryRemove(sentinelKey, out _);
+                catalogCache.Entries.TryRemove(sentinelKey, out _);
             }
         }
 
@@ -850,7 +861,8 @@ namespace AstraTTS.Web.Tests
                 ckpt: fixture.CkptPath,
                 pth: fixture.PthPath,
                 avatarId: "corrupted_v2",
-                format: "v2");
+                format: "v2",
+                allowTemplateSvEmb: true);
 
             var rawSse = body.ReadAllUtf8();
             var events = ParseSseEvents(rawSse);

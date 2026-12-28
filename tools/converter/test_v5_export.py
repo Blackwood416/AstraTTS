@@ -234,6 +234,12 @@ def _build_synthetic_v5_stack(cancel_perturbation: bool = False):
         def __init__(self):
             super().__init__()
             self.ssl_proj = nn.Conv1d(768, 16, kernel_size=2, stride=2)
+            if cancel_perturbation:
+                # Keep VQ argmax codes stable under fp16 weight rounding so the deliberate
+                # CFM drift is what triggers the expected parity failure.
+                with torch.no_grad():
+                    self.ssl_proj.weight.zero_()
+                    self.ssl_proj.bias.copy_(torch.arange(16, dtype=torch.float32) * 0.25)
             self.cfm = nn.Module()
             self.cfm.estimator = SyntheticDit()
 
