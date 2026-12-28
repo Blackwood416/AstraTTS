@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -95,10 +94,10 @@ public sealed class SafetensorsV5Vocoder : IV5Vocoder
         // Maximum activation size across all stages is 16 * (frames * 480) = 64 * 120 * frames == 128 * 60 * frames == 32 * 240 * frames == 16 * 480 * frames.
         // Pre-rent 4 reusable pooled buffers for the whole synthesis pass (zero LOH churn / Gen2 GCs).
         int maxLen = checked(frames * 480 * 16);
-        var bufIn = ArrayPool<float>.Shared.Rent(maxLen);
-        var bufSum = ArrayPool<float>.Shared.Rent(maxLen);
-        var bufX = ArrayPool<float>.Shared.Rent(maxLen);
-        var bufH = ArrayPool<float>.Shared.Rent(maxLen);
+        var bufIn = LargeFloatPool.Rent(maxLen);
+        var bufSum = LargeFloatPool.Rent(maxLen);
+        var bufX = LargeFloatPool.Rent(maxLen);
+        var bufH = LargeFloatPool.Rent(maxLen);
         try
         {
             int curLen = checked(512 * frames);
@@ -147,10 +146,10 @@ public sealed class SafetensorsV5Vocoder : IV5Vocoder
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(bufIn);
-            ArrayPool<float>.Shared.Return(bufSum);
-            ArrayPool<float>.Shared.Return(bufX);
-            ArrayPool<float>.Shared.Return(bufH);
+            LargeFloatPool.Return(bufIn);
+            LargeFloatPool.Return(bufSum);
+            LargeFloatPool.Return(bufX);
+            LargeFloatPool.Return(bufH);
         }
     }
 

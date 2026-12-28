@@ -1130,8 +1130,8 @@ internal sealed class ConvTranspose1d
         if (blockN > outNCount) blockN = outNCount;
 
         int maxInSpan = blockN + (_maxInOff - _minInOff);
-        var xTM = ArrayPool<float>.Shared.Rent(checked(maxInSpan * _inChannels));
-        var yTM = ArrayPool<float>.Shared.Rent(checked(maxInSpan * totalN));
+        var xTM = LargeFloatPool.Rent(checked(maxInSpan * _inChannels));
+        var yTM = LargeFloatPool.Rent(checked(maxInSpan * totalN));
         int baseThreads = Math.Max(1, NativeBlas.Threads);
         int threads = maxThreads > 0 ? Math.Min(baseThreads, maxThreads) : baseThreads;
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
@@ -1194,8 +1194,8 @@ internal sealed class ConvTranspose1d
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(xTM);
-            ArrayPool<float>.Shared.Return(yTM);
+            LargeFloatPool.Return(xTM);
+            LargeFloatPool.Return(yTM);
         }
     }
 
@@ -1521,7 +1521,7 @@ internal sealed class ConvTranspose1d
 
     private void ForwardFallback(float[] x, int frames, int outFrames, float[] output, int maxThreads)
     {
-        var timeMajor = ArrayPool<float>.Shared.Rent(checked(frames * _inChannels));
+        var timeMajor = LargeFloatPool.Rent(checked(frames * _inChannels));
         try
         {
             for (int c = 0; c < _inChannels; c++)
@@ -1534,8 +1534,8 @@ internal sealed class ConvTranspose1d
                 int reduction = plan.Taps.Length * _inChannels;
                 const int blockFramesMax = 8192;
                 int blockFrames = Math.Min(phaseFrames, blockFramesMax);
-                var columns = ArrayPool<float>.Shared.Rent(checked(blockFrames * reduction));
-                var rowMajor = ArrayPool<float>.Shared.Rent(checked(blockFrames * _outChannels));
+                var columns = LargeFloatPool.Rent(checked(blockFrames * reduction));
+                var rowMajor = LargeFloatPool.Rent(checked(blockFrames * _outChannels));
                 try
                 {
                     for (int start = 0; start < phaseFrames; start += blockFrames)
@@ -1569,14 +1569,14 @@ internal sealed class ConvTranspose1d
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(columns);
-                    ArrayPool<float>.Shared.Return(rowMajor);
+                    LargeFloatPool.Return(columns);
+                    LargeFloatPool.Return(rowMajor);
                 }
             }
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(timeMajor);
+            LargeFloatPool.Return(timeMajor);
         }
     }
 
