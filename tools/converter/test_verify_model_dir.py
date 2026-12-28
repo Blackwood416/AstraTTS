@@ -655,7 +655,21 @@ class VerifyModelDirTests(unittest.TestCase):
         fake_onnx = types.ModuleType("onnx")
         fake_onnx.numpy_helper = types.SimpleNamespace()
 
-        with mock.patch.dict(sys.modules, {"numpy": fake_np, "onnx": fake_onnx, "onnx.numpy_helper": fake_onnx.numpy_helper}):
+        fake_safetensors = types.ModuleType("safetensors")
+        fake_safetensors_np = types.ModuleType("safetensors.numpy")
+        fake_safetensors_np.save_file = lambda *args, **kwargs: None
+        fake_safetensors.numpy = fake_safetensors_np
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "numpy": fake_np,
+                "onnx": fake_onnx,
+                "onnx.numpy_helper": fake_onnx.numpy_helper,
+                "safetensors": fake_safetensors,
+                "safetensors.numpy": fake_safetensors_np,
+            },
+        ):
             sys.modules.pop("cfm_step_safetensors", None)
             sys.modules.pop("gpt_step_safetensors", None)
             cfm_mod = importlib.import_module("cfm_step_safetensors")
