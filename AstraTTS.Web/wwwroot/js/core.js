@@ -178,6 +178,9 @@ const App = {
             if (/admin endpoints are disabled/i.test(text)) {
                 return '管理端点已被禁用（EnableAdminEndpoints=false），无法从 WebUI 调用管理接口。';
             }
+            if (/admin endpoints require adminapikey|non-loopback or proxy-forwarded requests/i.test(text)) {
+                return '非本机或反向代理访问管理接口需在服务端配置 AdminApiKey（或环境变量 ASTRATTS_ADMIN_API_KEY），并在右上角「API Key」中填写后重试。';
+            }
         } catch { /* ignore body read errors */ }
         return null;
     },
@@ -186,9 +189,15 @@ const App = {
         if (window.__astrattsFetchWrapped) return;
         const nativeFetch = window.fetch.bind(window);
         window.fetch = async (input, init) => {
-            const requestInit = this.applyAdminKeyHeader(input, init);
+            const silentAdminAuth = !!(init && init.silentAdminAuth);
+            let cleanInit = init;
+            if (init && Object.prototype.hasOwnProperty.call(init, 'silentAdminAuth')) {
+                cleanInit = { ...init };
+                delete cleanInit.silentAdminAuth;
+            }
+            const requestInit = this.applyAdminKeyHeader(input, cleanInit);
             const response = await nativeFetch(input, requestInit);
-            if (this.isSameOriginApiTts(input) && (response.status === 401 || response.status === 403)) {
+            if (!silentAdminAuth && this.isSameOriginApiTts(input) && (response.status === 401 || response.status === 403)) {
                 const authMessage = await this.classifyAdminAuthFailure(response);
                 if (authMessage) {
                     const err = new Error(authMessage);
@@ -258,18 +267,35 @@ const App = {
         try {
             const [infoResp, configResp, statusResp] = await Promise.all([
                 fetch('/api/tts/info', { cache: 'no-cache' }),
-                fetch('/api/tts/config', { cache: 'no-cache' }),
+                fetch('/api/tts/config', { cache: 'no-cache', silentAdminAuth: true }).catch(() => null),
                 fetch('/api/tts/status', { cache: 'no-cache' }).catch(() => null)
             ]);
 
-            if (!infoResp.ok || !configResp.ok) throw new Error('API request failed');
+            if (!infoResp.ok) throw new Error('API request failed');
 
             this.state.info = await infoResp.json();
-            this.state.config = await configResp.json();
+            if (configResp && configResp.ok) {
+                this.state.config = await configResp.json();
+            } else {
+                this.state.config = null;
+            }
             this.state.status = statusResp && statusResp.ok ? await statusResp.json() : null;
-            this.state.avatars = this.state.config.avatars || this.state.config.Avatars || [];
 
-            console.log('[App] Data loaded:', { info: this.state.info, avatarsCount: this.state.avatars.length });
+            if (this.state.config) {
+                this.state.avatars = this.getProp(this.state.config, 'avatars') || [];
+            } else {
+                let publicAvatars = null;
+                try {
+                    const avatarsResp = await fetch('/api/tts/avatars', { cache: 'no-cache' });
+                    if (avatarsResp && avatarsResp.ok) {
+                        const parsed = await avatarsResp.json();
+                        if (Array.isArray(parsed)) publicAvatars = parsed;
+                    }
+                } catch { /* fall back to info.avatars */ }
+                this.state.avatars = publicAvatars || this.getProp(this.state.info, 'avatars') || [];
+            }
+
+            console.log('[App] Data loaded:', { info: this.state.info, hasConfig: !!this.state.config, avatarsCount: this.state.avatars.length });
 
             // Dispatch to all modules
             if (typeof Dashboard !== 'undefined') Dashboard.update();
