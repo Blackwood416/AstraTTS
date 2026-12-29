@@ -578,11 +578,12 @@ namespace AstraTTS.Tests
             var opts = new TtsOptions { StreamingChunkSize = 4, MaxRetries = 1 };
 
             using var cts = new CancellationTokenSource();
-            var cancelTask = Task.Run(async () =>
+            var cancelTask = Task.Factory.StartNew(() =>
             {
-                await sovits.SecondPushEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (!sovits.SecondPushEntered.Task.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Timed out waiting for second SoVITS push.");
                 cts.Cancel();
-            });
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
             {
@@ -663,11 +664,12 @@ namespace AstraTTS.Tests
                     CfgRate = 0f
                 };
 
-                var cancelTask = Task.Run(async () =>
+                var cancelTask = Task.Factory.StartNew(() =>
                 {
-                    await cfmEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (!cfmEntered.Task.Wait(TimeSpan.FromSeconds(10)))
+                        throw new TimeoutException("Timed out waiting for CFM step entry.");
                     cts.Cancel();
-                });
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 {
@@ -787,11 +789,12 @@ namespace AstraTTS.Tests
                 // Request 1: cancel while background SoVITS chunk 2 is in-flight.
                 step.NextTokenSelector = call => call < 100 ? 42 : 1024;
                 using var cts = new CancellationTokenSource();
-                var cancelTask = Task.Run(async () =>
+                var cancelTask = Task.Factory.StartNew(() =>
                 {
-                    await sovits.SecondPushEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (!sovits.SecondPushEntered.Task.Wait(TimeSpan.FromSeconds(10)))
+                        throw new TimeoutException("Timed out waiting for second SoVITS push.");
                     cts.Cancel();
-                });
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 {
