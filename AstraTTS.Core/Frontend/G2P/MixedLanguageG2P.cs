@@ -150,7 +150,7 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else if (lang == Language.English)
                     {
-                        string trimmed = segment.Trim();
+                        string trimmed = segment.Trim().Trim('\'');
                         bool letterInCjkContext = IsSingleLetterInCjkContext(subSegments, si, prevLang);
                         if (prevLang == Language.Chinese || prevLang == Language.Japanese)
                         {
@@ -365,7 +365,7 @@ namespace AstraTTS.Core.Frontend.G2P
 
         private static bool IsSingleAsciiLetter(string segment)
         {
-            string trimmed = segment.Trim();
+            string trimmed = segment.Trim().Trim('\'');
             return trimmed.Length == 1 && char.IsAsciiLetter(trimmed[0]);
         }
 

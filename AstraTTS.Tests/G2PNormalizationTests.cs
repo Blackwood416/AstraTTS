@@ -294,5 +294,59 @@ namespace AstraTTS.Tests
             Assert.Contains("EY1", upperPhones);
             Assert.DoesNotContain("AH0", upperPhones);
         }
+
+        [SkippableFact]
+        public void SingleQuotedEnglishAndPossessives_ResolveEndToEnd()
+        {
+            EnsureResources();
+
+            // Pure English quoted words & homographs through MixedLanguageG2P
+            var unquotedCmd = Mixed.Process("Use the hello command");
+            var curlyQuotedCmd = Mixed.Process("Use the ‘hello’ command");
+            var asciiQuotedCmd = Mixed.Process("Use the 'hello' command");
+            Assert.Equal(unquotedCmd.Phones, curlyQuotedCmd.Phones);
+            Assert.Equal(unquotedCmd.Phones, asciiQuotedCmd.Phones);
+
+            var unquotedRead = Mixed.Process("I read it yesterday");
+            var quotedRead = Mixed.Process("I 'read' it yesterday");
+            Assert.Equal(unquotedRead.Phones, quotedRead.Phones);
+
+            // Mixed-language quoted English
+            var mixedUnquoted = Mixed.Process("请使用hello命令");
+            var mixedCurly = Mixed.Process("请使用‘hello’命令");
+            var mixedAscii = Mixed.Process("请使用'hello'命令");
+            Assert.Equal(mixedUnquoted.Phones, mixedCurly.Phones);
+            Assert.Equal(mixedUnquoted.Phones, mixedAscii.Phones);
+            Assert.DoesNotContain("'", mixedCurly.NormalizedText);
+            Assert.DoesNotContain("'", mixedAscii.NormalizedText);
+
+            var cjkSingleLetterUnquoted = Mixed.Process("这是A");
+            var cjkSingleLetterQuoted = Mixed.Process("这是‘A’");
+            Assert.Equal(cjkSingleLetterUnquoted.Phones, cjkSingleLetterQuoted.Phones);
+
+            // Plural possessives
+            Assert.Equal(Mixed.Process("students books").Phones, Mixed.Process("students' books").Phones);
+            Assert.Equal(Mixed.Process("James car").Phones, Mixed.Process("James' car").Phones);
+
+            // Uppercase & CamelCase possessives
+            var amSchedule = Mixed.Process("AM's schedule");
+            Assert.Equal(new[] { "EY1", "EH1", "M", "Z" }, amSchedule.Phones.Take(4).ToArray());
+
+            var pmSchedule = Mixed.Process("PM's schedule");
+            Assert.Equal(new[] { "P", "IY1", "EH1", "M", "Z" }, pmSchedule.Phones.Take(5).ToArray());
+
+            var asAndBs = Mixed.Process("A's and B's");
+            Assert.Equal(new[] { "EY1", "Z" }, asAndBs.Phones.Take(2).ToArray());
+
+            var openAiModel = Mixed.Process("OpenAI's model");
+            Assert.Contains("OW1", openAiModel.Phones);
+            Assert.Contains("AY1", openAiModel.Phones);
+            Assert.Contains("Z", openAiModel.Phones);
+
+            // Standard contractions and dictionary-backed elisions remain intact
+            var contractions = Mixed.Process("I don't think it's 'tis");
+            Assert.DoesNotContain("UNK", contractions.Phones);
+            Assert.Contains("OW1", contractions.Phones);
+        }
     }
 }

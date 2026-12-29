@@ -326,7 +326,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             {
                 switch (c)
                 {
-                    case '“': case '”': case '‘': case '’':
+                    case '“': case '”': case '‘': case '’': case '\'':
                     case '「': case '」': case '『': case '』':
                     case '"': case '《': case '》': case '【': case '】':
                     case '（': case '）': case '(': case ')':
