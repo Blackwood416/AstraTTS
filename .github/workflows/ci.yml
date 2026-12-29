@@ -75,6 +75,7 @@ jobs:
             resources/shared/g2p
             resources/shared/custom_dict.txt
           key: g2p-resources-${{ env.RESOURCES_RELEASE_VERSION }}
+          save-always: true
 
       - name: Download G2P resources
         if: steps.g2p-cache.outputs.cache-hit != 'true'
@@ -109,15 +110,15 @@ jobs:
       - name: Test core
         env:
           ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=core.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=core.trx" --results-directory TestResults
 
       - name: Test web
-        run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
       - name: Test CLI
         env:
           ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
-        run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=cli.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=cli.trx" --results-directory TestResults
 
       - name: Smoke-test CLI
         shell: bash
@@ -161,7 +162,7 @@ jobs:
           DOTNET_EnableAVX: '0'
           DOTNET_EnableAVX2: '0'
           DOTNET_EnableFMA: '0'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
 
       - name: Publish and verify Linux (x64 + arm64)
         if: runner.os == 'Linux'
@@ -404,7 +405,7 @@ jobs:
           test -f "$app_dir/Contents/Resources/app/config.yaml"
 
       - name: Upload test results on failure
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: test-results-${{ matrix.name }}

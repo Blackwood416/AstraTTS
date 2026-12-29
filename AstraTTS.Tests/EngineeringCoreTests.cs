@@ -355,13 +355,20 @@ namespace AstraTTS.Tests
                 using var cts = new CancellationTokenSource();
                 var writerTask = Task.Run(() =>
                 {
-                    for (int i = 0; i < 40; i++)
+                    try
                     {
-                        var next = cfg.Clone();
-                        next.DefaultAvatarId = $"v{i}";
-                        next.Save(configPath);
+                        for (int i = 0; i < 40; i++)
+                        {
+                            var next = cfg.Clone();
+                            next.DefaultAvatarId = $"v{i}";
+                            next.Save(configPath);
+                        }
                     }
-                    cts.Cancel();
+                    finally
+                    {
+                        // Always stop the reader loop so a failed Save fails the test instead of hanging.
+                        cts.Cancel();
+                    }
                 });
 
                 var readerTask = Task.Run(() =>
