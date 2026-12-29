@@ -1218,7 +1218,7 @@ namespace AstraTTS.Core.Core
                 // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
                 // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
                 Task<IReadOnlyList<float[]>>? pendingBlocks = null;
-                bool streamPipeline = _config.StreamPipeline ?? true;
+                bool streamPipeline = _config?.StreamPipeline ?? true;
                 if (useV5NativeStream)
                 {
                     v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
@@ -2683,18 +2683,19 @@ namespace AstraTTS.Core.Core
             ValidateV5StreamWindow(options.V5StreamCoreFrames, options.V5StreamCoreFramesMax);
             if (_config == null) return options;
 
-            ValidateV5StreamWindow(_config.Inference?.V5StreamCoreFrames, _config.Inference?.V5StreamCoreFramesMax);
+            var inference = _config.Inference ?? new AstraTTS.Core.Config.TTSConfig.InferenceConfig();
+            ValidateV5StreamWindow(inference.V5StreamCoreFrames, inference.V5StreamCoreFramesMax);
 
             options.DebugMode ??= _config.DebugMode;
-            options.MaxRetries ??= _config.Inference.MaxRetries;
-            options.MinTokenMultiplierChinese ??= _config.Inference.MinTokenMultiplierChinese;
-            options.MinTokenMultiplierJapanese ??= _config.Inference.MinTokenMultiplierJapanese;
-            options.MinTokenMultiplierEnglish ??= _config.Inference.MinTokenMultiplierEnglish;
-            options.MinTokenMultiplierOther ??= _config.Inference.MinTokenMultiplierOther;
-            options.SampleSteps ??= _config.Inference.SampleSteps;
-            options.CfgRate ??= _config.Inference.CfgRate;
-            options.V5StreamCoreFrames ??= _config.Inference.V5StreamCoreFrames;
-            options.V5StreamCoreFramesMax ??= _config.Inference.V5StreamCoreFramesMax;
+            options.MaxRetries ??= inference.MaxRetries;
+            options.MinTokenMultiplierChinese ??= inference.MinTokenMultiplierChinese;
+            options.MinTokenMultiplierJapanese ??= inference.MinTokenMultiplierJapanese;
+            options.MinTokenMultiplierEnglish ??= inference.MinTokenMultiplierEnglish;
+            options.MinTokenMultiplierOther ??= inference.MinTokenMultiplierOther;
+            options.SampleSteps ??= inference.SampleSteps;
+            options.CfgRate ??= inference.CfgRate;
+            options.V5StreamCoreFrames ??= inference.V5StreamCoreFrames;
+            options.V5StreamCoreFramesMax ??= inference.V5StreamCoreFramesMax;
 
             // 同步 DebugMode 实例状态，以便 DebugLog 工作
             this.DebugMode = options.DebugMode.Value;

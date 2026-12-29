@@ -94,6 +94,52 @@ namespace AstraTTS.Tests
             Assert.Equal(420, overridden.V5StreamCoreFramesMax);
         }
 
+        [Fact]
+        public void ApplyConfig_WhenInferenceConfigIsNull_FallsBackToDefaultsAndPreservesExplicitOptions()
+        {
+            var defaults = new TTSConfig.InferenceConfig();
+            using var engine = CreateEngineWithConfig(new TTSConfig
+            {
+                DebugMode = true,
+                Inference = null!
+            });
+
+            var resolvedDefaults = engine.ApplyConfig(new TtsOptions());
+            Assert.True(resolvedDefaults.DebugMode);
+            Assert.True(engine.DebugMode);
+            Assert.Equal(defaults.MaxRetries, resolvedDefaults.MaxRetries);
+            Assert.Equal(defaults.MinTokenMultiplierChinese, resolvedDefaults.MinTokenMultiplierChinese);
+            Assert.Equal(defaults.MinTokenMultiplierJapanese, resolvedDefaults.MinTokenMultiplierJapanese);
+            Assert.Equal(defaults.MinTokenMultiplierEnglish, resolvedDefaults.MinTokenMultiplierEnglish);
+            Assert.Equal(defaults.MinTokenMultiplierOther, resolvedDefaults.MinTokenMultiplierOther);
+            Assert.Null(resolvedDefaults.SampleSteps);
+            Assert.Null(resolvedDefaults.CfgRate);
+            Assert.Null(resolvedDefaults.V5StreamCoreFrames);
+            Assert.Null(resolvedDefaults.V5StreamCoreFramesMax);
+
+            var overridden = engine.ApplyConfig(new TtsOptions
+            {
+                DebugMode = false,
+                MaxRetries = 5,
+                MinTokenMultiplierChinese = 1.5f,
+                SampleSteps = 8,
+                CfgRate = 0.7f,
+                V5StreamCoreFrames = 140,
+                V5StreamCoreFramesMax = 420
+            });
+            Assert.False(overridden.DebugMode);
+            Assert.False(engine.DebugMode);
+            Assert.Equal(5, overridden.MaxRetries);
+            Assert.Equal(1.5f, overridden.MinTokenMultiplierChinese);
+            Assert.Equal(defaults.MinTokenMultiplierJapanese, overridden.MinTokenMultiplierJapanese);
+            Assert.Equal(defaults.MinTokenMultiplierEnglish, overridden.MinTokenMultiplierEnglish);
+            Assert.Equal(defaults.MinTokenMultiplierOther, overridden.MinTokenMultiplierOther);
+            Assert.Equal(8, overridden.SampleSteps);
+            Assert.Equal(0.7f, overridden.CfgRate);
+            Assert.Equal(140, overridden.V5StreamCoreFrames);
+            Assert.Equal(420, overridden.V5StreamCoreFramesMax);
+        }
+
         [Theory]
         [InlineData(0, null)]
         [InlineData(-16, null)]
