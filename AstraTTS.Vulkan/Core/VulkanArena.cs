@@ -55,6 +55,68 @@ public sealed unsafe class VulkanArena : IDisposable
         _buffer!.Upload(data, slice.Offset);
     }
 
+    /// <summary>
+    /// Creates a reusable host-visible staging batch uploader targeting this arena.
+    /// Multiple weight tensors are packed into the staging buffer and flushed in a small
+    /// number of batched command buffers instead of per-tensor synchronous uploads.
+    /// </summary>
+    public VulkanArenaUploadBatch BeginUploadBatch(ulong stagingCapacityBytes = VulkanArenaUploadBatch.DefaultStagingCapacityBytes)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanArena));
+        return new VulkanArenaUploadBatch(this, stagingCapacityBytes);
+    }
+
+    internal bool WillGrow(ulong size, ulong alignment = 0)
+    {
+        if (_buffer == null) return true;
+        ulong align = alignment == 0 ? _alignment : Math.Max(alignment, _alignment);
+        ulong start = Align(Used, align);
+        ulong end = checked(start + size);
+        return end > _buffer.Size;
+    }
+
+    /// <summary>
+    /// Shrinks a non-persistent workspace arena (<see cref="PreserveOnGrow"/> == false) when its
+    /// backing capacity exceeds <paramref name="highWaterThreshold"/> (or <paramref name="targetCapacity"/>
+    /// when <paramref name="highWaterThreshold"/> is 0). Passing <paramref name="targetCapacity"/> == 0
+    /// releases the backing buffer completely. Resets <see cref="Used"/> to 0 on trim so subsequent
+    /// callers re-slice the new buffer. Persistent weight arenas (<see cref="PreserveOnGrow"/> == true)
+    /// are never trimmed and throw <see cref="InvalidOperationException"/>.
+    /// </summary>
+    public bool Trim(ulong targetCapacity, ulong highWaterThreshold = 0)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanArena));
+        if (PreserveOnGrow)
+            throw new InvalidOperationException($"Cannot trim persistent VulkanArena '{Name}' (PreserveOnGrow == true).");
+        if (_buffer == null)
+        {
+            Used = 0;
+            return false;
+        }
+
+        ulong threshold = highWaterThreshold > 0 ? Math.Max(highWaterThreshold, targetCapacity) : targetCapacity;
+        if (_buffer.Size <= threshold)
+            return false;
+
+        if (targetCapacity == 0)
+        {
+            _buffer.Dispose();
+            _buffer = null;
+            Used = 0;
+            return true;
+        }
+
+        ulong newCapacity = Align(targetCapacity, _alignment);
+        if (newCapacity >= _buffer.Size)
+            return false;
+
+        var newBuffer = Context.CreateBuffer(newCapacity, VkBufferUsageFlags.StorageBuffer, VkMemoryPropertyFlags.DeviceLocal);
+        _buffer.Dispose();
+        _buffer = newBuffer;
+        Used = 0;
+        return true;
+    }
+
     public void EnsureCapacity(ulong needed)
     {
         if (_buffer != null && _buffer.Size >= needed) return;

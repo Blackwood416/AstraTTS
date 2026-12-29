@@ -136,6 +136,10 @@ ReuseMemory: true
 ModelPoolIdleTimeoutSeconds: 0
 # 多模型允许同时驻留的最大模型池数量；0 = 不限制。达到上限时按 LRU 回收最久未使用的空闲非默认模型
 MaxLoadedModels: 0
+# 多模型允许占用的最大 Vulkan 显存预算（字节，含权重与工作区）；0 = 不限制。超出预算时按 LRU 回收空闲非默认模型
+MaxVramBudgetBytes: 0
+# 多模型允许占用的最大宿主 KV-Cache 内存预算（字节）；0 = 不限制
+MaxKvCacheBudgetBytes: 0
 # gpt_step 自动批大小（1..4）：V5 量化 INT8 与 v2ProPlus dense F32 均支持；
 # 并发请求共享后端时自动合并，提高 QPS
 GptStepBatchSize: 4

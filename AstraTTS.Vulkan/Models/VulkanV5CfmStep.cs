@@ -27,7 +27,7 @@ public readonly record struct V5CfmStepInput(float[] X, int Frames, float T, flo
 /// - Adaptive small-M F32 GEMM (cfm_gemm_32x64_f32 for T<=256, upgraded vec4-sB gemm_f32 for T>256).
 /// - Reused CPU scratch arrays for xT transpose and time sin/cos embedding.
 /// </summary>
-public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
+public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, IDisposable
 {
     private const int Hidden = 1024;
     private const int Blocks = 22;
@@ -221,9 +221,31 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
     private int _wsMaxFrames;
     private VulkanBufferSlice _bMeta, _bStatic, _bMod, _bModOut, _bTimeIn, _bTimeH, _bTimeEmb;
     private int _wsMaxBatchFrames;
+    private VulkanArenaUploadBatch? _uploadBatch;
     private bool _disposed;
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 192UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 96UL << 20;
+
     public string ComputeBackend => _useFp16 ? "Vulkan FP16-mixed" : "Vulkan F32";
+
+    public long DeviceWeightBytes => _weights == null ? 0 : (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+
+    public long DeviceWorkspaceBytes
+    {
+        get
+        {
+            long total = 0;
+            if (_workspace != null) total += (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
+            if (_batchWorkspace != null) total += (long)(_batchWorkspace.Buffer?.AllocationSize ?? _batchWorkspace.Capacity);
+            for (int i = 0; i < _staticSlots.Length; i++)
+            {
+                var slot = _staticSlots[i];
+                if (slot != null) total += (long)slot.AllocationSize;
+            }
+            return total;
+        }
+    }
 
     public static bool SupportsFp16Mixed(VulkanDeviceInfo info)
     {
@@ -298,8 +320,11 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -316,8 +341,11 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
             if (!float.IsNaN(v)) v = Math.Clamp(v, -Fp16Max, Fp16Max);
             packed[i] = BitConverter.HalfToUInt16Bits((Half)v);
         }
+        var bytes = MemoryMarshal.AsBytes(packed.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)packed.Length * 2UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(packed.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -406,46 +434,56 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         try
         {
             var initialWeightsBuf = _weights.Buffer;
-            _timeFreq = Get(tensors, "time_freq", 128);
-            _ropeFreq = Upload(Get(tensors, "rope_freq", 32));
-            _timeW0 = Upload(Get(tensors, "time_mlp.0.weight", Hidden, TimeIn));
-            _timeB0 = Upload(Get(tensors, "time_mlp.0.bias", Hidden));
-            _timeW2 = Upload(Get(tensors, "time_mlp.2.weight", Hidden, Hidden));
-            _timeB2 = Upload(Get(tensors, "time_mlp.2.bias", Hidden));
-
-            // input_embed.proj and proj_out always stay F32 (fp16_io_f32 mixed precision).
-            _inputProjW = Upload(Get(tensors, "input_embed.proj.weight", Mel, Hidden));
-            _conv0W = Upload(BuildConvWeight(tensors, "conv_pos.0"));
-            _conv0B = Upload(Get(tensors, "conv_pos.0.bias", Hidden));
-            _conv2W = Upload(BuildConvWeight(tensors, "conv_pos.2"));
-            _conv2B = Upload(Get(tensors, "conv_pos.2.bias", Hidden));
-            _normOutW = Upload(Get(tensors, "norm_out.linear.weight", 2 * Hidden, Hidden));
-            _normOutB = Upload(Get(tensors, "norm_out.linear.bias", 2 * Hidden));
-            _projOutW = Upload(Get(tensors, "proj_out.weight", Hidden, Mel));
-            _projOutB = Upload(Get(tensors, "proj_out.bias", Mel));
-
-            for (int n = 0; n < Blocks; n++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                string p = $"blocks.{n}.";
-                _blocks[n] = new Block
+                _timeFreq = Get(tensors, "time_freq", 128);
+                _ropeFreq = Upload(Get(tensors, "rope_freq", 32));
+                _timeW0 = Upload(Get(tensors, "time_mlp.0.weight", Hidden, TimeIn));
+                _timeB0 = Upload(Get(tensors, "time_mlp.0.bias", Hidden));
+                _timeW2 = Upload(Get(tensors, "time_mlp.2.weight", Hidden, Hidden));
+                _timeB2 = Upload(Get(tensors, "time_mlp.2.bias", Hidden));
+
+                // input_embed.proj and proj_out always stay F32 (fp16_io_f32 mixed precision).
+                _inputProjW = Upload(Get(tensors, "input_embed.proj.weight", Mel, Hidden));
+                _conv0W = Upload(BuildConvWeight(tensors, "conv_pos.0"));
+                _conv0B = Upload(Get(tensors, "conv_pos.0.bias", Hidden));
+                _conv2W = Upload(BuildConvWeight(tensors, "conv_pos.2"));
+                _conv2B = Upload(Get(tensors, "conv_pos.2.bias", Hidden));
+                _normOutW = Upload(Get(tensors, "norm_out.linear.weight", 2 * Hidden, Hidden));
+                _normOutB = Upload(Get(tensors, "norm_out.linear.bias", 2 * Hidden));
+                _projOutW = Upload(Get(tensors, "proj_out.weight", Hidden, Mel));
+                _projOutB = Upload(Get(tensors, "proj_out.bias", Mel));
+
+                for (int n = 0; n < Blocks; n++)
                 {
-                    AttnNormWeight = _useFp16
-                        ? UploadFp16Clamped(Get(tensors, p + "attn_norm.weight", 6 * Hidden, Hidden), 6 * Hidden, Hidden)
-                        : Upload(Get(tensors, p + "attn_norm.weight", 6 * Hidden, Hidden)),
-                    AttnNormBias = Upload(Get(tensors, p + "attn_norm.bias", 6 * Hidden)),
-                    QWeight = UploadDitWeight(tensors, p + "to_q.weight", Hidden, Hidden),
-                    QBias = Upload(Get(tensors, p + "to_q.bias", Hidden)),
-                    KWeight = UploadDitWeight(tensors, p + "to_k.weight", Hidden, Hidden),
-                    KBias = Upload(Get(tensors, p + "to_k.bias", Hidden)),
-                    VWeight = UploadDitWeight(tensors, p + "to_v.weight", Hidden, Hidden),
-                    VBias = Upload(Get(tensors, p + "to_v.bias", Hidden)),
-                    OutWeight = UploadDitWeight(tensors, p + "to_out.weight", Hidden, Hidden),
-                    OutBias = Upload(Get(tensors, p + "to_out.bias", Hidden)),
-                    Ff1Weight = UploadDitWeight(tensors, p + "ff1.weight", Hidden, Ffn),
-                    Ff1Bias = Upload(Get(tensors, p + "ff1.bias", Ffn)),
-                    Ff2Weight = UploadDitWeight(tensors, p + "ff2.weight", Ffn, Hidden),
-                    Ff2Bias = Upload(Get(tensors, p + "ff2.bias", Hidden)),
-                };
+                    string p = $"blocks.{n}.";
+                    _blocks[n] = new Block
+                    {
+                        AttnNormWeight = _useFp16
+                            ? UploadFp16Clamped(Get(tensors, p + "attn_norm.weight", 6 * Hidden, Hidden), 6 * Hidden, Hidden)
+                            : Upload(Get(tensors, p + "attn_norm.weight", 6 * Hidden, Hidden)),
+                        AttnNormBias = Upload(Get(tensors, p + "attn_norm.bias", 6 * Hidden)),
+                        QWeight = UploadDitWeight(tensors, p + "to_q.weight", Hidden, Hidden),
+                        QBias = Upload(Get(tensors, p + "to_q.bias", Hidden)),
+                        KWeight = UploadDitWeight(tensors, p + "to_k.weight", Hidden, Hidden),
+                        KBias = Upload(Get(tensors, p + "to_k.bias", Hidden)),
+                        VWeight = UploadDitWeight(tensors, p + "to_v.weight", Hidden, Hidden),
+                        VBias = Upload(Get(tensors, p + "to_v.bias", Hidden)),
+                        OutWeight = UploadDitWeight(tensors, p + "to_out.weight", Hidden, Hidden),
+                        OutBias = Upload(Get(tensors, p + "to_out.bias", Hidden)),
+                        Ff1Weight = UploadDitWeight(tensors, p + "ff1.weight", Hidden, Ffn),
+                        Ff1Bias = Upload(Get(tensors, p + "ff1.bias", Ffn)),
+                        Ff2Weight = UploadDitWeight(tensors, p + "ff2.weight", Ffn, Hidden),
+                        Ff2Bias = Upload(Get(tensors, p + "ff2.bias", Hidden)),
+                    };
+                }
+                uploadBatch.Flush();
+            }
+            finally
+            {
+                _uploadBatch = null;
             }
             if (!ReferenceEquals(initialWeightsBuf, _weights.Buffer))
                 throw new InvalidOperationException("cfm_step weight arena resized during load, invalidating slices.");
@@ -1328,6 +1366,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 }
 
                 new ReadOnlySpan<float>(_downloadPtr, melElems).CopyTo(velT.AsSpan(0, melElems));
+                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                    _wsMaxFrames = 0;
             }
 
             // Transpose outside ExecutionLock.
@@ -1756,6 +1796,13 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
                 _batchStaticCache.CommitBatch(inputs, staticPlan);
 
                 new ReadOnlySpan<float>(_downloadPtr, melElems).CopyTo(velT.AsSpan(0, melElems));
+                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                    _wsMaxFrames = 0;
+                if (_batchWorkspace != null && _batchWorkspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                {
+                    _wsMaxBatchFrames = 0;
+                    InvalidateBatchStaticCache();
+                }
             }
 
             // Transpose outside ExecutionLock.
@@ -1776,6 +1823,43 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IDisposable
         {
             ArrayPool<float>.Shared.Return(xT);
             ArrayPool<float>.Shared.Return(velT);
+        }
+    }
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed || _runtime == null) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            bool trimmed = false;
+            if (_workspace != null && _workspace.Trim(targetCapacityBytes))
+            {
+                _wsMaxFrames = 0;
+                trimmed = true;
+            }
+            if (_batchWorkspace != null && _batchWorkspace.Trim(targetCapacityBytes))
+            {
+                _wsMaxBatchFrames = 0;
+                InvalidateBatchStaticCache();
+                trimmed = true;
+            }
+            if (targetCapacityBytes == 0)
+            {
+                for (int i = 0; i < _staticSlots.Length; i++)
+                {
+                    if (_staticSlots[i] != null)
+                    {
+                        _staticSlots[i]!.Dispose();
+                        _staticSlots[i] = null;
+                        _staticRefs[i] = null;
+                        _staticFrames[i] = 0;
+                        trimmed = true;
+                    }
+                }
+            }
+            return trimmed;
         }
     }
 

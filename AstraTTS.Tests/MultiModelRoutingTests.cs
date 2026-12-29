@@ -35,6 +35,22 @@ namespace AstraTTS.Tests
             public Func<TTSConfig, CancellationToken, Task>? OnLoadWithToken { get; set; }
 
             public Action? OnDispose { get; set; }
+            public EngineMemoryUsage MemoryUsage { get; set; }
+            public int TrimCount => Volatile.Read(ref _trimCount);
+            private int _trimCount;
+
+            public EngineMemoryUsage GetMemoryUsage() => MemoryUsage;
+
+            public bool TrimIdleResources()
+            {
+                Interlocked.Increment(ref _trimCount);
+                if (MemoryUsage.DeviceWorkspaceBytes > 0 || MemoryUsage.HostKvCacheBytes > 0)
+                {
+                    MemoryUsage = new EngineMemoryUsage(MemoryUsage.DeviceWeightBytes, 0, 0);
+                    return true;
+                }
+                return false;
+            }
 
             public async Task LoadAsync(TTSConfig config)
             {
@@ -571,6 +587,8 @@ namespace AstraTTS.Tests
             var config = CreateConfig(res, poolCapacity: 3);
             config.ReuseMemory = false;
             config.MaxLoadedModels = 5;
+            config.MaxVramBudgetBytes = 4L << 30;
+            config.MaxKvCacheBudgetBytes = 512L << 20;
             config.UseDirectML = true;
             config.VulkanModules = new List<string> { "cfm", "vocoder" };
             config.AllowedBrowseRoots = new List<string> { res.Root };
@@ -606,6 +624,8 @@ namespace AstraTTS.Tests
             Assert.Equal(3, poolConfig.PoolCapacity);
             Assert.False(poolConfig.ReuseMemory);
             Assert.Equal(5, poolConfig.MaxLoadedModels);
+            Assert.Equal(4L << 30, poolConfig.MaxVramBudgetBytes);
+            Assert.Equal(512L << 20, poolConfig.MaxKvCacheBudgetBytes);
             Assert.True(poolConfig.UseDirectML);
             Assert.Equal(2, poolConfig.G2P.PriorityMode);
             Assert.Equal(new[] { "zh", "ja" }, poolConfig.G2P.Languages);
@@ -1139,7 +1159,202 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Router_MaxVramBudgetBytes_Zero_DisablesByteEviction()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 0; // disabled (backward-compatible default)
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
 
+            using var router = new TtsModelPoolRouter(config, _ => new FakeEngine
+            {
+                MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 1_000_000_000L, DeviceWorkspaceBytes: 100_000_000L, HostKvCacheBytes: 96L << 20)
+            });
+
+            await router.InitializeAsync();
+            using (var _ = await router.LeaseAsync("alice")) { }
+            using (var _ = await router.LeaseAsync("bob")) { }
+
+            Assert.Equal(3, router.PoolCount);
+        }
+
+        [Fact]
+        public async Task Router_MaxVramBudgetBytes_EvictsLruIdleNonDefaultPools_AndPinsDefault()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+            res.CreateModelDir("models_v2", "carol");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000; // fits 2 pools of 400 bytes each (800 <= 1000), not 3 (1200 > 1000)
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+            config.Avatars.Add(new Avatar { Id = "carol" });
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new Dictionary<string, FakeEngine>(StringComparer.Ordinal);
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 350, DeviceWorkspaceBytes: 50, HostKvCacheBytes: 100)
+                };
+                lock (engines) engines[cfg.RuntimeModelId!] = eng;
+                return eng;
+            }, () => now);
+
+            await router.InitializeAsync();
+            now = now.AddSeconds(1);
+            using (var _ = await router.LeaseAsync("alice")) { }
+            Assert.Equal(new[] { "v2:alice", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+
+            // Verify memory accounting is exposed via ModelPoolStatus.
+            var statuses = router.GetPoolStatuses();
+            Assert.All(statuses, s =>
+            {
+                Assert.Equal(350, s.DeviceWeightBytes);
+                Assert.Equal(50, s.DeviceWorkspaceBytes);
+                Assert.Equal(100, s.HostKvCacheBytes);
+            });
+
+            // Loading bob exceeds 1000 bytes (400 + 400 + 400 = 1200 > 1000) -> evicts LRU idle non-default alice, keeps default.
+            now = now.AddSeconds(1);
+            using (var _ = await router.LeaseAsync("bob")) { }
+            await router.DrainBackgroundDisposalsAsync();
+
+            Assert.Equal(new[] { "v2:bob", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+            Assert.Equal(1, engines["alice"].DisposeCount);
+            Assert.Equal(0, engines["default"].DisposeCount);
+
+            // Loading carol evicts bob and still keeps default pinned.
+            now = now.AddSeconds(1);
+            using (var _ = await router.LeaseAsync("carol")) { }
+            await router.DrainBackgroundDisposalsAsync();
+
+            Assert.Equal(new[] { "v2:carol", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+            Assert.Equal(1, engines["bob"].DisposeCount);
+            Assert.Equal(0, engines["default"].DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_MaxVramBudgetBytes_FailsFast_WhenAllPoolsPinnedOrActive()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+
+            var engines = new Dictionary<string, FakeEngine>(StringComparer.Ordinal);
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                lock (engines) engines[cfg.RuntimeModelId!] = eng;
+                return eng;
+            });
+
+            await router.InitializeAsync();
+            using var activeAlice = await router.LeaseAsync("alice");
+
+            // Both default (pinned) and alice (active lease) cannot be evicted.
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => router.LeaseAsync("bob"));
+            Assert.Contains("VRAM budget", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("v2:bob", ex.Message, StringComparison.Ordinal);
+
+            Assert.Equal(new[] { "v2:alice", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+            Assert.Equal(0, engines["alice"].DisposeCount);
+            Assert.Equal(0, engines["default"].DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_MaxKvCacheBudgetBytes_EvictsLruIdleNonDefaultPool()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+
+            var config = CreateConfig(res);
+            config.MaxKvCacheBudgetBytes = 250; // fits 2 pools of 100 bytes each, not 3
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            using var router = new TtsModelPoolRouter(config, _ => new FakeEngine
+            {
+                MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 0, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 100)
+            }, () => now);
+
+            await router.InitializeAsync();
+            now = now.AddSeconds(1);
+            using (var _ = await router.LeaseAsync("alice")) { }
+            now = now.AddSeconds(1);
+            using (var _ = await router.LeaseAsync("bob")) { }
+            await router.DrainBackgroundDisposalsAsync();
+
+            Assert.Equal(new[] { "v2:bob", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+        }
+
+        [Fact]
+        public async Task Router_EvictIdlePools_TrimsIdlePoolsIncludingDefault_WithoutTrimmingActivePools()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+
+            var config = CreateConfig(res);
+            config.ModelPoolIdleTimeoutSeconds = 0; // no eviction, only idle resource trimming
+            config.Avatars.Add(new Avatar { Id = "alice" });
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new Dictionary<string, FakeEngine>(StringComparer.Ordinal);
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 500, DeviceWorkspaceBytes: 200, HostKvCacheBytes: 96L << 20)
+                };
+                lock (engines) engines[cfg.RuntimeModelId!] = eng;
+                return eng;
+            }, () => now);
+            router.IdleTrimThreshold = TimeSpan.FromSeconds(10);
+
+            await router.InitializeAsync();
+            using var activeAlice = await router.LeaseAsync("alice");
+
+            // Advance past trim threshold while alice is active and default is idle.
+            now = now.AddSeconds(15);
+            int evicted = router.EvictIdlePools(now);
+            Assert.Equal(0, evicted);
+            Assert.Equal(1, engines["default"].TrimCount);
+            Assert.Equal(0, engines["alice"].TrimCount);
+            Assert.Equal(0, engines["default"].MemoryUsage.DeviceWorkspaceBytes);
+            Assert.Equal(0, engines["default"].MemoryUsage.HostKvCacheBytes);
+            Assert.Equal(500, engines["default"].MemoryUsage.DeviceWeightBytes);
+
+            // Release alice and advance past trim threshold -> alice is now trimmed too.
+            activeAlice.Dispose();
+            now = now.AddSeconds(15);
+            router.EvictIdlePools(now);
+            Assert.Equal(1, engines["alice"].TrimCount);
+            Assert.Equal(0, engines["alice"].MemoryUsage.DeviceWorkspaceBytes);
+            Assert.Equal(0, engines["alice"].MemoryUsage.HostKvCacheBytes);
+        }
+
+        [Fact]
         public async Task Sdk_PredictBatchAsync_GroupsByResolvedRoute_RunsLoadedPoolsFirst_AndPreservesInputOrder()
         {
             using var res = new TempResources();
@@ -1813,7 +2028,6 @@ namespace AstraTTS.Tests
             await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => initTask.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.NotNull(createdEngine);
             Assert.Equal(1, createdEngine!.DisposeCount);
-
         }
     }
 }

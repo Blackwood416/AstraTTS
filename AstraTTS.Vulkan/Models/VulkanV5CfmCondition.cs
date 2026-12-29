@@ -8,7 +8,7 @@ namespace AstraTTS.Vulkan;
 /// 4 ConvNeXtV2 blocks (depthwise conv k=7, LayerNorm, pointwise conv + exact GELU + GRN)
 /// followed by prompt-mel/text projection.
 /// </summary>
-public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
+public sealed class VulkanV5CfmCondition : IV5CfmCondition, IVulkanMemoryTracked, IDisposable
 {
     private const int MelChannels = 100;
     private const int Channels = 512;
@@ -48,9 +48,15 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
     private VulkanBufferSlice _condIn, _x, _xAlt, _dwOut, _normed, _pw1, _pw1Act, _norms, _grnOut, _pw2;
     private VulkanBufferSlice _melT, _negRaw, _staticMel, _negative, _staticOut;
     private int _wsFrames;
+    private VulkanArenaUploadBatch? _uploadBatch;
     private bool _disposed;
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 32UL << 20;
+
     public string ComputeBackend => "Vulkan F32";
+    public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+    public long DeviceWorkspaceBytes => (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
 
     public static VulkanV5CfmCondition Load(string weightsPath, VulkanRuntime runtime)
     {
@@ -87,8 +93,11 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -104,42 +113,52 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         _staging = new VulkanStaging(runtime.Context);
         try
         {
-            var projW = Get(tensors, "input_embed.proj.weight", Hidden, 712);
-            var projBias = Get(tensors, "input_embed.proj.bias", Hidden);
-            _posEmbed = Upload(Get(tensors, "pos_embed", PosMax, Channels));
-            var melW = new float[MelChannels * Hidden];
-            var textW = new float[Channels * Hidden];
-            for (int o = 0; o < Hidden; o++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                int baseOff = o * 712 + MelChannels;
-                for (int j = 0; j < MelChannels; j++) melW[j * Hidden + o] = projW[baseOff + j];
-                for (int j = 0; j < Channels; j++) textW[j * Hidden + o] = projW[baseOff + MelChannels + j];
-            }
-            _projWeightMel = Upload(melW);
-            _projWeightText = Upload(textW);
-            _projBias = Upload(projBias);
-
-            for (int b = 0; b < Blocks; b++)
-            {
-                string prefix = $"text_blocks.{b}.";
-                var dwRaw = Get(tensors, prefix + "dwconv.weight", Channels, 1, Kernel);
-                var dw = new float[Kernel * Channels];
-                for (int c = 0; c < Channels; c++)
-                    for (int k = 0; k < Kernel; k++)
-                        dw[k * Channels + c] = dwRaw[c * Kernel + k];
-                _blocks[b] = new Block
+                var projW = Get(tensors, "input_embed.proj.weight", Hidden, 712);
+                var projBias = Get(tensors, "input_embed.proj.bias", Hidden);
+                _posEmbed = Upload(Get(tensors, "pos_embed", PosMax, Channels));
+                var melW = new float[MelChannels * Hidden];
+                var textW = new float[Channels * Hidden];
+                for (int o = 0; o < Hidden; o++)
                 {
-                    DwWeight = Upload(dw),
-                    DwBias = Upload(Get(tensors, prefix + "dwconv.bias", Channels)),
-                    NormWeight = Upload(Get(tensors, prefix + "norm.weight", Channels)),
-                    NormBias = Upload(Get(tensors, prefix + "norm.bias", Channels)),
-                    Pw1Weight = Upload(Get(tensors, prefix + "pwconv1.weight", Channels, Hidden)),
-                    Pw1Bias = Upload(Get(tensors, prefix + "pwconv1.bias", Hidden)),
-                    GrnGamma = Upload(Get(tensors, prefix + "grn.gamma", 1, 1, Hidden)),
-                    GrnBeta = Upload(Get(tensors, prefix + "grn.beta", 1, 1, Hidden)),
-                    Pw2Weight = Upload(Get(tensors, prefix + "pwconv2.weight", Hidden, Channels)),
-                    Pw2Bias = Upload(Get(tensors, prefix + "pwconv2.bias", Channels)),
-                };
+                    int baseOff = o * 712 + MelChannels;
+                    for (int j = 0; j < MelChannels; j++) melW[j * Hidden + o] = projW[baseOff + j];
+                    for (int j = 0; j < Channels; j++) textW[j * Hidden + o] = projW[baseOff + MelChannels + j];
+                }
+                _projWeightMel = Upload(melW);
+                _projWeightText = Upload(textW);
+                _projBias = Upload(projBias);
+
+                for (int b = 0; b < Blocks; b++)
+                {
+                    string prefix = $"text_blocks.{b}.";
+                    var dwRaw = Get(tensors, prefix + "dwconv.weight", Channels, 1, Kernel);
+                    var dw = new float[Kernel * Channels];
+                    for (int c = 0; c < Channels; c++)
+                        for (int k = 0; k < Kernel; k++)
+                            dw[k * Channels + c] = dwRaw[c * Kernel + k];
+                    _blocks[b] = new Block
+                    {
+                        DwWeight = Upload(dw),
+                        DwBias = Upload(Get(tensors, prefix + "dwconv.bias", Channels)),
+                        NormWeight = Upload(Get(tensors, prefix + "norm.weight", Channels)),
+                        NormBias = Upload(Get(tensors, prefix + "norm.bias", Channels)),
+                        Pw1Weight = Upload(Get(tensors, prefix + "pwconv1.weight", Channels, Hidden)),
+                        Pw1Bias = Upload(Get(tensors, prefix + "pwconv1.bias", Hidden)),
+                        GrnGamma = Upload(Get(tensors, prefix + "grn.gamma", 1, 1, Hidden)),
+                        GrnBeta = Upload(Get(tensors, prefix + "grn.beta", 1, 1, Hidden)),
+                        Pw2Weight = Upload(Get(tensors, prefix + "pwconv2.weight", Hidden, Channels)),
+                        Pw2Bias = Upload(Get(tensors, prefix + "pwconv2.bias", Channels)),
+                    };
+                }
+                uploadBatch.Flush();
+            }
+            finally
+            {
+                _uploadBatch = null;
             }
         }
         catch
@@ -283,8 +302,26 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(negative.AsSpan()), 0);
             _staging.ReadDownload(MemoryMarshal.AsBytes(staticOut.AsSpan()), 1);
+            if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                _wsFrames = 0;
         }
         return (staticOut, negative);
+    }
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            if (_workspace.Trim(targetCapacityBytes))
+            {
+                _wsFrames = 0;
+                return true;
+            }
+            return false;
+        }
     }
 
     public void Dispose()

@@ -134,6 +134,60 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void KvCacheBufferPool_Trim_ReleasesIdleArrays_AndDoesNotBreakActiveRetries()
+        {
+            const int arrayLen = 128;
+            using var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 4, arrayLength: arrayLen);
+
+            var a = pool.Rent();
+            var b = pool.Rent();
+            var c = pool.Rent();
+            pool.Return(a);
+            pool.Return(b);
+            pool.Return(c);
+
+            Assert.Equal(3, pool.Count);
+            Assert.Equal(3L * arrayLen * sizeof(float), pool.RetainedBytes);
+
+            // Partial trim keeps 1 idle buffer.
+            Assert.Equal(2, pool.Trim(keepCount: 1));
+            Assert.Equal(1, pool.Count);
+            Assert.Equal(1L * arrayLen * sizeof(float), pool.RetainedBytes);
+
+            // Simulate an active retry loop (maxRetries > 1) holding rented working + pristine K/V arrays
+            // while an idle trim runs concurrently.
+            var kWork = pool.Rent();
+            var vWork = pool.Rent();
+            var kPristine = new float[arrayLen];
+            var vPristine = new float[arrayLen];
+            Array.Fill(kPristine, 1.25f);
+            Array.Fill(vPristine, -2.5f);
+            Array.Copy(kPristine, kWork, arrayLen);
+            Array.Copy(vPristine, vWork, arrayLen);
+
+            // Return an unrelated idle buffer, then trim pool to 0 while retry is in flight.
+            var idle = pool.Rent();
+            pool.Return(idle);
+            Assert.Equal(1, pool.Count);
+            Assert.Equal(1, pool.Trim(0));
+            Assert.Equal(0, pool.Count);
+            Assert.Equal(0L, pool.RetainedBytes);
+
+            // Retry attempt 2 restores from pristine buffers and completes cleanly, then returns working buffers to pool.
+            Array.Fill(kWork, 99f);
+            Array.Fill(vWork, -99f);
+            Array.Copy(kPristine, kWork, arrayLen);
+            Array.Copy(vPristine, vWork, arrayLen);
+            Assert.All(kWork, v => Assert.Equal(1.25f, v));
+            Assert.All(vWork, v => Assert.Equal(-2.5f, v));
+
+            pool.Return(kWork);
+            pool.Return(vWork);
+            Assert.Equal(2, pool.Count);
+            Assert.Equal(2L * arrayLen * sizeof(float), pool.RetainedBytes);
+        }
+
+        [Fact]
         public void SharedModelResources_AndShareModelsFrom_ShareAndDisposeKvCachePoolOnce()
         {
             var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 4, arrayLength: 64);

@@ -13,7 +13,7 @@ namespace AstraTTS.Vulkan;
 /// + MRTE), 4-block ResidualCouplingBlock flow and VITS Generator decoder (32 kHz).
 /// All activations are time-major [frames, channels] on GPU.
 /// </summary>
-public sealed class VulkanSovits : ISovits, IDisposable
+public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
 {
     private const int Hidden = 192;
     private const int Heads = 2;
@@ -120,11 +120,17 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private float[]? _cachedTextEnc;
 
     private bool _disposed;
+    private VulkanArenaUploadBatch? _uploadBatch;
     private readonly bool _useSmallConv;
     private readonly bool _useMedConv;
     private readonly bool _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 192UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 64UL << 20;
+
     public string ComputeBackend => "Vulkan F32";
+    public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+    public long DeviceWorkspaceBytes => (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
     internal SpeakerGeCache SpeakerCache => _speakerCache;
 
     public static VulkanSovits Load(string path, VulkanRuntime runtime, int? speakerCacheCapacity = null)
@@ -162,8 +168,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -291,71 +300,81 @@ public sealed class VulkanSovits : ISovits, IDisposable
         _staging = new VulkanStaging(runtime.Context);
         try
         {
-            _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
-            _textEmbedding = Get(tensors, "enc_p.text_embedding.weight", TextVocab, Hidden);
-            _svWeight = Get(tensors, "sv_emb.weight", Gin, SvDim);
-            _svBias = Get(tensors, "sv_emb.bias", Gin);
-            _preluSlope = Get(tensors, "prelu.weight", Gin, 1);
-            _geTo512Weight = Get(tensors, "ge_to512.weight", Gin, 512);
-            _geTo512Bias = Get(tensors, "ge_to512.bias", 512);
-
-            _refW0 = UploadLinearRaw(tensors, "ref_enc.spectral.0.fc.weight", "ref_enc.spectral.0.fc.bias", 704, 128);
-            _refW3 = UploadLinearRaw(tensors, "ref_enc.spectral.3.fc.weight", "ref_enc.spectral.3.fc.bias", 128, 128);
-            _refTemporal0 = UploadConv(tensors, "ref_enc.temporal.0.conv1.conv");
-            _refTemporal1 = UploadConv(tensors, "ref_enc.temporal.1.conv1.conv");
-            _refWq = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_qs.weight", "ref_enc.slf_attn.w_qs.bias", 128, 128);
-            _refWk = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_ks.weight", "ref_enc.slf_attn.w_ks.bias", 128, 128);
-            _refWv = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_vs.weight", "ref_enc.slf_attn.w_vs.bias", 128, 128);
-            _refWfc = UploadLinearRaw(tensors, "ref_enc.slf_attn.fc.weight", "ref_enc.slf_attn.fc.bias", 128, 128);
-            _refWout = UploadLinearRaw(tensors, "ref_enc.fc.fc.weight", "ref_enc.fc.fc.bias", 128, RefStyleDim);
-
-            _sslProj = UploadConv(tensors, "enc_p.ssl_proj");
-            _encoderSsl = UploadConformer(tensors, "enc_p.encoder_ssl", 3);
-            _encoderText = UploadConformer(tensors, "enc_p.encoder_text", 6);
-            _encoder2 = UploadConformer(tensors, "enc_p.encoder2", 3);
-            _cPre = UploadConv(tensors, "enc_p.mrte.c_pre");
-            _textPre = UploadConv(tensors, "enc_p.mrte.text_pre");
-            _crossQ = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_q");
-            _crossK = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_k");
-            _crossV = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_v");
-            _crossO = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_o");
-            _cPost = UploadConv(tensors, "enc_p.mrte.c_post");
-            _proj = UploadConv(tensors, "enc_p.proj");
-
-            for (int i = 0; i < 4; i++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                string p = $"flow.flows.{i * 2}";
-                var f = new FlowW
-                {
-                    Pre = UploadConv(tensors, p + ".pre"),
-                    Post = UploadConv(tensors, p + ".post"),
-                    Cond = UploadConv(tensors, p + ".enc.cond_layer"),
-                    InLayers = new ConvW[FlowLayers],
-                    ResSkip = new ConvW[FlowLayers],
-                };
-                for (int l = 0; l < FlowLayers; l++)
-                {
-                    f.InLayers[l] = UploadConv(tensors, $"{p}.enc.in_layers.{l}");
-                    f.ResSkip[l] = UploadConv(tensors, $"{p}.enc.res_skip_layers.{l}");
-                }
-                _flows[i] = f;
-            }
+                _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
+                _textEmbedding = Get(tensors, "enc_p.text_embedding.weight", TextVocab, Hidden);
+                _svWeight = Get(tensors, "sv_emb.weight", Gin, SvDim);
+                _svBias = Get(tensors, "sv_emb.bias", Gin);
+                _preluSlope = Get(tensors, "prelu.weight", Gin, 1);
+                _geTo512Weight = Get(tensors, "ge_to512.weight", Gin, 512);
+                _geTo512Bias = Get(tensors, "ge_to512.bias", 512);
 
-            _decPre = UploadConv(tensors, "dec.conv_pre");
-            _decCond = UploadConv(tensors, "dec.cond");
-            for (int stage = 0; stage < 5; stage++)
-                _ups[stage] = UploadUp(tensors, stage);
-            for (int block = 0; block < 15; block++)
-            {
-                var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
-                for (int i = 0; i < 3; i++)
+                _refW0 = UploadLinearRaw(tensors, "ref_enc.spectral.0.fc.weight", "ref_enc.spectral.0.fc.bias", 704, 128);
+                _refW3 = UploadLinearRaw(tensors, "ref_enc.spectral.3.fc.weight", "ref_enc.spectral.3.fc.bias", 128, 128);
+                _refTemporal0 = UploadConv(tensors, "ref_enc.temporal.0.conv1.conv");
+                _refTemporal1 = UploadConv(tensors, "ref_enc.temporal.1.conv1.conv");
+                _refWq = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_qs.weight", "ref_enc.slf_attn.w_qs.bias", 128, 128);
+                _refWk = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_ks.weight", "ref_enc.slf_attn.w_ks.bias", 128, 128);
+                _refWv = UploadLinearRaw(tensors, "ref_enc.slf_attn.w_vs.weight", "ref_enc.slf_attn.w_vs.bias", 128, 128);
+                _refWfc = UploadLinearRaw(tensors, "ref_enc.slf_attn.fc.weight", "ref_enc.slf_attn.fc.bias", 128, 128);
+                _refWout = UploadLinearRaw(tensors, "ref_enc.fc.fc.weight", "ref_enc.fc.fc.bias", 128, RefStyleDim);
+
+                _sslProj = UploadConv(tensors, "enc_p.ssl_proj");
+                _encoderSsl = UploadConformer(tensors, "enc_p.encoder_ssl", 3);
+                _encoderText = UploadConformer(tensors, "enc_p.encoder_text", 6);
+                _encoder2 = UploadConformer(tensors, "enc_p.encoder2", 3);
+                _cPre = UploadConv(tensors, "enc_p.mrte.c_pre");
+                _textPre = UploadConv(tensors, "enc_p.mrte.text_pre");
+                _crossQ = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_q");
+                _crossK = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_k");
+                _crossV = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_v");
+                _crossO = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_o");
+                _cPost = UploadConv(tensors, "enc_p.mrte.c_post");
+                _proj = UploadConv(tensors, "enc_p.proj");
+
+                for (int i = 0; i < 4; i++)
                 {
-                    rb.Conv1[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs1.{i}", Dilations[i]);
-                    rb.Conv2[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs2.{i}", 1);
+                    string p = $"flow.flows.{i * 2}";
+                    var f = new FlowW
+                    {
+                        Pre = UploadConv(tensors, p + ".pre"),
+                        Post = UploadConv(tensors, p + ".post"),
+                        Cond = UploadConv(tensors, p + ".enc.cond_layer"),
+                        InLayers = new ConvW[FlowLayers],
+                        ResSkip = new ConvW[FlowLayers],
+                    };
+                    for (int l = 0; l < FlowLayers; l++)
+                    {
+                        f.InLayers[l] = UploadConv(tensors, $"{p}.enc.in_layers.{l}");
+                        f.ResSkip[l] = UploadConv(tensors, $"{p}.enc.res_skip_layers.{l}");
+                    }
+                    _flows[i] = f;
                 }
-                _resblocks[block] = rb;
+
+                _decPre = UploadConv(tensors, "dec.conv_pre");
+                _decCond = UploadConv(tensors, "dec.cond");
+                for (int stage = 0; stage < 5; stage++)
+                    _ups[stage] = UploadUp(tensors, stage);
+                for (int block = 0; block < 15; block++)
+                {
+                    var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
+                    for (int i = 0; i < 3; i++)
+                    {
+                        rb.Conv1[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs1.{i}", Dilations[i]);
+                        rb.Conv2[i] = UploadConv(tensors, $"dec.resblocks.{block}.convs2.{i}", 1);
+                    }
+                    _resblocks[block] = rb;
+                }
+                _decPost = UploadConv(tensors, "dec.conv_post");
+                uploadBatch.Flush();
             }
-            _decPost = UploadConv(tensors, "dec.conv_post");
+            finally
+            {
+                _uploadBatch = null;
+            }
         }
         catch
         {
@@ -1061,6 +1080,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 }
 
                 _staging.ReadDownload(MemoryMarshal.AsBytes(audioOut.Slice(0, outFramesFinal)));
+                _workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes);
             }
         }
         finally
@@ -1365,6 +1385,17 @@ public sealed class VulkanSovits : ISovits, IDisposable
             _pendingGe512 = null;
             _pendingGe = null;
             _condBuf.Dispose();
+        }
+    }
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            return _workspace.Trim(targetCapacityBytes);
         }
     }
 

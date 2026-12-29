@@ -10,7 +10,7 @@ namespace AstraTTS.Vulkan;
 /// uses a dedicated two-tap-per-phase shader. The whole synthesis pass is recorded into one
 /// command buffer and submitted once.
 /// </summary>
-public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
+public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposable
 {
     private static readonly int[] Rates = [10, 6, 2, 2, 2];
     private static readonly int[] UpKernels = [20, 12, 4, 4, 4];
@@ -53,10 +53,16 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
 
     private VulkanBufferSlice _melTM, _a, _u, _b1, _temp, _convTmp, _resAlt, _padded, _postOut;
     private int _wsFrames;
+    private VulkanArenaUploadBatch? _uploadBatch;
     private readonly bool _useSmallConv;
     private bool _disposed;
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 64UL << 20;
+
     public string ComputeBackend => "Vulkan F32";
+    public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+    public long DeviceWorkspaceBytes => (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
 
     public static VulkanV5Vocoder Load(string weightsPath, VulkanRuntime runtime)
     {
@@ -81,8 +87,11 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -167,33 +176,43 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         _staging = new VulkanStaging(runtime.Context);
         try
         {
-            _pre = UploadConv(tensors, "conv_pre", 1);
-            if (_pre.InC != 100 || _pre.OutC != 512 || _pre.Kernel != 7)
-                throw new InvalidDataException("V5 vocoder conv_pre contract mismatch");
-            for (int stage = 0; stage < Rates.Length; stage++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                _ups[stage] = UploadUp(tensors, stage);
-                int expectedIn = 512 >> stage, expectedOut = 512 >> (stage + 1);
-                if (_ups[stage].InC != expectedIn || _ups[stage].OutC != expectedOut)
-                    throw new InvalidDataException($"ups.{stage} channel mismatch");
-                for (int branch = 0; branch < 3; branch++)
+                _pre = UploadConv(tensors, "conv_pre", 1);
+                if (_pre.InC != 100 || _pre.OutC != 512 || _pre.Kernel != 7)
+                    throw new InvalidDataException("V5 vocoder conv_pre contract mismatch");
+                for (int stage = 0; stage < Rates.Length; stage++)
                 {
-                    int blockIdx = stage * 3 + branch;
-                    var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
-                    for (int i = 0; i < 3; i++)
+                    _ups[stage] = UploadUp(tensors, stage);
+                    int expectedIn = 512 >> stage, expectedOut = 512 >> (stage + 1);
+                    if (_ups[stage].InC != expectedIn || _ups[stage].OutC != expectedOut)
+                        throw new InvalidDataException($"ups.{stage} channel mismatch");
+                    for (int branch = 0; branch < 3; branch++)
                     {
-                        rb.Conv1[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs1.{i}", Dilations[i]);
-                        rb.Conv2[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs2.{i}", 1);
-                        if (rb.Conv1[i].InC != expectedOut || rb.Conv1[i].OutC != expectedOut ||
-                            rb.Conv2[i].InC != expectedOut || rb.Conv2[i].OutC != expectedOut)
-                            throw new InvalidDataException($"resblocks.{blockIdx} channel mismatch");
+                        int blockIdx = stage * 3 + branch;
+                        var rb = new ResBlockW { Conv1 = new ConvW[3], Conv2 = new ConvW[3] };
+                        for (int i = 0; i < 3; i++)
+                        {
+                            rb.Conv1[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs1.{i}", Dilations[i]);
+                            rb.Conv2[i] = UploadConv(tensors, $"resblocks.{blockIdx}.convs2.{i}", 1);
+                            if (rb.Conv1[i].InC != expectedOut || rb.Conv1[i].OutC != expectedOut ||
+                                rb.Conv2[i].InC != expectedOut || rb.Conv2[i].OutC != expectedOut)
+                                throw new InvalidDataException($"resblocks.{blockIdx} channel mismatch");
+                        }
+                        _resblocks[blockIdx] = rb;
                     }
-                    _resblocks[blockIdx] = rb;
                 }
+                _post = UploadConv(tensors, "conv_post", 1);
+                if (_post.InC != 16 || _post.OutC != 1 || _post.Kernel != 7)
+                    throw new InvalidDataException("V5 vocoder conv_post contract mismatch");
+                uploadBatch.Flush();
             }
-            _post = UploadConv(tensors, "conv_post", 1);
-            if (_post.InC != 16 || _post.OutC != 1 || _post.Kernel != 7)
-                throw new InvalidDataException("V5 vocoder conv_post contract mismatch");
+            finally
+            {
+                _uploadBatch = null;
+            }
         }
         catch
         {
@@ -414,8 +433,26 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
             }
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(output.AsSpan()));
+            if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                _wsFrames = 0;
         }
         return output;
+    }
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            if (_workspace.Trim(targetCapacityBytes))
+            {
+                _wsFrames = 0;
+                return true;
+            }
+            return false;
+        }
     }
 
     public void Dispose()
