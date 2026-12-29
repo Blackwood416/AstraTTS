@@ -88,14 +88,24 @@ def detect_format(model_dir: Path, templates: Path | None, explicit: str | None)
     if config_path.is_file():
         try:
             config = json.loads(config_path.read_text(encoding="utf-8"))
-            version = str(config.get("version") or config.get("model_version") or "").lower()
-            if version.startswith("v5"):
-                return "v5"
-            if version.startswith("v2"):
-                return "v2"
-            export_opts = config.get("export_options") or {}
-            if export_opts.get("model_version"):
-                return "v5"
+            if isinstance(config, dict):
+                version = ""
+                model_cfg = config.get("model")
+                if isinstance(model_cfg, dict) and isinstance(model_cfg.get("version"), str):
+                    version = model_cfg["version"]
+                if not version:
+                    flat_ver = config.get("version") or config.get("model_version")
+                    if isinstance(flat_ver, str):
+                        version = flat_ver
+                if not version:
+                    export_opts = config.get("export_options")
+                    if isinstance(export_opts, dict) and isinstance(export_opts.get("model_version"), str):
+                        version = export_opts["model_version"]
+                version_lower = version.strip().lower()
+                if "v5" in version_lower:
+                    return "v5"
+                if "v2" in version_lower:
+                    return "v2"
         except Exception:
             pass
     if templates is not None and (templates / "sovits.onnx").is_file() and not (model_dir / "cfm_step.onnx").is_file():
