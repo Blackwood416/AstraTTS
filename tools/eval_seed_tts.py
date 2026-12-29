@@ -91,6 +91,19 @@ _ZH_DIGITS = "零一二三四五六七八九"
 _ZH_SMALL_UNITS = ("", "十", "百", "千")
 _ZH_LARGE_UNITS = ("", "万", "亿", "兆")
 
+_ZH_PHONE_MOBILE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
+_ZH_PHONE_THREE_PART_RE = re.compile(
+    r"(?<!\d)(?:([48]00)-(\d{3,4})-(\d{3,4})|(\d{3,4})-(\d{4})-(\d{4}))(?!\d)"
+)
+_ZH_PHONE_LANDLINE_RE = re.compile(r"(?<!\d)(0\d{2,3})-(\d{7,8})(?!\d|\.\d)(?!\s*[%％])")
+_ZH_DATE_ISO_RE = re.compile(r"(?<![\d.])(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?!\d|\.\d)")
+_ZH_YEAR_RE = re.compile(r"(?<!\d)(\d{4})(\s*年)")
+_ZH_CODE_CUE_RE = re.compile(
+    r"(拨打|致电|热线|号码|验证码|校验码|动态码|取件码|专线|尾号|电话)"
+    r"([:：是为\s]*)(\d{3,})(?!\d|\.\d|,\d{3}|\s*[%％])"
+)
+_ZH_LONG_DIGITS_RE = re.compile(r"(?<!\d)(?<!\d\.)(?<!\d,)(\d{7,})(?!\d|\.\d|,\d{3})")
+
 _EN_ONES = (
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
     "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
@@ -98,6 +111,26 @@ _EN_ONES = (
 )
 _EN_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
 _EN_SCALES = ("", "thousand", "million", "billion", "trillion")
+
+_EN_MONTH_PATTERN = (
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"jan\.?|feb\.?|mar\.?|apr\.?|jun\.?|jul\.?|aug\.?|sep\.?|sept\.?|oct\.?|nov\.?|dec\.?)"
+)
+_EN_YEAR_VALUE = r"(?:1[1-9]\d{2}|20\d{2})"
+_EN_YEAR_RANGE_RE = re.compile(
+    rf"\b(from|between)\s+({_EN_YEAR_VALUE})\s*(to|and|[-–—])\s*({_EN_YEAR_VALUE})(?![A-Za-z0-9]|\.\d)",
+    re.IGNORECASE,
+)
+_EN_YEAR_CONTEXT_RE = re.compile(
+    rf"(\b(?:(?:in|from|since|until|till|before|after|by|during|circa|year)\s+|"
+    rf"{_EN_MONTH_PATTERN}(?:\s+\d{{1,2}}(?:st|nd|rd|th)?,?)?\s+))"
+    rf"({_EN_YEAR_VALUE})(?![A-Za-z0-9]|\.\d)",
+    re.IGNORECASE,
+)
+_EN_ORDINAL_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(\d{1,3}(?:,\d{3})+|\d+)(st|nd|rd|th)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 _JA_DIGITS = "〇一二三四五六七八九"
 _JA_SMALL_UNITS = ("", "十", "百", "千")
@@ -152,6 +185,10 @@ def _int_to_zh(n: int) -> str:
         unit = _ZH_LARGE_UNITS[i] if i < len(_ZH_LARGE_UNITS) else ""
         parts.append(_chunk_to_zh(chunk, is_highest=is_highest) + unit)
     return "".join(parts)
+
+
+def _digits_to_zh(raw: str) -> str:
+    return "".join(_ZH_DIGITS[int(ch)] for ch in raw if ch.isdigit())
 
 
 def _number_str_to_zh(raw: str) -> str:
@@ -209,17 +246,79 @@ def _number_str_to_en(raw: str) -> str:
     return _int_to_en(int(raw))
 
 
+def _expected_en_ordinal_suffix(n: int) -> str:
+    mod100 = n % 100
+    if 11 <= mod100 <= 13:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+
+def _int_to_en_ordinal(n: int) -> str:
+    word = _int_to_en(n)
+    if word.endswith("twelve"):
+        return word[:-2] + "fth"
+    if 11 <= n % 100 <= 13:
+        return word + "th"
+    mod10 = n % 10
+    if mod10 == 1:
+        return word[:-3] + "first" if word.endswith("one") else word + "st"
+    if mod10 == 2:
+        return word[:-3] + "second" if word.endswith("two") else word + "nd"
+    if mod10 == 3:
+        return word[:-5] + "third" if word.endswith("three") else word + "rd"
+    if word.endswith("y"):
+        return word[:-1] + "ieth"
+    if word.endswith("eight"):
+        return word + "h"
+    if word.endswith("five"):
+        return word[:-2] + "fth"
+    if word.endswith("nine"):
+        return word[:-1] + "th"
+    return word + "th"
+
+
+def _year_to_en(year: int) -> str:
+    """将 4 位英文年份转为口语读法，与 EnglishTextNormalizer.cs:ConvertNumberPositive 一致。"""
+    if year == 2000:
+        return "two thousand"
+    if 2000 < year < 2010:
+        return f"two thousand and {_int_to_en(year % 100)}"
+    if 1100 <= year < 2100 and year % 100 != 0:
+        hi, rem = divmod(year, 100)
+        prefix = _int_to_en(hi)
+        suffix = _int_to_en(rem)
+        return f"{prefix} oh {suffix}" if rem < 10 else f"{prefix} {suffix}"
+    return _int_to_en(year)
+
+
 def normalize_en_numbers(text: str) -> str:
-    """将英文文本中的阿拉伯数字与百分号归一化为英文读法。"""
+    """将英文文本中的阿拉伯数字、序数词、年份与百分号归一化为英文读法。"""
     def conv_pct(match: re.Match) -> str:
         prefix = "minus " if match.group(1) else ""
         return f" {prefix}{_number_str_to_en(match.group(2))} percent "
+
+    def conv_year_range(match: re.Match) -> str:
+        cue, y1, sep, y2 = match.group(1), int(match.group(2)), match.group(3), int(match.group(4))
+        return f"{cue} {_year_to_en(y1)} {sep} {_year_to_en(y2)} "
+
+    def conv_year(match: re.Match) -> str:
+        return f"{match.group(1)}{_year_to_en(int(match.group(2)))} "
+
+    def conv_ordinal(match: re.Match) -> str:
+        num = int(match.group(1).replace(",", ""))
+        suffix = match.group(2).lower()
+        if suffix != _expected_en_ordinal_suffix(num):
+            return match.group(0)
+        return f" {_int_to_en_ordinal(num)} "
 
     def conv_num(match: re.Match) -> str:
         prefix = "minus " if match.group(1) else ""
         return f" {prefix}{_number_str_to_en(match.group(2))} "
 
     text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
+    text = _EN_YEAR_RANGE_RE.sub(conv_year_range, text)
+    text = _EN_YEAR_CONTEXT_RE.sub(conv_year, text)
+    text = _EN_ORDINAL_RE.sub(conv_ordinal, text)
     text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", conv_num, text)
     text = text.replace("%", " percent ").replace("％", " percent ")
     return text
@@ -314,6 +413,27 @@ def normalize_arabic_numbers(text: str) -> str:
                 pass
         return _number_str_to_zh(clean)
 
+    def conv_date(match: re.Match) -> str:
+        month = int(match.group(3))
+        day = int(match.group(4))
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            return match.group(0)
+        return f"{_digits_to_zh(match.group(1))}年{to_zh_num(str(month))}月{to_zh_num(str(day))}日"
+
+    def conv_year(match: re.Match) -> str:
+        return f"{_digits_to_zh(match.group(1))}{match.group(2)}"
+
+    def conv_code_cue(match: re.Match) -> str:
+        return f"{match.group(1)}{match.group(2)}{_digits_to_zh(match.group(3))}"
+
+    def conv_long_digits(match: re.Match) -> str:
+        start = match.start()
+        if start >= 1 and text[start - 1] == "-":
+            prev = text[start - 2] if start >= 2 else ""
+            if not (prev.isascii() and prev.isalnum()):
+                return match.group(0)
+        return _digits_to_zh(match.group(1))
+
     def conv_pct(match: re.Match) -> str:
         prefix = "负" if match.group(1) else ""
         try:
@@ -328,7 +448,25 @@ def normalize_arabic_numbers(text: str) -> str:
         except Exception:
             return match.group(0)
 
+    # 1. 显式电话号码与三段式/区号热线：逐位读，避免被日期或基数词规则拆散
+    text = _ZH_PHONE_MOBILE_RE.sub(lambda m: _digits_to_zh(m.group(0)), text)
+    text = _ZH_PHONE_THREE_PART_RE.sub(lambda m: _digits_to_zh(m.group(0)), text)
+    text = _ZH_PHONE_LANDLINE_RE.sub(lambda m: _digits_to_zh(m.group(0)), text)
+
+    # 2. 中文年份与 YYYY-MM-DD / YYYY/MM/DD 日期：年份逐位读，月/日按基数词
+    text = _ZH_DATE_ISO_RE.sub(conv_date, text)
+    text = _ZH_YEAR_RE.sub(conv_year, text)
+
+    # 3. 显式呼号/编码提示词后的热线号与验证码：逐位读
+    text = _ZH_CODE_CUE_RE.sub(conv_code_cue, text)
+
+    # 4. 百分比（先于 7 位以上长数字规则）
     text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[%％]", conv_pct, text)
+
+    # 5. 7 位及以上无分隔长数字（订单号/编号等）：逐位读（保留小数与千分位数字）
+    text = _ZH_LONG_DIGITS_RE.sub(conv_long_digits, text)
+
+    # 6. 剩余基数词与小数
     text = re.sub(r"((?<![A-Za-z0-9])-)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)", conv_num, text)
     return text
 
