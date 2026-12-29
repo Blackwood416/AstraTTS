@@ -176,6 +176,36 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
+    public (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        ValidateInputs(promptSemantic, promptPhones, promptSemantic, promptPhones, referSpec, referSpecLen);
+
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
+        var sw = timing ? Stopwatch.StartNew() : null;
+
+        V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen);
+        _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
+        bool refHit = ge != null;
+        bool feaRefHit = feaRef != null;
+        if (ge == null)
+            ge = RefEncode(referSpec, referSpecLen, po);
+        double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
+        sw?.Restart();
+        if (feaRef == null)
+            feaRef = DecodeEncp(promptSemantic, promptPhones, ge, po, timing, "ref");
+        double tRefDec = sw?.Elapsed.TotalMilliseconds ?? 0;
+        if (!refHit || !feaRefHit)
+            _cache.SetPrompt(promptKey, ge, feaRef);
+        if (sw != null)
+            Console.WriteLine($"[encp:ref] Tp={promptSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} refDec={tRefDec:F1}ms{(feaRefHit ? "(hit)" : "")}");
+        return ((float[])feaRef.Clone(), promptSemantic.Length * 4);
+    }
+
     public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,

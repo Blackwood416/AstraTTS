@@ -557,6 +557,28 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
+    public (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        ValidateInputs(promptSemantic, promptPhones, promptSemantic, promptPhones, referSpec, referSpecLen);
+
+        int maxCodes = promptSemantic.Length;
+        int maxPhones = promptPhones.Length;
+
+        V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen);
+        _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
+        bool refHit = ge != null;
+        bool feaRefHit = feaRef != null;
+        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
+        if (!refHit || !feaRefHit)
+            _cache.SetPrompt(promptKey, ge, feaRef);
+
+        return ((float[])feaRef.Clone(), promptSemantic.Length * 4);
+    }
+
     public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,

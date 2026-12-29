@@ -131,7 +131,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void ResolveV5StreamWindowOptions_VulkanActive_AutoSelects160And568_WhenUnset()
+        public void ResolveV5StreamWindowOptions_VulkanActive_AutoSelects120And568_WhenUnset()
         {
             var (core, maxCore) = InferenceEngineV2.ResolveV5StreamWindowOptions(
                 optionCoreFrames: null,
@@ -140,12 +140,13 @@ namespace AstraTTS.Tests
                 configMaxCoreFrames: null,
                 hasActiveVulkanV5AcousticModules: true);
 
-            Assert.Equal(160, core);
+            Assert.Equal(InferenceEngineV2.VulkanDefaultV5StreamCoreFrames, core);
+            Assert.Equal(120, core);
             Assert.Equal(568, maxCore);
         }
 
         [Fact]
-        public void ResolveV5StreamWindowOptions_CpuOnly_DoesNotAutoSelect160And568()
+        public void ResolveV5StreamWindowOptions_CpuOnly_DoesNotAutoSelectVulkanDefaults()
         {
             var (core, maxCore) = InferenceEngineV2.ResolveV5StreamWindowOptions(
                 optionCoreFrames: null,
@@ -172,29 +173,29 @@ namespace AstraTTS.Tests
 
             // Explicit V5StreamOptions / TtsOptions overrides TTSConfig and Vulkan auto-selection.
             var fromOptions = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: 360,
                 configCoreFrames: 220,
                 configMaxCoreFrames: 480,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 360), fromOptions);
+            Assert.Equal((100, 360), fromOptions);
 
             // Partial override: option CoreFrames wins, MaxCoreFrames falls back to config, then Vulkan.
             var partialConfig = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: null,
                 configCoreFrames: 220,
                 configMaxCoreFrames: 480,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 480), partialConfig);
+            Assert.Equal((100, 480), partialConfig);
 
             var partialVulkan = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: null,
                 configCoreFrames: null,
                 configMaxCoreFrames: null,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 568), partialVulkan);
+            Assert.Equal((100, 568), partialVulkan);
         }
 
         [Theory]
@@ -214,7 +215,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void ClampV5StreamWindow_VulkanDefaultOnV5Opt_Uses160And568_WhenWithinContextLimit()
+        public void ClampV5StreamWindow_VulkanDefaultOnV5Opt_Uses120And568_WhenWithinContextLimit()
         {
             // v5opt ships stream_core_frames=568, total=1000, future=12; with ref=420, cap = 568.
             var (resolvedCore, resolvedMax) = InferenceEngineV2.ResolveV5StreamWindowOptions(
@@ -225,7 +226,7 @@ namespace AstraTTS.Tests
                 modelCoreFrames: 568, modelMaxCoreFrames: null,
                 totalChunkFrames: 1000, refCount: 420, futureFrames: 12);
 
-            Assert.Equal(160, core);
+            Assert.Equal(120, core);
             Assert.Equal(568, maxCore);
         }
 
