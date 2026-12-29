@@ -26,14 +26,15 @@ AstraTTS.Web 提供 OpenAI Audio API 兼容入口，便于现有 OpenAI SDK / �
 | `response_format` | string | `mp3`（默认）\| `opus` \| `aac` \| `flac` \| `wav` \| `pcm`。 |
 | `speed` | number | 0.25–4.0（OpenAI 范围）；引擎实际支持 0.5–2.0，越界会 clamp 到 `[0.5, 2.0]`。 |
 | `instructions` | string | 兼容字段，当前忽略。 |
-| `stream_format` | string | 兼容字段，当前忽略。 |
+| `stream_format` | string | `audio`（默认，直接流式返回音频字节）\| `sse`（返回 `text/event-stream`，每块为 `speech.audio.delta` base64 JSON 事件，结束发送 `speech.audio.done`）。其他值返回 400。 |
 
 响应：
 
-- `wav`：`audio/wav`，24 kHz mono 16-bit PCM WAV（原生生成，不依赖 ffmpeg）。
-- `pcm`：`audio/pcm`，24 kHz mono 16-bit raw PCM。
-- `mp3` / `opus` / `aac` / `flac`：通过系统 PATH 中的 `ffmpeg` 转码；未安装 ffmpeg 时返回 500 JSON 错误，可改用 `wav`/`pcm`。
-- 响应头：`X-Synthesis-Time`（毫秒）、`X-Audio-Duration`（秒）。
+- `wav`：`audio/wav`，24 kHz mono 16-bit 流式 PCM WAV（44 字节未知长度 RIFF 头 + 增量 PCM16 音频块，原生生成，不依赖 ffmpeg）。
+- `pcm`：`audio/pcm`，24 kHz mono 16-bit raw PCM（增量流式输出）。
+- `mp3` / `opus` / `aac` / `flac`：通过系统 PATH 中的 `ffmpeg` 并发管道实时流式转码；未安装 ffmpeg 时返回 500 JSON 错误，可改用 `wav`/`pcm`。
+- `stream_format: "sse"`：`text/event-stream`，依次推送 `data: {"type":"speech.audio.delta","audio":"<base64>"}\n\n`，完成后推送 `data: {"type":"speech.audio.done"}\n\n`。
+- 响应头：`X-Synthesis-Time`（首块延迟，毫秒）。
 - 错误格式：`{ "error": { "message": "...", "type": "invalid_request_error|server_error", "param": "...", "code": null } }`。
 
 ## GET /v1/models
@@ -86,5 +87,5 @@ with client.audio.speech.with_streaming_response.create(
 ## 说明与限制
 
 - 不提供 `/v1/audio/transcriptions` / `/v1/audio/translations`（本项目不包含语音识别模型）。
-- 单次请求使用 `AstraTtsSdk.PredictAsync`，非流式；`response_format=wav/pcm` 无需 ffmpeg。
+- 请求通过 `AstraTtsSdk.PredictStreamAsync` 流式合成并实时推送；`response_format=wav/pcm` 无需 ffmpeg。
 - 服务健康/就绪探针：`GET /healthz`、`GET /readyz`（无需鉴权）。

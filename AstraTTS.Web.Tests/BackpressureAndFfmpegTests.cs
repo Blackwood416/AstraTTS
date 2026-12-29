@@ -394,6 +394,7 @@ namespace AstraTTS.Web.Tests
             var tasks = Enumerable.Range(0, 6).Select(_ => Task.Run(async () =>
             {
                 var http = new DefaultHttpContext();
+                http.Response.Body = new MemoryStream();
                 var ctrl = new OpenAIAudioController(
                     sdk,
                     NullLogger<OpenAIAudioController>.Instance,
@@ -404,9 +405,9 @@ namespace AstraTTS.Web.Tests
                 };
 
                 var result = await ctrl.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" });
-                var file = Assert.IsType<FileContentResult>(result);
-                Assert.Equal("audio/mpeg", file.ContentType);
-                Assert.True(file.FileContents.Length > 0);
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal("audio/mpeg", http.Response.ContentType);
+                Assert.True(((MemoryStream)http.Response.Body).Length > 0);
             })).ToArray();
 
             await Task.WhenAll(tasks);

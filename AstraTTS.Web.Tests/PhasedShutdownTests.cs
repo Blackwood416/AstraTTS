@@ -617,21 +617,23 @@ namespace AstraTTS.Web.Tests
             var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
-                predictAsync: async (_, _, ct) =>
+            async IAsyncEnumerable<float[]> SlowStream([EnumeratorCancellation] CancellationToken ct)
+            {
+                predictEntered.TrySetResult();
+                try
                 {
-                    predictEntered.TrySetResult();
-                    try
-                    {
-                        await Task.Delay(Timeout.Infinite, ct);
-                        return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
-                    }
-                    finally
-                    {
-                        if (ct.IsCancellationRequested)
-                            observedCancellation.TrySetResult();
-                    }
-                }));
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+                finally
+                {
+                    if (ct.IsCancellationRequested)
+                        observedCancellation.TrySetResult();
+                }
+                yield break;
+            }
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictStreamAsync: (_, _, ct) => SlowStream(ct)));
             await sdk.InitializeAsync();
 
             using var lifetime = new FakeHostApplicationLifetime();
