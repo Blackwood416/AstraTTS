@@ -525,8 +525,10 @@ namespace AstraTTS.Tests
             }
 
             // Concurrent capped calls on both single and batched backends must not deadlock or drift.
+            // Use LongRunning threads so synchronous blocking batched.Step calls do not starve the
+            // shared .NET ThreadPool during parallel xUnit execution on 4-vCPU runners.
             var caps = new[] { 1, 2, 1, 2 };
-            var tasks = Enumerable.Range(0, 4).Select(w => Task.Run(() =>
+            var tasks = Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(() =>
             {
                 using var _ = NativeBlas.BeginThreadCap(caps[w]);
                 for (int iter = 0; iter < 3; iter++)
@@ -542,7 +544,7 @@ namespace AstraTTS.Tests
                     AssertClose(expected.KNew, res.KNew, $"gpt_step int8 concurrent kNew w={w} iter={iter}", 1e-6f);
                     AssertClose(expected.VNew, res.VNew, $"gpt_step int8 concurrent vNew w={w} iter={iter}", 1e-6f);
                 }
-            })).ToArray();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
             await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
 
@@ -590,7 +592,7 @@ namespace AstraTTS.Tests
             }
 
             var caps = new[] { 1, 2, 1, 2 };
-            var tasks = Enumerable.Range(0, 4).Select(w => Task.Run(() =>
+            var tasks = Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(() =>
             {
                 using var _ = NativeBlas.BeginThreadCap(caps[w]);
                 for (int iter = 0; iter < 3; iter++)
@@ -606,7 +608,7 @@ namespace AstraTTS.Tests
                     AssertClose(expected.KNew, res.KNew, $"gpt_step f32 concurrent kNew w={w} iter={iter}", 1e-5f);
                     AssertClose(expected.VNew, res.VNew, $"gpt_step f32 concurrent vNew w={w} iter={iter}", 1e-5f);
                 }
-            })).ToArray();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
             await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
 
