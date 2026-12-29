@@ -124,15 +124,30 @@ namespace AstraTTS.Web.Controllers
                 CfgRate = request.CfgRate
             };
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+            var ct = linkedCts.Token;
+
             var sw = System.Diagnostics.Stopwatch.StartNew();
             TtsResult result;
             try
             {
-                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, HttpContext.RequestAborted);
+                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
                 return new EmptyResult();
             }
             sw.Stop();
@@ -210,9 +225,11 @@ namespace AstraTTS.Web.Controllers
 
             if (validItems.Count > 0)
             {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+                var ct = linkedCts.Token;
                 try
                 {
-                    var batchResults = await _sdk.PredictBatchAsync(validItems, HttpContext.RequestAborted);
+                    var batchResults = await _sdk.PredictBatchAsync(validItems, ct);
                     for (int j = 0; j < batchResults.Length; j++)
                     {
                         int originalIndex = validIndices[j];
@@ -220,9 +237,21 @@ namespace AstraTTS.Web.Controllers
                         results[originalIndex] = br with { Index = originalIndex, Text = validItems[j].Text };
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    Response.StatusCode = 499;
+                    if (!Response.HasStarted)
+                    {
+                        if (HttpContext.RequestAborted.IsCancellationRequested)
+                        {
+                            Response.StatusCode = 499;
+                            return new EmptyResult();
+                        }
+
+                        return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                        {
+                            error = "Server is shutting down. Please retry on another instance."
+                        });
+                    }
                     return new EmptyResult();
                 }
             }
@@ -374,6 +403,12 @@ namespace AstraTTS.Web.Controllers
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                if (!streamStarted && !Response.HasStarted)
+                {
+                    Response.StatusCode = HttpContext.RequestAborted.IsCancellationRequested
+                        ? 499
+                        : StatusCodes.Status503ServiceUnavailable;
+                }
                 return new EmptyResult();
             }
             catch (Exception ex) when (streamStarted || Response.HasStarted)
@@ -644,14 +679,29 @@ namespace AstraTTS.Web.Controllers
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(new { error = validationError });
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+            var ct = linkedCts.Token;
             int sampleRate;
             try
             {
-                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, HttpContext.RequestAborted);
+                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                Response.StatusCode = 499;
+                if (!Response.HasStarted)
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
                 return new EmptyResult();
             }
 
