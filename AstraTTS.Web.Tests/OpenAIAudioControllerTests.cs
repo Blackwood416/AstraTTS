@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AstraTTS.Core.Config;
@@ -870,6 +871,152 @@ namespace AstraTTS.Web.Tests
             Assert.Equal("audio/pcm", result.ContentType);
             Assert.NotNull(engine.LastOptions);
             Assert.Equal("chenxing", engine.LastOptions!.AvatarId);
+        }
+
+        [Fact]
+        public async Task GetModel_AstraTts_Returns200WithCanonicalMetadata()
+        {
+            var (controller, sdk, _, res, _) = await CreateControllerAsync();
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<OkObjectResult>(controller.GetModel("astra-tts"));
+            Assert.Equal(StatusCodes.Status200OK, result.StatusCode);
+
+            var root = SerializeResult(result);
+            Assert.Equal("astra-tts", root.GetProperty("id").GetString());
+            Assert.Equal("model", root.GetProperty("object").GetString());
+            Assert.Equal(0, root.GetProperty("created").GetInt32());
+            Assert.Equal("astratts", root.GetProperty("owned_by").GetString());
+        }
+
+        [Fact]
+        public async Task GetModel_UnknownModel_Returns404WithModelNotFoundError()
+        {
+            var (controller, sdk, _, res, _) = await CreateControllerAsync();
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<ObjectResult>(controller.GetModel("unknown-model"));
+            Assert.Equal(StatusCodes.Status404NotFound, result.StatusCode);
+
+            var error = SerializeResult(result).GetProperty("error");
+            Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
+            Assert.Equal("model", error.GetProperty("param").GetString());
+            Assert.Equal("model_not_found", error.GetProperty("code").GetString());
+            Assert.Contains("unknown-model", error.GetProperty("message").GetString()!, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task Speech_UnderCommaDecimalCulture_FormatsTimingHeadersWithInvariantCulture()
+        {
+            var (controller, sdk, _, res, http) = await CreateControllerAsync(
+                sampleRate: 24000,
+                predict: (_, _) => Task.FromResult(new TtsResult
+                {
+                    Audio = new float[2400],
+                    TokenCount = 4,
+                    SampleRate = 24000
+                }));
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var originalCulture = CultureInfo.CurrentCulture;
+            var originalUiCulture = CultureInfo.CurrentUICulture;
+            try
+            {
+                var commaCulture = CultureInfo.GetCultureInfo("de-DE");
+                CultureInfo.CurrentCulture = commaCulture;
+                CultureInfo.CurrentUICulture = commaCulture;
+
+                var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+                {
+                    Input = "hello world",
+                    Voice = "default",
+                    ResponseFormat = "wav"
+                }));
+
+                Assert.Equal("audio/wav", result.ContentType);
+                string synthTime = http.Response.Headers["X-Synthesis-Time"].ToString();
+                string audioDuration = http.Response.Headers["X-Audio-Duration"].ToString();
+
+                Assert.Contains(".", synthTime, StringComparison.Ordinal);
+                Assert.DoesNotContain(",", synthTime, StringComparison.Ordinal);
+                Assert.Equal("0.100", audioDuration);
+                Assert.True(double.TryParse(synthTime, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = originalCulture;
+                CultureInfo.CurrentUICulture = originalUiCulture;
+            }
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegUnavailable_OmitsTimingHeaders()
+        {
+            var (controller, sdk, _, res, http) = await CreateControllerAsync(findFfmpeg: () => null);
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegFails_OmitsTimingHeaders()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho 'encoder failure' >&2\nexit 1\n",
+                "@echo off\r\necho encoder failure 1>&2\r\nexit /b 1\r\n");
+
+            var (controller, sdk, http) = await env.CreateControllerAsync();
+            using var _ = sdk;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegTimesOut_OmitsTimingHeaders()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+
+            var (controller, sdk, http) = await env.CreateControllerAsync(timeout: TimeSpan.FromMilliseconds(300));
+            using var _ = sdk;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }).WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.Equal(StatusCodes.Status504GatewayTimeout, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+
+            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            {
+                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
         }
     }
 }

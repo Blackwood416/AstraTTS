@@ -125,6 +125,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseAstraForwardedHeaders();
 app.UseRateLimiter();
+app.UseAstraOpenAIStatusCodePages();
 
 app.MapAstraApiDocs();
 app.MapControllers();

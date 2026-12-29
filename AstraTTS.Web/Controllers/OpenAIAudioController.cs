@@ -40,7 +40,7 @@ namespace AstraTTS.Web.Controllers
     }
 
     /// <summary>
-    /// OpenAI Audio API 兼容端点：POST /v1/audio/speech 与 GET /v1/models。
+    /// OpenAI Audio API 兼容端点：POST /v1/audio/speech、GET /v1/models 与 GET /v1/models/{model}。
     /// 便于现有 OpenAI SDK / 客户端直接接入 AstraTTS V2 引擎。
     /// </summary>
     [ApiController]
@@ -116,6 +116,16 @@ namespace AstraTTS.Web.Controllers
             _shutdownCoordinator = shutdownCoordinator;
         }
 
+        private const string CanonicalModelId = "astra-tts";
+
+        private static readonly object CanonicalModel = new
+        {
+            id = CanonicalModelId,
+            @object = "model",
+            created = 0,
+            owned_by = "astratts"
+        };
+
         [HttpGet("models")]
         public IActionResult ListModels()
         {
@@ -124,15 +134,25 @@ namespace AstraTTS.Web.Controllers
                 @object = "list",
                 data = new[]
                 {
-                    new
-                    {
-                        id = "astra-tts",
-                        @object = "model",
-                        created = 0,
-                        owned_by = "astratts"
-                    }
+                    CanonicalModel
                 }
             });
+        }
+
+        [HttpGet("models/{model}")]
+        public IActionResult GetModel(string model)
+        {
+            if (string.Equals(model, CanonicalModelId, StringComparison.Ordinal))
+            {
+                return Ok(CanonicalModel);
+            }
+
+            return OpenAIError(
+                StatusCodes.Status404NotFound,
+                $"The model '{model}' does not exist",
+                OpenAIErrorResponses.InvalidRequestError,
+                param: "model",
+                code: "model_not_found");
         }
 
         [HttpPost("audio/speech")]
@@ -232,8 +252,6 @@ namespace AstraTTS.Web.Controllers
             int sourceRate = result.SampleRate > 0 ? result.SampleRate : _sdk.SamplingRate;
             // OpenAI Audio 的 wav/pcm 约定为 24 kHz mono 16-bit；统一重采样到 24 kHz。
             float[] audio24k = ResampleTo24k(result.Audio, sourceRate);
-            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            Response.Headers.Append("X-Audio-Duration", (audio24k.Length / 24000.0).ToString("F3"));
 
             byte[] payload;
             string contentType;
@@ -309,6 +327,9 @@ namespace AstraTTS.Web.Controllers
                     : OpenAIErrorResponses.GenericServerErrorMessage;
                 return OpenAIError(500, message, OpenAIErrorResponses.ServerError, "response_format");
             }
+
+            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2", CultureInfo.InvariantCulture));
+            Response.Headers.Append("X-Audio-Duration", (audio24k.Length / 24000.0).ToString("F3", CultureInfo.InvariantCulture));
 
             return File(payload, contentType, $"speech.{extension}");
         }
