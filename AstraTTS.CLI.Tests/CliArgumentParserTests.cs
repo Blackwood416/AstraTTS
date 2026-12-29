@@ -20,6 +20,8 @@ namespace AstraTTS.CLI.Tests
                 "--noise=0.5",
                 "--temperature", "0.8",
                 "--top-k=20",
+                "--repetition-penalty", "1.45",
+                "--top-p=0.92",
                 "--chunk-size", "32",
                 "--sample-steps=16",
                 "--cfg", "1.5",
@@ -41,6 +43,8 @@ namespace AstraTTS.CLI.Tests
             Assert.Equal(0.5f, opts.NoiseOverride);
             Assert.Equal(0.8f, opts.TemperatureOverride);
             Assert.Equal(20, opts.TopKOverride);
+            Assert.Equal(1.45f, opts.RepetitionPenaltyOverride);
+            Assert.Equal(0.92f, opts.TopPOverride);
             Assert.Equal(32, opts.ChunkSizeOverride);
             Assert.Equal(16, opts.SampleStepsOverride);
             Assert.Equal(1.5f, opts.CfgOverride);
@@ -52,6 +56,8 @@ namespace AstraTTS.CLI.Tests
             Assert.Equal(0.5f, ttsOptions.NoiseScale);
             Assert.Equal(0.8f, ttsOptions.Temperature);
             Assert.Equal(20, ttsOptions.TopK);
+            Assert.Equal(1.45f, ttsOptions.RepetitionPenalty);
+            Assert.Equal(0.92f, ttsOptions.TopP);
             Assert.Equal(32, ttsOptions.StreamingChunkSize);
             Assert.Equal(16, ttsOptions.SampleSteps);
             Assert.Equal(1.5f, ttsOptions.CfgRate);
@@ -118,6 +124,11 @@ namespace AstraTTS.CLI.Tests
         [InlineData(new[] { "--temperature", "2.1" }, "out of range")]
         [InlineData(new[] { "--top-k", "0" }, "out of range")]
         [InlineData(new[] { "--top-k", "51" }, "out of range")]
+        [InlineData(new[] { "--repetition-penalty", "0.9" }, "out of range")]
+        [InlineData(new[] { "--repetition-penalty", "3.1" }, "out of range")]
+        [InlineData(new[] { "--repetition-penalty", "NaN" }, "Invalid value")]
+        [InlineData(new[] { "--top-p", "0" }, "out of range")]
+        [InlineData(new[] { "--top-p", "1.1" }, "out of range")]
         [InlineData(new[] { "--chunk-size", "0" }, "out of range")]
         [InlineData(new[] { "--chunk-size", "257" }, "out of range")]
         [InlineData(new[] { "--sample-steps", "12" }, "must be one of 4, 8, 16, 32")]

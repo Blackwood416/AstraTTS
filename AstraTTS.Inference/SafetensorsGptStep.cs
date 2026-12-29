@@ -12,6 +12,7 @@ public sealed class GptStepOutput
     public required float[] KNew { get; init; }         // [24, 1, 512]
     public required float[] VNew { get; init; }         // [24, 1, 512]
     public required long WriteIdx { get; init; }        // cache row to write
+    public float[]? Logits { get; init; }               // [1025] optional full raw logits
 }
 
 /// <summary>Single-step quantized GPT decoder with caller-owned KV cache.</summary>
@@ -73,6 +74,17 @@ public interface IGptStep
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest);
+    }
+
+    /// <summary>
+    /// Runs one decoding step with optional caller-owned K/V and full-logits output buffers
+    /// (<c>1025</c> floats), pre-run cancellation, and scheduling priority.
+    /// </summary>
+    GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+    {
+        return Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, cancellationToken, priority);
     }
 }
 
@@ -459,7 +471,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
     }
 
     private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        float[]? kNewDest = null, float[]? vNewDest = null)
+        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -471,6 +483,8 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             throw new ArgumentException($"kNewDest must contain {expectedNew} floats, got {kNewDest.Length}", nameof(kNewDest));
         if (vNewDest != null && vNewDest.Length != expectedNew)
             throw new ArgumentException($"vNewDest must contain {expectedNew} floats, got {vNewDest.Length}", nameof(vNewDest));
+        if (logitsDest != null && logitsDest.Length != PredictVocab)
+            throw new ArgumentException($"logitsDest must contain {PredictVocab} floats, got {logitsDest.Length}", nameof(logitsDest));
         if (token < 0 || token >= AudioVocab)
             throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
         if (xLen < 0 || yLen < 0 || idx < 0)
@@ -487,6 +501,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
 
         var kNew = kNewDest ?? new float[expectedNew];
         var vNew = vNewDest ?? new float[expectedNew];
+        var logits = logitsDest ?? new float[PredictVocab];
         var topkValues = new float[TopK];
         var topkIndices = new long[TopK];
 
@@ -511,6 +526,8 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             {
                 _pool.EndSession();
             }
+
+            Array.Copy(_logits, 0, logits, 0, PredictVocab);
 
             // 3. Top-50 selection (exact tie-breaking semantics).
             Array.Clear(_used, 0, PredictVocab);
@@ -541,6 +558,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             KNew = kNew,
             VNew = vNew,
             WriteIdx = writePos,
+            Logits = logits,
         };
     }
 

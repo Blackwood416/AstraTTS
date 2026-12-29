@@ -832,6 +832,8 @@ namespace AstraTTS.Core.Core
                 NoiseScale = source.NoiseScale,
                 TopK = source.TopK,
                 Temperature = source.Temperature,
+                RepetitionPenalty = source.RepetitionPenalty,
+                TopP = source.TopP,
                 SentencePauseMs = source.SentencePauseMs,
                 BoundaryFadeMs = source.BoundaryFadeMs,
 

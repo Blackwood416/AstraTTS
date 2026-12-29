@@ -168,7 +168,7 @@ namespace AstraTTS.Tests
         private sealed class RecordingGptStep : IGptStep
         {
             public string ComputeBackend => "fake";
-            public List<(float[]? KNewDest, float[]? VNewDest)> Calls { get; } = new();
+            public List<(float[]? KNewDest, float[]? VNewDest, float[]? LogitsDest)> Calls { get; } = new();
             public int ThrowOnCall { get; set; } = -1;
             public Func<int, long>? NextTokenSelector { get; set; }
             public Action? OnStep { get; set; }
@@ -210,14 +210,20 @@ namespace AstraTTS.Tests
             }
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
-                => Step(token, kCache, vCache, xLen, yLen, idx, null, null);
+                => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, default, BatchPriority.Normal);
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
                 float[]? kNewDest, float[]? vNewDest)
+                => Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, null, default, BatchPriority.Normal);
+
+            public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+                float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 OnStep?.Invoke();
                 int call = Interlocked.Increment(ref _callIndex);
-                Calls.Add((kNewDest, vNewDest));
+                Calls.Add((kNewDest, vNewDest, logitsDest));
                 if (ThrowOnCall == call)
                     throw new InvalidOperationException("simulated step failure");
 
@@ -234,6 +240,12 @@ namespace AstraTTS.Tests
 
                 var kNew = kNewDest ?? new float[StepSliceLen];
                 var vNew = vNewDest ?? new float[StepSliceLen];
+                if (logitsDest != null)
+                {
+                    Array.Fill(logitsDest, -100f);
+                    if ((ulong)nextTok < (ulong)logitsDest.Length)
+                        logitsDest[nextTok] = 100f;
+                }
                 return new GptStepOutput
                 {
                     TopkValues = topkVals,
@@ -241,6 +253,7 @@ namespace AstraTTS.Tests
                     KNew = kNew,
                     VNew = vNew,
                     WriteIdx = xLen + yLen + idx,
+                    Logits = logitsDest,
                 };
             }
         }
@@ -347,9 +360,12 @@ namespace AstraTTS.Tests
             Assert.Equal(2, fakeStep.Calls.Count);
             Assert.NotNull(fakeStep.Calls[0].KNewDest);
             Assert.NotNull(fakeStep.Calls[0].VNewDest);
+            Assert.NotNull(fakeStep.Calls[0].LogitsDest);
             Assert.Same(fakeStep.Calls[0].KNewDest, fakeStep.Calls[1].KNewDest);
             Assert.Same(fakeStep.Calls[0].VNewDest, fakeStep.Calls[1].VNewDest);
+            Assert.Same(fakeStep.Calls[0].LogitsDest, fakeStep.Calls[1].LogitsDest);
             Assert.Equal(2 * 4, fakeStep.Calls[0].KNewDest!.Length);
+            Assert.Equal(1025, fakeStep.Calls[0].LogitsDest!.Length);
 
             // Concurrent + repeated Dispose must return each buffer exactly once.
             Parallel.For(0, 8, _ => cache.Dispose());

@@ -238,6 +238,8 @@ namespace AstraTTS.Web.Controllers
                 NoiseScale = cfg.NoiseScale,
                 Temperature = cfg.Temperature,
                 TopK = cfg.TopK,
+                RepetitionPenalty = cfg.RepetitionPenalty,
+                TopP = cfg.TopP,
                 Languages = cfg.G2P.Languages != null ? new List<string>(cfg.G2P.Languages) : null
             };
 

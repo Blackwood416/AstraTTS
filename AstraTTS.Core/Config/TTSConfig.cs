@@ -568,6 +568,16 @@ namespace AstraTTS.Core.Config
         public float Temperature { get; set; } = 1.0f;
 
         /// <summary>
+        /// 重复惩罚系数 (1.0 表示禁用，推荐 1.35，抑制自回归语义 token 复读/卡顿)
+        /// </summary>
+        public float RepetitionPenalty { get; set; } = 1.35f;
+
+        /// <summary>
+        /// Top-P 核采样阈值 ((0, 1]，1.0 表示禁用)
+        /// </summary>
+        public float TopP { get; set; } = 1.0f;
+
+        /// <summary>
         /// 句间静音停顿时长（毫秒，合法范围 0-5000，默认 200ms）。设为 0 可关闭句间静音插入。
         /// </summary>
         public int SentencePauseMs { get; set; } = Core.AudioBoundaryStitcher.DefaultSentencePauseMs;
@@ -1265,6 +1275,8 @@ namespace AstraTTS.Core.Config
                 NoiseScale = NoiseScale,
                 TopK = TopK,
                 Temperature = Temperature,
+                RepetitionPenalty = RepetitionPenalty,
+                TopP = TopP,
                 SentencePauseMs = SentencePauseMs,
                 BoundaryFadeMs = BoundaryFadeMs,
 

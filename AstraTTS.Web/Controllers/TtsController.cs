@@ -189,6 +189,8 @@ namespace AstraTTS.Web.Controllers
                 NoiseScale = request.NoiseScale ?? _sdk.Config.NoiseScale,
                 Temperature = request.Temperature ?? _sdk.Config.Temperature,
                 TopK = request.TopK ?? _sdk.Config.TopK,
+                RepetitionPenalty = request.RepetitionPenalty ?? _sdk.Config.RepetitionPenalty,
+                TopP = request.TopP ?? _sdk.Config.TopP,
                 G2PPriorityMode = request.G2PPriorityMode,
                 Languages = request.Languages,
                 SampleSteps = request.SampleSteps,
@@ -294,6 +296,8 @@ namespace AstraTTS.Web.Controllers
                     NoiseScale = item.NoiseScale ?? _sdk.Config.NoiseScale,
                     Temperature = item.Temperature ?? _sdk.Config.Temperature,
                     TopK = item.TopK ?? _sdk.Config.TopK,
+                    RepetitionPenalty = item.RepetitionPenalty ?? _sdk.Config.RepetitionPenalty,
+                    TopP = item.TopP ?? _sdk.Config.TopP,
                     StreamingChunkSize = item.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
@@ -585,6 +589,8 @@ namespace AstraTTS.Web.Controllers
                     NoiseScale = item.NoiseScale ?? _sdk.Config.NoiseScale,
                     Temperature = item.Temperature ?? _sdk.Config.Temperature,
                     TopK = item.TopK ?? _sdk.Config.TopK,
+                    RepetitionPenalty = item.RepetitionPenalty ?? _sdk.Config.RepetitionPenalty,
+                    TopP = item.TopP ?? _sdk.Config.TopP,
                     StreamingChunkSize = item.StreamingChunkSize ?? _sdk.Config.StreamingChunkSize,
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
@@ -703,7 +709,9 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] List<string>? languages = null,
             [FromQuery] int? g2pPriorityMode = null,
             [FromQuery] int? sentencePauseMs = null,
-            [FromQuery] int? boundaryFadeMs = null)
+            [FromQuery] int? boundaryFadeMs = null,
+            [FromQuery] float? repetitionPenalty = null,
+            [FromQuery] float? topP = null)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -721,7 +729,7 @@ namespace AstraTTS.Web.Controllers
 
             var validationError = ValidateOptionValues(
                 speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode,
-                sentencePauseMs, boundaryFadeMs);
+                sentencePauseMs, boundaryFadeMs, repetitionPenalty, topP);
             if (validationError != null)
             {
                 Response.StatusCode = 400;
@@ -735,6 +743,8 @@ namespace AstraTTS.Web.Controllers
                 NoiseScale = noiseScale ?? _sdk.Config.NoiseScale,
                 Temperature = temperature ?? _sdk.Config.Temperature,
                 TopK = topK ?? _sdk.Config.TopK,
+                RepetitionPenalty = repetitionPenalty ?? _sdk.Config.RepetitionPenalty,
+                TopP = topP ?? _sdk.Config.TopP,
                 StreamingChunkSize = chunkSize ?? _sdk.Config.StreamingChunkSize,
                 G2PPriorityMode = g2pPriorityMode,
                 Languages = (languages != null && languages.Count > 0) ? languages : null,
@@ -868,7 +878,9 @@ namespace AstraTTS.Web.Controllers
                     request.SampleSteps,
                     request.CfgRate,
                     request.SentencePauseMs,
-                    request.BoundaryFadeMs))
+                    request.BoundaryFadeMs,
+                    request.RepetitionPenalty ?? _sdk.Config.RepetitionPenalty,
+                    request.TopP ?? _sdk.Config.TopP))
             {
                 Response.Headers.RetryAfter = StreamRetryAfterSeconds;
                 if (IsShuttingDown)
@@ -963,6 +975,8 @@ namespace AstraTTS.Web.Controllers
                     NoiseScale = session.NoiseScale,
                     Temperature = session.Temperature,
                     TopK = session.TopK,
+                    RepetitionPenalty = session.RepetitionPenalty,
+                    TopP = session.TopP,
                     StreamingChunkSize = session.StreamingChunkSize,
                     G2PPriorityMode = session.G2PPriorityMode,
                     Languages = session.Languages,
@@ -1962,13 +1976,15 @@ namespace AstraTTS.Web.Controllers
             return ValidateOptionValues(
                 request.Speed, request.NoiseScale, request.Temperature, request.TopK,
                 request.StreamingChunkSize, request.SampleSteps, request.CfgRate, request.G2PPriorityMode,
-                request.SentencePauseMs, request.BoundaryFadeMs);
+                request.SentencePauseMs, request.BoundaryFadeMs,
+                request.RepetitionPenalty, request.TopP);
         }
 
         private static string? ValidateOptionValues(
             float? speed, float? noiseScale, float? temperature, int? topK,
             int? chunkSize, int? sampleSteps, float? cfgRate, int? priorityMode,
-            int? sentencePauseMs = null, int? boundaryFadeMs = null)
+            int? sentencePauseMs = null, int? boundaryFadeMs = null,
+            float? repetitionPenalty = null, float? topP = null)
         {
             if (speed is float sp && (!float.IsFinite(sp) || sp < 0.5f || sp > 2.0f))
                 return "speed must be a finite value between 0.5 and 2.0";
@@ -1986,6 +2002,10 @@ namespace AstraTTS.Web.Controllers
                 return "cfgRate must be a finite value between 0 and 2";
             if (priorityMode is int pm && (pm < 0 || pm > 2))
                 return "g2pPriorityMode must be 0, 1 or 2";
+            if (repetitionPenalty is float rp && (!float.IsFinite(rp) || rp < 1.0f || rp > 3.0f))
+                return "repetitionPenalty must be a finite value between 1.0 and 3.0";
+            if (topP is float p && (!float.IsFinite(p) || p <= 0f || p > 1.0f))
+                return "topP must be a finite value in (0, 1]";
             if (AudioBoundaryStitcher.ValidateSettings(sentencePauseMs, boundaryFadeMs) is { } boundaryError)
                 return boundaryError;
             return null;

@@ -491,6 +491,7 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
             VCache = vCache,
             XLen = new[] { (long)t },
             YLen = new[] { (long)p },
+            Logits = logits,
         };
     }
 

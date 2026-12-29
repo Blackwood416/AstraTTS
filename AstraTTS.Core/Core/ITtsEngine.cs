@@ -104,6 +104,16 @@ namespace AstraTTS.Core.Core
         public int TopK { get; set; } = 15;
 
         /// <summary>
+        /// 重复惩罚系数（1.0 表示禁用，默认 1.35）。
+        /// </summary>
+        public float RepetitionPenalty { get; set; } = 1.35f;
+
+        /// <summary>
+        /// Top-P 核采样阈值（(0, 1]，1.0 表示禁用）。
+        /// </summary>
+        public float TopP { get; set; } = 1.0f;
+
+        /// <summary>
         /// 流式输出的 Chunk 大小。对于 V1 引擎代表 T2S 采样间隔，对于 V2 引擎代表单次推理生成的 Token 数。
         /// </summary>
         public int StreamingChunkSize { get; set; } = 24;

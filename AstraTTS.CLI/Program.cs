@@ -1070,6 +1070,8 @@ namespace AstraTTS.CLI
             writer.WriteLine("  --noise <float>      Noise scale (0-2.0)");
             writer.WriteLine("  --temperature <float> Sampling temperature ((0,2])");
             writer.WriteLine("  --top-k <int>        Top-K sampling (1-50)");
+            writer.WriteLine("  --repetition-penalty <float> Repetition penalty (1.0-3.0, 1.0 disables)");
+            writer.WriteLine("  --top-p <float>      Top-P nucleus sampling ((0,1], 1.0 disables)");
             writer.WriteLine("  --chunk-size <int>   Streaming chunk size (1-256)");
             writer.WriteLine("  --sample-steps <int> CFM ODE steps (4|8|16|32)");
             writer.WriteLine("  --cfg <float>        CFM CFG rate (0-2.0)");

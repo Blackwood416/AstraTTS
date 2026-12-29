@@ -848,7 +848,9 @@ namespace AstraTTS.Core.Core
                     topK: attemptTopK,
                     temperature: attemptTemperature,
                     cancellationToken: cancellationToken,
-                    out string? tokenQualityStop);
+                    out string? tokenQualityStop,
+                    repetitionPenalty: options.RepetitionPenalty,
+                    topP: options.TopP);
 
                 var chunkAudio = _engine.RunSoVITS(
                     semanticTokens,
@@ -1071,7 +1073,9 @@ namespace AstraTTS.Core.Core
                         speed: options.Speed,
                         chunkSize: options.StreamingChunkSize,
                         cancellationToken: streamToken,
-                        v5Prompt: reference.V5Prompt).WithCancellation(streamToken))
+                        v5Prompt: reference.V5Prompt,
+                        repetitionPenalty: options.RepetitionPenalty,
+                        topP: options.TopP).WithCancellation(streamToken))
                     {
                         if (chunk.Length > 0)
                         {

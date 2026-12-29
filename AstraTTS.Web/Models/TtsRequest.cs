@@ -38,6 +38,16 @@ namespace AstraTTS.Web.Models
         public int? TopK { get; set; }
 
         /// <summary>
+        /// 重复惩罚系数 (1.0 - 3.0，1.0 表示禁用)。
+        /// </summary>
+        public float? RepetitionPenalty { get; set; }
+
+        /// <summary>
+        /// Top-P 核采样阈值 ((0, 1]，1.0 表示禁用)。
+        /// </summary>
+        public float? TopP { get; set; }
+
+        /// <summary>
         /// 流式分块大小。
         /// </summary>
         public int? StreamingChunkSize { get; set; }

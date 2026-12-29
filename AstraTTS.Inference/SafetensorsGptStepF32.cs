@@ -300,7 +300,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
     }
 
     private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        float[]? kNewDest = null, float[]? vNewDest = null)
+        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -312,6 +312,8 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             throw new ArgumentException($"kNewDest must contain {expectedNew} floats, got {kNewDest.Length}", nameof(kNewDest));
         if (vNewDest != null && vNewDest.Length != expectedNew)
             throw new ArgumentException($"vNewDest must contain {expectedNew} floats, got {vNewDest.Length}", nameof(vNewDest));
+        if (logitsDest != null && logitsDest.Length != PredictVocab)
+            throw new ArgumentException($"logitsDest must contain {PredictVocab} floats, got {logitsDest.Length}", nameof(logitsDest));
         if (token < 0 || token >= AudioVocab)
             throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
         if (xLen < 0 || yLen < 0 || idx < 0)
@@ -328,6 +330,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
 
         var kNew = kNewDest ?? new float[expectedNew];
         var vNew = vNewDest ?? new float[expectedNew];
+        var logits = logitsDest ?? new float[PredictVocab];
         var topkValues = new float[TopK];
         var topkIndices = new long[TopK];
 
@@ -350,6 +353,8 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             {
                 _pool.EndSession();
             }
+
+            Array.Copy(_logits, 0, logits, 0, PredictVocab);
 
             Array.Clear(_used, 0, PredictVocab);
             for (int k = 0; k < TopK; k++)
@@ -379,6 +384,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             KNew = kNew,
             VNew = vNew,
             WriteIdx = writePos,
+            Logits = logits,
         };
     }
 

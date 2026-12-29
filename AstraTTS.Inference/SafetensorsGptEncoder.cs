@@ -14,6 +14,7 @@ public sealed class GptEncoderOutput
     public required float[] VCache { get; init; }       // [24, 1, rows, 512], rows = max(1024, T+P)
     public required long[] XLen { get; init; }          // [1]
     public required long[] YLen { get; init; }          // [1]
+    public float[]? Logits { get; init; }               // [1025] optional full raw logits
 }
 
 /// <summary>GPT text encoder for the V2ProPlus / V5 autoregressive model.</summary>
@@ -325,6 +326,7 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
             VCache = vCache,
             XLen = new[] { (long)t },
             YLen = new[] { (long)p },
+            Logits = logits,
         };
     }
 
