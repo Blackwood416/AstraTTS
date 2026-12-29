@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      package_release:
+        description: 'Upload built macOS release packages (tar.gz + dmg) as workflow artifacts (standard matrix only)'
+        required: false
+        default: false
+        type: boolean
       macos_runner:
         description: 'macOS runner image label for macOS jobs (default: macos-15)'
         required: false
@@ -542,6 +547,18 @@ jobs:
           test -x "$app_dir/Contents/Resources/app/astra-server"
           test -x "$app_dir/Contents/Resources/app/astra-cli"
           test -f "$app_dir/Contents/Resources/app/config.yaml"
+
+      - name: Upload macOS release packages
+        if: github.event_name == 'workflow_dispatch' && inputs.package_release == true && runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-packages
+          path: |
+            releases/AstraTTS-*-macOS-*.tar.gz
+            releases/AstraTTS-*-macOS-*.dmg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
       - name: Upload test results on failure
         if: failure() || cancelled()
