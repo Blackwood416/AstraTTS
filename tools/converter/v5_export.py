@@ -742,7 +742,14 @@ EXPECTED_GPT_SYMBOL_COUNT = 732
 MIN_GPT_MATCH_RATIO = 0.95
 GPT_KEY_PREFIXES = ("t2s_model", "t2s_model.model", "model")
 GPT_LAYERS = 24
-_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear", "QLinearMatMul"})
+_UNSUPPORTED_QUANTIZED_ONNX_OPS = frozenset({
+    "QLinearMatMul",
+    "QLinearConv",
+    "QLinearAdd",
+    "QLinearGlobalAveragePool",
+    "ConvInteger",
+})
+_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear"}) | _UNSUPPORTED_QUANTIZED_ONNX_OPS
 
 
 def _load_gpt_checkpoint(path: str, *, allow_unsafe_pickle: bool = False) -> dict:
@@ -900,6 +907,125 @@ def _build_gpt_matmul_weight_map(graph, is_encoder: bool) -> dict[str, str]:
     return init_map
 
 
+def _inject_quantized_gpt_step_weights(
+    model,
+    template_name: str,
+    state_dict: dict,
+) -> tuple[set[str], int]:
+    """Re-quantize all 97 MatMulInteger linear projections in a quantized gpt_step.onnx graph."""
+    import numpy as np
+    from onnx import TensorProto, numpy_helper
+
+    converter_dir = str(Path(__file__).resolve().parent)
+    if converter_dir not in sys.path:
+        sys.path.insert(0, converter_dir)
+    from gpt_step_safetensors import get_linear_mappings, symmetric_per_channel_quantize_int8
+
+    initializers = {init.name: init for init in model.graph.initializer}
+    nodes_by_op_name = {(node.op_type, node.name): node for node in model.graph.node}
+    mappings = get_linear_mappings(quantized=True)
+    expected_node_names = {node_name for node_name, *_ in mappings}
+
+    extra_mmi = sorted(
+        node.name
+        for node in model.graph.node
+        if node.op_type == "MatMulInteger" and node.name not in expected_node_names
+    )
+    if extra_mmi:
+        raise ValueError(
+            f"{template_name} 包含未映射的 MatMulInteger 节点: {extra_mmi[:5]}"
+        )
+
+    handled_inits: set[str] = set()
+    quantized_matched = 0
+
+    for node_name, _out_prefix, pt_key, expected_in, expected_out in mappings:
+        node = nodes_by_op_name.get(("MatMulInteger", node_name))
+        if node is None:
+            raise ValueError(f"{template_name} 缺少期望的 MatMulInteger 节点: {node_name}")
+        if len(node.input) < 2:
+            raise ValueError(f"{template_name} 节点 {node_name} 缺少权重输入")
+        q_name = node.input[1]
+        if not q_name.endswith("_quantized"):
+            raise ValueError(f"{template_name} 节点 {node_name} 的量化权重名不符合约定: {q_name}")
+        base = q_name[: -len("_quantized")]
+        scale_name = base + "_scale"
+        zp_name = base + "_zero_point"
+        missing_q = [n for n in (q_name, scale_name, zp_name) if n not in initializers]
+        if missing_q:
+            raise ValueError(
+                f"{template_name} 节点 {node_name} 缺少量化 initializer: {missing_q}"
+            )
+
+        q_init = initializers[q_name]
+        scale_init = initializers[scale_name]
+        zp_init = initializers[zp_name]
+
+        if q_init.data_type != TensorProto.INT8:
+            raise ValueError(
+                f"{template_name} 量化权重类型不支持 ({q_name}): 期望 INT8，实际 data_type={q_init.data_type}"
+            )
+        q_dims = tuple(q_init.dims)
+        expected_shape = (expected_in, expected_out)
+        if q_dims != expected_shape:
+            raise ValueError(
+                f"{template_name} 模板量化权重形状异常 ({q_name}): 期望 {expected_shape}，实际 {q_dims}"
+            )
+        if scale_init.data_type != TensorProto.FLOAT or tuple(scale_init.dims) != (expected_out,):
+            raise ValueError(
+                f"{template_name} 量化 scale 形状或类型异常 ({scale_name}): "
+                f"期望 FP32 {(expected_out,)}，实际 data_type={scale_init.data_type} shape={tuple(scale_init.dims)}"
+            )
+        existing_zp = numpy_helper.to_array(zp_init)
+        if existing_zp.size != expected_out or bool(np.any(existing_zp != 0)):
+            raise ValueError(
+                f"{template_name} 量化 zero_point 不支持非对称量化 ({zp_name}): "
+                f"仅支持全零对称每通道 zero_point（期望元素数 {expected_out}）"
+            )
+
+        matched_tensor = _lookup_state_dict_tensor(pt_key, state_dict)
+        if matched_tensor is None:
+            raise ValueError(
+                f"{template_name} 缺少量化权重对应的 checkpoint 参数: {pt_key} (节点 {node_name})"
+            )
+
+        arr = matched_tensor.numpy() if hasattr(matched_tensor, "numpy") else np.asarray(matched_tensor)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"{template_name} 权重维度异常 ({q_name} <- {pt_key}): 期望 2D，实际 {list(arr.shape)}"
+            )
+        w_in_out = np.ascontiguousarray(arr.T, dtype=np.float32)
+        if tuple(w_in_out.shape) != expected_shape:
+            raise ValueError(
+                f"{template_name} 权重形状不匹配 ({q_name} <- {pt_key}): "
+                f"模板期望 {list(expected_shape)}，checkpoint 转置后为 {list(w_in_out.shape)}"
+            )
+        if not np.isfinite(w_in_out).all():
+            raise ValueError(f"{template_name} 权重包含 NaN/Inf: {q_name}")
+
+        q_arr, scale_arr = symmetric_per_channel_quantize_int8(w_in_out)
+        zp_arr = np.zeros(existing_zp.shape, dtype=existing_zp.dtype)
+
+        q_init.CopyFrom(numpy_helper.from_array(q_arr, name=q_name))
+        scale_init.CopyFrom(numpy_helper.from_array(scale_arr, name=scale_name))
+        zp_init.CopyFrom(numpy_helper.from_array(zp_arr, name=zp_name))
+
+        handled_inits.update((q_name, scale_name, zp_name))
+        quantized_matched += 1
+
+    extra_q_inits = sorted(
+        name
+        for name in initializers
+        if name.endswith("_quantized") and name not in handled_inits
+    )
+    if extra_q_inits:
+        raise ValueError(
+            f"{template_name} 包含未映射的量化权重 initializer: {extra_q_inits[:5]}"
+        )
+
+    return handled_inits, quantized_matched
+
+
 def _inject_gpt_onnx(
     template_onnx_path: Path,
     state_dict: dict,
@@ -914,19 +1040,45 @@ def _inject_gpt_onnx(
         raise FileNotFoundError(f"模板 GPT ONNX 不存在: {template_onnx_path}")
 
     model = onnx.load(str(template_onnx_path), load_external_data=False)
-    if _is_quantized_onnx_graph(model):
+    unsupported_ops = sorted({
+        node.op_type for node in model.graph.node if node.op_type in _UNSUPPORTED_QUANTIZED_ONNX_OPS
+    })
+    if unsupported_ops:
         raise ValueError(
-            f"模板 {template_onnx_path.name} 已是 INT8 量化图，无法注入自定义 GPT 权重；"
-            "请提供未量化的 FP32 模板（量化可通过 tools/v5_optimize_gpt.py 后处理完成）。"
+            f"模板 {template_onnx_path.name} 包含不支持的量化算子 {unsupported_ops}；"
+            "仅支持未量化 FP32 模板或对称每通道 INT8 MatMulInteger gpt_step.onnx 模板。"
         )
 
-    matmul_map = _build_gpt_matmul_weight_map(model.graph, is_encoder=is_encoder)
+    has_matmul_integer = any(node.op_type == "MatMulInteger" for node in model.graph.node)
+    if is_encoder:
+        if _is_quantized_onnx_graph(model):
+            raise ValueError(
+                f"模板 {template_onnx_path.name} 已是 INT8 量化图，无法注入自定义 GPT 权重；"
+                "gpt_encoder.onnx 仅支持未量化的 FP32 模板。"
+            )
+    elif not has_matmul_integer and _is_quantized_onnx_graph(model):
+        raise ValueError(
+            f"模板 {template_onnx_path.name} 包含量化节点或权重但缺少 MatMulInteger 节点，"
+            "无法重打包 INT8 权重；请提供标准 MatMulInteger INT8 或 FP32 模板。"
+        )
+
+    handled_quant_inits: set[str] = set()
+    quantized_matched = 0
+    if not is_encoder and has_matmul_integer:
+        handled_quant_inits, quantized_matched = _inject_quantized_gpt_step_weights(
+            model, template_onnx_path.name, state_dict
+        )
+        matmul_map: dict[str, str] = {}
+    else:
+        matmul_map = _build_gpt_matmul_weight_map(model.graph, is_encoder=is_encoder)
 
     total_float_inits = 0
     matched = 0
     missing: list[str] = []
 
     for init in model.graph.initializer:
+        if init.name in handled_quant_inits:
+            continue
         if init.data_type != TensorProto.FLOAT:
             continue
         total_float_inits += 1
@@ -979,10 +1131,16 @@ def _inject_gpt_onnx(
         raise ValueError(f"模板 {template_onnx_path.name} 不包含任何 FP32 权重 initializer")
 
     match_ratio = matched / total_float_inits
-    log.info(
-        "  自定义 GPT 注入校验 %s: 匹配 %d/%d (%.1f%%)",
-        template_onnx_path.name, matched, total_float_inits, match_ratio * 100.0,
-    )
+    if quantized_matched > 0:
+        log.info(
+            "  自定义 GPT 注入校验 %s: INT8 线性层 %d 个, FP32 权重 %d/%d (%.1f%%)",
+            template_onnx_path.name, quantized_matched, matched, total_float_inits, match_ratio * 100.0,
+        )
+    else:
+        log.info(
+            "  自定义 GPT 注入校验 %s: 匹配 %d/%d (%.1f%%)",
+            template_onnx_path.name, matched, total_float_inits, match_ratio * 100.0,
+        )
     if match_ratio < min_match_ratio:
         sample = missing[:5]
         raise ValueError(
@@ -991,7 +1149,13 @@ def _inject_gpt_onnx(
             f"未匹配示例: {sample}"
         )
 
-    return model, {"matched": matched, "total": total_float_inits, "ratio": match_ratio}
+    total_all = total_float_inits + quantized_matched * 3
+    matched_all = matched + quantized_matched * 3
+    ratio_all = matched_all / total_all
+    stats = {"matched": matched_all, "total": total_all, "ratio": ratio_all}
+    if quantized_matched > 0:
+        stats["quantized_matched"] = quantized_matched
+    return model, stats
 
 
 def prepare_custom_gpt(

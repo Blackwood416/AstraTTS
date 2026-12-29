@@ -250,15 +250,9 @@ def validate_v2_checkpoints(gpt_sd: dict[str, Any], sovits_sd: dict[str, Any]) -
 
 def _symmetric_per_channel_quantize_int8(weight_in_out: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Symmetric per-output-channel int8 quantization for ONNX MatMulInteger ``[in, out]`` weights."""
-    if weight_in_out.ndim != 2:
-        raise ValueError(f"expected 2D weight for int8 quantization, got shape {weight_in_out.shape}")
-    w = np.asarray(weight_in_out, dtype=np.float32)
-    if not np.isfinite(w).all():
-        raise ValueError("non-finite values in weight before int8 quantization")
-    max_abs = np.max(np.abs(w), axis=0)
-    scale = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
-    q = np.clip(np.rint(w / scale[None, :]), -127.0, 127.0).astype(np.int8)
-    return np.ascontiguousarray(q), np.ascontiguousarray(scale)
+    from gpt_step_safetensors import symmetric_per_channel_quantize_int8
+
+    return symmetric_per_channel_quantize_int8(weight_in_out)
 
 
 def _adapt_and_validate_array(
