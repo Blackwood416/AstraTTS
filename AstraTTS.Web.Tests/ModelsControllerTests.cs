@@ -85,6 +85,24 @@ namespace AstraTTS.Web.Tests
                 Controller = new ModelsController(Sdk, Catalog);
             }
 
+            public string WriteV1Model(string id, bool complete = true)
+            {
+                var dir = Path.Combine(Config.ResourcesDir, "models_v1", id);
+                Directory.CreateDirectory(dir);
+                if (!complete) return dir;
+                foreach (var name in new[]
+                         {
+                             "t2s_encoder.onnx",
+                             "t2s_first_stage_decoder.onnx",
+                             "t2s_stage_decoder.onnx",
+                             "vits.onnx"
+                         })
+                {
+                    File.WriteAllText(Path.Combine(dir, name), string.Empty);
+                }
+                return dir;
+            }
+
             public void Dispose()
             {
                 Sdk.Dispose();
@@ -328,6 +346,211 @@ namespace AstraTTS.Web.Tests
 
             cache.Clear();
             Assert.Empty(cache.Entries);
+        }
+
+        [Fact]
+        public async Task GetModels_WithCollidingV1AndV2Ids_ReturnsBothEntries()
+        {
+            using var fixture = new ControllerFixture();
+            fixture.WriteV1Model("alpha", complete: true);
+
+            var result = await fixture.Controller.GetModels(CancellationToken.None);
+
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+            var models = doc.RootElement.GetProperty("models");
+
+            Assert.Equal(3, doc.RootElement.GetProperty("count").GetInt32());
+            Assert.Equal(
+                new[] { ("alpha", "models_v2"), ("beta", "models_v2"), ("alpha", "models_v1") },
+                models.EnumerateArray()
+                    .Select(m => (m.GetProperty("id").GetString()!, m.GetProperty("source").GetString()!))
+                    .ToArray());
+        }
+
+        [Fact]
+        public async Task GetModel_AndVerify_WithSourceFilter_ResolveShadowedV1AndRespectSourceBoundary()
+        {
+            using var fixture = new ControllerFixture();
+            fixture.WriteV1Model("alpha", complete: true);
+
+            // Requesting shadowed V1 model succeeds without calling V2 verifier
+            var v1Detail = await fixture.Controller.GetModel("alpha", CancellationToken.None, source: "models_v1");
+            var v1Entry = Assert.IsType<ModelCatalogEntry>(Assert.IsType<OkObjectResult>(v1Detail).Value);
+            Assert.Equal("alpha", v1Entry.Id);
+            Assert.Equal("models_v1", v1Entry.Source);
+            Assert.Equal("v1", v1Entry.Format);
+            Assert.Equal(0, fixture.VerifierCalls);
+
+            // Requesting V2 model explicitly resolves models_v2
+            var v2Detail = await fixture.Controller.GetModel("alpha", CancellationToken.None, source: "models_v2");
+            var v2Entry = Assert.IsType<ModelCatalogEntry>(Assert.IsType<OkObjectResult>(v2Detail).Value);
+            Assert.Equal("models_v2", v2Entry.Source);
+            Assert.Equal("v2", v2Entry.Format);
+            Assert.Equal(1, fixture.VerifierCalls);
+
+            // Missing in specified source returns 404 without cross-source fallback
+            Assert.IsType<NotFoundObjectResult>(
+                await fixture.Controller.GetModel("beta", CancellationToken.None, source: "models_v1"));
+            Assert.IsType<NotFoundObjectResult>(
+                await fixture.Controller.VerifyModel("beta", CancellationToken.None, source: "models_v1"));
+            Assert.IsType<NotFoundObjectResult>(
+                await fixture.Controller.VerifyModelFromQuery("beta", CancellationToken.None, source: "models_v1"));
+            Assert.Equal(1, fixture.VerifierCalls);
+
+            // Verify endpoints support source=models_v1 for shadowed model
+            var verifyV1 = await fixture.Controller.VerifyModel("alpha", CancellationToken.None, source: "models_v1");
+            Assert.Equal("models_v1", Assert.IsType<ModelCatalogEntry>(Assert.IsType<OkObjectResult>(verifyV1).Value).Source);
+
+            var verifyQueryV1 = await fixture.Controller.VerifyModelFromQuery("alpha", CancellationToken.None, source: "models_v1");
+            Assert.Equal("models_v1", Assert.IsType<ModelCatalogEntry>(Assert.IsType<OkObjectResult>(verifyQueryV1).Value).Source);
+            Assert.Equal(1, fixture.VerifierCalls);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" ")]
+        [InlineData("v1")]
+        [InlineData("models_v3")]
+        [InlineData("MODELS_V1")]
+        public async Task GetModel_AndVerify_InvalidSource_ReturnBadRequestWithoutCallingVerifier(string invalidSource)
+        {
+            using var fixture = new ControllerFixture();
+
+            Assert.IsType<BadRequestObjectResult>(
+                await fixture.Controller.GetModel("alpha", CancellationToken.None, source: invalidSource));
+            Assert.IsType<BadRequestObjectResult>(
+                await fixture.Controller.VerifyModel("alpha", CancellationToken.None, source: invalidSource));
+            Assert.IsType<BadRequestObjectResult>(
+                await fixture.Controller.VerifyModelFromQuery("alpha", CancellationToken.None, source: invalidSource));
+            Assert.Equal(0, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task GetCurrent_ValidatesOnlyResolvedDefaultModel()
+        {
+            using var fixture = new ControllerFixture();
+
+            var result = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+
+            Assert.True(doc.RootElement.GetProperty("found").GetBoolean());
+            Assert.Equal("alpha", doc.RootElement.GetProperty("modelId").GetString());
+            // Fixture contains both alpha and beta under models_v2; GetCurrent must only verify alpha.
+            Assert.Equal(1, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task GetCurrent_HonorsDefaultAvatarUseEngineV2Override_OnCollidingV1Model()
+        {
+            using var fixture = new ControllerFixture();
+            fixture.WriteV1Model("alpha", complete: true);
+            fixture.Config.UseEngineV2 = true;
+            fixture.Config.DefaultAvatarId = "alpha";
+            fixture.Config.Avatars.Add(new Avatar { Id = "alpha", UseEngineV2 = false });
+
+            var result = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            Assert.Equal("alpha", root.GetProperty("defaultAvatarId").GetString());
+            Assert.Equal("v1", root.GetProperty("engine").GetString());
+            Assert.Equal("models_v1", root.GetProperty("expectedSource").GetString());
+            Assert.True(root.GetProperty("found").GetBoolean());
+            Assert.Equal("alpha", root.GetProperty("modelId").GetString());
+            Assert.Equal("models_v1", root.GetProperty("source").GetString());
+            Assert.Equal("v1", root.GetProperty("format").GetString());
+            Assert.Equal(0, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task GetCurrent_HonorsDefaultAvatarModelIdAndEngineOverride()
+        {
+            using var fixture = new ControllerFixture();
+            fixture.Config.UseEngineV2 = false;
+            fixture.Config.DefaultAvatarId = "voice_a";
+            fixture.Config.Avatars.Add(new Avatar
+            {
+                Id = "voice_a",
+                UseEngineV2 = true,
+                ModelId = " beta "
+            });
+
+            var result = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            Assert.Equal("voice_a", root.GetProperty("defaultAvatarId").GetString());
+            Assert.Equal("v2", root.GetProperty("engine").GetString());
+            Assert.Equal("models_v2", root.GetProperty("expectedSource").GetString());
+            Assert.True(root.GetProperty("found").GetBoolean());
+            Assert.Equal("beta", root.GetProperty("modelId").GetString());
+            Assert.Equal("models_v2", root.GetProperty("source").GetString());
+            Assert.Equal("v5", root.GetProperty("format").GetString());
+            Assert.Equal(1, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task GetCurrent_DoesNotFallbackAcrossSources_WhenMissingInExpectedSource()
+        {
+            using var fixture = new ControllerFixture();
+            // models_v2/alpha exists, but models_v1/alpha does not.
+            fixture.Config.UseEngineV2 = false;
+            fixture.Config.DefaultAvatarId = "alpha";
+
+            var result = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = JsonSerializer.Serialize(ok.Value, CamelCaseOptions);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            Assert.Equal("v1", root.GetProperty("engine").GetString());
+            Assert.Equal("models_v1", root.GetProperty("expectedSource").GetString());
+            Assert.False(root.GetProperty("found").GetBoolean());
+            Assert.Equal("alpha", root.GetProperty("modelId").GetString());
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("source").ValueKind);
+            Assert.Equal(0, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task GetCurrent_MatchesRouterFirstAvatarAndDirectoryFallback()
+        {
+            using var fixture = new ControllerFixture();
+            fixture.Config.UseEngineV2 = true;
+            fixture.Config.DefaultAvatarId = "unlisted";
+            fixture.Config.Avatars.Add(new Avatar { Id = "beta" });
+
+            // DefaultAvatarId does not match any configured avatar, so GetDefaultAvatar() picks first ("beta"),
+            // and models_v2/beta exists -> resolves to "beta".
+            var firstResult = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var firstJson = JsonSerializer.Serialize(Assert.IsType<OkObjectResult>(firstResult).Value, CamelCaseOptions);
+            using (var doc = JsonDocument.Parse(firstJson))
+            {
+                Assert.True(doc.RootElement.GetProperty("found").GetBoolean());
+                Assert.Equal("beta", doc.RootElement.GetProperty("modelId").GetString());
+            }
+            Assert.Equal(1, fixture.VerifierCalls);
+
+            // When first avatar has no explicit ModelId and no directory under models_v2, fall back to DefaultAvatarId.
+            fixture.Config.DefaultAvatarId = "alpha";
+            fixture.Config.Avatars.Clear();
+            fixture.Config.Avatars.Add(new Avatar { Id = "no_dir_avatar" });
+
+            var fallbackResult = await fixture.Controller.GetCurrent(CancellationToken.None);
+            var fallbackJson = JsonSerializer.Serialize(Assert.IsType<OkObjectResult>(fallbackResult).Value, CamelCaseOptions);
+            using (var doc = JsonDocument.Parse(fallbackJson))
+            {
+                Assert.True(doc.RootElement.GetProperty("found").GetBoolean());
+                Assert.Equal("alpha", doc.RootElement.GetProperty("modelId").GetString());
+            }
+            Assert.Equal(2, fixture.VerifierCalls);
         }
     }
 }

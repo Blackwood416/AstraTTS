@@ -152,8 +152,16 @@ namespace AstraTTS.Web.Services
             _timeProvider = timeProvider ?? TimeProvider.System;
         }
 
+        public const string SourceModelsV2 = "models_v2";
+        public const string SourceModelsV1 = "models_v1";
+
         /// <summary>模型 ID 白名单：仅允许 [A-Za-z0-9_.-]+，拒绝路径分隔符与 ".."。</summary>
         public static bool ValidateModelId(string? modelId) => WebInputValidation.IsValidResourceId(modelId);
+
+        /// <summary>模型来源白名单：仅允许 models_v2 或 models_v1。</summary>
+        public static bool ValidateSource(string? source) =>
+            string.Equals(source, SourceModelsV2, StringComparison.Ordinal)
+            || string.Equals(source, SourceModelsV1, StringComparison.Ordinal);
 
         /// <summary>检查 verify_model_dir.py 与可用 Python 解释器是否就绪。</summary>
         public ModelVerifierStatus GetVerifierStatus()
@@ -237,12 +245,17 @@ namespace AstraTTS.Web.Services
                 _timeProvider.GetUtcNow());
         }
 
-        /// <summary>按 ID 获取单个模型；ID 非法或目录不存在时返回 null。</summary>
-        public async Task<ModelCatalogEntry?> GetModelAsync(string modelId, bool refresh, CancellationToken cancellationToken)
+        /// <summary>按 ID（及可选来源）获取单个模型；ID/来源非法或目录不存在时返回 null。</summary>
+        public async Task<ModelCatalogEntry?> GetModelAsync(
+            string modelId,
+            bool refresh,
+            CancellationToken cancellationToken,
+            string? source = null)
         {
             if (!ValidateModelId(modelId)) return null;
-            if (!TryResolveModelDirectory(modelId, out var modelDir, out var source)) return null;
-            return await GetOrValidateAsync(modelId, modelDir, source, refresh, cancellationToken).ConfigureAwait(false);
+            if (source is not null && !ValidateSource(source)) return null;
+            if (!TryResolveModelDirectory(modelId, source, out var modelDir, out var resolvedSource)) return null;
+            return await GetOrValidateAsync(modelId, modelDir, resolvedSource, refresh, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>清除缓存；modelId 为空时清除全部，否则仅清除该模型。</summary>
@@ -266,9 +279,9 @@ namespace AstraTTS.Web.Services
         private List<ModelDirectoryDescriptor> EnumerateModelDirectories()
         {
             var result = new List<ModelDirectoryDescriptor>();
-            var seenIds = new HashSet<string>(StringComparer.Ordinal);
-            AddDirectories(_config.ModelsV2BaseDir, "models_v2", result, seenIds);
-            AddDirectories(_config.ModelsV1BaseDir, "models_v1", result, seenIds);
+            var seenKeys = new HashSet<(string Source, string Id)>();
+            AddDirectories(_config.ModelsV2BaseDir, SourceModelsV2, result, seenKeys);
+            AddDirectories(_config.ModelsV1BaseDir, SourceModelsV1, result, seenKeys);
             return result;
         }
 
@@ -276,7 +289,7 @@ namespace AstraTTS.Web.Services
             string baseDir,
             string source,
             List<ModelDirectoryDescriptor> result,
-            HashSet<string> seenIds)
+            HashSet<(string Source, string Id)> seenKeys)
         {
             try
             {
@@ -284,7 +297,7 @@ namespace AstraTTS.Web.Services
                 foreach (var dir in Directory.GetDirectories(baseDir))
                 {
                     var id = Path.GetFileName(dir);
-                    if (!ValidateModelId(id) || !seenIds.Add(id!)) continue;
+                    if (!ValidateModelId(id) || !seenKeys.Add((source, id!))) continue;
                     result.Add(new ModelDirectoryDescriptor(id!, Path.GetFullPath(dir), source));
                 }
             }
@@ -294,27 +307,33 @@ namespace AstraTTS.Web.Services
             }
         }
 
-        private bool TryResolveModelDirectory(string modelId, out string modelDir, out string source)
+        private bool TryResolveModelDirectory(string modelId, string? expectedSource, out string modelDir, out string source)
         {
             modelDir = string.Empty;
             source = string.Empty;
 
-            var v2Root = Path.GetFullPath(_config.ModelsV2BaseDir);
-            var v2Dir = Path.GetFullPath(Path.Combine(v2Root, modelId));
-            if (WebInputValidation.IsPathWithinRoot(v2Dir, v2Root) && Directory.Exists(v2Dir))
+            if (expectedSource is null || string.Equals(expectedSource, SourceModelsV2, StringComparison.Ordinal))
             {
-                modelDir = v2Dir;
-                source = "models_v2";
-                return true;
+                var v2Root = Path.GetFullPath(_config.ModelsV2BaseDir);
+                var v2Dir = Path.GetFullPath(Path.Combine(v2Root, modelId));
+                if (WebInputValidation.IsPathWithinRoot(v2Dir, v2Root) && Directory.Exists(v2Dir))
+                {
+                    modelDir = v2Dir;
+                    source = SourceModelsV2;
+                    return true;
+                }
             }
 
-            var v1Root = Path.GetFullPath(_config.ModelsV1BaseDir);
-            var v1Dir = Path.GetFullPath(Path.Combine(v1Root, modelId));
-            if (WebInputValidation.IsPathWithinRoot(v1Dir, v1Root) && Directory.Exists(v1Dir))
+            if (expectedSource is null || string.Equals(expectedSource, SourceModelsV1, StringComparison.Ordinal))
             {
-                modelDir = v1Dir;
-                source = "models_v1";
-                return true;
+                var v1Root = Path.GetFullPath(_config.ModelsV1BaseDir);
+                var v1Dir = Path.GetFullPath(Path.Combine(v1Root, modelId));
+                if (WebInputValidation.IsPathWithinRoot(v1Dir, v1Root) && Directory.Exists(v1Dir))
+                {
+                    modelDir = v1Dir;
+                    source = SourceModelsV1;
+                    return true;
+                }
             }
 
             return false;

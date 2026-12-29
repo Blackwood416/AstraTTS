@@ -486,5 +486,116 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(1, calls);
             Assert.All(all, entry => Assert.NotNull(entry));
         }
+
+        [Fact]
+        public async Task GetCatalogAsync_WithCollidingV1AndV2Ids_ReturnsBothEntries()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            var verifierCalls = new List<string>();
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (dir, _) =>
+                {
+                    verifierCalls.Add(dir);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            var catalog = await service.GetCatalogAsync(false, CancellationToken.None);
+
+            Assert.Equal(2, catalog.Count);
+            Assert.Single(verifierCalls);
+
+            var v2 = catalog.Models[0];
+            Assert.Equal("shared", v2.Id);
+            Assert.Equal("models_v2", v2.Source);
+            Assert.Equal("v2", v2.Format);
+            Assert.True(v2.Valid);
+
+            var v1 = catalog.Models[1];
+            Assert.Equal("shared", v1.Id);
+            Assert.Equal("models_v1", v1.Source);
+            Assert.Equal("v1", v1.Format);
+            Assert.True(v1.Valid);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_WithSourceFilter_ResolvesRequestedSourceWithoutCrossSourceFallback()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            temp.WriteV2Model("only_v2", V2ConfigJson);
+            temp.WriteV1Model("only_v1", complete: true);
+
+            var calls = 0;
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (_, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            // Explicit models_v1 resolves shadowed V1 entry without invoking V2 verifier
+            var sharedV1 = await service.GetModelAsync("shared", false, CancellationToken.None, source: "models_v1");
+            Assert.NotNull(sharedV1);
+            Assert.Equal("models_v1", sharedV1!.Source);
+            Assert.Equal("v1", sharedV1.Format);
+            Assert.Equal(0, calls);
+
+            // Explicit models_v2 resolves V2 entry
+            var sharedV2 = await service.GetModelAsync("shared", false, CancellationToken.None, source: "models_v2");
+            Assert.NotNull(sharedV2);
+            Assert.Equal("models_v2", sharedV2!.Source);
+            Assert.Equal("v2", sharedV2.Format);
+            Assert.Equal(1, calls);
+
+            // Omitting source preserves models_v2-first fallback behavior (and hits cache)
+            var sharedDefault = await service.GetModelAsync("shared", false, CancellationToken.None);
+            Assert.NotNull(sharedDefault);
+            Assert.Equal("models_v2", sharedDefault!.Source);
+            Assert.Equal(1, calls);
+
+            var onlyV1Default = await service.GetModelAsync("only_v1", false, CancellationToken.None);
+            Assert.NotNull(onlyV1Default);
+            Assert.Equal("models_v1", onlyV1Default!.Source);
+
+            // Explicit source never falls back to opposite source
+            Assert.Null(await service.GetModelAsync("only_v2", false, CancellationToken.None, source: "models_v1"));
+            Assert.Null(await service.GetModelAsync("only_v1", false, CancellationToken.None, source: "models_v2"));
+            Assert.Equal(1, calls);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" ")]
+        [InlineData("v2")]
+        [InlineData("models_v3")]
+        [InlineData("MODELS_V2")]
+        public async Task GetModelAsync_RejectsInvalidSource_WithoutCallingVerifier(string invalidSource)
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            var calls = 0;
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (_, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            var entry = await service.GetModelAsync("shared", false, CancellationToken.None, source: invalidSource);
+
+            Assert.Null(entry);
+            Assert.Equal(0, calls);
+            Assert.False(ModelCatalogService.ValidateSource(invalidSource));
+        }
     }
 }
