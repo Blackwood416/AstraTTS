@@ -156,6 +156,23 @@ public sealed partial class SafetensorsGptStepF32
         }
     }
 
+    public void PauseDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            if (_activeSessions > 0) _activeSessions--;
+            Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    public void ResumeDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            _activeSessions++;
+        }
+    }
+
     private void InitBatch(int? batchSize)
     {
         int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_SIZE"), out int eb) ? eb : 0;
