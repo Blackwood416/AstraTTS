@@ -41,6 +41,15 @@ public interface IGptStep
     void EndDecodeSession() { }
 
     /// <summary>
+    /// Temporarily pauses an active autoregressive decode session (for example during a synchronous
+    /// acoustic decode call) so peer requests do not wait in the batch leader loop.
+    /// </summary>
+    void PauseDecodeSession() => EndDecodeSession();
+
+    /// <summary>Resumes a previously paused autoregressive decode session.</summary>
+    void ResumeDecodeSession() => BeginDecodeSession();
+
+    /// <summary>
     /// Runs one decoding step, optionally writing the per-layer new K/V rows into caller-owned
     /// buffers of length <c>24 * 512</c> each to avoid per-step heap allocations.
     /// </summary>
@@ -136,16 +145,22 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         private readonly int _threads;
         private readonly int _helpers;
         private readonly Thread[] _workers;
-        private readonly ManualResetEventSlim _wakeEvent = new(false);
+        private readonly ManualResetEventSlim[] _wakeEvents;
+        private readonly int[] _workerSessions;
         private Action<int>? _job;
         private int _session;
         private int _gen;
         private int _done;
         private int _exited;
+        private int _activeThreads = 1;
+        private int _activeHelpers;
+        private int _lastSessionThreads;
         private bool _active;
         private int _disposed;
 
         public int ThreadCount => _threads;
+        public int ActiveThreadCount => Volatile.Read(ref _activeThreads);
+        public int LastSessionThreads => Volatile.Read(ref _lastSessionThreads);
         public bool IsActive => Volatile.Read(ref _active);
 
         public StepWorkerPool(int threads)
@@ -153,10 +168,14 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             _threads = Math.Max(1, threads);
             _helpers = _threads - 1;
             _workers = new Thread[_helpers];
+            _wakeEvents = new ManualResetEventSlim[_helpers];
+            _workerSessions = new int[_helpers];
             for (int i = 0; i < _helpers; i++)
             {
+                var wakeEvent = new ManualResetEventSlim(false);
+                _wakeEvents[i] = wakeEvent;
                 int tid = i + 1;
-                var t = new Thread(() => WorkerLoop(tid))
+                var t = new Thread(() => WorkerLoop(tid, wakeEvent))
                 {
                     IsBackground = true,
                     Name = $"AstraTTS.GptStep.{tid}",
@@ -166,14 +185,15 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             }
         }
 
-        private void WorkerLoop(int tid)
+        private void WorkerLoop(int tid, ManualResetEventSlim wakeEvent)
         {
+            int workerIndex = tid - 1;
             int lastSession = 0;
             while (true)
             {
-                _wakeEvent.Wait();
+                wakeEvent.Wait();
                 if (Volatile.Read(ref _disposed) != 0) return;
-                int s = Volatile.Read(ref _session);
+                int s = Volatile.Read(ref _workerSessions[workerIndex]);
                 if (!Volatile.Read(ref _active) || s == lastSession)
                 {
                     Thread.Yield();
@@ -209,21 +229,33 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             }
         }
 
-        public void BeginSession()
+        public int BeginSession(int maxThreads)
         {
-            if (_helpers == 0) return;
+            int activeThreads = Math.Clamp(maxThreads, 1, _threads);
+            int activeHelpers = activeThreads - 1;
+            Volatile.Write(ref _activeThreads, activeThreads);
+            Volatile.Write(ref _activeHelpers, activeHelpers);
+            Volatile.Write(ref _lastSessionThreads, activeThreads);
+            if (activeHelpers == 0) return activeThreads;
+
             Volatile.Write(ref _gen, 0);
             Volatile.Write(ref _exited, 0);
             Volatile.Write(ref _done, 0);
+            int newSession = _session + 1;
+            for (int i = 0; i < activeHelpers; i++)
+                Volatile.Write(ref _workerSessions[i], newSession);
             Volatile.Write(ref _active, true);
-            Interlocked.Increment(ref _session);
-            _wakeEvent.Set();
+            Volatile.Write(ref _session, newSession);
+            for (int i = 0; i < activeHelpers; i++)
+                _wakeEvents[i].Set();
+            return activeThreads;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dispatch(Action<int> job)
         {
-            if (_helpers == 0)
+            int activeHelpers = _activeHelpers;
+            if (activeHelpers == 0)
             {
                 job(0);
                 return;
@@ -233,7 +265,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
             Interlocked.Increment(ref _gen);
             job(0);
             int spins = 0;
-            while (Volatile.Read(ref _done) < _helpers)
+            while (Volatile.Read(ref _done) < activeHelpers)
             {
                 if (spins < 16384)
                 {
@@ -249,13 +281,14 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
 
         public void EndSession()
         {
-            if (_helpers == 0) return;
-            // Every Dispatch waited for all helpers to finish, so all helpers are inside
+            int activeHelpers = _activeHelpers;
+            if (activeHelpers == 0) return;
+            // Every Dispatch waited for all active helpers to finish, so they are inside
             // WorkerLoop's inner while(_active) loop; wait until all observe !_active before
-            // resetting _wakeEvent to avoid any lost-wakeup race.
+            // resetting their wake events to avoid any lost-wakeup race.
             Volatile.Write(ref _active, false);
             int spins = 0;
-            while (Volatile.Read(ref _exited) < _helpers)
+            while (Volatile.Read(ref _exited) < activeHelpers)
             {
                 if (spins < 16384)
                 {
@@ -267,16 +300,17 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
                     Thread.Yield();
                 }
             }
-            _wakeEvent.Reset();
+            for (int i = 0; i < activeHelpers; i++)
+                _wakeEvents[i].Reset();
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             Volatile.Write(ref _active, false);
-            _wakeEvent.Set();
+            foreach (var ev in _wakeEvents) ev.Set();
             foreach (var w in _workers) w.Join();
-            _wakeEvent.Dispose();
+            foreach (var ev in _wakeEvents) ev.Dispose();
         }
     }
 
@@ -304,6 +338,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
 
     public string ComputeBackend => NativeBlas.BackendName;
     public int StepThreads => _pool.ThreadCount;
+    internal int LastStepThreads => _pool.LastSessionThreads;
 
     public static SafetensorsGptStep Load(string weightsPath) => Load(weightsPath, null);
 
@@ -430,7 +465,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         }
 
         int envThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS"), out int et) ? et : DefaultStepThreads;
-        int threads = Math.Clamp(envThreads, 1, Math.Max(1, NativeBlas.Threads));
+        int threads = Math.Clamp(envThreads, 1, Math.Max(1, NativeBlas.ConfiguredThreads));
         _pool = new StepWorkerPool(threads);
         InitBatch(batchSize);
     }
@@ -479,7 +514,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
                 _hidden[c] = _audioEmbedding[tokenBase + c] + _audioAlpha * _positionTable[posBase + c];
 
             // 2. 24 layers + predict inside a single spin-barrier session (0% CPU between steps).
-            _pool.BeginSession();
+            _pool.BeginSession(NativeBlas.Threads);
             try
             {
                 for (int n = 0; n < Layers; n++)
@@ -650,7 +685,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         int writePos, int validLen, float[] kNew, float[] vNew, int newBase)
     {
         long layerCacheBase = (long)layerIndex * CacheSeq * Hidden;
-        int threads = _pool.ThreadCount;
+        int threads = _pool.ActiveThreadCount;
 
         void HeadChunk(int tid)
         {
@@ -775,7 +810,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         if (w.Packed4 != null)
         {
             int blocks = outDim / 4;
-            int threads = _pool.ThreadCount;
+            int threads = _pool.ActiveThreadCount;
             _pool.Dispatch(tid =>
             {
                 int b0 = tid * blocks / threads;

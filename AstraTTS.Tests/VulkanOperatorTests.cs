@@ -690,6 +690,81 @@ namespace AstraTTS.Tests
         }
 
         [SkippableFact]
+        public void VulkanVocoderOps_ConvGemm_OutputActivationAndNonMod16InC_Parity()
+        {
+            using var ctx = TryCreateContext();
+            if (ctx == null) return;
+            Skip.If(!ctx.SupportsPushDescriptors, "VK_KHR_push_descriptor unavailable");
+            using var ops = MakeOps(ctx, out var cache, out var cachePath);
+            try
+            {
+                var cases = new (int frames, int inC, int outC, int kernel, int dilation, bool addRes, float slope, VulkanActivation outAct, float outParam)[]
+                {
+                    // Conformer Ffn1 shape (ReLU = LeakyRelu with slope 0)
+                    (71, 192, 768, 3, 1, false, 1.0f, VulkanActivation.LeakyRelu, 0.0f),
+                    // LeakyRelu output activation with non-zero slope, with and without residual, tail rows/cols
+                    (19, 32,  44,  3, 1, false, 1.0f, VulkanActivation.LeakyRelu, 0.1f),
+                    (67, 48,  68,  3, 3, true,  0.1f, VulkanActivation.LeakyRelu, 0.2f),
+                    // V5 vocoder conv_pre shape (inC=100, inC%16!=0, inC%4==0)
+                    (13, 100, 512, 7, 1, false, 1.0f, VulkanActivation.None,      0.0f),
+                    // Full 64-row tile + tail with inC%16!=0 and output ReLU
+                    (64, 100, 128, 7, 1, false, 1.0f, VulkanActivation.LeakyRelu, 0.0f),
+                    (23, 12,  20,  5, 2, true,  0.1f, VulkanActivation.LeakyRelu, 0.05f),
+                };
+                int seed = 450;
+                foreach (var c in cases)
+                {
+                    int pad = (c.kernel * c.dilation - c.dilation) / 2;
+                    int tapStride = ((c.inC * c.outC * 4 + 255) & ~255) / 4;
+                    var xData = Rand(c.frames * c.inC, seed++);
+                    var wData = Rand(c.kernel * tapStride, seed++);
+                    var bData = Rand(c.outC, seed++);
+                    var rData = Rand(c.frames * c.outC, seed++);
+                    using var xBuf = UploadFloats(ctx, xData);
+                    using var wBuf = UploadFloats(ctx, wData);
+                    using var bBuf = UploadFloats(ctx, bData);
+                    using var rBuf = UploadFloats(ctx, rData);
+                    using var yBuf = AllocFloats(ctx, c.frames * c.outC);
+
+                    var rec = new VulkanGraphRecorder(ctx, ops);
+                    rec.Begin();
+                    VulkanVocoderOps.ConvGemm(rec, VulkanBufferSlice.Whole(xBuf), VulkanBufferSlice.Whole(wBuf),
+                        VulkanBufferSlice.Whole(bBuf), VulkanBufferSlice.Whole(rBuf), VulkanBufferSlice.Whole(yBuf),
+                        (uint)c.frames, (uint)c.inC, (uint)c.outC, (uint)c.kernel, (uint)c.dilation, (uint)pad,
+                        (uint)tapStride, c.addRes, c.slope, c.outAct, c.outParam);
+                    rec.EndAndWait();
+                    Assert.Equal(1, rec.DispatchCount);
+
+                    var expected = CpuConv1d(xData, wData, bData, rData, c.frames, c.inC, c.outC, c.kernel, c.dilation, pad, tapStride, c.addRes, c.slope);
+                    if (c.outAct == VulkanActivation.LeakyRelu)
+                    {
+                        for (int i = 0; i < expected.Length; i++)
+                            if (expected[i] < 0f) expected[i] *= c.outParam;
+                    }
+                    AssertRel(expected, ReadFloats(yBuf, expected.Length), 1e-5, 1e-5,
+                        $"conv1d_gemm T={c.frames} C={c.inC}->{c.outC} k={c.kernel} d={c.dilation} res={c.addRes} outAct={c.outAct}({c.outParam})");
+                }
+
+                // Unsupported output activation must be rejected.
+                var dummyRec = new VulkanGraphRecorder(() => true, onBegin: () => { }, onEndAndWait: () => { });
+                dummyRec.Begin();
+                Assert.Throws<ArgumentException>(() =>
+                    VulkanVocoderOps.ConvGemm(dummyRec, default, default, default, default, default,
+                        16, 16, 16, 3, 1, 1, 256, false, 1f, VulkanActivation.GeluTanh, 0f));
+                // Non-multiple-of-4 inC must be rejected.
+                Assert.Throws<ArgumentException>(() =>
+                    VulkanVocoderOps.ConvGemm(dummyRec, default, default, default, default, default,
+                        16, 10, 16, 3, 1, 1, 160, false, 1f, VulkanActivation.None, 0f));
+                dummyRec.EndAndWait();
+            }
+            finally
+            {
+                ops.Dispose(); cache.Dispose();
+                try { File.Delete(cachePath); } catch { }
+            }
+        }
+
+        [SkippableFact]
         public void VulkanCfmOps_MatVecBiasFp16W_SingleAndBatchParity()
         {
             using var ctx = TryCreateContext();

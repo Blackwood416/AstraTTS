@@ -40,40 +40,7 @@ namespace AstraTTS.Tests
             return (T)field.GetValue(target)!;
         }
 
-        private static readonly string SharedJiebaDir = CreateSharedJiebaDir();
-
-        private static string CreateSharedJiebaDir()
-        {
-            string projectDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-            string realJiebaDir = Path.Combine(projectDir, "resources", "shared", "g2p", "dicts", "chinese", "jieba");
-            if (Directory.Exists(realJiebaDir) && File.Exists(Path.Combine(realJiebaDir, "pos_prob_start.json")))
-                return realJiebaDir;
-
-            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-            string jiebaPkgRoot = Path.Combine(nugetRoot, "jieba.net");
-            if (Directory.Exists(jiebaPkgRoot))
-            {
-                foreach (var verDir in Directory.GetDirectories(jiebaPkgRoot).OrderByDescending(d => d))
-                {
-                    string resDir = Path.Combine(verDir, "Resources");
-                    if (File.Exists(Path.Combine(resDir, "pos_prob_start.json")))
-                        return resDir;
-                }
-            }
-
-            string dir = Path.Combine(Path.GetTempPath(), $"astratts_v2_chunk_jieba_{Environment.ProcessId}");
-            Directory.CreateDirectory(dir);
-            File.WriteAllText(Path.Combine(dir, "dict.txt"),
-                "你好 100 n\n世界 100 n\n测试 100 n\n中文 100 n\n他说 100 v\n一 100 m\n二 100 m\n三 100 m\n");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
-            File.WriteAllText(Path.Combine(dir, "pos_prob_emit.json"), "{\"S-n\": {}}");
-            File.WriteAllText(Path.Combine(dir, "char_state_tab.json"), "{}");
-            File.WriteAllText(Path.Combine(dir, "prob_trans.json"), "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
-            File.WriteAllText(Path.Combine(dir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
-            return dir;
-        }
+        private static readonly string SharedJiebaDir = TestJiebaResources.ResolveJiebaDir();
 
         /// <summary>创建仅包含少量常用词条的临时 G2P 词典，避免依赖外部 resources/shared/g2p。</summary>
         private static (ChineseG2P Zh, EnglishG2P En, MixedLanguageG2P Mixed) CreateMinimalG2P(
@@ -243,7 +210,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private sealed class RecordingSovits : ISovits
+        internal sealed class RecordingSovits : ISovits
         {
             public string ComputeBackend => "fake";
             public int CallCount { get; private set; }
@@ -355,13 +322,22 @@ namespace AstraTTS.Tests
 
                     var result = await tts.PredictAsync(tenSentences, options);
 
+                    int expectedPauseSamples = AudioBoundaryStitcher.MsToSamples(
+                        tts.SamplingRate, AudioBoundaryStitcher.DefaultSentencePauseMs);
+                    int expectedTotalSamples = 10 * 12 * 4 + 9 * expectedPauseSamples;
+
                     Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
                     Assert.Equal(10, sovits.CallCount);
                     Assert.Equal(10 * 12, result.TokenCount);
-                    Assert.Equal(10 * 12 * 4, result.Audio.Length);
-                    // 验证音频严格按句子顺序拼接（第 1 句填充 1.0f，第 10 句填充 10.0f）
-                    Assert.Equal(1f, result.Audio[0]);
-                    Assert.Equal(10f, result.Audio[^1]);
+                    Assert.Equal(expectedTotalSamples, result.Audio.Length);
+
+                    // 验证第 1 句到第 2 句之间存在准确长度的静音停顿，且末句后无尾随静音
+                    int firstPauseStart = 12 * 4;
+                    Assert.Equal(0f, result.Audio[firstPauseStart - 1], precision: 5);
+                    for (int i = firstPauseStart; i < firstPauseStart + expectedPauseSamples; i++)
+                        Assert.Equal(0f, result.Audio[i]);
+                    Assert.True(result.Audio[0] > 0f && result.Audio[0] <= 1f);
+                    Assert.True(result.Audio[^1] > 0f && result.Audio[^1] <= 10f);
 
                     Assert.NotNull(result.Stats);
                     Assert.Equal(result.Audio.Length, result.Stats!.AudioSamples);
@@ -394,11 +370,16 @@ namespace AstraTTS.Tests
                         received.Add(chunk);
                     }
 
+                    int expectedPauseSamples = AudioBoundaryStitcher.MsToSamples(
+                        tts.SamplingRate, AudioBoundaryStitcher.DefaultSentencePauseMs);
+                    int expectedTotalSamples = 10 * 12 * 4 + 9 * expectedPauseSamples;
+
                     Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
                     Assert.Equal(10, sovits.CallCount);
-                    Assert.Equal(10 * 12 * 4, received.Sum(c => c.Length));
-                    Assert.Equal(1f, received.First()[0]);
-                    Assert.Equal(10f, received.Last()[^1]);
+                    Assert.Equal(expectedTotalSamples, received.Sum(c => c.Length));
+                    float[] flattened = received.SelectMany(c => c).ToArray();
+                    Assert.True(flattened[0] > 0f && flattened[0] <= 1f);
+                    Assert.True(flattened[^1] > 0f && flattened[^1] <= 10f);
 
                     // 验证 CancellationToken 生效（收到第一句后取消，不应继续合成后续句子）
                     using var cts = new CancellationTokenSource();
@@ -423,6 +404,45 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task PredictAsyncAndStream_ZeroPauseAndFade_ReproducesExactRawConcatenation()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_raw_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, _, _) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    string tenSentences = string.Join("", Enumerable.Range(1, 10).Select(i => "你好世界。"));
+                    var options = new TtsOptions
+                    {
+                        Speed = 1.0f,
+                        StreamingChunkSize = 24,
+                        SentencePauseMs = 0,
+                        BoundaryFadeMs = 0
+                    };
+
+                    var batch = await tts.PredictAsync(tenSentences, options);
+                    Assert.Equal(10 * 12 * 4, batch.Audio.Length);
+                    Assert.Equal(1f, batch.Audio[0]);
+                    Assert.Equal(10f, batch.Audio[^1]);
+
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(tenSentences, options))
+                        streamChunks.Add(c);
+
+                    float[] streamed = streamChunks.SelectMany(c => c).ToArray();
+                    Assert.Equal(batch.Audio.Length, streamed.Length);
+                    Assert.Equal(11f, streamed[0]);
+                    Assert.Equal(20f, streamed[^1]);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
         public async Task PredictAsync_SingleOversizedSentence_TriggersSecondaryChunkingAndCompletes()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_long_{Guid.NewGuid():N}");
@@ -434,25 +454,69 @@ namespace AstraTTS.Tests
                 {
                     // 单句无句号，仅含逗号，音素总数远超 maxTargetPhones (31)
                     string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
-                    var options = new TtsOptions { Speed = 1.0f };
+                    // 显式指定较大的句间停顿 (500ms = 16000 样本) 与短交叉淡入淡出 (1ms = 32 样本)，
+                    // 验证超长单句次级切分仅做短交叉淡入淡出，绝不插入整句静音停顿。
+                    var options = new TtsOptions { Speed = 1.0f, SentencePauseMs = 500, BoundaryFadeMs = 1 };
 
                     var result = await tts.PredictAsync(longSentence, options);
 
-                    Assert.True(gptEnc.RecordedTextLengths.Count > 1, "单句超长时应触发次级切分");
+                    int subChunks = gptEnc.RecordedTextLengths.Count;
+                    Assert.True(subChunks > 1, "单句超长时应触发次级切分");
                     Assert.All(gptEnc.RecordedTextLengths, totalTextLen =>
                     {
                         // totalTextLen = refPhoneLen (10) + chunkPhoneLen
                         int chunkPhoneLen = totalTextLen - 10;
                         Assert.True(chunkPhoneLen <= 31, $"切分后的块音素数 {chunkPhoneLen} 超过预算 31");
                     });
-                    Assert.Equal(gptEnc.RecordedTextLengths.Count * 10, result.TokenCount);
+                    Assert.Equal(subChunks * 10, result.TokenCount);
                     Assert.NotEmpty(result.Audio);
 
-                    // 同样验证 PredictStreamAsync
+                    int fadeSamples = AudioBoundaryStitcher.MsToSamples(tts.SamplingRate, 1); // 32
+                    int expectedCrossfadedLen = subChunks * (10 * 4) - (subChunks - 1) * fadeSamples;
+                    Assert.Equal(expectedCrossfadedLen, result.Audio.Length);
+
+                    // 同样验证 PredictStreamAsync 与批处理长度完全一致
                     var streamChunks = new List<float[]>();
                     await foreach (var c in tts.PredictStreamAsync(longSentence, options))
                         streamChunks.Add(c);
                     Assert.Equal(result.Audio.Length, streamChunks.Sum(c => c.Length));
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictAsyncAndStream_48kHzSamplingRate_ScalesPauseSamplesCorrectly()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_48k_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, _, _) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                    SetPrivateField(inner, "_modelConfig", new V2ModelConfig
+                    {
+                        Data = new DataConfig { SamplingRate = 48000 }
+                    });
+
+                    string twoSentences = "你好世界。你好世界。";
+                    var options = new TtsOptions { Speed = 1.0f, SentencePauseMs = 100, BoundaryFadeMs = 0 };
+
+                    Assert.Equal(48000, tts.SamplingRate);
+                    var batch = await tts.PredictAsync(twoSentences, options);
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(twoSentences, options))
+                        streamChunks.Add(c);
+
+                    // 100ms @ 48 kHz = 4800 silence samples
+                    int expectedLen = 2 * (12 * 4) + 4800;
+                    Assert.Equal(48000, batch.SampleRate);
+                    Assert.Equal(expectedLen, batch.Audio.Length);
+                    Assert.Equal(expectedLen, streamChunks.Sum(c => c.Length));
                 }
             }
             finally
@@ -502,6 +566,81 @@ namespace AstraTTS.Tests
             Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en alpha beta gamma delta}", out var l7, out var r7));
             Assert.Equal("{en alpha beta}", l7);
             Assert.Equal("{en gamma delta}", r7);
+        }
+
+        [Fact]
+        public void TrySplitOversizedChunk_PreservesNumericSeparatorsAndPairedPunctuation()
+        {
+            // 1. 千分位逗号（1,000,000）位于中点附近时，不拆开数字，回退到空白或子句逗号
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("The total is 1,000,000 today", out var lNumWs, out var rNumWs));
+            Assert.Equal("The total is", lNumWs);
+            Assert.Equal("1,000,000 today", rNumWs);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Total 1,000,000, tax 200", out var lNumClause, out var rNumClause));
+            Assert.Equal("Total 1,000,000,", lNumClause);
+            Assert.Equal("tax 200", rNumClause);
+
+            // 2. 时间与比例（10:30、10：30、16:9）位于中点附近时，不在数字间冒号处切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Meet at 10:30 sharp", out var lTimeAscii, out var rTimeAscii));
+            Assert.Equal("Meet at", lTimeAscii);
+            Assert.Equal("10:30 sharp", rTimeAscii);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("会议时间 10：30 开始", out var lTimeFullWidth, out var rTimeFullWidth));
+            Assert.Equal("会议时间", lTimeFullWidth);
+            Assert.Equal("10：30 开始", rTimeFullWidth);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Screen 16:9 ratio", out var lRatio, out var rRatio));
+            Assert.Equal("Screen", lRatio);
+            Assert.Equal("16:9 ratio", rRatio);
+
+            // 3. 成对破折号（——）与省略号（……）仅在完整成对标点后切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("这件事——我还没想好", out var lDash, out var rDash));
+            Assert.Equal("这件事——", lDash);
+            Assert.Equal("我还没想好", rDash);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("等等……我再想想吧", out var lEllipsis, out var rEllipsis));
+            Assert.Equal("等等……", lEllipsis);
+            Assert.Equal("我再想想吧", rEllipsis);
+
+            // 4. 非数字间冒号仍正常作为次级标点切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Note: check the list", out var lColon, out var rColon));
+            Assert.Equal("Note:", lColon);
+            Assert.Equal("check the list", rColon);
+
+            // 5. {...} 语言标签内部同样保护数字分隔符、成对标点及连续句末标点
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Total is 1,000,000 today}", out var lTagNum, out var rTagNum));
+            Assert.Equal("{en Total is}", lTagNum);
+            Assert.Equal("{en 1,000,000 today}", rTagNum);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 会议时间10：30，请准时参加}", out var lTagTime, out var rTagTime));
+            Assert.Equal("{zh 会议时间10：30，}", lTagTime);
+            Assert.Equal("{zh 请准时参加}", rTagTime);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Ratio 16:9 screen}", out var lTagRatio, out var rTagRatio));
+            Assert.Equal("{en Ratio 16:9}", lTagRatio);
+            Assert.Equal("{en screen}", rTagRatio);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 这件事——我还没想好}", out var lTagDash, out var rTagDash));
+            Assert.Equal("{zh 这件事——}", lTagDash);
+            Assert.Equal("{zh 我还没想好}", rTagDash);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 等等……我再想想吧}", out var lTagEllipsis, out var rTagEllipsis));
+            Assert.Equal("{zh 等等……}", lTagEllipsis);
+            Assert.Equal("{zh 我再想想吧}", rTagEllipsis);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 真的吗？！我觉得很好}", out var lTagSentenceZh, out var rTagSentenceZh));
+            Assert.Equal("{zh 真的吗？！}", lTagSentenceZh);
+            Assert.Equal("{zh 我觉得很好}", rTagSentenceZh);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Really?! I think so}", out var lTagSentenceEn, out var rTagSentenceEn));
+            Assert.Equal("{en Really?!}", lTagSentenceEn);
+            Assert.Equal("{en I think so}", rTagSentenceEn);
+
+            // 6. 仅有数字分隔符且无空白时，仍由中点兜底切分以保证终止
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("1,000,000", out var lFallback, out var rFallback));
+            Assert.False(string.IsNullOrEmpty(lFallback));
+            Assert.False(string.IsNullOrEmpty(rFallback));
+            Assert.Equal("1,000,000", lFallback + rFallback);
         }
 
         [Fact]
@@ -956,7 +1095,7 @@ namespace AstraTTS.Tests
             return path;
         }
 
-        private sealed class HookableBertEncoder : IBertEncoder
+        internal sealed class HookableBertEncoder : IBertEncoder
         {
             private readonly Action<int>? _onCall;
             private int _callCount;
@@ -981,7 +1120,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private sealed class HookableGptEncoder : IGptEncoder
+        internal sealed class HookableGptEncoder : IGptEncoder
         {
             private readonly Action<int>? _onEncode;
             private int _callCount;
@@ -1015,7 +1154,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private static (TtsEngineV2 Tts, BertBatcher Batcher, RecordingSovits Sovits) CreatePipelineWithBert(
+        internal static (TtsEngineV2 Tts, BertBatcher Batcher, RecordingSovits Sovits) CreatePipelineWithBert(
             string tempDir,
             IBertEncoder bertEncoder,
             IGptEncoder gptEncoder,
@@ -1070,7 +1209,7 @@ namespace AstraTTS.Tests
                     using (tts)
                     {
                         string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
-                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24, SentencePauseMs = 0, BoundaryFadeMs = 0 };
 
                         var streamChunks = new List<float[]>();
                         await foreach (var c in tts.PredictStreamAsync(longSentence, options))
@@ -1138,7 +1277,7 @@ namespace AstraTTS.Tests
                 using (tts)
                 {
                     string text = "你好世界。测试中文。你好世界。";
-                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24, SentencePauseMs = 0, BoundaryFadeMs = 0 };
 
                     var chunks = new List<float[]>();
                     await foreach (var c in tts.PredictStreamAsync(text, options))
@@ -1163,7 +1302,14 @@ namespace AstraTTS.Tests
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
         }
+    }
 
+    [CollectionDefinition("UnobservedTaskException", DisableParallelization = true)]
+    public sealed class UnobservedTaskExceptionCollectionDefinition { }
+
+    [Collection("UnobservedTaskException")]
+    public class V2SentenceChunkingUnobservedExceptionTests
+    {
         [Fact]
         public async Task PredictStreamAsync_CancelledMidStream_CancelsLookaheadAndLeavesFrontendScopeBalanced()
         {
@@ -1173,7 +1319,7 @@ namespace AstraTTS.Tests
                 using var lookaheadEntered = new ManualResetEventSlim(false);
                 using var releaseLookahead = new ManualResetEventSlim(false);
 
-                var bertEncoder = new HookableBertEncoder(idx =>
+                var bertEncoder = new V2SentenceChunkingAndReferenceTests.HookableBertEncoder(idx =>
                 {
                     if (idx == 2)
                     {
@@ -1181,9 +1327,9 @@ namespace AstraTTS.Tests
                         releaseLookahead.Wait(TimeSpan.FromSeconds(15));
                     }
                 });
-                var gptEncoder = new HookableGptEncoder();
+                var gptEncoder = new V2SentenceChunkingAndReferenceTests.HookableGptEncoder();
 
-                var (tts, batcher, _) = CreatePipelineWithBert(
+                var (tts, batcher, _) = V2SentenceChunkingAndReferenceTests.CreatePipelineWithBert(
                     tempDir, bertEncoder, gptEncoder, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
 
                 var unobservedExceptions = new ConcurrentQueue<Exception>();

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using AstraTTS.Inference;
@@ -200,6 +202,62 @@ namespace AstraTTS.Tests
             var cmp = Compare(cVal.FeaTodo, vVal.FeaTodo);
             Assert.True(cmp.RelL2 < 2e-3 && cmp.Cos > 0.99999,
                 $"duplicate-input parity failed: rel={cmp.RelL2:E3} max={cmp.MaxAbs:E3} cos={cmp.Cos:F8}");
+        }
+
+        [SkippableFact]
+        public void VulkanV5Encp_Synthetic_MatchesCpu_FusesConformerFfn1()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_encp_syn_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string path = SyntheticSafetensorsBuilder.WriteV5Encp(tempDir, seed: 502);
+                var cpu = SafetensorsV5Encp.Load(path);
+                using var vk = VulkanV5Encp.Load(path, runtime);
+
+                var recField = typeof(VulkanV5Encp).GetField("_recorder", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var recorder = (VulkanGraphRecorder)recField.GetValue(vk)!;
+                var shaders = new List<string>();
+                recorder.DispatchObserver = s => shaders.Add(s);
+
+                var rng = new Random(43);
+                int tr = 16, tp = 8, tt = 10, pp = 6, pt = 8;
+                var promptSem = new long[tp];
+                var targetSem = new long[tt];
+                var promptPh = new long[pp];
+                var targetPh = new long[pt];
+                for (int i = 0; i < tp; i++) promptSem[i] = rng.Next(1024);
+                for (int i = 0; i < tt; i++) targetSem[i] = rng.Next(1024);
+                for (int i = 0; i < pp; i++) promptPh[i] = rng.Next(732);
+                for (int i = 0; i < pt; i++) targetPh[i] = rng.Next(732);
+                var spec = new float[1025 * tr];
+                for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2 - 1);
+
+                var cpuRes = cpu.Compute(promptSem, promptPh, targetSem, targetPh, spec, tr);
+                var vkRes = vk.Compute(promptSem, promptPh, targetSem, targetPh, spec, tr);
+                recorder.DispatchObserver = null;
+
+                // All 12 Conformer Ffn1 layers (across both prompt & target passes = 24 total) must use fused ConvGemm,
+                // never falling back to PadTime + 3x GemmOffsetAcc + BiasAct.
+                Assert.DoesNotContain("pad_time_f32", shaders);
+                Assert.DoesNotContain("gemm_f32_offset_acc", shaders);
+                Assert.True(shaders.Count(s => s == "conv1d_gemm_f32") >= 24,
+                    $"Expected fused conv1d_gemm_f32 dispatches for Conformer Ffn1 layers, got {shaders.Count(s => s == "conv1d_gemm_f32")}");
+
+                var rRef = Compare(cpuRes.FeaRef, vkRes.FeaRef);
+                var rTodo = Compare(cpuRes.FeaTodo, vkRes.FeaTodo);
+                var rGe = Compare(cpuRes.Ge, vkRes.Ge);
+                Console.WriteLine($"[VulkanV5Encp.Synthetic] dispatches={shaders.Count} convGemm={shaders.Count(s => s == "conv1d_gemm_f32")} feaRef rel={rRef.RelL2:E3} feaTodo rel={rTodo.RelL2:E3} ge rel={rGe.RelL2:E3}");
+                Assert.True(rRef.RelL2 < 2e-3 && rRef.Cos > 0.99999, $"feaRef parity failed: rel={rRef.RelL2:E3} cos={rRef.Cos:F8}");
+                Assert.True(rTodo.RelL2 < 2e-3 && rTodo.Cos > 0.99999, $"feaTodo parity failed: rel={rTodo.RelL2:E3} cos={rTodo.Cos:F8}");
+                Assert.True(rGe.RelL2 < 2e-3 && rGe.Cos > 0.99999, $"ge parity failed: rel={rGe.RelL2:E3} cos={rGe.Cos:F8}");
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
         }
     }
 }

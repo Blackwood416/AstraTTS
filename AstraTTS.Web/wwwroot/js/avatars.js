@@ -34,6 +34,73 @@ const Avatars = {
         return !!App.getProp(App.state.config, 'useEngineV2');
     },
 
+    isCatalogModelId(modelId) {
+        if (typeof modelId !== 'string') return false;
+        if (modelId.length === 0 || modelId.length > 128) return false;
+        if (modelId === '.' || modelId === '..' || modelId.includes('..')) return false;
+        return /^[A-Za-z0-9_.-]+$/.test(modelId);
+    },
+
+    classifyExternalModelPath(modelId, useV2) {
+        const expectedSource = useV2 ? 'models_v2' : 'models_v1';
+        return {
+            state: 'unavailable',
+            label: '外部路径',
+            title: '自定义模型路径（不参与目录校验）',
+            format: useV2 ? 'v2' : 'v1',
+            source: expectedSource,
+            errorCount: 0,
+            warningCount: 0,
+            errors: [],
+            warnings: [],
+            validationError: `当前模型绑定 "${modelId}" 位于内置模型目录 (${expectedSource}) 之外，不支持在线目录校验；保存时将保留该路径。`
+        };
+    },
+
+    getEditorEffectiveModelId() {
+        const form = document.getElementById('avatar-form');
+        const idSelect = document.getElementById('edit-avatar-id');
+        const avatarId = idSelect ? idSelect.value.trim() : '';
+        const modelIdInput = form && form.elements ? form.elements['ModelId'] : null;
+        if (modelIdInput) {
+            const explicitModelId = modelIdInput.value.trim();
+            return explicitModelId || avatarId;
+        }
+        const currentModelId = App.getProp(App.state.currentEditingAvatar, 'modelId');
+        const trimmedCurrent = typeof currentModelId === 'string' ? currentModelId.trim() : '';
+        if (trimmedCurrent) return trimmedCurrent;
+        const avatarObj = (App.state.avatars || []).find(a => App.getProp(a, 'id') === avatarId);
+        const savedModelId = App.getProp(avatarObj, 'modelId');
+        const trimmedSaved = typeof savedModelId === 'string' ? savedModelId.trim() : '';
+        return trimmedSaved || avatarId;
+    },
+
+    populateModelIdOptions(useV2) {
+        const datalist = document.getElementById('avatar-model-id-options');
+        if (!datalist) return;
+        const expectedSource = useV2 ? 'models_v2' : 'models_v1';
+        const ids = new Set();
+        const models = App.state.modelCatalog ? App.getProp(App.state.modelCatalog, 'models') : null;
+        if (Array.isArray(models)) {
+            models.forEach(m => {
+                const id = App.getProp(m, 'id');
+                const source = App.getProp(m, 'source');
+                if (id && source === expectedSource) ids.add(id);
+            });
+        }
+        if (Array.isArray(this.lastFsAvatarEntries)) {
+            this.lastFsAvatarEntries.forEach(e => {
+                if (e && e.id && e.hasModel) ids.add(e.id);
+            });
+        }
+        const opts = Array.from(ids).sort().map(id => {
+            const opt = document.createElement('option');
+            opt.value = id;
+            return opt;
+        });
+        datalist.replaceChildren(...opts);
+    },
+
     getModelCatalogEntry(modelId, useV2) {
         if (!modelId || !App.state.modelCatalog) return null;
         const models = App.getProp(App.state.modelCatalog, 'models');
@@ -262,7 +329,9 @@ const Avatars = {
             const verifyTd = document.createElement('td');
             const modelId = App.getProp(a, 'modelId') || id;
             const modelEntry = this.getModelCatalogEntry(modelId, effectiveUseV2);
-            const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
+            const verifyInfo = (!modelEntry && !this.isCatalogModelId(modelId))
+                ? this.classifyExternalModelPath(modelId, effectiveUseV2)
+                : this.classifyVerification(modelEntry, effectiveUseV2, true);
             verifyTd.appendChild(this.createVerificationBadge(verifyInfo));
 
             const refsTd = document.createElement('td');
@@ -304,7 +373,7 @@ const Avatars = {
             document.getElementById('editor-title').textContent = '编辑音色: ' + (App.getProp(avatar, 'name') || avatarId);
             document.getElementById('edit-avatar-is-new').value = 'false';
         } else {
-            App.state.currentEditingAvatar = { id: '', name: '', description: '', useEngineV2: null, defaultReferenceId: 'default', references: [] };
+            App.state.currentEditingAvatar = { id: '', name: '', description: '', modelId: null, useEngineV2: null, defaultReferenceId: 'default', references: [] };
             document.getElementById('editor-title').textContent = '新增音色配置';
             document.getElementById('edit-avatar-is-new').value = 'true';
         }
@@ -314,10 +383,14 @@ const Avatars = {
         form.elements.Description.value = App.getProp(App.state.currentEditingAvatar, 'description') || '';
         const engineFlag = App.getProp(App.state.currentEditingAvatar, 'useEngineV2');
         form.elements.UseEngineV2.value = engineFlag === true ? 'true' : (engineFlag === false ? 'false' : 'null');
+        if (form.elements.ModelId) {
+            form.elements.ModelId.value = App.getProp(App.state.currentEditingAvatar, 'modelId') || '';
+        }
 
+        this.deepVerificationResult = null;
         await this.loadIdOptions(App.getProp(App.state.currentEditingAvatar, 'id'), isNew);
 
-        // Events for ID and Engine change
+        // Events for ID, ModelId, and Engine change
         const engineSelect = form.elements.UseEngineV2;
         const onEngineChange = () => {
             this.loadIdOptions(document.getElementById('edit-avatar-id').value, isNew);
@@ -329,6 +402,17 @@ const Avatars = {
             this.renderReferences();
             this.renderEditorVerification();
         };
+
+        const modelIdInput = form.elements.ModelId;
+        if (modelIdInput) {
+            const onModelIdChange = () => {
+                const trimmed = modelIdInput.value.trim();
+                App.state.currentEditingAvatar.modelId = trimmed || null;
+                this.renderEditorVerification();
+            };
+            modelIdInput.oninput = onModelIdChange;
+            modelIdInput.onchange = onModelIdChange;
+        }
 
         this.renderEditorVerification();
         this.renderReferences();
@@ -361,7 +445,7 @@ const Avatars = {
         try {
             const [resp] = await Promise.all([
                 fetch(`/api/tts/fs/avatars?useV2=${useV2}`, { cache: 'no-cache' }),
-                App.state.modelCatalog ? Promise.resolve(App.state.modelCatalog) : this.fetchModelCatalog()
+                this.fetchModelCatalog()
             ]);
             const entries = await resp.json();
             const registeredIds = new Set(App.state.avatars.map(a => App.getProp(a, 'id')));
@@ -385,12 +469,14 @@ const Avatars = {
             }
             idSelect.replaceChildren(...options);
             idSelect.disabled = !isNew;
+            this.populateModelIdOptions(useV2);
             this.renderEditorVerification();
         } catch (err) {
             const fallback = currentId
                 ? new Option(currentId, currentId, true, true)
                 : new Option('加载失败', '');
             idSelect.replaceChildren(fallback);
+            this.populateModelIdOptions(useV2);
             this.renderEditorVerification();
         }
     },
@@ -399,23 +485,29 @@ const Avatars = {
         const banner = document.getElementById('avatar-verification-banner');
         if (!banner) return;
 
-        const idSelect = document.getElementById('edit-avatar-id');
-        const modelId = idSelect ? idSelect.value.trim() : '';
-        if (!modelId) {
+        const effectiveModelId = this.getEditorEffectiveModelId();
+        if (!effectiveModelId) {
             banner.style.display = 'none';
             banner.replaceChildren();
             return;
         }
 
         const useV2 = this.getEditorUseV2();
+        const canReverify = this.isCatalogModelId(effectiveModelId);
         const fsEntry = Array.isArray(this.lastFsAvatarEntries)
-            ? this.lastFsAvatarEntries.find(e => e.id === modelId)
+            ? this.lastFsAvatarEntries.find(e => e.id === effectiveModelId)
             : null;
-        const hasModelDir = fsEntry ? !!fsEntry.hasModel : true;
-        const avatarObj = (App.state.avatars || []).find(a => App.getProp(a, 'id') === modelId);
-        const effectiveModelId = App.getProp(avatarObj, 'modelId') || modelId;
-        const modelEntry = this.getModelCatalogEntry(effectiveModelId, useV2);
-        const info = this.classifyVerification(modelEntry, useV2, hasModelDir);
+        const deepMatch = this.deepVerificationResult
+            && this.deepVerificationResult.modelId === effectiveModelId
+            && this.deepVerificationResult.useV2 === useV2
+            ? this.deepVerificationResult.entry
+            : null;
+        const modelEntry = deepMatch || this.getModelCatalogEntry(effectiveModelId, useV2);
+        const isExternalPath = !modelEntry && !canReverify;
+        const hasModelDir = modelEntry ? true : (fsEntry ? !!fsEntry.hasModel : true);
+        const info = isExternalPath
+            ? this.classifyExternalModelPath(effectiveModelId, useV2)
+            : this.classifyVerification(modelEntry, useV2, hasModelDir);
 
         banner.className = `verify-banner verify-${info.state}`;
         banner.style.display = 'block';
@@ -429,7 +521,7 @@ const Avatars = {
         const iconSpan = document.createElement('span');
         iconSpan.textContent = iconText;
         const titleSpan = document.createElement('span');
-        titleSpan.textContent = info.title;
+        titleSpan.textContent = deepMatch ? `[深度校验] ${info.title}` : info.title;
         titleWrap.append(iconSpan, titleSpan);
 
         if (info.state !== 'missing' && info.state !== 'unavailable') {
@@ -439,14 +531,39 @@ const Avatars = {
             titleWrap.appendChild(metaSpan);
         }
 
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'verify-banner-actions';
+
         const reverifyBtn = document.createElement('button');
         reverifyBtn.type = 'button';
         reverifyBtn.id = 'avatar-reverify-btn';
         reverifyBtn.className = 'verify-reverify-btn';
         reverifyBtn.textContent = '↻ 重新校验';
-        reverifyBtn.addEventListener('click', () => this.reverifyModel(modelId, reverifyBtn));
+        if (!canReverify) {
+            reverifyBtn.disabled = true;
+            reverifyBtn.title = '自定义或绝对模型路径位于内置模型目录之外，无法在线重新校验';
+        } else {
+            reverifyBtn.addEventListener('click', () => this.reverifyModel(effectiveModelId, reverifyBtn));
+        }
+        actionsWrap.appendChild(reverifyBtn);
 
-        header.append(titleWrap, reverifyBtn);
+        if (useV2) {
+            const deepBtn = document.createElement('button');
+            deepBtn.type = 'button';
+            deepBtn.id = 'avatar-deep-verify-btn';
+            deepBtn.className = 'verify-reverify-btn verify-deep-btn';
+            deepBtn.textContent = '🔍 深度校验';
+            deepBtn.title = '启用 --strict 与 --check-values 深度校验（检查权重 NaN/Inf 与严格元数据）';
+            if (!canReverify) {
+                deepBtn.disabled = true;
+                deepBtn.title = '自定义或绝对模型路径位于内置模型目录之外，无法在线深度校验';
+            } else {
+                deepBtn.addEventListener('click', () => this.reverifyModel(effectiveModelId, deepBtn, { strict: true, checkValues: true }));
+            }
+            actionsWrap.appendChild(deepBtn);
+        }
+
+        header.append(titleWrap, actionsWrap);
 
         const fragment = document.createDocumentFragment();
         fragment.appendChild(header);
@@ -497,15 +614,25 @@ const Avatars = {
         banner.replaceChildren(fragment);
     },
 
-    async reverifyModel(modelId, btn) {
+    async reverifyModel(modelId, btn, options = {}) {
         if (!modelId) return;
+        const strict = !!(options && options.strict);
+        const checkValues = !!(options && options.checkValues);
+        const isDeep = strict || checkValues;
+        const requestedUseV2 = this.getEditorUseV2();
         const origText = btn ? btn.textContent : '';
         if (btn) {
             btn.disabled = true;
-            btn.textContent = '校验中...';
+            btn.textContent = isDeep ? '深度校验中...' : '校验中...';
         }
         try {
-            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+            const params = new URLSearchParams();
+            if (strict) params.set('strict', 'true');
+            if (checkValues) params.set('checkValues', 'true');
+            // Disambiguate colliding models_v1/models_v2 model IDs.
+            params.set('source', requestedUseV2 ? 'models_v2' : 'models_v1');
+            const qs = params.toString();
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify${qs ? '?' + qs : ''}`, {
                 method: 'POST',
                 cache: 'no-cache'
             });
@@ -519,17 +646,25 @@ const Avatars = {
             }
 
             const entry = await resp.json();
-            this.upsertModelCatalogEntry(entry);
-            this.renderList();
+            const useV2 = requestedUseV2;
+            // Ignore stale responses if the editor switched model/engine while the request was in flight.
+            if (modelId !== this.getEditorEffectiveModelId() || useV2 !== this.getEditorUseV2()) {
+                return;
+            }
+            if (isDeep) {
+                this.deepVerificationResult = { modelId, useV2, entry };
+            } else {
+                this.deepVerificationResult = null;
+                this.upsertModelCatalogEntry(entry);
+                this.renderList();
 
-            const idSelect = document.getElementById('edit-avatar-id');
-            const isNew = document.getElementById('edit-avatar-is-new')?.value === 'true';
-            if (idSelect && Array.isArray(this.lastFsAvatarEntries)) {
-                const useV2 = this.getEditorUseV2();
-                const fsEntry = this.lastFsAvatarEntries.find(e => e.id === modelId);
-                if (fsEntry) {
-                    const opt = Array.from(idSelect.options).find(o => o.value === modelId);
-                    if (opt) opt.textContent = this.formatIdOptionLabel(fsEntry, useV2);
+                const idSelect = document.getElementById('edit-avatar-id');
+                if (idSelect && Array.isArray(this.lastFsAvatarEntries)) {
+                    const fsEntry = this.lastFsAvatarEntries.find(e => e.id === modelId);
+                    if (fsEntry) {
+                        const opt = Array.from(idSelect.options).find(o => o.value === modelId);
+                        if (opt) opt.textContent = this.formatIdOptionLabel(fsEntry, useV2);
+                    }
                 }
             }
             this.renderEditorVerification();
@@ -537,21 +672,22 @@ const Avatars = {
             const valid = !!App.getProp(entry, 'valid');
             const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
             const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            const label = isDeep ? '深度校验' : '校验';
             if (!validationAvailable) {
                 App.showToast('校验器不可用，无法完成模型校验', 'info');
             } else if (valid) {
-                App.showToast(`模型 [${modelId}] 校验通过`);
+                App.showToast(`模型 [${modelId}] ${label}通过`);
             } else {
-                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+                App.showToast(`模型 [${modelId}] ${label}未通过（${errorCount} 个错误）`, 'error');
             }
         } catch (err) {
             if (!err || !err.isAdminAuthError) {
-                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+                App.showToast((isDeep ? '深度校验失败: ' : '重新校验失败: ') + (err && err.message ? err.message : String(err)), 'error');
             }
         } finally {
             if (btn && btn.isConnected) {
                 btn.disabled = false;
-                btn.textContent = origText || '↻ 重新校验';
+                btn.textContent = origText || (isDeep ? '🔍 深度校验' : '↻ 重新校验');
             }
         }
     },
@@ -758,27 +894,41 @@ const Avatars = {
         const form = document.getElementById('avatar-form');
         const elements = form.elements;
 
+        const rawModelId = elements['ModelId']
+            ? elements['ModelId'].value.trim()
+            : (typeof App.getProp(App.state.currentEditingAvatar, 'modelId') === 'string'
+                ? App.getProp(App.state.currentEditingAvatar, 'modelId').trim()
+                : '');
+        const normalizedModelId = rawModelId || null;
+        if (normalizedModelId && !this.isCatalogModelId(normalizedModelId)) {
+            App.showToast('ModelId 只能使用内置模型目录 ID（字母、数字、_、-、.），不支持外部路径', 'error');
+            return;
+        }
+
         const updated = {
             id: elements['Id'].value,
             name: elements['Name'].value,
             description: elements['Description'].value,
+            modelId: normalizedModelId,
             useEngineV2: elements['UseEngineV2'].value === 'null' ? null : (elements['UseEngineV2'].value === 'true'),
             defaultReferenceId: elements['DefaultReferenceId'].value || 'default',
             references: App.state.currentEditingAvatar.references
         };
 
         const effectiveUseV2 = this.getEditorUseV2();
-        const effectiveModelId = App.getProp(App.state.currentEditingAvatar, 'modelId') || updated.id;
-        const modelEntry = this.getModelCatalogEntry(effectiveModelId, effectiveUseV2);
-        const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
-        if (verifyInfo.state === 'unavailable') {
-            const reason = verifyInfo.validationError ? `\n原因: ${verifyInfo.validationError}` : '';
-            if (!confirm(`模型校验器当前不可用，无法确认音色 [${updated.id}] 的模型目录是否完整。${reason}\n\n确定仍要保存此音色配置吗？`)) {
-                return;
-            }
-        } else if (verifyInfo.state === 'fail') {
-            if (!confirm(`音色 [${updated.id}] 的模型校验未通过（${verifyInfo.errorCount} 个错误），合成时可能会失败。\n\n确定仍要保存此音色配置吗？`)) {
-                return;
+        const effectiveModelId = updated.modelId || updated.id;
+        if (this.isCatalogModelId(effectiveModelId)) {
+            const modelEntry = this.getModelCatalogEntry(effectiveModelId, effectiveUseV2);
+            const verifyInfo = this.classifyVerification(modelEntry, effectiveUseV2, true);
+            if (verifyInfo.state === 'unavailable') {
+                const reason = verifyInfo.validationError ? `\n原因: ${verifyInfo.validationError}` : '';
+                if (!confirm(`模型校验器当前不可用，无法确认音色 [${updated.id}] 的模型目录是否完整。${reason}\n\n确定仍要保存此音色配置吗？`)) {
+                    return;
+                }
+            } else if (verifyInfo.state === 'fail') {
+                if (!confirm(`音色 [${updated.id}] 的模型校验未通过（${verifyInfo.errorCount} 个错误），合成时可能会失败。\n\n确定仍要保存此音色配置吗？`)) {
+                    return;
+                }
             }
         }
 

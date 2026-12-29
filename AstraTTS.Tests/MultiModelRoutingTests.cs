@@ -29,26 +29,40 @@ namespace AstraTTS.Tests
             public int DisposeCount => Volatile.Read(ref _disposeCount);
             public int SamplingRate { get; set; } = 32000;
             public Func<TTSConfig, Task>? OnLoad { get; set; }
+
+            public Func<string, TtsOptions, Task>? OnPredict { get; set; }
+
+            public Func<TTSConfig, CancellationToken, Task>? OnLoadWithToken { get; set; }
+
             public Action? OnDispose { get; set; }
 
             public async Task LoadAsync(TTSConfig config)
             {
+                await LoadAsync(config, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            public async Task LoadAsync(TTSConfig config, CancellationToken cancellationToken)
+            {
                 Config = config;
                 Interlocked.Increment(ref _loadCount);
-                if (OnLoad != null)
+                if (OnLoadWithToken != null)
+                    await OnLoadWithToken(config, cancellationToken).ConfigureAwait(false);
+                else if (OnLoad != null)
                     await OnLoad(config).ConfigureAwait(false);
             }
 
-            public Task<TtsResult> PredictAsync(string text, TtsOptions options)
+            public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
             {
                 LastText = text;
                 LastOptions = options;
-                return Task.FromResult(new TtsResult
+                if (OnPredict != null)
+                    await OnPredict(text, options).ConfigureAwait(false);
+                return new TtsResult
                 {
                     Audio = new[] { 0.1f },
                     TokenCount = 1,
                     SampleRate = SamplingRate
-                });
+                };
             }
 
             public async IAsyncEnumerable<float[]> PredictStreamAsync(
@@ -1122,6 +1136,684 @@ namespace AstraTTS.Tests
             predictResolved = TtsEngineV2.ResolveReference(loadedPoolConfig, config.DefaultAvatarId, null);
             Assert.Equal("chenxing", predictResolved.Value.Avatar.Id);
             Assert.Equal("ref1", predictResolved.Value.Reference.Id);
+        }
+
+        [Fact]
+
+        public async Task Sdk_PredictBatchAsync_GroupsByResolvedRoute_RunsLoadedPoolsFirst_AndPreservesInputOrder()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 1;
+            config.Avatars.Add(new Avatar { Id = "default_alias" }); // 无专属模型目录 -> 共享 v2:default
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+            config.Avatars.Add(new Avatar { Id = "alice_alt", ModelId = "alice_model" });
+            config.Avatars.Add(new Avatar { Id = "bob", ModelId = "bob_model" });
+
+            var dispatchLog = new List<(string ModelId, string Text)>();
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                SamplingRate = cfg.RuntimeModelId switch
+                {
+                    "alice_model" => 44100,
+                    "bob_model" => 48000,
+                    _ => 32000
+                },
+                OnPredict = (text, _) =>
+                {
+                    lock (dispatchLog)
+                        dispatchLog.Add((cfg.RuntimeModelId!, text));
+                    return Task.CompletedTask;
+                }
+            });
+
+            // 仅预热默认模型池：v2:default 已加载，alice_model / bob_model 尚未加载。
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("a-short", AvatarId: "alice"),
+                new TtsBatchRequestItem("b-short", AvatarId: "bob"),
+                new TtsBatchRequestItem("d-short", AvatarId: "default"),
+                new TtsBatchRequestItem("a-much-longer-utterance", Options: new TtsOptions { AvatarId = "alice_alt" }),
+                new TtsBatchRequestItem("d-much-longer-utterance", AvatarId: "default_alias"),
+                new TtsBatchRequestItem("b-much-longer-utterance", AvatarId: "bob"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            // 调度顺序：已加载的 default 组优先，其次按首次出现顺序执行未加载的 alice_model / bob_model 组；
+            // 每组内部按文本长度降序。
+            Assert.Equal(
+                new (string, string)[]
+                {
+                    ("default", "d-much-longer-utterance"),
+                    ("default", "d-short"),
+                    ("alice_model", "a-much-longer-utterance"),
+                    ("alice_model", "a-short"),
+                    ("bob_model", "b-much-longer-utterance"),
+                    ("bob_model", "b-short"),
+                },
+                dispatchLog);
+
+            // 返回数组严格保持调用方输入索引顺序与对应模型结果。
+            Assert.Equal(items.Length, results.Length);
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.True(results[i].Success);
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+                Assert.NotNull(results[i].Result);
+            }
+            Assert.Equal(44100, results[0].Result!.SampleRate);
+            Assert.Equal(48000, results[1].Result!.SampleRate);
+            Assert.Equal(32000, results[2].Result!.SampleRate);
+            Assert.Equal(44100, results[3].Result!.SampleRate);
+            Assert.Equal(32000, results[4].Result!.SampleRate);
+            Assert.Equal(48000, results[5].Result!.SampleRate);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_MaxLoadedModelsTwo_DrainsActiveGroupBeforeEvicting_AndSucceedsForInterleavedModels()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 4;
+            config.MaxLoadedModels = 2;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+            config.Avatars.Add(new Avatar { Id = "m3", ModelId = "model3" });
+
+            var activeModels = new ConcurrentDictionary<string, int>();
+            int maxConcurrentDistinctModels = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                SamplingRate = cfg.RuntimeModelId switch
+                {
+                    "model1" => 24000,
+                    "model2" => 44100,
+                    "model3" => 48000,
+                    _ => 32000
+                },
+                OnPredict = async (_, _) =>
+                {
+                    string modelId = cfg.RuntimeModelId!;
+                    activeModels.AddOrUpdate(modelId, 1, (_, v) => v + 1);
+                    int distinct = activeModels.Count(kv => kv.Value > 0);
+                    int prev;
+                    while (distinct > (prev = Volatile.Read(ref maxConcurrentDistinctModels)))
+                        Interlocked.CompareExchange(ref maxConcurrentDistinctModels, distinct, prev);
+
+                    await Task.Delay(15).ConfigureAwait(false);
+                    activeModels.AddOrUpdate(modelId, 0, (_, v) => Math.Max(0, v - 1));
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("m1-a", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-a", AvatarId: "m2"),
+                new TtsBatchRequestItem("m3-a", AvatarId: "m3"),
+                new TtsBatchRequestItem("def-a", AvatarId: "default"),
+                new TtsBatchRequestItem("m2-longer-b", AvatarId: "m2"),
+                new TtsBatchRequestItem("m1-longer-b", AvatarId: "m1"),
+                new TtsBatchRequestItem("def-longer-b", AvatarId: "default"),
+                new TtsBatchRequestItem("m3-longer-b", AvatarId: "m3"),
+                new TtsBatchRequestItem("m3-longest-item-c", AvatarId: "m3"),
+                new TtsBatchRequestItem("m1-longest-item-c", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-longest-item-c", AvatarId: "m2"),
+                new TtsBatchRequestItem("def-longest-item-c", AvatarId: "default"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.All(results, r => Assert.True(r.Success, r.Error));
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+            }
+            Assert.Equal(1, maxConcurrentDistinctModels);
+            Assert.True(sdk.GetModelPools().Count <= 2);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_MaxLoadedModelsOne_DrainsActiveGroupBeforeEvicting_WhenDefaultNotLoaded()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 2;
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine
+            {
+                OnPredict = async (_, _) => await Task.Delay(15).ConfigureAwait(false)
+            });
+
+            // 未调用 InitializeAsync：所有模型均未加载，包含默认模型与两个非默认模型且交错提交。
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-1", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-1", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-1", AvatarId: "m2"),
+                new TtsBatchRequestItem("m1-2-longer", AvatarId: "m1"),
+                new TtsBatchRequestItem("def-2-longer", AvatarId: "default"),
+                new TtsBatchRequestItem("m2-2-longer", AvatarId: "m2"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.All(results, r => Assert.True(r.Success, r.Error));
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+            }
+            Assert.Single(sdk.GetModelPools());
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_SortsByDescendingTextLengthWithinGroup_AndIsolatesPerItemErrors()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 1;
+
+            var dispatchedTexts = new List<string>();
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine
+            {
+                OnPredict = (text, _) =>
+                {
+                    lock (dispatchedTexts)
+                        dispatchedTexts.Add(text);
+                    if (text.StartsWith("boom", StringComparison.Ordinal))
+                        throw new InvalidOperationException("simulated synthesis failure");
+                    return Task.CompletedTask;
+                }
+            });
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("short"),                                  // 0: len 5 (valid)
+                new TtsBatchRequestItem("   "),                                    // 1: whitespace (validation error)
+                new TtsBatchRequestItem("this is the longest sentence in batch"),  // 2: len 37 (valid)
+                new TtsBatchRequestItem("boom-medium-failing-item"),               // 3: len 24 (engine throws)
+                new TtsBatchRequestItem("ghost-avatar-utterance", AvatarId: "ghost"), // 4: unknown avatar (validation error)
+                new TtsBatchRequestItem("medium length text"),                     // 5: len 18 (valid)
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            // 到达引擎的条目按文本长度严格降序调度。
+            Assert.Equal(
+                new[]
+                {
+                    "this is the longest sentence in batch",
+                    "boom-medium-failing-item",
+                    "medium length text",
+                    "short",
+                },
+                dispatchedTexts);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.True(results[0].Success);
+            Assert.Equal(0, results[0].Index);
+            Assert.Equal("short", results[0].Text);
+
+            Assert.False(results[1].Success);
+            Assert.Equal(1, results[1].Index);
+            Assert.Contains("empty", results[1].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.True(results[2].Success);
+            Assert.Equal(2, results[2].Index);
+            Assert.Equal("this is the longest sentence in batch", results[2].Text);
+
+            Assert.False(results[3].Success);
+            Assert.Equal(3, results[3].Index);
+            Assert.Contains("simulated synthesis failure", results[3].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.False(results[4].Success);
+            Assert.Equal(4, results[4].Index);
+            Assert.Contains("ghost", results[4].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.True(results[5].Success);
+            Assert.Equal(5, results[5].Index);
+            Assert.Equal("medium length text", results[5].Text);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_BackpressureCancelsSiblingWorkers_WhenGroupDrainIsActive()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 4;
+            config.MaxQueueDepth = 1;
+            config.MaxNormalQueueDepth = 1;
+            config.QueueTimeoutMs = 5000;
+            config.MaxLoadedModels = 2;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int m1Loads = 0;
+            int m2Loads = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                OnLoad = c =>
+                {
+                    if (c.RuntimeModelId == "model1") Interlocked.Increment(ref m1Loads);
+                    if (c.RuntimeModelId == "model2") Interlocked.Increment(ref m2Loads);
+                    return Task.CompletedTask;
+                },
+                OnPredict = async (_, _) =>
+                {
+                    firstStarted.TrySetResult();
+                    await releaseFirst.Task.ConfigureAwait(false);
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-1", AvatarId: "default"),
+                new TtsBatchRequestItem("def-2", AvatarId: "default"),
+                new TtsBatchRequestItem("def-3", AvatarId: "default"),
+                new TtsBatchRequestItem("def-4", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-1", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-1", AvatarId: "m2"),
+            };
+
+            var batchTask = sdk.PredictBatchAsync(items);
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // 等待其余 worker 进入队列并触发 TtsQueueFullException（放宽等待以容忍全量并行测试时的线程池调度延迟），再放行第一个正在执行的请求。
+            await Task.Delay(500);
+            releaseFirst.TrySetResult();
+
+            await Assert.ThrowsAsync<TtsQueueFullException>(() => batchTask);
+            Assert.Equal(0, Volatile.Read(ref m1Loads));
+            Assert.Equal(0, Volatile.Read(ref m2Loads));
+        }
+
+        [Fact]
+        public async Task Router_ColdLoad_FirstCallerCancels_SecondCallerSucceedsOnSamePool()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+
+            var loadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken observedLoadToken = default;
+            int factoryCalls = 0;
+            FakeEngine? createdEngine = null;
+
+            using var router = new TtsModelPoolRouter(config, _ =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                createdEngine = new FakeEngine
+                {
+                    SamplingRate = 48000,
+                    OnLoadWithToken = async (_, ct) =>
+                    {
+                        observedLoadToken = ct;
+                        loadStarted.TrySetResult();
+                        await releaseLoad.Task.ConfigureAwait(false);
+                    }
+                };
+                return createdEngine;
+            });
+
+            using var cts1 = new CancellationTokenSource();
+            var caller1 = router.LeaseAsync("alice", cts1.Token);
+            await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var caller2 = router.LeaseAsync("alice");
+
+            // Cancelling the first caller must unblock only caller1 without cancelling LoadAsync or disposing the pool.
+            cts1.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => caller1.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.False(observedLoadToken.IsCancellationRequested);
+            Assert.False(caller2.IsCompleted);
+            Assert.NotNull(createdEngine);
+            Assert.Equal(0, createdEngine!.DisposeCount);
+
+            // Release the shared cold load; caller2 succeeds on the same pool.
+            releaseLoad.SetResult();
+            using var lease2 = await caller2.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(createdEngine, lease2.Engine);
+            Assert.Equal(1, Volatile.Read(ref factoryCalls));
+            Assert.Equal(1, createdEngine.LoadCount);
+            Assert.Equal(0, createdEngine.DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_ColdLoad_InitializeLeaseAndGetSamplingRate_ShareSingleFlight_AndSurviveCallerCancellation()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+
+            var loadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int factoryCalls = 0;
+            FakeEngine? createdEngine = null;
+
+            using var router = new TtsModelPoolRouter(config, _ =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                createdEngine = new FakeEngine
+                {
+                    SamplingRate = 48000,
+                    OnLoadWithToken = async (_, ct) =>
+                    {
+                        loadStarted.TrySetResult();
+                        await releaseLoad.Task.ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                };
+                return createdEngine;
+            });
+
+            using var initCts = new CancellationTokenSource();
+            using var rateCts = new CancellationTokenSource();
+
+            var initCaller = router.InitializeAsync(initCts.Token);
+            await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var rateCaller = router.GetSamplingRateAsync("default", rateCts.Token);
+            var leaseCaller = router.LeaseAsync("default");
+
+            initCts.Cancel();
+            rateCts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => initCaller.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rateCaller.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.False(leaseCaller.IsCompleted);
+            Assert.Equal(0, createdEngine!.DisposeCount);
+
+            releaseLoad.SetResult();
+
+            using (var lease = await leaseCaller.WaitAsync(TimeSpan.FromSeconds(5)))
+            {
+                Assert.Same(createdEngine, lease.Engine);
+            }
+
+            // InitError was not poisoned: subsequent calls succeed immediately on the same pool.
+            Assert.True(router.IsInitialized);
+            Assert.Equal(48000, await router.GetSamplingRateAsync("default"));
+            Assert.Equal(1, Volatile.Read(ref factoryCalls));
+            Assert.Equal(1, createdEngine.LoadCount);
+        }
+
+        [Fact]
+        public async Task Router_ColdLoad_RealException_RemovesSlotDisposesPoolSurfacesToAllWaiters_AndAllowsRetry()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+
+            var loadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int attempts = 0;
+            var engines = new List<FakeEngine>();
+
+            using var router = new TtsModelPoolRouter(config, _ =>
+            {
+                int attempt = Interlocked.Increment(ref attempts);
+                var engine = new FakeEngine
+                {
+                    OnLoadWithToken = async (_, _) =>
+                    {
+                        if (attempt == 1)
+                        {
+                            loadStarted.TrySetResult();
+                            await failLoad.Task.ConfigureAwait(false);
+                            throw new InvalidOperationException("real model load error");
+                        }
+                    }
+                };
+                lock (engines) engines.Add(engine);
+                return engine;
+            });
+
+            var caller1 = router.LeaseAsync("alice");
+            await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var caller2 = router.GetSamplingRateAsync("alice");
+
+            failLoad.SetResult();
+
+            var ex1 = await Assert.ThrowsAsync<InvalidOperationException>(() => caller1.WaitAsync(TimeSpan.FromSeconds(5)));
+            var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(() => caller2.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal("real model load error", ex1.Message);
+            Assert.Equal("real model load error", ex2.Message);
+
+            Assert.Equal(0, router.PoolCount);
+            Assert.Single(engines);
+            Assert.Equal(1, engines[0].DisposeCount);
+
+            // Subsequent caller retries on a fresh slot and succeeds.
+            using (var lease = await router.LeaseAsync("alice"))
+            {
+                Assert.Same(engines[1], lease.Engine);
+            }
+            Assert.Equal(1, router.PoolCount);
+            Assert.Equal(2, Volatile.Read(ref attempts));
+            Assert.Equal(0, engines[1].DisposeCount);
+        }
+
+        [Fact]
+        public async Task Router_ColdLoad_AllCallersCancel_PreventsEvictionWhileLoading_AndAllowsEvictionAfterCompletion()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.MaxLoadedModels = 2;
+            config.ModelPoolIdleTimeoutSeconds = 60;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var m1LoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseM1Load = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new List<FakeEngine>();
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var engine = new FakeEngine();
+                if (cfg.RuntimeModelId == "model1")
+                {
+                    engine.OnLoadWithToken = async (_, _) =>
+                    {
+                        m1LoadStarted.TrySetResult();
+                        await releaseM1Load.Task.ConfigureAwait(false);
+                    };
+                }
+                lock (engines) engines.Add(engine);
+                return engine;
+            }, () => now);
+
+            await router.InitializeAsync();
+
+            using var cts = new CancellationTokenSource();
+            var m1Caller = router.LeaseAsync("m1", cts.Token);
+            await m1LoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Cancel the only caller so m1's InUse drops to 0 while LoadAsync is still running.
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => m1Caller.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // Idle eviction must not remove the initializing slot.
+            now = now.AddSeconds(120);
+            Assert.Equal(0, router.EvictIdlePools(now));
+            Assert.Equal(2, router.PoolCount);
+
+            // LRU eviction must not remove the initializing slot either.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => router.LeaseAsync("m2"));
+            Assert.Equal(2, router.PoolCount);
+            var m1Engine = engines.Single(e => e.Config?.RuntimeModelId == "model1");
+            Assert.Equal(0, m1Engine.DisposeCount);
+
+            // Allow m1 to finish loading in the background.
+            releaseM1Load.SetResult();
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!router.GetPoolStatuses().Single(s => s.Key == "v2:model1").Initialized)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for background cold load to finish.");
+                await Task.Delay(10);
+            }
+
+            // Once finished, m1 is subject to normal LRU eviction when loading m2.
+            using (await router.LeaseAsync("m2")) { }
+            await router.DrainBackgroundDisposalsAsync();
+            Assert.Equal(1, m1Engine.DisposeCount);
+            Assert.Equal(new[] { "v2:default", "v2:model2" }, router.ModelKeys.OrderBy(k => k).ToArray());
+
+            // And m2 is subject to normal idle eviction after timeout.
+            now = now.AddSeconds(61);
+            Assert.Equal(1, router.EvictIdlePools(now));
+            await router.DrainBackgroundDisposalsAsync();
+            Assert.Equal(new[] { "v2:default" }, router.ModelKeys);
+        }
+
+        [Fact]
+        public async Task Router_ColdLoad_AllCallersCancelBeforeBackgroundFault_DoesNotLeakUnobservedException_AndAllowsRetry()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+
+            var loadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFault = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var unobserved = new ConcurrentQueue<Exception>();
+            void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+            {
+                if (e.Exception.InnerExceptions.Any(ex => ex.Message == "background-fault-sentinel"))
+                {
+                    unobserved.Enqueue(e.Exception);
+                    e.SetObserved();
+                }
+            }
+
+            TaskScheduler.UnobservedTaskException += OnUnobserved;
+            try
+            {
+                int attempts = 0;
+                var engines = new List<FakeEngine>();
+                using var router = new TtsModelPoolRouter(config, _ =>
+                {
+                    int attempt = Interlocked.Increment(ref attempts);
+                    var engine = new FakeEngine
+                    {
+                        OnLoadWithToken = async (_, _) =>
+                        {
+                            if (attempt == 1)
+                            {
+                                loadStarted.TrySetResult();
+                                await releaseFault.Task.ConfigureAwait(false);
+                                throw new InvalidOperationException("background-fault-sentinel");
+                            }
+                        }
+                    };
+                    lock (engines) engines.Add(engine);
+                    return engine;
+                });
+
+                using var cts = new CancellationTokenSource();
+                var caller = router.LeaseAsync("alice", cts.Token);
+                await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                cts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => caller.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                // Fault the background load after all callers have already cancelled.
+                releaseFault.SetResult();
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (router.PoolCount > 0 || engines[0].DisposeCount == 0)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for failed background slot cleanup.");
+                    await Task.Delay(10);
+                }
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                Assert.Empty(unobserved);
+
+                // Subsequent caller can retry cleanly.
+                using (await router.LeaseAsync("alice")) { }
+                Assert.Equal(1, router.PoolCount);
+                Assert.Equal(2, Volatile.Read(ref attempts));
+            }
+            finally
+            {
+                TaskScheduler.UnobservedTaskException -= OnUnobserved;
+            }
+        }
+
+        [Fact]
+        public async Task Router_DisposeDuringActiveColdLoad_CancelsLoadAsyncToken_AndDisposesEngineCleanly()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res);
+
+            var loadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var loadCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            FakeEngine? createdEngine = null;
+
+            var router = new TtsModelPoolRouter(config, _ =>
+            {
+                createdEngine = new FakeEngine
+                {
+                    OnLoadWithToken = async (_, ct) =>
+                    {
+                        loadStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (ct.IsCancellationRequested)
+                                loadCancelled.TrySetResult();
+                        }
+                    }
+                };
+                return createdEngine;
+            });
+
+            var initTask = router.InitializeAsync();
+            await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            router.Dispose();
+
+            await loadCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => initTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.NotNull(createdEngine);
+            Assert.Equal(1, createdEngine!.DisposeCount);
+
         }
     }
 }

@@ -792,7 +792,14 @@ class SovitsExtractorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _build_graph(self, path: Path, *, zero_wn: bool = False) -> Path:
+    def _build_graph(
+        self,
+        path: Path,
+        *,
+        zero_wn: bool = False,
+        dtype=np.float32,
+        bad_dtype_target: str | None = None,
+    ) -> Path:
         H = sovits_safetensors.HIDDEN
         HD = sovits_safetensors.HEAD_DIM
         FFN = sovits_safetensors.FFN
@@ -809,11 +816,14 @@ class SovitsExtractorTests(unittest.TestCase):
         nodes = []
 
         def add_named(short_name: str, shape: tuple[int, ...]) -> None:
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=f"vq_model.{short_name}"))
+            t_dtype = np.int64 if (bad_dtype_target == "named" and short_name == "enc_p.ssl_proj.bias") else dtype
+            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=t_dtype), name=f"vq_model.{short_name}"))
 
         def add_wn(short_base: str, shape: tuple[int, int, int]) -> None:
-            g = np.full((shape[0], 1, 1), 2.0, dtype=np.float32)
-            v = np.zeros(shape, dtype=np.float32) if zero_wn else np.ones(shape, dtype=np.float32)
+            g_dtype = np.int64 if bad_dtype_target == "weight_g" else dtype
+            v_dtype = np.float64 if bad_dtype_target == "weight_v" else dtype
+            g = np.full((shape[0], 1, 1), 2, dtype=g_dtype)
+            v = np.zeros(shape, dtype=v_dtype) if zero_wn else np.ones(shape, dtype=v_dtype)
             inits.append(numpy_helper.from_array(g, name=f"vq_model.{short_base}.weight_g"))
             inits.append(numpy_helper.from_array(v, name=f"vq_model.{short_base}.weight_v"))
 
@@ -829,10 +839,11 @@ class SovitsExtractorTests(unittest.TestCase):
         }
         for idx, (node_name, shape) in enumerate(matmul_shapes.items()):
             w_name = f"onnx::MatMul_{idx}"
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=w_name))
+            w_dtype = np.int64 if (bad_dtype_target == "matmul" and idx == 0) else dtype
+            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=w_dtype), name=w_name))
             nodes.append(helper.make_node("MatMul", ["x", w_name], [f"mm_out_{idx}"], name=node_name))
 
-        inits.append(numpy_helper.from_array(np.zeros((GIN, 1), dtype=np.float32), name="onnx::PRelu_0"))
+        inits.append(numpy_helper.from_array(np.zeros((GIN, 1), dtype=dtype), name="onnx::PRelu_0"))
         nodes.append(helper.make_node("PRelu", ["x", "onnx::PRelu_0"], ["prelu_out"], name="/prelu/PRelu"))
 
         named_shapes = {
@@ -967,6 +978,34 @@ class SovitsExtractorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "zero weight_norm"):
                 _run_cli(sovits_safetensors, bad_wn, self.root / "bad.safetensors")
 
+    def test_accepts_fp16_and_rejects_non_float_initializers(self) -> None:
+        with mock.patch.multiple(
+            sovits_safetensors,
+            HIDDEN=4,
+            HEAD_DIM=2,
+            FFN=8,
+            TEXT_VOCAB=8,
+            REF_STYLE_DIM=8,
+            SV_DIM=8,
+            GIN_CHANNELS=4,
+            FLOW_HIDDEN=4,
+            DEC_CHANNELS=32,
+        ):
+            src_fp16 = self._build_graph(self.root / "sovits_fp16.onnx", dtype=np.float16)
+            out_fp16 = self.root / "sovits_fp16.safetensors"
+            self.assertEqual(_run_cli(sovits_safetensors, src_fp16, out_fp16), 0)
+            loaded = st_load_file(str(out_fp16))
+            self.assertEqual(len(loaded), 543)
+            self.assertTrue(all(arr.dtype == np.float32 for arr in loaded.values()))
+            expected_val = 2.0 / np.sqrt(4 * 7)
+            np.testing.assert_allclose(loaded["dec.conv_pre.weight"], expected_val, rtol=1e-3)
+
+            for target in ("named", "matmul", "weight_g", "weight_v"):
+                with self.subTest(target=target):
+                    bad = self._build_graph(self.root / f"sovits_bad_{target}.onnx", bad_dtype_target=target)
+                    with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
+                        _run_cli(sovits_safetensors, bad, self.root / f"bad_{target}.safetensors")
+
 
 class V5EncpExtractorTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -976,15 +1015,25 @@ class V5EncpExtractorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _build_graph(self, path: Path, *, drop_key: str | None = None) -> Path:
+    def _build_graph(
+        self,
+        path: Path,
+        *,
+        drop_key: str | None = None,
+        bad_dtype_path: str | None = None,
+        dup_conv_mode: str = "same_init",
+    ) -> Path:
         inits = []
         nodes = []
 
-        def add_fp16(name: str, shape: tuple[int, ...]) -> None:
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float16), name=name))
+        def add_array(name: str, arr: np.ndarray) -> None:
+            inits.append(numpy_helper.from_array(arr, name=name))
 
-        def add_cast_anon(anon_name: str, shape: tuple[int, ...]) -> str:
-            add_fp16(anon_name, shape)
+        def add_fp16(name: str, shape: tuple[int, ...], *, dtype=np.float16, fill_value: float = 0.0) -> None:
+            add_array(name, np.full(shape, fill_value, dtype=dtype))
+
+        def add_cast_anon(anon_name: str, shape: tuple[int, ...], *, dtype=np.float16, fill_value: float = 0.0) -> str:
+            add_fp16(anon_name, shape, dtype=dtype, fill_value=fill_value)
             cast_out = anon_name + "_f32"
             nodes.append(helper.make_node("Cast", [anon_name], [cast_out], to=TensorProto.FLOAT))
             return cast_out
@@ -993,17 +1042,40 @@ class V5EncpExtractorTests(unittest.TestCase):
         for idx, (node_name, dst) in enumerate(v5_encp_safetensors._REF_MATMUL_MAP.items()):
             if dst == drop_key:
                 continue
-            cast_out = add_cast_anon(f"onnx::MatMul_{idx}", v5_encp_safetensors._EXPECTED[dst])
+            mm_dtype = np.float64 if (bad_dtype_path == "matmul" and idx == 0) else np.float16
+            cast_out = add_cast_anon(f"onnx::MatMul_{idx}", v5_encp_safetensors._EXPECTED[dst], dtype=mm_dtype)
             nodes.append(helper.make_node("MatMul", ["x", cast_out], [f"rm_{idx}"], name=node_name))
 
         # Anonymous wns1.enc Conv weights (+ duplicate _1 alias to test deduplication).
         cond_out = add_cast_anon("onnx::Conv_cond", (8192, 512, 1))
         nodes.append(helper.make_node("Conv", ["x", cond_out], ["c_cond"], name="/enc/cond_layer/Conv"))
         for i in range(8):
-            in_out = add_cast_anon(f"onnx::Conv_in_{i}", (1024, 512, 5))
+            in_dtype = np.int32 if (bad_dtype_path == "conv" and i == 0) else np.float16
+            in_fill = 0.5 if (i == 0 and dup_conv_mode != "same_init") else 0.0
+            in_out = add_cast_anon(f"onnx::Conv_in_{i}", (1024, 512, 5), dtype=in_dtype, fill_value=in_fill)
             nodes.append(helper.make_node("Conv", ["x", in_out], [f"c_in_{i}"], name=f"/enc/in_layers.{i}/Conv"))
             if i == 0:
-                nodes.append(helper.make_node("Conv", ["x", in_out], ["c_in_0_dup"], name="/enc/in_layers.0_1/Conv"))
+                if dup_conv_mode == "same_init":
+                    dup_in = in_out
+                elif dup_conv_mode == "distinct_matching":
+                    dup_in = add_cast_anon("onnx::Conv_in_0_dup", (1024, 512, 5), fill_value=0.5)
+                elif dup_conv_mode == "divergent_value":
+                    dup_arr = np.full((1024, 512, 5), 0.5, dtype=np.float16)
+                    dup_arr[0, 0, 0] = np.float16(1.0)
+                    add_array("onnx::Conv_in_0_dup", dup_arr)
+                    dup_in = "onnx::Conv_in_0_dup_f32"
+                    nodes.append(helper.make_node("Cast", ["onnx::Conv_in_0_dup"], [dup_in], to=TensorProto.FLOAT))
+                elif dup_conv_mode == "divergent_shape":
+                    dup_in = add_cast_anon("onnx::Conv_in_0_dup", (1024, 512, 3), fill_value=0.5)
+                elif dup_conv_mode == "non_finite":
+                    dup_arr = np.full((1024, 512, 5), 0.5, dtype=np.float16)
+                    dup_arr[0, 0, 0] = np.float16(np.nan)
+                    add_array("onnx::Conv_in_0_dup", dup_arr)
+                    dup_in = "onnx::Conv_in_0_dup_f32"
+                    nodes.append(helper.make_node("Cast", ["onnx::Conv_in_0_dup"], [dup_in], to=TensorProto.FLOAT))
+                else:
+                    raise ValueError(f"unknown dup_conv_mode: {dup_conv_mode}")
+                nodes.append(helper.make_node("Conv", ["x", dup_in], ["c_in_0_dup"], name="/enc/in_layers.0_1/Conv"))
             out_ch = 1024 if i < 7 else 512
             rs_out = add_cast_anon(f"onnx::Conv_rs_{i}", (out_ch, 512, 1))
             nodes.append(helper.make_node("Conv", ["x", rs_out], [f"c_rs_{i}"], name=f"/enc/res_skip_layers.{i}/Conv"))
@@ -1013,7 +1085,8 @@ class V5EncpExtractorTests(unittest.TestCase):
         for name, shape in v5_encp_safetensors._EXPECTED.items():
             if name in skip_named or name == drop_key:
                 continue
-            add_fp16(f"{name}__fp16", shape)
+            named_dtype = np.int64 if (bad_dtype_path == "named" and name == "bridge.0.weight") else np.float16
+            add_fp16(f"{name}__fp16", shape, dtype=named_dtype)
 
         # wns1.enc biases.
         for i in range(8):
@@ -1064,6 +1137,34 @@ class V5EncpExtractorTests(unittest.TestCase):
         bad_src = self._build_graph(self.root / "v5_encp_missing.onnx", drop_key="bridge.0.weight")
         with self.assertRaises(SystemExit):
             v5_encp_safetensors.convert(bad_src, self.root / "bad.safetensors", force=True)
+
+    def test_rejects_non_float_initializers_across_all_paths(self) -> None:
+        for bad_path in ("named", "matmul", "conv"):
+            with self.subTest(path=bad_path):
+                src = self._build_graph(self.root / f"v5_encp_bad_{bad_path}.onnx", bad_dtype_path=bad_path)
+                with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
+                    v5_encp_safetensors.convert(src, self.root / f"bad_{bad_path}.safetensors", force=True)
+
+    def test_duplicate_conv_alias_validation(self) -> None:
+        matching_src = self._build_graph(self.root / "v5_encp_dup_match.onnx", dup_conv_mode="distinct_matching")
+        matching_out = self.root / "v5_encp_dup_match.safetensors"
+        info = v5_encp_safetensors.convert(matching_src, matching_out, force=True)
+        self.assertEqual(info["tensors"], 292)
+        with safe_open(str(matching_out), framework="numpy") as f:
+            np.testing.assert_array_equal(
+                f.get_tensor("wns1.enc.in_layers.0.weight"),
+                np.full((1024, 512, 5), 0.5, dtype=np.float32),
+            )
+
+        for mode, pattern in (
+            ("divergent_value", "duplicate Conv alias"),
+            ("divergent_shape", "duplicate Conv alias"),
+            ("non_finite", "non-finite values"),
+        ):
+            with self.subTest(mode=mode):
+                bad_src = self._build_graph(self.root / f"v5_encp_dup_{mode}.onnx", dup_conv_mode=mode)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    v5_encp_safetensors.convert(bad_src, self.root / f"bad_{mode}.safetensors", force=True)
 
 
 if __name__ == "__main__":

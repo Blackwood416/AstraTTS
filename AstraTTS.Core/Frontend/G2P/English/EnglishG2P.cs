@@ -93,6 +93,12 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return true;
         }
 
+        // CMUDict 中被过滤的缩写词（与 Genie-TTS 一致），直接按字母表拼读避免被错误切分
+        private static readonly HashSet<string> FilteredAcronyms = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ae", "ai", "ar", "ios", "hud", "os"
+        };
+
         // 单字母发音词典 (用于字母拼读保底)
         private static readonly Dictionary<string, string[]> _manualDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
@@ -121,7 +127,17 @@ namespace AstraTTS.Core.Frontend.G2P.English
             { "w", new[] { "D", "AH1", "B", "L", "Y", "UW1" } },
             { "x", new[] { "EH1", "K", "S" } },
             { "y", new[] { "W", "AY1" } },
-            { "z", new[] { "Z", "IY1" } }
+            { "z", new[] { "Z", "IY1" } },
+            { "0", new[] { "Z", "IH1", "R", "OW0" } },
+            { "1", new[] { "W", "AH1", "N" } },
+            { "2", new[] { "T", "UW1" } },
+            { "3", new[] { "TH", "R", "IY1" } },
+            { "4", new[] { "F", "AO1", "R" } },
+            { "5", new[] { "F", "AY1", "V" } },
+            { "6", new[] { "S", "IH1", "K", "S" } },
+            { "7", new[] { "S", "EH1", "V", "AH0", "N" } },
+            { "8", new[] { "EY1", "T" } },
+            { "9", new[] { "N", "AY1", "N" } }
         };
 
         public EnglishG2P(string cmuDictPath, string? neuralG2PModelPath = null, string? customDictPath = null,
@@ -165,9 +181,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     if (parenIdx > 0) word = word.Substring(0, parenIdx);
 
                     // Filter problematic words as in Genie-TTS
-                    string lowerWord = word.ToLowerInvariant();
-                    if (lowerWord == "ae" || lowerWord == "ai" || lowerWord == "ar" ||
-                        lowerWord == "ios" || lowerWord == "hud" || lowerWord == "os") continue;
+                    if (FilteredAcronyms.Contains(word)) continue;
 
                     if (_cmuDict.ContainsKey(word)) continue;
                     _cmuDict[word] = parts.Skip(1).ToArray();
@@ -235,7 +249,29 @@ namespace AstraTTS.Core.Frontend.G2P.English
             text = NormalizePunctuation(text);
 
             // 2. Split by whitespace and punctuation, but KEEPing them as tokens
-            var words = Regex.Split(text, @"([\s,\.!?;:…\(\)\[\]/])").Where(w => !string.IsNullOrEmpty(w)).ToArray();
+            var rawWords = Regex.Split(text, @"([\s,\.!?;:…\(\)\[\]/])").Where(w => !string.IsNullOrEmpty(w));
+            var cleanedWords = new List<string>();
+            foreach (var rawWord in rawWords)
+            {
+                if (Regex.IsMatch(rawWord, @"[a-zA-Z]"))
+                {
+                    string cleaned = StripOuterSingleQuotes(rawWord);
+                    if (!string.IsNullOrEmpty(cleaned))
+                    {
+                        cleanedWords.Add(cleaned);
+                    }
+                }
+                else if (rawWord.All(c => c == '\''))
+                {
+                    continue;
+                }
+                else
+                {
+                    cleanedWords.Add(rawWord);
+                }
+            }
+            var words = cleanedWords.ToArray();
+            text = string.Concat(words);
 
             List<string> phones = new List<string>();
             List<int> word2ph = new List<int>();
@@ -296,7 +332,13 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 string? currentTag = isAlpha && alphaIdx < tags.Length ? tags[alphaIdx++] : null;
 
                 List<string> qRes;
-                if (Symbols.Punctuation.Contains(word))
+                if (word == ":" || word == ";")
+                {
+                    // ASCII colon/semicolon are not model symbols; keep them as a comma-like pause
+                    // (matching Chinese/Japanese normalization) instead of emitting UNK.
+                    qRes = new List<string> { "," };
+                }
+                else if (Symbols.Punctuation.Contains(word))
                 {
                     qRes = new List<string> { word
     };
@@ -370,7 +412,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             {
                 switch (c)
                 {
-                    case '“': case '”': case '「': case '」': case '『': case '』': case '"':
+                    case '“': case '”': case '「': case '」': case '『': case '』': case '"': case '«': case '»':
                         continue;
                     case '‘': case '’':
                         sb.Append('\'');
@@ -401,9 +443,101 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return sb.ToString();
         }
 
-        private List<string> QueryWord(string word, string? tag, int priorityMode)
+
+        private bool HasDictionaryEntry(string word)
+        {
+            if (string.IsNullOrEmpty(word)) return false;
+            string lower = word.ToLowerInvariant();
+            return _customDict.ContainsKey(lower) ||
+                   _specialDict.ContainsKey(lower) ||
+                   _cmuDict.ContainsKey(lower);
+        }
+
+        private string StripOuterSingleQuotes(string token)
+        {
+            if (string.IsNullOrEmpty(token)) return token;
+            if (token[0] != '\'' && token[^1] != '\'') return token;
+
+            string current = token;
+
+            // 1. Strip matched outer single-quote pairs first (e.g. 'hello' -> hello, ''tis' -> 'tis, 'don't' -> don't).
+            //    If stripping only the trailing quote yields a dictionary-backed leading-apostrophe elision
+            //    while stripping both does not (e.g. "He said 'oh, 'tis'" -> token "'tis'"), keep the leading quote.
+            while (current.Length >= 2 && current[0] == '\'' && current[^1] == '\'')
+            {
+                string withoutTrailing = current.Substring(0, current.Length - 1);
+                string withoutBoth = current.Substring(1, current.Length - 2);
+                if (HasDictionaryEntry(withoutTrailing) && !HasDictionaryEntry(withoutBoth))
+                {
+                    current = withoutTrailing;
+                    break;
+                }
+                current = withoutBoth;
+            }
+
+            // 2. Strip remaining leading single quotes unless the token is a dictionary-backed elision
+            //    (e.g. 'tis, 'twas, 'em, 'cause).
+            while (current.Length > 0 && current[0] == '\'' && !HasDictionaryEntry(current))
+            {
+                current = current.Substring(1);
+            }
+
+            // 3. Strip remaining trailing single quotes unless the token is a dictionary entry
+            //    (e.g. goin', ol', students', James').
+            while (current.Length > 0 && current[^1] == '\'' && !HasDictionaryEntry(current))
+            {
+                current = current.Substring(0, current.Length - 1);
+            }
+
+            return current;
+        }
+
+        private bool TryLookupDictionary(string lowerWord, out string[] phonemes)
+        {
+            if (_customDict.TryGetValue(lowerWord, out var customPhones) && customPhones.Length > 0)
+            {
+                phonemes = customPhones;
+                return true;
+            }
+
+            if (_specialDict.TryGetValue(lowerWord, out var specialPhones) && specialPhones.Length > 0)
+            {
+                phonemes = specialPhones;
+                return true;
+            }
+
+            if (_cmuDict.TryGetValue(lowerWord, out var cmuPhones) && cmuPhones.Length > 0)
+            {
+                bool isCommonShortWord = lowerWord == "i" || lowerWord == "a" || lowerWord == "o" ||
+                                         lowerWord == "an" || lowerWord == "am" || lowerWord == "is" ||
+                                         lowerWord == "it" || lowerWord == "in" || lowerWord == "on" ||
+                                         lowerWord == "or" || lowerWord == "at" || lowerWord == "to";
+                if (cmuPhones.Length >= 2 || lowerWord.Length >= 2 || isCommonShortWord)
+                {
+                    phonemes = cmuPhones;
+                    return true;
+                }
+            }
+
+            phonemes = Array.Empty<string>();
+            return false;
+        }
+
+        private static List<string> SpellOutWord(string lower)
+        {
+            var phones = new List<string>();
+            foreach (char c in lower)
+            {
+                if (_manualDict.TryGetValue(c.ToString(), out var letterPhones))
+                    phones.AddRange(letterPhones);
+            }
+            return phones;
+        }
+
+        internal List<string> QueryWord(string word, string? tag, int priorityMode)
         {
             string lower = word.ToLowerInvariant();
+            bool hasAsciiDigit = ContainsAsciiDigit(lower);
 
             // 1. Lookup in Custom Dictionary
             if (_customDict.TryGetValue(lower, out var customPhones)) return customPhones.ToList();
@@ -411,8 +545,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             // 2. Lookup in Special Dictionary (Technical terms, abbreviations)
             if (_specialDict.TryGetValue(lower, out var specialPhones)) return specialPhones.ToList();
 
-            // 3. Model-First Mode optimization
-            if (priorityMode == 2 && _neuralG2P != null)
+            // 3. Model-First Mode optimization (skip when digits are present since NeuralG2P only encodes a-z)
+            if (priorityMode == 2 && _neuralG2P != null && !hasAsciiDigit)
             {
                 var modelPhones = _neuralG2P.Predict(lower);
                 if (modelPhones.Count > 0) return modelPhones;
@@ -511,6 +645,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             if (lower == "a") return new List<string> { (word == "A" && tag != "DT") ? "EY1" : "AH0" };
             if (word == "AM") return new List<string> { "EY1", "EH1", "M" };
             if (word == "PM") return new List<string> { "P", "IY1", "EH1", "M" };
+            if (word == "AM's" || word == "AM'S") return new List<string> { "EY1", "EH1", "M", "Z" };
+            if (word == "PM's" || word == "PM'S") return new List<string> { "P", "IY1", "EH1", "M", "Z" };
 
             // 5. CMUDict Lookup
             if (_cmuDict.TryGetValue(lower, out var phonemes))
@@ -522,10 +658,48 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 if (phonemes.Length > 0 && (phonemes.Length >= 2 || lower.Length >= 2 || isCommonShortWord)) return phonemes.ToList();
             }
 
-            // 6. Manual Dict (Single Letters)
+            // 6. Manual Dict (Single Letters) and CMUDict-Filtered Acronyms
             if (_manualDict.TryGetValue(lower, out var manualPhones)) return manualPhones.ToList();
+            if (FilteredAcronyms.Contains(lower))
+            {
+                var acronymPhones = SpellOutWord(lower);
+                if (acronymPhones.Count > 0) return acronymPhones;
+            }
 
-            // 6.5 CamelCase Fallback (e.g. "OpenAI" -> "Open", "AI")
+            // 6.5 Possessives (before CamelCase and compound segmentation so possessives resolve their base word
+            //     with original casing preserved, e.g. A's, AM's, PM's, OpenAI's, students', James')
+            if (lower.EndsWith("'s") && word.Length > 2)
+            {
+                string baseWord = word.Substring(0, word.Length - 2);
+                string? baseTag = tag == "DT" ? null : tag;
+                var basePron = QueryWord(baseWord, baseTag, priorityMode);
+                if (basePron.Count > 0)
+                {
+                    string lastPh = basePron.Last();
+                    if (new[] { "S", "Z", "SH", "ZH", "CH", "JH" }.Any(s => lastPh.StartsWith(s)))
+                        basePron.AddRange(new[] { "AH0", "Z" });
+                    else if (new[] { "P", "T", "K", "F", "TH" }.Any(s => lastPh.StartsWith(s)))
+                        basePron.Add("S");
+                    else basePron.Add("Z");
+                    return basePron;
+                }
+            }
+
+            if (word.EndsWith("'") && word.Length > 1)
+            {
+                string baseWord = word.TrimEnd('\'');
+                if (baseWord.Length > 0)
+                {
+                    string? baseTag = tag == "DT" ? null : tag;
+                    var basePron = QueryWord(baseWord, baseTag, priorityMode);
+                    if (basePron.Count > 0)
+                    {
+                        return basePron;
+                    }
+                }
+            }
+
+            // 7. CamelCase Fallback (e.g. "OpenAI" -> "Open", "AI")
             // Try only if the word actually contains camelCase patterns
             string split = Regex.Replace(word, @"([a-z])([A-Z])", "$1 $2");
             split = Regex.Replace(split, @"([A-Z]+)([A-Z][a-z])", "$1 $2");
@@ -544,54 +718,49 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            // 7. Possessives (before compound segmentation so OOV possessives resolve their base word first)
-            if (lower.EndsWith("'s") && lower.Length > 2)
-            {
-                var basePron = QueryWord(lower.Substring(0, lower.Length - 2), tag, priorityMode);
-                if (basePron.Count > 0)
-                {
-                    string lastPh = basePron.Last();
-                    if (new[] { "S", "Z", "SH", "ZH", "CH", "JH" }.Any(s => lastPh.StartsWith(s)))
-                        basePron.AddRange(new[] { "AH0", "Z" });
-                    else if (new[] { "P", "T", "K", "F", "TH" }.Any(s => lastPh.StartsWith(s)))
-                        basePron.Add("S");
-                    else basePron.Add("Z");
-                    return basePron;
-                }
-            }
+            // 8. Compound Word Segmentation (only accept dictionary-backed >=2-char segments; skip apostrophe tokens)
+            if (_wordSegmenter != null && !lower.Contains('\''))
 
-            // 8. Compound Word Segmentation
-            if (_wordSegmenter != null)
             {
                 var segments = _wordSegmenter.Segment(lower);
                 if (segments.Length > 1)
                 {
                     List<string> combinedPhones = new List<string>();
+                    bool allSegmentsMatched = true;
                     foreach (var segment in segments)
                     {
-                        var segPhones = QueryWord(segment, null, priorityMode);
+                        if (segment.Length < 2 || !TryLookupDictionary(segment, out var segPhones))
+                        {
+                            allSegmentsMatched = false;
+                            break;
+                        }
                         combinedPhones.AddRange(segPhones.Where(p => p != "SP"));
                     }
-                    if (combinedPhones.Count > 0) return combinedPhones;
+                    if (allSegmentsMatched && combinedPhones.Count > 0) return combinedPhones;
                 }
             }
 
-            // 9. Neural G2P or Spell-out
+            // 9. Neural G2P or Spell-out (skip NeuralG2P when digits are present so spell-out emits digit phonemes)
             List<string> oovPhones = new List<string>();
-            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null)
+            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null && !hasAsciiDigit)
             {
                 oovPhones = _neuralG2P.Predict(lower);
             }
 
             if (oovPhones.Count == 0)
             {
-                foreach (char c in lower)
-                {
-                    if (_manualDict.TryGetValue(c.ToString(), out var letterPhones))
-                        oovPhones.AddRange(letterPhones);
-                }
+                oovPhones = SpellOutWord(lower);
             }
             return oovPhones.Count > 0 ? oovPhones : new List<string> { "SP" };
+        }
+
+        private static bool ContainsAsciiDigit(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (char.IsAsciiDigit(text[i])) return true;
+            }
+            return false;
         }
     }
 }

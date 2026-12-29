@@ -400,7 +400,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task InferStream_NonNativeRetry_Step0Eos_SkipsStep_AndReturnsBuffersOnce()
+        public async Task InferStream_NonUnitSpeed_Step0Eos_UsesNativeStream_SkipsStep_AndReturnsBuffersOnce()
         {
             using var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 8, arrayLength: KvCacheLen);
             using var engine = new InferenceEngineV2();
@@ -422,18 +422,21 @@ namespace AstraTTS.Tests
             var prompts = new long[] { 5, 6 };
             var referSpec = new float[1025, 4];
 
-            // speed != 1.0f disables native stream and exercises retry loop.
-            await Assert.ThrowsAsync<Exception>(async () =>
+            // speed != 1.0f keeps native SoVITS stream active (maxRetries=1, no KV cache cloning).
+            var chunks = new List<float[]>();
+            await foreach (var chunk in engine.InferStream(
+                refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
+                options: new TtsOptions { MaxRetries = 3, Speed = 1.2f }, topK: 1, temperature: 1.0f, speed: 1.2f))
             {
-                await foreach (var _ in engine.InferStream(
-                    refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
-                    options: new TtsOptions { MaxRetries = 3, Speed = 1.2f }, topK: 1, temperature: 1.0f, speed: 1.2f))
-                {
-                }
-            });
+                chunks.Add(chunk);
+            }
 
             Assert.Empty(step.ReceivedTokens);
             Assert.Empty(sovits.SynthesizeCalls);
+            Assert.Single(sovits.StreamPushes);
+            Assert.Empty(sovits.StreamPushes[0].Codes);
+            Assert.True(sovits.StreamPushes[0].IsFinal);
+            Assert.Empty(chunks);
             Assert.Equal(2, pool.Count);
         }
 
@@ -797,7 +800,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task InferStream_RepetitionPenalty_BreaksLoop_AndResetsHistoryOnRetry()
+        public async Task InferStream_RepetitionPenalty_BreaksLoop()
         {
             using var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 8, arrayLength: KvCacheLen);
             using var engine = new InferenceEngineV2();
@@ -812,18 +815,7 @@ namespace AstraTTS.Tests
             }
 
             var encoder = new FullLogitsGptEncoder(MakeLoopLogits);
-            var step = new FullLogitsGptStep((call, _) =>
-            {
-                // Force retry after attempt 1 produces only [20] (< minExpectedTokens=8).
-                if (call == 1)
-                {
-                    var eos = Enumerable.Repeat(-10f, 1025).ToArray();
-                    eos[1024] = 20f;
-                    return eos;
-                }
-                return MakeLoopLogits();
-            });
-            // Return empty audio so attempt 1 does not mark emittedAnyAudio=true and triggers retry.
+            var step = new FullLogitsGptStep((_, _) => MakeLoopLogits());
             var sovits = new SilentRetrySovits();
 
             SetPrivateField(engine, "_gptEncoderBackend", (IGptEncoder)encoder);
@@ -839,7 +831,6 @@ namespace AstraTTS.Tests
             var prompts = new long[] { 5, 6 };
             var referSpec = new float[1025, 4];
 
-            // speed = 1.2f exercises the non-native retry loop in InferStream.
             var opts = new TtsOptions { MaxRetries = 3, MinTokenMultiplierChinese = 1.0f, Speed = 1.2f, RepetitionPenalty = 2.0f };
             await foreach (var _ in engine.InferStream(
                 refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
@@ -847,9 +838,8 @@ namespace AstraTTS.Tests
             {
             }
 
-            // Attempt 1 fed [20] -> EOS (retried).
-            // Attempt 2 must start fresh with 20 (history cleared on retry) and break loop into [20..27].
-            Assert.Equal(new long[] { 20, 20, 21, 22, 23, 24, 25, 26, 27 }, step.ReceivedTokens);
+            // Repetition penalty breaks the greedy loop cleanly through [20..27] before hitting EOS (1024).
+            Assert.Equal(new long[] { 20, 21, 22, 23, 24, 25, 26, 27 }, step.ReceivedTokens);
             Assert.Equal(2, pool.Count);
         }
 
@@ -861,7 +851,13 @@ namespace AstraTTS.Tests
             public float[] Synthesize(long[] predSemantic, long[] textSeq, float[] referSpecFlat, int specLen, float[]? svEmb, float noiseScale, float speed)
                 => Array.Empty<float>();
             public IVitsStream CreateStream(long[] textSeq, float[] referSpecFlat, int specLen, float[]? svEmb, float noiseScale)
-                => throw new NotSupportedException();
+                => new SilentVitsStream();
+
+            private sealed class SilentVitsStream : IVitsStream
+            {
+                public float[] Push(long[] newCodes, bool isFinal) => Array.Empty<float>();
+                public void Dispose() { }
+            }
         }
     }
 }

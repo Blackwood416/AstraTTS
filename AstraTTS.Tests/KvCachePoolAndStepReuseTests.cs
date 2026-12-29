@@ -171,7 +171,43 @@ namespace AstraTTS.Tests
             public List<(float[]? KNewDest, float[]? VNewDest, float[]? LogitsDest)> Calls { get; } = new();
             public int ThrowOnCall { get; set; } = -1;
             public Func<int, long>? NextTokenSelector { get; set; }
+            public Action? OnStep { get; set; }
             private int _callIndex;
+            private int _activeSessions;
+            private int _beginCount;
+            private int _endCount;
+            private int _pauseCount;
+            private int _resumeCount;
+
+            public int ActiveSessions => Volatile.Read(ref _activeSessions);
+            public int BeginCount => Volatile.Read(ref _beginCount);
+            public int EndCount => Volatile.Read(ref _endCount);
+            public int PauseCount => Volatile.Read(ref _pauseCount);
+            public int ResumeCount => Volatile.Read(ref _resumeCount);
+
+            public void BeginDecodeSession()
+            {
+                Interlocked.Increment(ref _beginCount);
+                Interlocked.Increment(ref _activeSessions);
+            }
+
+            public void EndDecodeSession()
+            {
+                Interlocked.Increment(ref _endCount);
+                Interlocked.Decrement(ref _activeSessions);
+            }
+
+            public void PauseDecodeSession()
+            {
+                Interlocked.Increment(ref _pauseCount);
+                Interlocked.Decrement(ref _activeSessions);
+            }
+
+            public void ResumeDecodeSession()
+            {
+                Interlocked.Increment(ref _resumeCount);
+                Interlocked.Increment(ref _activeSessions);
+            }
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
                 => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, default, BatchPriority.Normal);
@@ -185,6 +221,7 @@ namespace AstraTTS.Tests
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                OnStep?.Invoke();
                 int call = Interlocked.Increment(ref _callIndex);
                 Calls.Add((kNewDest, vNewDest, logitsDest));
                 if (ThrowOnCall == call)
@@ -281,15 +318,22 @@ namespace AstraTTS.Tests
 
         private sealed class FakeSovits : ISovits
         {
+            public Action<long[], bool>? OnPush { get; set; }
             public string ComputeBackend => "fake";
             public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen, float[]? svEmb, float noiseScale)
                 => Array.Empty<float>();
             public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen, float[]? svEmb, float noiseScale)
-                => new FakeVitsStream();
+                => new FakeVitsStream(OnPush);
 
             private sealed class FakeVitsStream : IVitsStream
             {
-                public float[] Push(long[] newCodes, bool isFinal) => new float[160];
+                private readonly Action<long[], bool>? _onPush;
+                public FakeVitsStream(Action<long[], bool>? onPush) => _onPush = onPush;
+                public float[] Push(long[] newCodes, bool isFinal)
+                {
+                    _onPush?.Invoke(newCodes, isFinal);
+                    return new float[160];
+                }
                 public void Dispose() { }
             }
         }
@@ -452,19 +496,16 @@ namespace AstraTTS.Tests
             Assert.Equal(1, encoder.EncodeWithDestCalls);
             Assert.Equal(2, pool.Count);
 
-            // 2. Retry path with speed != 1.0f (disables native SoVITS stream so MaxRetries=2 runs).
-            // Attempt 1 gets EOS immediately (fails minExpectedTokens=8, emits 160-sample audio -> Wait: set FakeSovits to return empty so retry actually runs).
+            // 2. Non-unit speed keeps native SoVITS streaming active (maxRetries=1, zero KV cache clones)
+            // and returns the rented buffers cleanly to the pool.
             step.NextTokenSelector = _ => 1024;
-            var retryOpts = new TtsOptions { MaxRetries = 2, MinTokenMultiplierChinese = 5.0f, Speed = 1.2f };
-            await Assert.ThrowsAsync<Exception>(async () =>
+            var nonUnitSpeedOpts = new TtsOptions { MaxRetries = 2, MinTokenMultiplierChinese = 5.0f, Speed = 1.2f };
+            await foreach (var _ in engine.InferStream(
+                refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
+                options: nonUnitSpeedOpts, speed: 1.2f))
             {
-                await foreach (var _ in engine.InferStream(
-                    refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
-                    options: retryOpts, speed: 1.2f))
-                {
-                }
-            });
-            // Pool bound is 8, so if cloned retry snapshots had been returned, pool.Count would be 4.
+            }
+            // Pool bound is 8; rented buffers are returned once and no cloned retry snapshots exist.
             Assert.Equal(2, pool.Count);
         }
 
@@ -805,6 +846,113 @@ namespace AstraTTS.Tests
             // Validation rejects wrong-length caller buffers
             Assert.Throws<ArgumentException>(() => single.Step(10, k0, v0, 4, 8, 0, new float[10], vNew0));
             Assert.Throws<ArgumentException>(() => single.Step(10, k0, v0, 4, 8, 0, kNew0, new float[10]));
+        }
+
+        [Fact]
+        public async Task InferStream_PausesDecodeSession_DuringSynchronousSovitsPush_AndBalancesOnEosAndException()
+        {
+            var refPhones = new long[] { 1, 2 };
+            var tgtPhones = new long[] { 3, 4 };
+            var refBert = new float[1024, 2];
+            var tgtBert = new float[1024, 2];
+            var prompts = new long[] { 5, 6 };
+            var referSpec = new float[1025, 4];
+
+            // 1. Non-pipelined synchronous sovitsStream.Push: paused during every Push, active during every Step,
+            //    and EOS Push skips ResumeDecodeSession so Dispose skips EndDecodeSession.
+            {
+                using var engine = new InferenceEngineV2();
+                var encoder = new RecordingGptEncoder();
+                var step = new RecordingGptStep();
+                var sovits = new FakeSovits();
+                SetPrivateField(engine, "_gptEncoderBackend", (IGptEncoder)encoder);
+                SetPrivateField(engine, "_gptStepBackend", (IGptStep)step);
+                SetPrivateField(engine, "_sovitsBackend", (ISovits)sovits);
+                SetPrivateField(engine, "_config", new TTSConfig { StreamPipeline = false });
+
+                int call = 0;
+                step.NextTokenSelector = _ => ++call >= 4 ? 1024 : 42;
+                var sessionsDuringStep = new List<int>();
+                var sessionsDuringPush = new List<(bool IsFinal, int ActiveSessions)>();
+                step.OnStep = () => sessionsDuringStep.Add(step.ActiveSessions);
+                sovits.OnPush = (_, isFinal) => sessionsDuringPush.Add((isFinal, step.ActiveSessions));
+
+                var opts = new TtsOptions { MaxRetries = 1 };
+                await foreach (var _ in engine.InferStream(refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null, options: opts, chunkSize: 2))
+                {
+                }
+
+                Assert.NotEmpty(sessionsDuringStep);
+                Assert.All(sessionsDuringStep, s => Assert.Equal(1, s));
+                Assert.True(sessionsDuringPush.Count >= 2);
+                Assert.All(sessionsDuringPush, p => Assert.Equal(0, p.ActiveSessions));
+                Assert.True(sessionsDuringPush[^1].IsFinal);
+                Assert.Equal(0, step.ActiveSessions);
+                Assert.Equal(1, step.BeginCount);
+                Assert.Equal(0, step.EndCount);
+                Assert.Equal(step.PauseCount - 1, step.ResumeCount);
+            }
+
+            // 2. Pipelined first-chunk synchronous sovitsStream.Push: paused during chunk 1 Push and balanced on completion.
+            {
+                using var engine = new InferenceEngineV2();
+                var encoder = new RecordingGptEncoder();
+                var step = new RecordingGptStep();
+                var sovits = new FakeSovits();
+                SetPrivateField(engine, "_gptEncoderBackend", (IGptEncoder)encoder);
+                SetPrivateField(engine, "_gptStepBackend", (IGptStep)step);
+                SetPrivateField(engine, "_sovitsBackend", (ISovits)sovits);
+                SetPrivateField(engine, "_config", new TTSConfig { StreamPipeline = true });
+
+                int call = 0;
+                step.NextTokenSelector = _ => ++call >= 4 ? 1024 : 42;
+                int pushIndex = 0;
+                int firstPushSessions = -1;
+                sovits.OnPush = (_, _) =>
+                {
+                    if (Interlocked.Increment(ref pushIndex) == 1)
+                        firstPushSessions = step.ActiveSessions;
+                };
+
+                var opts = new TtsOptions { MaxRetries = 1 };
+                await foreach (var _ in engine.InferStream(refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null, options: opts, chunkSize: 2))
+                {
+                }
+
+                Assert.Equal(0, firstPushSessions);
+                Assert.Equal(0, step.ActiveSessions);
+                Assert.True(step.PauseCount >= 1);
+            }
+
+            // 3. Exception / cancellation inside synchronous sovitsStream.Push leaves ActiveSessions balanced at 0.
+            {
+                using var engine = new InferenceEngineV2();
+                var encoder = new RecordingGptEncoder();
+                var step = new RecordingGptStep();
+                var sovits = new FakeSovits();
+                SetPrivateField(engine, "_gptEncoderBackend", (IGptEncoder)encoder);
+                SetPrivateField(engine, "_gptStepBackend", (IGptStep)step);
+                SetPrivateField(engine, "_sovitsBackend", (ISovits)sovits);
+                SetPrivateField(engine, "_config", new TTSConfig { StreamPipeline = false });
+
+                int call = 0;
+                step.NextTokenSelector = _ => ++call >= 4 ? 1024 : 42;
+                sovits.OnPush = (_, _) =>
+                {
+                    Assert.Equal(0, step.ActiveSessions);
+                    throw new OperationCanceledException("simulated acoustic cancel");
+                };
+
+                var opts = new TtsOptions { MaxRetries = 1 };
+                await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+                {
+                    await foreach (var _ in engine.InferStream(refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null, options: opts, chunkSize: 2))
+                    {
+                    }
+                });
+
+                Assert.Equal(0, step.ActiveSessions);
+            }
         }
     }
 }

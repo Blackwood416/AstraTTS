@@ -8,6 +8,7 @@ using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Encodings.Web;
@@ -28,6 +29,7 @@ namespace AstraTTS.Web.Controllers
         public const int MaxSynthesisTextLength = 20000;
         public const int MaxStreamTextLength = MaxSynthesisTextLength;
         private const string StreamRetryAfterSeconds = "5";
+        private const string GenericInternalServerErrorMessage = "An internal server error occurred.";
         private static readonly SemaphoreSlim ConverterRunLock = new(1, 1);
         internal static readonly TimeSpan DefaultConverterTimeout = TimeSpan.FromMinutes(30);
         internal static readonly TimeSpan DefaultConverterKeepaliveInterval = TimeSpan.FromSeconds(15);
@@ -37,22 +39,29 @@ namespace AstraTTS.Web.Controllers
         private readonly AdminEndpointGuard? _adminGuard;
         private readonly ShutdownCoordinator? _shutdownCoordinator;
         private readonly ModelCatalogCache? _catalogCache;
+        private readonly IHostEnvironment? _environment;
+        private readonly ILogger<TtsController>? _logger;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
         internal TimeSpan ConverterKeepaliveInterval { get; set; } = DefaultConverterKeepaliveInterval;
+        internal string? ConverterBaseDirectory { get; set; }
 
         public TtsController(
             AstraTtsSdk sdk,
             StreamSessionManager sessionManager,
             AdminEndpointGuard? adminGuard = null,
             ShutdownCoordinator? shutdownCoordinator = null,
-            ModelCatalogCache? catalogCache = null)
+            ModelCatalogCache? catalogCache = null,
+            IHostEnvironment? environment = null,
+            ILogger<TtsController>? logger = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
             _adminGuard = adminGuard;
             _shutdownCoordinator = shutdownCoordinator;
             _catalogCache = catalogCache;
+            _environment = environment;
+            _logger = logger;
         }
 
         private bool IsShuttingDown => (_shutdownCoordinator?.IsShuttingDown ?? false) || _sessionManager.IsShuttingDown;
@@ -71,6 +80,67 @@ namespace AstraTTS.Web.Controllers
             return _catalogCache
                 ?? HttpContext?.RequestServices?.GetService<ModelCatalogCache>()
                 ?? ModelCatalogService.SharedCache;
+        }
+
+
+        private async Task<IActionResult?> TryAcquireBatchRateLimitAsync(int itemCount)
+        {
+            var httpContext = ControllerContext.HttpContext;
+            var limiter = httpContext?.RequestServices?.GetService<SynthesisRateLimiter>();
+            if (httpContext == null || limiter == null || !limiter.IsEnabled)
+            {
+                return null;
+            }
+
+            var (acquired, retryAfter) = await limiter.TryAcquireAdditionalForBatchAsync(
+                httpContext,
+                itemCount,
+                httpContext.RequestAborted);
+            if (acquired)
+            {
+                return null;
+            }
+
+            if (retryAfter.HasValue)
+            {
+                Response.Headers.RetryAfter =
+                    Math.Ceiling(retryAfter.Value.TotalSeconds).ToString(CultureInfo.InvariantCulture);
+            }
+
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                success = false,
+                message = "Too many requests. Please try again later.",
+                type = "RateLimitExceeded"
+            });
+        }
+
+        private IHostEnvironment? ResolveHostEnvironment()
+        {
+            return _environment
+                ?? HttpContext?.RequestServices?.GetService<IHostEnvironment>();
+        }
+
+        private ILogger<TtsController> ResolveLogger()
+        {
+            return _logger
+                ?? HttpContext?.RequestServices?.GetService<ILogger<TtsController>>()
+                ?? NullLogger<TtsController>.Instance;
+        }
+
+        private bool IsDevelopmentEnvironment()
+        {
+            return ResolveHostEnvironment()?.IsDevelopment() ?? false;
+        }
+
+        private string FormatPublicErrorMessage(
+            Exception ex,
+            string operation,
+            string genericMessage = GenericInternalServerErrorMessage)
+        {
+            ResolveLogger().LogError(ex, "[AstraTTS.Web] {Operation} failed", operation);
+            return IsDevelopmentEnvironment() ? ex.Message : genericMessage;
+
         }
 
         private static List<string> ExtractStreamTokens(HttpRequest request)
@@ -100,6 +170,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("predict")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Predict([FromBody] TtsRequest request)
         {
@@ -123,19 +194,40 @@ namespace AstraTTS.Web.Controllers
                 G2PPriorityMode = request.G2PPriorityMode,
                 Languages = request.Languages,
                 SampleSteps = request.SampleSteps,
-                CfgRate = request.CfgRate
+                CfgRate = request.CfgRate,
+                SentencePauseMs = request.SentencePauseMs,
+                BoundaryFadeMs = request.BoundaryFadeMs
             };
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+            var ct = linkedCts.Token;
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             TtsResult result;
             try
             {
-                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, HttpContext.RequestAborted);
+
+                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, ct);
+
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
+
+                if (!Response.HasStarted)
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
                 return new EmptyResult();
+
             }
             sw.Stop();
 
@@ -160,6 +252,7 @@ namespace AstraTTS.Web.Controllers
         /// 单项校验/推理失败不影响其他项，返回 JSON 含每项 WAV base64。
         /// </summary>
         [HttpPost("batch")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
         {
@@ -173,6 +266,9 @@ namespace AstraTTS.Web.Controllers
             int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
             if (totalChars > MaxSynthesisTextLength)
                 return BadRequest(new { error = $"total text length too large (max {MaxSynthesisTextLength} characters)" });
+
+            if (await TryAcquireBatchRateLimitAsync(request.Items.Count) is { } rateLimitResult)
+                return rateLimitResult;
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             int count = request.Items.Count;
@@ -206,7 +302,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
                     SampleSteps = item.SampleSteps,
-                    CfgRate = item.CfgRate
+                    CfgRate = item.CfgRate,
+                    SentencePauseMs = item.SentencePauseMs,
+                    BoundaryFadeMs = item.BoundaryFadeMs
                 };
                 validIndices.Add(i);
                 validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
@@ -214,9 +312,11 @@ namespace AstraTTS.Web.Controllers
 
             if (validItems.Count > 0)
             {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
                 try
                 {
-                    var batchResults = await _sdk.PredictBatchAsync(validItems, HttpContext.RequestAborted);
+                    var batchResults = await _sdk.PredictBatchAsync(validItems, linkedCts.Token);
+
                     for (int j = 0; j < batchResults.Length; j++)
                     {
                         int originalIndex = validIndices[j];
@@ -226,72 +326,74 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (OperationCanceledException)
                 {
-                    Response.StatusCode = 499;
+
+                    if (!Response.HasStarted)
+                    {
+                        if (HttpContext.RequestAborted.IsCancellationRequested)
+                        {
+                            Response.StatusCode = 499;
+                            return new EmptyResult();
+                        }
+
+                        return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                        {
+                            error = "Server is shutting down. Please retry on another instance."
+                        });
+                    }
                     return new EmptyResult();
+
                 }
             }
 
-            var responseItems = new List<object>(count);
             int succeeded = 0;
             for (int i = 0; i < count; i++)
             {
-                var r = results[i]!;
-                if (r.Success && r.Result != null)
-                {
+                var r = results[i];
+                if (r != null && r.Success && r.Result != null)
                     succeeded++;
-                    int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : _sdk.SamplingRate;
-                    double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
-                    using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
-                    AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
-                    responseItems.Add(new
-                    {
-                        index = i,
-                        id = request.Items[i]?.Id,
-                        text = r.Text,
-                        success = true,
-                        error = (string?)null,
-                        sampleRate,
-                        audioDurationSec = audioSeconds,
-                        synthesisTimeMs = r.Result.Stats?.TotalMs,
-                        tokenCount = r.Result.TokenCount,
-                        wavBase64 = Convert.ToBase64String(ms.ToArray())
-                    });
-                }
-                else
-                {
-                    responseItems.Add(new
-                    {
-                        index = i,
-                        id = request.Items[i]?.Id,
-                        text = r.Text,
-                        success = false,
-                        error = r.Error ?? "synthesis failed",
-                        sampleRate = (int?)null,
-                        audioDurationSec = (double?)null,
-                        synthesisTimeMs = (double?)null,
-                        tokenCount = (int?)null,
-                        wavBase64 = (string?)null
-                    });
-                }
             }
 
             sw.Stop();
+            double totalMs = sw.Elapsed.TotalMilliseconds;
+            Response.StatusCode = StatusCodes.Status200OK;
+            Response.ContentType = "application/json; charset=utf-8";
             Response.Headers.Append("X-Batch-Count", count.ToString());
             Response.Headers.Append("X-Batch-Succeeded", succeeded.ToString());
             Response.Headers.Append("X-Batch-Failed", (count - succeeded).ToString());
-            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            var payload = new
+            Response.Headers.Append("X-Synthesis-Time", totalMs.ToString("F2"));
+
+            // Batch 响应包含大量 base64 WAV；直接流式写入 Response.Body，避免同时保留全部 float[]、
+            // UTF-16 wavBase64 字符串和整包 UTF-8 byte[] 在 LOH 上。
+            var ct = HttpContext.RequestAborted;
+            try
             {
-                count,
-                succeeded,
-                failed = count - succeeded,
-                totalMs = sw.Elapsed.TotalMilliseconds,
-                items = responseItems
-            };
-            // Batch 响应包含大量 base64 WAV；使用紧凑 UTF-8 序列化，避免全局 WriteIndented
-            // 输出格式化器在数 MB JSON 上的开销（实测可省 ~0.3–0.5 s）。
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, StreamJsonOptions);
-            return File(bytes, "application/json; charset=utf-8");
+                await using var writer = new Utf8JsonWriter(Response.Body, StreamJsonWriterOptions);
+                writer.WriteStartObject();
+                writer.WriteNumber("count", count);
+                writer.WriteNumber("succeeded", succeeded);
+                writer.WriteNumber("failed", count - succeeded);
+                writer.WriteNumber("totalMs", totalMs);
+                writer.WriteStartArray("items");
+
+                for (int i = 0; i < count; i++)
+                {
+                    var r = results[i]!;
+                    WriteBatchItemJson(writer, i, request.Items[i]?.Id, r, _sdk.SamplingRate, includeType: false);
+                    results[i] = null;
+                    await writer.FlushAsync(ct);
+                }
+
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+                await writer.FlushAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
+            }
+
+            return new EmptyResult();
         }
 
         /// <summary>
@@ -299,11 +401,15 @@ namespace AstraTTS.Web.Controllers
         /// 最后写出 type=done 汇总。事件顺序为完成顺序，index 保留输入下标。
         /// </summary>
         [HttpPost("batch/stream")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatchStream([FromBody] TtsBatchRequest? request)
         {
             if (ValidateBatchEnvelope(request) is { } envelopeError)
                 return BadRequest(new { error = envelopeError });
+
+            if (await TryAcquireBatchRateLimitAsync(request!.Items!.Count) is { } rateLimitResult)
+                return rateLimitResult;
 
             var sw = Stopwatch.StartNew();
             var items = request!.Items!;
@@ -317,6 +423,17 @@ namespace AstraTTS.Web.Controllers
             {
                 string json = JsonSerializer.Serialize(payload, StreamJsonOptions);
                 await Response.WriteAsync(json + "\n", ct);
+                await Response.Body.FlushAsync(ct);
+            }
+
+            async Task WriteItemEventAsync(int index, string? id, TtsBatchItemResult itemResult)
+            {
+                await using (var writer = new Utf8JsonWriter(Response.Body, StreamJsonWriterOptions))
+                {
+                    WriteBatchItemJson(writer, index, id, itemResult, _sdk.SamplingRate, includeType: true);
+                    await writer.FlushAsync(ct);
+                }
+                await Response.Body.WriteAsync(NewlineBytes, ct);
                 await Response.Body.FlushAsync(ct);
             }
 
@@ -343,8 +460,8 @@ namespace AstraTTS.Web.Controllers
                     var invalid = prepared.Results[i];
                     if (invalid == null) continue;
                     if (invalid.Success) succeeded++; else failed++;
-                    await WriteEventAsync(BuildBatchItemPayload(i, items[i]?.Id, invalid,
-                        _sdk.SamplingRate, includeType: true));
+                    await WriteItemEventAsync(i, items[i]?.Id, invalid);
+                    prepared.Results[i] = null;
                 }
             }
 
@@ -358,8 +475,7 @@ namespace AstraTTS.Web.Controllers
                         int originalIndex = prepared.ValidIndices[br.Index];
                         var result = br with { Index = originalIndex, Text = prepared.ValidItems[br.Index].Text };
                         if (result.Success) succeeded++; else failed++;
-                        await WriteEventAsync(BuildBatchItemPayload(originalIndex, items[originalIndex]?.Id, result,
-                            _sdk.SamplingRate, includeType: true));
+                        await WriteItemEventAsync(originalIndex, items[originalIndex]?.Id, result);
                     }
                 }
 
@@ -376,18 +492,25 @@ namespace AstraTTS.Web.Controllers
                 });
                 return new EmptyResult();
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
+                if (!streamStarted && !Response.HasStarted)
+                {
+                    Response.StatusCode = HttpContext.RequestAborted.IsCancellationRequested
+                        ? 499
+                        : StatusCodes.Status503ServiceUnavailable;
+                }
                 return new EmptyResult();
             }
             catch (Exception ex) when (streamStarted || Response.HasStarted)
             {
+                var errorMessage = FormatPublicErrorMessage(ex, nameof(PredictBatchStream));
                 try
                 {
                     await WriteEventAsync(new
                     {
                         type = "error",
-                        error = ex.Message,
+                        error = errorMessage,
                         totalMs = sw.Elapsed.TotalMilliseconds
                     });
                 }
@@ -404,6 +527,14 @@ namespace AstraTTS.Web.Controllers
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
+
+        private static readonly JsonWriterOptions StreamJsonWriterOptions = new()
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            Indented = false
+        };
+
+        private static readonly byte[] NewlineBytes = "\n"u8.ToArray();
 
         private bool IsBatchStreamRequested()
         {
@@ -464,7 +595,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
                     SampleSteps = item.SampleSteps,
-                    CfgRate = item.CfgRate
+                    CfgRate = item.CfgRate,
+                    SentencePauseMs = item.SentencePauseMs,
+                    BoundaryFadeMs = item.BoundaryFadeMs
                 };
                 validIndices.Add(i);
                 validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
@@ -472,38 +605,77 @@ namespace AstraTTS.Web.Controllers
             return (validIndices, validItems, results);
         }
 
-        private static Dictionary<string, object?> BuildBatchItemPayload(int index, string? id, TtsBatchItemResult r, int fallbackSampleRate, bool includeType)
+        private string SanitizeBatchError(string? error)
         {
-            var payload = new Dictionary<string, object?>();
-            if (includeType) payload["type"] = "item";
-            payload["index"] = index;
-            payload["id"] = id;
-            payload["text"] = r.Text;
+            if (string.IsNullOrEmpty(error)) return "synthesis failed";
+            if (IsDevelopmentEnvironment()) return error;
+            foreach (var root in new[]
+            {
+                _sdk.Config.ResourcesDir,
+                _sdk.Config.AvatarsDir,
+                Path.GetTempPath(),
+                AppContext.BaseDirectory,
+                Environment.CurrentDirectory
+            })
+            {
+                if (!string.IsNullOrWhiteSpace(root)
+                    && error.Contains(root, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "Synthesis failed.";
+                }
+            }
+            return error;
+        }
+
+        private void WriteBatchItemJson(
+            Utf8JsonWriter writer,
+            int index,
+            string? id,
+            TtsBatchItemResult r,
+            int fallbackSampleRate,
+            bool includeType)
+        {
+            writer.WriteStartObject();
+            if (includeType)
+                writer.WriteString("type", "item");
+            writer.WriteNumber("index", index);
+            writer.WriteString("id", id);
+            writer.WriteString("text", r.Text);
+
             if (r.Success && r.Result != null)
             {
                 int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : fallbackSampleRate;
                 double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
-                using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
+                // 32-bit IEEE float WAV header is 58 bytes (RIFF + fmt + fact + data); reserve 64 bytes to avoid LOH resize.
+                using var ms = new MemoryStream(64 + r.Result.Audio.Length * 4);
                 AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
-                payload["success"] = true;
-                payload["error"] = null;
-                payload["sampleRate"] = sampleRate;
-                payload["audioDurationSec"] = audioSeconds;
-                payload["synthesisTimeMs"] = r.Result.Stats?.TotalMs;
-                payload["tokenCount"] = r.Result.TokenCount;
-                payload["wavBase64"] = Convert.ToBase64String(ms.ToArray());
+                ReadOnlySpan<byte> wavBytes = ms.TryGetBuffer(out var wavSegment)
+                    ? wavSegment.AsSpan()
+                    : ms.ToArray();
+
+                writer.WriteBoolean("success", true);
+                writer.WriteNull("error");
+                writer.WriteNumber("sampleRate", sampleRate);
+                writer.WriteNumber("audioDurationSec", audioSeconds);
+                if (r.Result.Stats is { } stats)
+                    writer.WriteNumber("synthesisTimeMs", stats.TotalMs);
+                else
+                    writer.WriteNull("synthesisTimeMs");
+                writer.WriteNumber("tokenCount", r.Result.TokenCount);
+                writer.WriteBase64String("wavBase64", wavBytes);
             }
             else
             {
-                payload["success"] = false;
-                payload["error"] = r.Error ?? "synthesis failed";
-                payload["sampleRate"] = null;
-                payload["audioDurationSec"] = null;
-                payload["synthesisTimeMs"] = null;
-                payload["tokenCount"] = null;
-                payload["wavBase64"] = null;
+                writer.WriteBoolean("success", false);
+                writer.WriteString("error", SanitizeBatchError(r.Error));
+                writer.WriteNull("sampleRate");
+                writer.WriteNull("audioDurationSec");
+                writer.WriteNull("synthesisTimeMs");
+                writer.WriteNull("tokenCount");
+                writer.WriteNull("wavBase64");
             }
-            return payload;
+
+            writer.WriteEndObject();
         }
 
         /// <summary>
@@ -521,6 +693,7 @@ namespace AstraTTS.Web.Controllers
         /// <param name="sampleSteps">V5 Euler 步数 4/8/16/32（可选）</param>
         /// <param name="cfgRate">V5 CFG 系数 0-2（可选）</param>
         [HttpGet("predict-stream")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task PredictStream(
             [FromQuery] string text,
@@ -535,6 +708,8 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] float? cfgRate = null,
             [FromQuery] List<string>? languages = null,
             [FromQuery] int? g2pPriorityMode = null,
+            [FromQuery] int? sentencePauseMs = null,
+            [FromQuery] int? boundaryFadeMs = null,
             [FromQuery] float? repetitionPenalty = null,
             [FromQuery] float? topP = null)
         {
@@ -553,7 +728,8 @@ namespace AstraTTS.Web.Controllers
             }
 
             var validationError = ValidateOptionValues(
-                speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode, repetitionPenalty, topP);
+                speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode,
+                sentencePauseMs, boundaryFadeMs, repetitionPenalty, topP);
             if (validationError != null)
             {
                 Response.StatusCode = 400;
@@ -573,7 +749,9 @@ namespace AstraTTS.Web.Controllers
                 G2PPriorityMode = g2pPriorityMode,
                 Languages = (languages != null && languages.Count > 0) ? languages : null,
                 SampleSteps = sampleSteps,
-                CfgRate = cfgRate
+                CfgRate = cfgRate,
+                SentencePauseMs = sentencePauseMs,
+                BoundaryFadeMs = boundaryFadeMs
             };
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
@@ -633,6 +811,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest? request)
         {
@@ -654,15 +833,34 @@ namespace AstraTTS.Web.Controllers
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(new { error = validationError });
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+
+            var ct = linkedCts.Token;
             int sampleRate;
             try
             {
-                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, HttpContext.RequestAborted);
+                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, ct);
+
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
+
+                if (!Response.HasStarted)
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
                 return new EmptyResult();
+
             }
 
             if (!_sessionManager.TryCreateSession(
@@ -679,6 +877,8 @@ namespace AstraTTS.Web.Controllers
                     out var created,
                     request.SampleSteps,
                     request.CfgRate,
+                    request.SentencePauseMs,
+                    request.BoundaryFadeMs,
                     request.RepetitionPenalty ?? _sdk.Config.RepetitionPenalty,
                     request.TopP ?? _sdk.Config.TopP))
             {
@@ -755,9 +955,10 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
+            CancellationToken sessionToken = CancellationToken.None;
             try
             {
-                if (!session.TryGetCancellationToken(out var sessionToken))
+                if (!session.TryGetCancellationToken(out sessionToken))
                 {
                     Response.StatusCode = StatusCodes.Status409Conflict;
                     await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
@@ -780,7 +981,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = session.G2PPriorityMode,
                     Languages = session.Languages,
                     SampleSteps = session.SampleSteps,
-                    CfgRate = session.CfgRate
+                    CfgRate = session.CfgRate,
+                    SentencePauseMs = session.SentencePauseMs,
+                    BoundaryFadeMs = session.BoundaryFadeMs
                 };
 
                 bool headersWritten = false;
@@ -811,15 +1014,20 @@ namespace AstraTTS.Web.Controllers
             {
                 if (!Response.HasStarted)
                 {
-                    if (DrainExpiredToken.IsCancellationRequested && !HttpContext.RequestAborted.IsCancellationRequested)
-                    {
-                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                        await Response.WriteAsync("Stream cancelled due to server shutdown");
-                    }
-                    else
+                    bool isClientOrSessionAbort = HttpContext.RequestAborted.IsCancellationRequested
+                        || (sessionToken.IsCancellationRequested && !DrainExpiredToken.IsCancellationRequested);
+                    if (isClientOrSessionAbort)
                     {
                         Response.StatusCode = 499;
                         await Response.WriteAsync("Stream cancelled by client");
+                    }
+                    else
+                    {
+                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                        await Response.WriteAsync(
+                            DrainExpiredToken.IsCancellationRequested
+                                ? "Stream cancelled due to server shutdown"
+                                : "Stream cancelled by server");
                     }
                 }
             }
@@ -916,6 +1124,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取所有可用的音色列表。
         /// </summary>
         [HttpGet("avatars")]
+        [TtsApiKey]
         public IActionResult GetAvatars()
         {
             return Ok(_sdk.Avatars.Select(a => new { a.Id, a.Name, a.Description, ReferenceCount = a.References.Count }));
@@ -926,6 +1135,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="avatarId">音色 ID</param>
         [HttpGet("avatars/{avatarId}")]
+        [TtsApiKey]
         public IActionResult GetAvatar(string avatarId)
         {
             var avatar = _sdk.GetAvatar(avatarId);
@@ -943,8 +1153,7 @@ namespace AstraTTS.Web.Controllers
                     r.Id,
                     r.Name,
                     r.Text,
-                    r.Language,
-                    r.AudioPath
+                    r.Language
                 })
             });
         }
@@ -954,6 +1163,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="avatarId">音色 ID</param>
         [HttpGet("avatars/{avatarId}/refs")]
+        [TtsApiKey]
         public IActionResult GetAvatarReferences(string avatarId)
         {
             var avatar = _sdk.GetAvatar(avatarId);
@@ -965,8 +1175,7 @@ namespace AstraTTS.Web.Controllers
                 r.Id,
                 r.Name,
                 r.Text,
-                r.Language,
-                r.AudioPath
+                r.Language
             }));
         }
 
@@ -988,7 +1197,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(Reload)) });
             }
             finally
             {
@@ -1000,6 +1209,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取引擎信息。
         /// </summary>
         [HttpGet("info")]
+        [TtsApiKey]
         public IActionResult GetInfo()
         {
             var cfg = _sdk.Config;
@@ -1020,6 +1230,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取健康状态。
         /// </summary>
         [HttpGet("status")]
+        [TtsApiKey]
         public IActionResult GetStatus()
         {
             var cfg = _sdk.Config;
@@ -1036,7 +1247,7 @@ namespace AstraTTS.Web.Controllers
                 ActiveLeases = _sdk.ActiveLeases,
                 AvailableEngines = _sdk.AvailableEngines,
                 DefaultAvatarId = cfg.DefaultAvatarId,
-                ModelVersion = cfg.ModelsV2Dir,
+                ModelVersion = cfg.UseEngineV2 ? "v2" : "v1",
                 Models = _sdk.GetModelPools()
             });
         }
@@ -1090,14 +1301,21 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (JsonException ex)
                 {
-                    return BadRequest(new { success = false, error = ex.Message, message = "Invalid configuration payload." });
+                    var detail = FormatPublicErrorMessage(ex, nameof(UpdateConfig), "Invalid configuration payload.");
+                    return BadRequest(new { success = false, error = detail, message = "Invalid configuration payload." });
                 }
 
                 if (newConfig == null)
                     return BadRequest(new { success = false, error = "Configuration payload is empty.", message = "Configuration payload is empty." });
 
+                if (AudioBoundaryStitcher.ValidateSettings(newConfig.SentencePauseMs, newConfig.BoundaryFadeMs) is { } boundaryError)
+                    return BadRequest(new { success = false, error = boundaryError, message = boundaryError });
+
                 PreserveFrozenConfigFields(newConfig, current);
                 newConfig.ApplyEnvironmentOverrides();
+
+                if (!WebInputValidation.TryValidateConfigForMutation(newConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
 
                 var previousConfig = current.Clone();
                 var updatedConfig = newConfig.Clone();
@@ -1106,7 +1324,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(UpdateConfig)) });
             }
             finally
             {
@@ -1152,7 +1370,11 @@ namespace AstraTTS.Web.Controllers
                     var configDir = Path.GetDirectoryName(Path.GetFullPath(TTSConfig.LoadedPath));
                     var primaryPath = Path.Combine(configDir ?? "", "config.template.yaml");
                     var fallbackPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.template.yaml");
-                    return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {primaryPath} or {fallbackPath}." });
+                    ResolveLogger().LogWarning(
+                        "[AstraTTS.Web] config.template.yaml not found at {PrimaryPath} or {FallbackPath}.",
+                        primaryPath,
+                        fallbackPath);
+                    return StatusCode(404, new { success = false, message = "Default configuration template (config.template.yaml) was not found." });
                 }
 
                 var previousConfig = _sdk.Config.Clone();
@@ -1165,7 +1387,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(ResetConfig)) });
             }
             finally
             {
@@ -1181,7 +1403,8 @@ namespace AstraTTS.Web.Controllers
             var keysToRemove = node
                 .Select(kvp => kvp.Key)
                 .Where(k => string.Equals(k, nameof(TTSConfig.AdminApiKey), StringComparison.OrdinalIgnoreCase)
-                         || string.Equals(k, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase))
+                         || string.Equals(k, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(k, nameof(TTSConfig.TtsApiKey), StringComparison.OrdinalIgnoreCase))
                 .ToList();
             foreach (var key in keysToRemove)
             {
@@ -1190,6 +1413,7 @@ namespace AstraTTS.Web.Controllers
 
             node["adminApiKeyConfigured"] = !string.IsNullOrEmpty(config.AdminApiKey);
             node["openAIApiKeyConfigured"] = !string.IsNullOrEmpty(config.OpenAIApiKey);
+            node["ttsApiKeyConfigured"] = !string.IsNullOrEmpty(config.TtsApiKey);
             return node;
         }
 
@@ -1219,6 +1443,15 @@ namespace AstraTTS.Web.Controllers
                     {
                         statusCode = StatusCodes.Status403Forbidden;
                         errorMessage = $"OpenAIApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.OpenAIApiKeyEnvVar}.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.TtsApiKey), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!IsUnchangedSecretField(prop.Value, current.TtsApiKey, current.PersistedTtsApiKey))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = $"TtsApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.TtsApiKeyEnvVar}.";
                         return false;
                     }
                 }
@@ -1349,6 +1582,7 @@ namespace AstraTTS.Web.Controllers
             target.EnableAdminEndpoints = current.EnableAdminEndpoints;
             target.AdminApiKey = current.PersistedAdminApiKey;
             target.OpenAIApiKey = current.PersistedOpenAIApiKey;
+            target.TtsApiKey = current.PersistedTtsApiKey;
             target.ConverterPython = current.ConverterPython;
             target.ConverterUpstream = current.ConverterUpstream;
             target.ResourcesDir = current.ResourcesDir;
@@ -1371,24 +1605,18 @@ namespace AstraTTS.Web.Controllers
         public async Task<IActionResult> AddOrUpdateAvatar([FromBody] Avatar avatar)
         {
             if (avatar is null)
-                return BadRequest(new { error = "Avatar body is required.", message = "Avatar body is required." });
-            if (!WebInputValidation.IsValidResourceId(avatar.Id))
-                return BadRequest(new
-                {
-                    error = "Avatar ID is required and may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
-                    message = "Invalid avatar ID."
-                });
-            if (avatar.References != null && avatar.References.Any(r => r == null || !WebInputValidation.IsValidResourceId(r.Id)))
-                return BadRequest(new
-                {
-                    error = "Reference IDs may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
-                    message = "Invalid reference ID."
-                });
+                return BadRequest(new { success = false, error = "Avatar body is required.", message = "Avatar body is required." });
 
             await _configMutationLock.WaitAsync();
             try
             {
                 var updatedConfig = _sdk.Config.Clone();
+                avatar.ModelId = string.IsNullOrWhiteSpace(avatar.ModelId)
+                    ? null
+                    : avatar.ModelId.Trim();
+                if (!WebInputValidation.TryValidateAvatarForMutation(avatar, updatedConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
+
                 var existing = updatedConfig.Avatars.Find(a => a.Id == avatar.Id);
                 if (existing != null)
                 {
@@ -1445,15 +1673,13 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("avatars/{avatarId}/references")]
         public async Task<IActionResult> AddReference(string avatarId, [FromBody] ReferenceAudio reference)
         {
-            if (!WebInputValidation.IsValidResourceId(avatarId))
-                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
-            if (reference is null || !WebInputValidation.IsValidResourceId(reference.Id))
-                return BadRequest(new { error = "Invalid reference ID.", message = "Invalid reference ID." });
-
             await _configMutationLock.WaitAsync();
             try
             {
                 var updatedConfig = _sdk.Config.Clone();
+                if (!WebInputValidation.TryValidateReferenceForMutation(avatarId, reference, updatedConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
+
                 var avatar = updatedConfig.Avatars.Find(a => a.Id == avatarId);
                 if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 
@@ -1600,7 +1826,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(SaveAndApplyConfigAsync)) });
             }
         }
 
@@ -1741,7 +1967,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { error = ex.Message });
+                return StatusCode(500, new { error = FormatPublicErrorMessage(ex, nameof(BrowseFileSystem)) });
             }
         }
 
@@ -1750,12 +1976,14 @@ namespace AstraTTS.Web.Controllers
             return ValidateOptionValues(
                 request.Speed, request.NoiseScale, request.Temperature, request.TopK,
                 request.StreamingChunkSize, request.SampleSteps, request.CfgRate, request.G2PPriorityMode,
+                request.SentencePauseMs, request.BoundaryFadeMs,
                 request.RepetitionPenalty, request.TopP);
         }
 
         private static string? ValidateOptionValues(
             float? speed, float? noiseScale, float? temperature, int? topK,
             int? chunkSize, int? sampleSteps, float? cfgRate, int? priorityMode,
+            int? sentencePauseMs = null, int? boundaryFadeMs = null,
             float? repetitionPenalty = null, float? topP = null)
         {
             if (speed is float sp && (!float.IsFinite(sp) || sp < 0.5f || sp > 2.0f))
@@ -1778,6 +2006,8 @@ namespace AstraTTS.Web.Controllers
                 return "repetitionPenalty must be a finite value between 1.0 and 3.0";
             if (topP is float p && (!float.IsFinite(p) || p <= 0f || p > 1.0f))
                 return "topP must be a finite value in (0, 1]";
+            if (AudioBoundaryStitcher.ValidateSettings(sentencePauseMs, boundaryFadeMs) is { } boundaryError)
+                return boundaryError;
             return null;
         }
 
@@ -1790,7 +2020,7 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("converter/status")]
         public IActionResult GetConverterStatus()
         {
-            var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
             var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, _sdk.Config.ConverterPython);
 
             var v1Script = Path.Combine(converterDir, "v1_converter.py");
@@ -1800,20 +2030,22 @@ namespace AstraTTS.Web.Controllers
             var shellsDir = Path.Combine(converterDir, "templates");
             var templatesV2 = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
 
-            bool isPythonAvailable = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
-                ? System.IO.File.Exists(pythonPath)
-                : (!Path.IsPathRooted(pythonPath) || System.IO.File.Exists(pythonPath)); // 系统 python3/python 按 PATH 解析，由调用方实际验证
+            bool isPythonAvailable = ConverterPythonPolicy.IsExecutableAvailable(pythonPath);
 
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
                 && System.IO.File.Exists(nativeScript) && Directory.Exists(templatesV2);
-            var verifierStatus = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache()).GetVerifierStatus();
+            var verifierStatus = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache())
+            {
+                ConverterBaseDirectory = ConverterBaseDirectory
+            }.GetVerifierStatus();
             bool verifierAvailable = verifierStatus.Available;
             string? verifierError = verifierStatus.Error;
 
             return Ok(new
             {
                 available = v1Available,
+                pythonAvailable = isPythonAvailable,
                 pythonPath,
                 scriptPath = v1Script,
                 shellsDir,
@@ -1868,7 +2100,7 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("converter/probe")]
         public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null, [FromQuery] bool refresh = false)
         {
-            var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
             var configuredPython = _sdk.Config.ConverterPython;
             var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
             if (!string.IsNullOrWhiteSpace(python))
@@ -1945,7 +2177,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = ex.Message });
+                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = FormatPublicErrorMessage(ex, nameof(ProbeConverterDeps), "依赖探测失败") });
             }
         }
 
@@ -2022,11 +2254,11 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return BadRequest(new { error = ex.Message, message = "Invalid path." });
+                return BadRequest(new { error = FormatPublicErrorMessage(ex, nameof(CopyFile), "Invalid path."), message = "Invalid path." });
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { error = ex.Message });
+                return StatusCode(500, new { error = FormatPublicErrorMessage(ex, nameof(CopyFile)) });
             }
         }
 
@@ -2101,7 +2333,7 @@ namespace AstraTTS.Web.Controllers
                     await Response.WriteAsync($"data: {payload}\n\n", ct);
                     await Response.Body.FlushAsync(ct);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     // Client disconnected mid-stream; stop writing SSE events.
                 }
@@ -2161,6 +2393,7 @@ namespace AstraTTS.Web.Controllers
                 catch (ObjectDisposedException) { }
             }
 
+            bool processStarted = false;
             try
             {
                 Response.ContentType = "text/event-stream";
@@ -2169,7 +2402,7 @@ namespace AstraTTS.Web.Controllers
                 HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
                 // Resolve paths
                 var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
-                var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+                var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
                 var configuredPython = _sdk.Config.ConverterPython;
                 string pythonPath;
                 if (!string.IsNullOrWhiteSpace(python))
@@ -2466,6 +2699,7 @@ namespace AstraTTS.Web.Controllers
                     await SendEvent("done", "Process finished with error.", "error");
                     return;
                 }
+                processStarted = true;
 
                 using var timeoutCts = new CancellationTokenSource(ConverterTimeout);
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, timeoutCts.Token);
@@ -2585,69 +2819,145 @@ namespace AstraTTS.Web.Controllers
 
                 if (process.ExitCode == 0)
                 {
-                    if (format != "v1")
+                    var catalogService = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache())
                     {
-                        var catalogService = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache());
-                        var verifierStatus = catalogService.GetVerifierStatus();
-                        ModelCatalogEntry? verifiedEntry = null;
-                        if (verifierStatus.Available)
+                        ConverterBaseDirectory = ConverterBaseDirectory
+                    };
+                    var verifierStatus = format == "v1"
+                        ? new ModelVerifierStatus(true, null)
+                        : catalogService.GetVerifierStatus();
+                    ModelCatalogEntry? verifiedEntry = null;
+                    if (format == "v1" || verifierStatus.Available)
+                    {
+                        var expectedSource = format == "v1" ? "models_v1" : "models_v2";
+                        verifiedEntry = await catalogService.GetModelAsync(
+                            avatarId,
+                            refresh: true,
+                            ModelVerificationOptions.Default,
+                            requestAborted,
+                            preferredSource: expectedSource);
+                    }
+
+                    if (verifiedEntry != null && verifiedEntry.ValidationAvailable)
+                    {
+                        var verificationPayload = new
                         {
-                            verifiedEntry = await catalogService.GetModelAsync(avatarId, refresh: true, requestAborted);
+                            id = verifiedEntry.Id,
+                            format = verifiedEntry.Format,
+                            source = verifiedEntry.Source,
+                            valid = verifiedEntry.Valid,
+                            validationAvailable = verifiedEntry.ValidationAvailable,
+                            validationError = verifiedEntry.ValidationError,
+                            errorCount = verifiedEntry.ErrorCount,
+                            warningCount = verifiedEntry.WarningCount,
+                            errors = verifiedEntry.Errors.Take(10).ToArray(),
+                            warnings = verifiedEntry.Warnings.Take(10).ToArray(),
+                            validatedAt = verifiedEntry.ValidatedAt
+                        };
+
+                        var summaryText = verifiedEntry.Valid
+                            ? (verifiedEntry.WarningCount > 0
+                                ? $"模型结构校验通过（{verifiedEntry.Format}，{verifiedEntry.WarningCount} 条警告）"
+                                : $"模型结构校验通过（{verifiedEntry.Format}）")
+                            : $"模型结构校验未通过（{verifiedEntry.Format}，{verifiedEntry.ErrorCount} 个错误）";
+
+                        await SendEvent("verification", summaryText, verification: verificationPayload);
+
+                        foreach (var warning in verifiedEntry.Warnings)
+                        {
+                            await SendEvent("warn", $"[校验警告] {warning}");
                         }
 
-                        if (verifiedEntry != null && verifiedEntry.ValidationAvailable)
+                        if (!verifiedEntry.Valid)
                         {
-                            var verificationPayload = new
+                            foreach (var error in verifiedEntry.Errors)
                             {
-                                id = verifiedEntry.Id,
-                                format = verifiedEntry.Format,
-                                source = verifiedEntry.Source,
-                                valid = verifiedEntry.Valid,
-                                validationAvailable = verifiedEntry.ValidationAvailable,
-                                validationError = verifiedEntry.ValidationError,
-                                errorCount = verifiedEntry.ErrorCount,
-                                warningCount = verifiedEntry.WarningCount,
-                                errors = verifiedEntry.Errors.Take(10).ToArray(),
-                                warnings = verifiedEntry.Warnings.Take(10).ToArray(),
-                                validatedAt = verifiedEntry.ValidatedAt
+                                await SendEvent("error", $"[校验失败] {error}");
+                            }
+                            await SendEvent("error", $"模型结构校验未通过（{verifiedEntry.ErrorCount} 个错误）");
+                            await SendEvent("done", "Process finished with error.", "error");
+                            return;
+                        }
+
+                        var passInfo = format == "v1"
+                            ? $"V1 ONNX 模型结构校验通过（{verifiedEntry.Format}）"
+                            : $"native safetensors 结构校验通过（{verifiedEntry.Format}，no-ORT V2 引擎可直接加载）";
+                        await SendEvent("info", passInfo);
+                    }
+                    else if (format == "v1")
+                    {
+                        var missingV1Msg = "V1 模型目录校验失败：未能找到或验证输出目录。";
+                        var failedV1Payload = new
+                        {
+                            id = avatarId,
+                            format = "v1",
+                            source = "models_v1",
+                            valid = false,
+                            validationAvailable = true,
+                            validationError = (string?)null,
+                            errorCount = 1,
+                            warningCount = 0,
+                            errors = new[] { "model directory: missing or unreadable" },
+                            warnings = Array.Empty<string>(),
+                            validatedAt = DateTimeOffset.UtcNow
+                        };
+                        await SendEvent("verification", missingV1Msg, verification: failedV1Payload);
+                        await SendEvent("error", missingV1Msg);
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return;
+                    }
+                    else if (format != "v1")
+                    {
+                        // 校验器不可用时回退到基础文件名检查，避免无 Python/脚本环境被完全锁死，同时通过 verification 事件告知前端。
+                        var required = format == "v2"
+                            ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
+                            : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
+                        var sharedBertPath = Path.Combine(
+                            Path.GetFullPath(_sdk.Config.ResourcesDir),
+                            "shared",
+                            "v1_extra",
+                            "bert",
+                            "bert.safetensors");
+                        var usedSharedBert = false;
+                        var missing = new List<string>();
+                        foreach (var f in required)
+                        {
+                            if (System.IO.File.Exists(Path.Combine(outDir, f)))
+                                continue;
+                            if (f == "bert.safetensors" && System.IO.File.Exists(sharedBertPath))
+                            {
+                                usedSharedBert = true;
+                                continue;
+                            }
+                            missing.Add(f);
+                        }
+                        if (missing.Count > 0)
+                        {
+                            var missingMsg = "native safetensors 输出不完整，缺少: " + string.Join(", ", missing);
+                            var failedPayload = new
+                            {
+                                id = avatarId,
+                                format,
+                                source = "models_v2",
+                                valid = false,
+                                validationAvailable = true,
+                                validationError = (string?)null,
+                                errorCount = missing.Count,
+                                warningCount = 0,
+                                errors = missing.Select(f => $"{f}: missing required file").ToArray(),
+                                warnings = Array.Empty<string>(),
+                                validatedAt = DateTimeOffset.UtcNow
                             };
-
-                            var summaryText = verifiedEntry.Valid
-                                ? (verifiedEntry.WarningCount > 0
-                                    ? $"模型结构校验通过（{verifiedEntry.Format}，{verifiedEntry.WarningCount} 条警告）"
-                                    : $"模型结构校验通过（{verifiedEntry.Format}）")
-                                : $"模型结构校验未通过（{verifiedEntry.Format}，{verifiedEntry.ErrorCount} 个错误）";
-
-                            await SendEvent("verification", summaryText, verification: verificationPayload);
-
-                            foreach (var warning in verifiedEntry.Warnings)
-                            {
-                                await SendEvent("warn", $"[校验警告] {warning}");
-                            }
-
-                            if (!verifiedEntry.Valid)
-                            {
-                                foreach (var error in verifiedEntry.Errors)
-                                {
-                                    await SendEvent("error", $"[校验失败] {error}");
-                                }
-                                await SendEvent("error", $"模型结构校验未通过（{verifiedEntry.ErrorCount} 个错误）");
-                                await SendEvent("done", "Process finished with error.", "error");
-                                return;
-                            }
-
-                            await SendEvent("info", $"native safetensors 结构校验通过（{verifiedEntry.Format}，no-ORT V2 引擎可直接加载）");
+                            await SendEvent("verification", missingMsg, verification: failedPayload);
+                            await SendEvent("error", missingMsg);
+                            await SendEvent("done", "Process finished with error.", "error");
+                            return;
                         }
-                        else
+                        if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
                         {
-                            // 校验器不可用时回退到基础文件名检查，避免无 Python/脚本环境被完全锁死，同时通过 verification 事件告知前端。
-                            var required = format == "v2"
-                                ? new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "sovits.safetensors" }
-                                : new[] { "ssl.safetensors", "bert.safetensors", "gpt_encoder.safetensors", "gpt_step.safetensors", "vq_encoder.safetensors", "v5_frontend.safetensors", "cfm_cond.safetensors", "cfm_step.safetensors", "v5_encp.safetensors", "vocoder.safetensors" };
-                            var missing = required.Where(f => !System.IO.File.Exists(Path.Combine(outDir, f))).ToList();
-                            if (missing.Count > 0)
+                            if (format == "v2")
                             {
-                                var missingMsg = "native safetensors 输出不完整，缺少: " + string.Join(", ", missing);
+                                const string missingSvMsg = "缺少 sv_emb.npy；请确认已提供说话人参考音频、sv_emb.npy 或模板嵌入文件";
                                 var failedPayload = new
                                 {
                                     id = avatarId,
@@ -2656,65 +2966,47 @@ namespace AstraTTS.Web.Controllers
                                     valid = false,
                                     validationAvailable = true,
                                     validationError = (string?)null,
-                                    errorCount = missing.Count,
+                                    errorCount = 1,
                                     warningCount = 0,
-                                    errors = missing.Select(f => $"{f}: missing required file").ToArray(),
+                                    errors = new[] { "sv_emb.npy: missing required file" },
                                     warnings = Array.Empty<string>(),
                                     validatedAt = DateTimeOffset.UtcNow
                                 };
-                                await SendEvent("verification", missingMsg, verification: failedPayload);
-                                await SendEvent("error", missingMsg);
+                                await SendEvent("verification", missingSvMsg, verification: failedPayload);
+                                await SendEvent("error", missingSvMsg);
                                 await SendEvent("done", "Process finished with error.", "error");
                                 return;
                             }
-                            if (!System.IO.File.Exists(Path.Combine(outDir, "sv_emb.npy")))
-                            {
-                                if (format == "v2")
-                                {
-                                    const string missingSvMsg = "缺少 sv_emb.npy；请确认已提供说话人参考音频、sv_emb.npy 或模板嵌入文件";
-                                    var failedPayload = new
-                                    {
-                                        id = avatarId,
-                                        format,
-                                        source = "models_v2",
-                                        valid = false,
-                                        validationAvailable = true,
-                                        validationError = (string?)null,
-                                        errorCount = 1,
-                                        warningCount = 0,
-                                        errors = new[] { "sv_emb.npy: missing required file" },
-                                        warnings = Array.Empty<string>(),
-                                        validatedAt = DateTimeOffset.UtcNow
-                                    };
-                                    await SendEvent("verification", missingSvMsg, verification: failedPayload);
-                                    await SendEvent("error", missingSvMsg);
-                                    await SendEvent("done", "Process finished with error.", "error");
-                                    return;
-                                }
-                                await SendEvent("info", "sv_emb.npy 不存在（V5 引擎可选，已跳过）");
-                            }
-
-                            var unavailableReason = verifiedEntry?.ValidationError
-                                ?? verifierStatus.Error
-                                ?? "Model verifier is unavailable.";
-                            var unavailablePayload = new
-                            {
-                                id = avatarId,
-                                format = verifiedEntry?.Format ?? format,
-                                source = "models_v2",
-                                valid = false,
-                                validationAvailable = false,
-                                validationError = unavailableReason,
-                                errorCount = 0,
-                                warningCount = 0,
-                                errors = Array.Empty<string>(),
-                                warnings = Array.Empty<string>(),
-                                validatedAt = DateTimeOffset.UtcNow
-                            };
-                            await SendEvent("verification", $"未校验（校验器不可用）: {unavailableReason}", verification: unavailablePayload);
-                            await SendEvent("warn", $"模型结构校验不可用，已跳过深度校验: {unavailableReason}");
-                            await SendEvent("info", "native safetensors 校验通过（校验器不可用，仅完成基础文件检查）");
+                            await SendEvent("info", "sv_emb.npy 不存在（V5 引擎可选，已跳过）");
                         }
+
+                        var fallbackWarnings = usedSharedBert
+                            ? new[] { "bert.safetensors: not in model directory; using shared BERT at resources/shared/v1_extra/bert/bert.safetensors" }
+                            : Array.Empty<string>();
+                        var unavailableReason = verifiedEntry?.ValidationError
+                            ?? verifierStatus.Error
+                            ?? "Model verifier is unavailable.";
+                        var unavailablePayload = new
+                        {
+                            id = avatarId,
+                            format = verifiedEntry?.Format ?? format,
+                            source = "models_v2",
+                            valid = false,
+                            validationAvailable = false,
+                            validationError = unavailableReason,
+                            errorCount = 0,
+                            warningCount = fallbackWarnings.Length,
+                            errors = Array.Empty<string>(),
+                            warnings = fallbackWarnings,
+                            validatedAt = DateTimeOffset.UtcNow
+                        };
+                        await SendEvent("verification", $"未校验（校验器不可用）: {unavailableReason}", verification: unavailablePayload);
+                        foreach (var warning in fallbackWarnings)
+                        {
+                            await SendEvent("warn", $"[校验警告] {warning}");
+                        }
+                        await SendEvent("warn", $"模型结构校验不可用，已跳过深度校验: {unavailableReason}");
+                        await SendEvent("info", "native safetensors 校验通过（校验器不可用，仅完成基础文件检查）");
                     }
 
                     // Auto-create references directory and invalidate model catalog cache only after verification succeeds
@@ -2742,10 +3034,15 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                await TrySendTerminalError($"Exception: {ex.Message}");
+                var errorMessage = FormatPublicErrorMessage(ex, nameof(ConverterRun));
+                await TrySendTerminalError(IsDevelopmentEnvironment() ? $"Exception: {errorMessage}" : errorMessage);
             }
             finally
             {
+                if (processStarted)
+                {
+                    ResolveCatalogCache().Invalidate(avatarId);
+                }
                 ConverterRunLock.Release();
             }
         }

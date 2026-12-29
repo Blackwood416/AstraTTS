@@ -317,12 +317,13 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
         VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
-        if (activation == VulkanActivation.None && conv.InC % 16 == 0 && conv.OutC % 4 == 0)
+        if ((activation == VulkanActivation.None || activation == VulkanActivation.LeakyRelu) &&
+            conv.InC % 4 == 0 && conv.OutC % 4 == 0)
         {
             float slope = conv.Kernel == 1 ? 1f : leakySlope;
             VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
                 frames, (uint)conv.InC, (uint)conv.OutC, (uint)conv.Kernel, (uint)conv.Dilation,
-                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope);
+                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope, activation, param);
             return;
         }
         if (conv.Kernel == 1)
@@ -555,6 +556,28 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             ? (float[])feaRef.Clone()
             : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
+    }
+
+    public (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        ValidateInputs(promptSemantic, promptPhones, promptSemantic, promptPhones, referSpec, referSpecLen);
+
+        int maxCodes = promptSemantic.Length;
+        int maxPhones = promptPhones.Length;
+
+        V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen);
+        _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
+        bool refHit = ge != null;
+        bool feaRefHit = feaRef != null;
+        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
+        if (!refHit || !feaRefHit)
+            _cache.SetPrompt(promptKey, ge, feaRef);
+
+        return ((float[])feaRef.Clone(), promptSemantic.Length * 4);
     }
 
     public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(

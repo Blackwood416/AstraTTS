@@ -45,6 +45,12 @@ namespace AstraTTS.Web.Services
 
         /// <summary>V5 CFG 系数（v1/v2 忽略）。</summary>
         public float? CfgRate { get; set; }
+
+        /// <summary>句间静音停顿时长覆盖（毫秒）。</summary>
+        public int? SentencePauseMs { get; set; }
+
+        /// <summary>边界淡入淡出窗口覆盖（毫秒）。</summary>
+        public int? BoundaryFadeMs { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime LastActivityAt { get; set; }
         public bool IsCompleted { get; set; }
@@ -162,6 +168,7 @@ namespace AstraTTS.Web.Services
             float speed, float noiseScale, float temperature, int topK,
             int streamingChunkSize, int? priorityMode, List<string>? languages,
             int? sampleSteps = null, float? cfgRate = null,
+            int? sentencePauseMs = null, int? boundaryFadeMs = null,
             float repetitionPenalty = 1.35f, float topP = 1.0f)
         {
             if (IsShuttingDown)
@@ -171,7 +178,7 @@ namespace AstraTTS.Web.Services
 
             if (!TryCreateSession(text, avatarId, referenceId, speed, noiseScale, temperature, topK,
                     streamingChunkSize, priorityMode, languages, out var created, sampleSteps, cfgRate,
-                    repetitionPenalty, topP))
+                    sentencePauseMs, boundaryFadeMs, repetitionPenalty, topP))
             {
                 if (IsShuttingDown)
                 {
@@ -188,6 +195,7 @@ namespace AstraTTS.Web.Services
             int streamingChunkSize, int? priorityMode, List<string>? languages,
             out CreatedStreamSession created,
             int? sampleSteps = null, float? cfgRate = null,
+            int? sentencePauseMs = null, int? boundaryFadeMs = null,
             float repetitionPenalty = 1.35f, float topP = 1.0f)
         {
             created = default;
@@ -242,6 +250,8 @@ namespace AstraTTS.Web.Services
                         Languages = languages,
                         SampleSteps = sampleSteps,
                         CfgRate = cfgRate,
+                        SentencePauseMs = sentencePauseMs,
+                        BoundaryFadeMs = boundaryFadeMs,
                         CreatedAt = now,
                         LastActivityAt = now,
                         IsCompleted = false

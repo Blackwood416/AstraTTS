@@ -176,6 +176,23 @@ public sealed partial class SafetensorsGptStep
         }
     }
 
+    public void PauseDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            if (_activeSessions > 0) _activeSessions--;
+            Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    public void ResumeDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            _activeSessions++;
+        }
+    }
+
     public bool IsActive => Volatile.Read(ref _activeStepCalls) > 0 || _pool.IsActive;
     public int WorkerThreads => _pool.ThreadCount;
 
@@ -564,7 +581,7 @@ public sealed partial class SafetensorsGptStep
         lock (_stepLock)
         {
             var ws = _batchWorkspace ??= new BatchWorkspace();
-            int threads = _pool.ThreadCount;
+            int threads = Math.Clamp(NativeBlas.Threads, 1, _pool.ThreadCount);
             ws.Ensure(B, threads);
 
             for (int b = 0; b < B; b++)
@@ -579,7 +596,7 @@ public sealed partial class SafetensorsGptStep
                 ws.LogitsDests[b] = input.LogitsDest ?? new float[PredictVocab];
             }
 
-            _pool.BeginSession();
+            _pool.BeginSession(threads);
             try
             {
                 // Fuse embedding + initial quantization for layer 0 InProj across workers.
@@ -725,7 +742,7 @@ public sealed partial class SafetensorsGptStep
 
         if (w.Packed4 != null)
         {
-            int threads = _pool.ThreadCount;
+            int threads = _pool.ActiveThreadCount;
             void Chunk(int tid)
             {
                 int b0 = tid * blocks / threads;
@@ -1075,7 +1092,7 @@ public sealed partial class SafetensorsGptStep
     private unsafe void ForwardAttentionBatch(int layerIndex, int B, int newBase, BatchWorkspace ws)
     {
         long layerCacheBase = (long)layerIndex * CacheSeq * Hidden;
-        int threads = _pool.ThreadCount;
+        int threads = _pool.ActiveThreadCount;
         int totalTasks = B * Heads;
 
         void HeadChunk(int tid)

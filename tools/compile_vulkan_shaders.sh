@@ -14,6 +14,8 @@ files=("$SRC"/*.comp)
 if [ ${#files[@]} -eq 0 ]; then echo "No .comp shaders found in $SRC" >&2; exit 1; fi
 for f in "${files[@]}"; do
   name="$(basename "$f" .comp)"
+  # SPIR-V 1.5 (vulkan1.2) miscompiles subgroup reductions in several CFM shaders on the
+  # Intel Windows driver; keep SPIR-V 1.6 (Vulkan 1.3) until a verified workaround exists.
   "$GLSLC" -O -fshader-stage=compute --target-env=vulkan1.3 "$f" -o "$OUT/$name.spv"
   echo "$name -> $OUT/$name.spv"
 done

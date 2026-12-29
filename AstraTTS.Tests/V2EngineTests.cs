@@ -457,7 +457,7 @@ namespace AstraTTS.Tests
                 Assert.Null(clonedUnset.Inference.CfgRate);
 
                 unsetConfig.Save(tempPath);
-                var loadedUnset = TTSConfig.Load(tempPath);
+                var loadedUnset = TTSConfig.DeserializeFile(tempPath);
                 Assert.Null(loadedUnset.Inference.SampleSteps);
                 Assert.Null(loadedUnset.Inference.CfgRate);
 
@@ -470,7 +470,7 @@ namespace AstraTTS.Tests
                 Assert.Equal(1.25f, clonedExplicit.Inference.CfgRate);
 
                 explicitConfig.Save(tempPath);
-                var loadedExplicit = TTSConfig.Load(tempPath);
+                var loadedExplicit = TTSConfig.DeserializeFile(tempPath);
                 Assert.Equal(16, loadedExplicit.Inference.SampleSteps);
                 Assert.Equal(1.25f, loadedExplicit.Inference.CfgRate);
             }
@@ -484,7 +484,7 @@ namespace AstraTTS.Tests
             {
                 string templatePath = Path.Combine(ProjectDir, templateName);
                 Assert.True(File.Exists(templatePath), $"Template not found: {templatePath}");
-                var loadedTemplate = TTSConfig.Load(templatePath);
+                var loadedTemplate = TTSConfig.DeserializeFile(templatePath);
                 Assert.Null(loadedTemplate.Inference.SampleSteps);
                 Assert.Null(loadedTemplate.Inference.CfgRate);
             }

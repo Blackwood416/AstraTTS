@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using AstraTTS.Core.Core;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
@@ -775,6 +777,874 @@ namespace AstraTTS.Tests
                 engine.RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg: 0f, melCh, 1.0f / steps,
                     cts.Token, BatchPriority.High));
             Assert.Equal(tracker.BeginCount, tracker.EndCount);
+        }
+
+        private static float[] FakeCfmVelocity(V5CfmStepInput input)
+        {
+            var res = new float[100 * input.Frames];
+            float bias = input.StaticCond.Length > 0 ? input.StaticCond[0] : 0f;
+            for (int i = 0; i < res.Length; i++)
+                res[i] = 0.25f * input.X[i] + bias + 0.1f * input.T;
+            return res;
+        }
+
+        private static V5CfmStepInput MakeTaggedCondInput(int frames, float t, float condTag)
+        {
+            var x = RandomArray(100 * frames, (int)(condTag * 1000) + frames);
+            var cond = new float[1024 * frames];
+            cond[0] = condTag;
+            return new V5CfmStepInput(x, frames, t, cond);
+        }
+
+        [Fact]
+        public async Task CfmBatcher_TwoConcurrentStepPairsWithinFrameBudget_CoalesceIntoB4()
+        {
+            var batchSizes = new ConcurrentQueue<int>();
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: FakeCfmVelocity,
+                batchExecutor: inputs =>
+                {
+                    batchSizes.Enqueue(inputs.Count);
+                    Thread.Sleep(4);
+                    return inputs.Select(FakeCfmVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 25.0);
+
+            const int framesA = 48, framesB = 64;
+            var posA = RandomArray(1024 * framesA, 1001); posA[0] = 0.3f;
+            var negA = RandomArray(1024 * framesA, 1002); negA[0] = -0.3f;
+            var posB = RandomArray(1024 * framesB, 1003); posB[0] = 0.6f;
+            var negB = RandomArray(1024 * framesB, 1004); negB[0] = -0.6f;
+
+            using var startBarrier = new Barrier(2);
+            cfm.BeginCfmSession();
+            cfm.BeginCfmSession();
+            try
+            {
+                var taskA = Task.Factory.StartNew(() =>
+                {
+                    Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(10)));
+                    for (int step = 0; step < 4; step++)
+                    {
+                        var x = RandomArray(100 * framesA, 1100 + step);
+                        float t = step * 0.25f;
+                        var (gotPos, gotNeg) = cfm.StepPair(x, framesA, t, posA, negA, default, BatchPriority.Normal);
+                        Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesA, t, posA)), gotPos);
+                        Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesA, t, negA)), gotNeg);
+                    }
+                }, TaskCreationOptions.LongRunning);
+
+                var taskB = Task.Factory.StartNew(() =>
+                {
+                    Assert.True(startBarrier.SignalAndWait(TimeSpan.FromSeconds(10)));
+                    for (int step = 0; step < 4; step++)
+                    {
+                        var x = RandomArray(100 * framesB, 1200 + step);
+                        float t = step * 0.25f;
+                        var (gotPos, gotNeg) = cfm.StepPair(x, framesB, t, posB, negB, default, BatchPriority.Normal);
+                        Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesB, t, posB)), gotPos);
+                        Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, framesB, t, negB)), gotNeg);
+                    }
+                }, TaskCreationOptions.LongRunning);
+
+                await Task.WhenAll(taskA, taskB);
+            }
+            finally
+            {
+                cfm.EndCfmSession();
+                cfm.EndCfmSession();
+            }
+
+            Assert.Contains(4, batchSizes);
+        }
+
+        [Fact]
+        public void CfmBatcher_SoloStepPair_CompletesWithZeroLeaderWait()
+        {
+            var batchSizes = new List<int>();
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    batchSizes.Add(1);
+                    return FakeCfmVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    batchSizes.Add(inputs.Count);
+                    return inputs.Select(FakeCfmVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 50.0);
+
+            const int frames = 16;
+            var pos = RandomArray(1024 * frames, 2001); pos[0] = 0.5f;
+            var neg = RandomArray(1024 * frames, 2002); neg[0] = -0.5f;
+
+            cfm.BeginCfmSession();
+            try
+            {
+                for (int step = 0; step < 4; step++)
+                {
+                    var x = RandomArray(100 * frames, 2100 + step);
+                    float t = step * 0.25f;
+                    var (gotPos, gotNeg) = cfm.StepPair(x, frames, t, pos, neg, default, BatchPriority.High);
+                    Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, frames, t, pos)), gotPos);
+                    Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, frames, t, neg)), gotNeg);
+                    Assert.Equal(2, cfm.LastLeaderTarget);
+                    Assert.Equal(0, cfm.LastLeaderWaitCount);
+                    Assert.Equal(0.0, cfm.LastLeaderWaitMs);
+                }
+            }
+            finally
+            {
+                cfm.EndCfmSession();
+            }
+
+            Assert.Equal(4, batchSizes.Count);
+            Assert.All(batchSizes, s => Assert.Equal(2, s));
+        }
+
+        [Fact]
+        public void CfmBatcher_StepPair_FrameBudget_SplitsPairsAtomically_AndAllowsOversizedSinglePair()
+        {
+            var observedBatches = new ConcurrentQueue<int[]>();
+            using var firstEntered = new ManualResetEventSlim(false);
+            using var releaseFirst = new ManualResetEventSlim(false);
+            int callIndex = 0;
+
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    observedBatches.Enqueue(new[] { inp.Frames });
+                    if (Interlocked.Increment(ref callIndex) == 1)
+                    {
+                        firstEntered.Set();
+                        releaseFirst.Wait(5000);
+                    }
+                    return MakeTaggedVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    observedBatches.Enqueue(inputs.Select(x => x.Frames).ToArray());
+                    return inputs.Select(MakeTaggedVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 500,
+                batchWaitMs: 20.0);
+
+            // 1. Hold leader, enqueue two 200-frame pairs (each pair = 400 frames; combined = 800 > 500).
+            var blocker = MakeCfmInput(10, 0.1f);
+            var tBlocker = new Thread(() => cfm.Step(blocker.X, blocker.Frames, blocker.T, blocker.StaticCond));
+            tBlocker.Start();
+            Assert.True(firstEntered.Wait(5000));
+
+            var xA = new float[100 * 200];
+            var posA = new float[1024 * 200];
+            var negA = new float[1024 * 200];
+            var xB = new float[100 * 200];
+            var posB = new float[1024 * 200];
+            var negB = new float[1024 * 200];
+
+            (float[] Pos, float[] Neg) resA = default, resB = default;
+            var tA = new Thread(() => resA = cfm.StepPair(xA, 200, 0.2f, posA, negA));
+            var tB = new Thread(() => resB = cfm.StepPair(xB, 200, 0.3f, posB, negB));
+            tA.Start();
+            tB.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 2));
+
+            releaseFirst.Set();
+            tBlocker.Join();
+            tA.Join();
+            tB.Join();
+
+            Assert.Equal(0.2f, resA.Pos![0]);
+            Assert.Equal(0.2f, resA.Neg![0]);
+            Assert.Equal(0.3f, resB.Pos![0]);
+            Assert.Equal(0.3f, resB.Neg![0]);
+
+            var batches = observedBatches.ToArray();
+            Assert.Equal(3, batches.Length);
+            Assert.Equal(new[] { 10 }, batches[0]);
+            // Each pair stayed atomic (B=2) and never exceeded MaxBatchFrames (500).
+            Assert.Equal(new[] { 200, 200 }, batches[1]);
+            Assert.Equal(new[] { 200, 200 }, batches[2]);
+
+            // 2. A single StepPair whose 2-slot frame sum (2 * 400 = 800 > 500) exceeds MaxBatchFrames
+            // must still execute cleanly as one atomic B=2 submission without deadlock.
+            var xOver = new float[100 * 400];
+            var posOver = new float[1024 * 400];
+            var negOver = new float[1024 * 400];
+            var (overPos, overNeg) = cfm.StepPair(xOver, 400, 0.75f, posOver, negOver);
+            Assert.Equal(0.75f, overPos[0]);
+            Assert.Equal(0.75f, overNeg[0]);
+            Assert.Equal(new[] { 400, 400 }, observedBatches.Last());
+        }
+
+        [Fact]
+        public async Task CfmBatcher_MixedStepAndStepPair_PacksWithoutSplittingOrStarvation()
+        {
+            using var firstBatchEntered = new ManualResetEventSlim(false);
+            using var releaseFirstBatch = new ManualResetEventSlim(false);
+            int batchCallIndex = 0;
+            var recordedBatches = new ConcurrentQueue<V5CfmStepInput[]>();
+
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: input =>
+                {
+                    int idx = Interlocked.Increment(ref batchCallIndex);
+                    recordedBatches.Enqueue(new[] { input });
+                    if (idx == 1)
+                    {
+                        firstBatchEntered.Set();
+                        releaseFirstBatch.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    return FakeCfmVelocity(input);
+                },
+                batchExecutor: inputs =>
+                {
+                    Interlocked.Increment(ref batchCallIndex);
+                    recordedBatches.Enqueue(inputs.ToArray());
+                    return inputs.Select(FakeCfmVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 2.0);
+
+            const int frames = 4;
+            var gateIn = MakeTaggedCondInput(frames, 0.1f, 0.1f);
+            var step1In = MakeTaggedCondInput(frames, 0.25f, 1.0f);
+            var pair1Pos = MakeTaggedCondInput(frames, 0.25f, 2.1f);
+            var pair1Neg = new V5CfmStepInput(pair1Pos.X, frames, 0.25f, MakeTaggedCondInput(frames, 0.25f, 2.2f).StaticCond);
+            var pair2Pos = MakeTaggedCondInput(frames, 0.25f, 3.1f);
+            var pair2Neg = new V5CfmStepInput(pair2Pos.X, frames, 0.25f, MakeTaggedCondInput(frames, 0.25f, 3.2f).StaticCond);
+
+            var gateTask = Task.Factory.StartNew(() => cfm.Step(gateIn.X, frames, gateIn.T, gateIn.StaticCond), TaskCreationOptions.LongRunning);
+            Assert.True(firstBatchEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var tStep1 = Task.Factory.StartNew(() => cfm.Step(step1In.X, frames, step1In.T, step1In.StaticCond), TaskCreationOptions.LongRunning);
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 1));
+            var tPair1 = Task.Factory.StartNew(() => cfm.StepPair(pair1Pos.X, frames, pair1Pos.T, pair1Pos.StaticCond, pair1Neg.StaticCond), TaskCreationOptions.LongRunning);
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 2));
+            var tPair2 = Task.Factory.StartNew(() => cfm.StepPair(pair2Pos.X, frames, pair2Pos.T, pair2Pos.StaticCond, pair2Neg.StaticCond), TaskCreationOptions.LongRunning);
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 3));
+
+            releaseFirstBatch.Set();
+
+            await gateTask;
+            Assert.Equal(FakeCfmVelocity(step1In), await tStep1);
+            var rPair1 = await tPair1;
+            Assert.Equal(FakeCfmVelocity(pair1Pos), rPair1.Positive);
+            Assert.Equal(FakeCfmVelocity(pair1Neg), rPair1.Negative);
+            var rPair2 = await tPair2;
+            Assert.Equal(FakeCfmVelocity(pair2Pos), rPair2.Positive);
+            Assert.Equal(FakeCfmVelocity(pair2Neg), rPair2.Negative);
+
+            var batches = recordedBatches.ToArray();
+            Assert.Equal(3, batches.Length);
+            Assert.Single(batches[0]);
+            // Second batch packs Step(1) + Pair1(2) = 3 slots and leaves Pair2(2) queued for batch 3!
+            Assert.Equal(3, batches[1].Length);
+            Assert.Same(step1In.StaticCond, batches[1][0].StaticCond);
+            Assert.Same(pair1Pos.StaticCond, batches[1][1].StaticCond);
+            Assert.Same(pair1Neg.StaticCond, batches[1][2].StaticCond);
+            // Third batch executes Pair2(2) atomically.
+            Assert.Equal(2, batches[2].Length);
+            Assert.Same(pair2Pos.StaticCond, batches[2][0].StaticCond);
+            Assert.Same(pair2Neg.StaticCond, batches[2][1].StaticCond);
+        }
+
+        [Fact]
+        public async Task CfmBatcher_MixedCfgAndNonCfgSessions_CoalesceWithoutSpuriousLeaderTimeout()
+        {
+            var observedBatchSizes = new ConcurrentQueue<int>();
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    observedBatchSizes.Enqueue(1);
+                    return FakeCfmVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    observedBatchSizes.Enqueue(inputs.Count);
+                    return inputs.Select(FakeCfmVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 50.0);
+
+            const int frames = 16;
+            var pos = RandomArray(1024 * frames, 2501); pos[0] = 0.4f;
+            var neg = RandomArray(1024 * frames, 2502); neg[0] = -0.4f;
+            var singleCond = RandomArray(1024 * frames, 2503); singleCond[0] = 0.9f;
+            var xCfg = RandomArray(100 * frames, 2504);
+            var xNonCfg = RandomArray(100 * frames, 2505);
+
+            // Warm up JIT.
+            cfm.Step(xNonCfg, frames, 0f, singleCond);
+            while (observedBatchSizes.TryDequeue(out _)) { }
+
+            cfm.BeginCfmSession();
+            cfm.BeginCfmSession();
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using var barrier = new Barrier(2);
+                var cfgTask = Task.Factory.StartNew(() =>
+                {
+                    for (int s = 0; s < 4; s++)
+                    {
+                        barrier.SignalAndWait();
+                        cfm.StepPair(xCfg, frames, s * 0.25f, pos, neg);
+                    }
+                }, TaskCreationOptions.LongRunning);
+
+                var nonCfgTask = Task.Factory.StartNew(() =>
+                {
+                    for (int s = 0; s < 4; s++)
+                    {
+                        barrier.SignalAndWait();
+                        cfm.Step(xNonCfg, frames, s * 0.25f, singleCond);
+                    }
+                }, TaskCreationOptions.LongRunning);
+
+                await Task.WhenAll(cfgTask, nonCfgTask);
+            }
+            finally
+            {
+                cfm.EndCfmSession();
+            }
+            sw.Stop();
+
+            // With batchWaitMs=50ms and 4 steps, phantom leader timeouts would take >= 200ms.
+            // Because StepPair enters the same coalescer, both sessions coalesce into B=3 immediately.
+            Assert.Contains(3, observedBatchSizes);
+            Assert.True(sw.ElapsedMilliseconds < 150, $"Mixed CFG + non-CFG waited unexpectedly: {sw.ElapsedMilliseconds}ms");
+
+            // After CFG session ends, solo non-CFG session dispatches with zero wait.
+            cfm.Step(xNonCfg, frames, 0.5f, singleCond);
+            Assert.Equal(1, cfm.LastLeaderTarget);
+            Assert.Equal(0, cfm.LastLeaderWaitCount);
+            Assert.Equal(0.0, cfm.LastLeaderWaitMs);
+            cfm.EndCfmSession();
+        }
+
+        [Fact]
+        public void CfmBatcher_StepPair_HighPriorityPreemptsNormal_AndAntiStarvationRunsNormalAfterCap()
+        {
+            var batchOrder = new ConcurrentQueue<float[]>();
+            using var blockerEntered = new ManualResetEventSlim(false);
+            using var releaseBlocker = new ManualResetEventSlim(false);
+            int execCount = 0;
+
+            // MaxBatchFrames=100 with 60-frame pairs (120 frames/pair) ensures 1 pair per batch.
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    batchOrder.Enqueue(new[] { inp.T });
+                    if (Interlocked.Increment(ref execCount) == 1)
+                    {
+                        blockerEntered.Set();
+                        releaseBlocker.Wait(5000);
+                    }
+                    return MakeTaggedVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    batchOrder.Enqueue(new[] { inputs[0].T });
+                    return inputs.Select(MakeTaggedVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 100,
+                batchWaitMs: 0.0,
+                maxConsecutiveHighBatches: 2);
+
+            var blocker = MakeCfmInput(100, 0.0f);
+            var tBlocker = new Thread(() => cfm.Step(blocker.X, blocker.Frames, blocker.T, blocker.StaticCond));
+            tBlocker.Start();
+            Assert.True(blockerEntered.Wait(5000));
+
+            var x = new float[100 * 60];
+            var pos = new float[1024 * 60];
+            var neg = new float[1024 * 60];
+
+            var tN1 = new Thread(() => cfm.StepPair(x, 60, 10.0f, pos, neg, default, BatchPriority.Normal));
+            tN1.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 1));
+
+            var tH1 = new Thread(() => cfm.StepPair(x, 60, 1.0f, pos, neg, default, BatchPriority.High));
+            tH1.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 2));
+
+            var tH2 = new Thread(() => cfm.StepPair(x, 60, 2.0f, pos, neg, default, BatchPriority.High));
+            tH2.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 3));
+
+            var tH3 = new Thread(() => cfm.StepPair(x, 60, 3.0f, pos, neg, default, BatchPriority.High));
+            tH3.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 4));
+
+            releaseBlocker.Set();
+            tBlocker.Join();
+            tN1.Join();
+            tH1.Join();
+            tH2.Join();
+            tH3.Join();
+
+            var order = batchOrder.SelectMany(a => a).ToArray();
+            Assert.Equal(new[] { 0.0f, 1.0f, 2.0f, 10.0f, 3.0f }, order);
+        }
+
+        [Fact]
+        public void CfmBatcher_StepPair_QueuedCancellation_RemovesInO1BeforeRun_AndCompletesPeer()
+        {
+            var executedT = new ConcurrentQueue<float>();
+            using var firstEntered = new ManualResetEventSlim(false);
+            using var releaseFirst = new ManualResetEventSlim(false);
+            int callIndex = 0;
+
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    executedT.Enqueue(inp.T);
+                    if (Interlocked.Increment(ref callIndex) == 1)
+                    {
+                        firstEntered.Set();
+                        releaseFirst.Wait(5000);
+                    }
+                    return MakeTaggedVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    foreach (var inp in inputs) executedT.Enqueue(inp.T);
+                    return inputs.Select(MakeTaggedVelocity).ToArray();
+                },
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 10.0);
+
+            var blocker = MakeCfmInput(32, 0.1f);
+            var tBlocker = new Thread(() => cfm.Step(blocker.X, blocker.Frames, blocker.T, blocker.StaticCond));
+            tBlocker.Start();
+            Assert.True(firstEntered.Wait(5000));
+
+            using var cts = new CancellationTokenSource();
+            Exception? cancelEx = null;
+            (float[] Pos, float[] Neg) peerOut = default;
+
+            var x = new float[100 * 32];
+            var pos = new float[1024 * 32];
+            var neg = new float[1024 * 32];
+
+            var tCancel = new Thread(() =>
+            {
+                try { cfm.StepPair(x, 32, 0.2f, pos, neg, cts.Token, BatchPriority.Normal); }
+                catch (Exception ex) { cancelEx = ex; }
+            });
+            var tPeer = new Thread(() =>
+                peerOut = cfm.StepPair(x, 32, 0.3f, pos, neg, default, BatchPriority.Normal));
+
+            tCancel.Start();
+            tPeer.Start();
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 2));
+
+            cts.Cancel();
+            Assert.True(tCancel.Join(5000));
+            Assert.IsAssignableFrom<OperationCanceledException>(cancelEx);
+            Assert.Equal(1L, cfm.CancelledBeforeRun);
+            Assert.Equal(1, cfm.QueuedCount);
+
+            releaseFirst.Set();
+            tBlocker.Join();
+            tPeer.Join();
+
+            Assert.NotNull(peerOut.Pos);
+            Assert.NotNull(peerOut.Neg);
+            Assert.Equal(0.3f, peerOut.Pos[0]);
+            Assert.Equal(0.3f, peerOut.Neg[0]);
+            Assert.DoesNotContain(0.2f, executedT);
+            Assert.Contains(0.3f, executedT);
+        }
+
+        [Fact]
+        public void CfmBatcher_StepPair_BatchSize1_FallsBackDirectly_AndHonorsCancellationAndValidation()
+        {
+            int singleCalls = 0;
+            int batchCalls = 0;
+            int lastBatchSize = 0;
+            using var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: inp =>
+                {
+                    singleCalls++;
+                    return FakeCfmVelocity(inp);
+                },
+                batchExecutor: inputs =>
+                {
+                    batchCalls++;
+                    lastBatchSize = inputs.Count;
+                    return inputs.Select(FakeCfmVelocity).ToArray();
+                },
+                batchSize: 1,
+                maxBatchFrames: 1536,
+                batchWaitMs: 5.0);
+
+            const int frames = 4;
+            var x = RandomArray(100 * frames, 3001);
+            var pos = RandomArray(1024 * frames, 3002);
+            var neg = RandomArray(1024 * frames, 3003);
+
+            var singleOut = cfm.Step(x, frames, 0.5f, pos);
+            Assert.Equal(1, singleCalls);
+            Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, frames, 0.5f, pos)), singleOut);
+
+            var pairOut = cfm.StepPair(x, frames, 0.5f, pos, neg);
+            Assert.Equal(1, batchCalls);
+            Assert.Equal(2, lastBatchSize);
+            Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, frames, 0.5f, pos)), pairOut.Positive);
+            Assert.Equal(FakeCfmVelocity(new V5CfmStepInput(x, frames, 0.5f, neg)), pairOut.Negative);
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() => cfm.StepPair(x, frames, 0.5f, pos, neg, cts.Token));
+            Assert.Throws<ArgumentException>(() => cfm.StepPair(x, frames, 0.5f, pos, new float[10]));
+        }
+
+        [Fact]
+        public async Task CfmBatcher_Dispose_WakesStepAndStepPairWaitersWithObjectDisposedException()
+        {
+            using var leaderEntered = new ManualResetEventSlim(false);
+            using var releaseLeader = new ManualResetEventSlim(false);
+
+            var cfm = VulkanV5CfmStep.CreateForBatcherTesting(
+                singleExecutor: input =>
+                {
+                    leaderEntered.Set();
+                    releaseLeader.Wait(TimeSpan.FromSeconds(5));
+                    return FakeCfmVelocity(input);
+                },
+                batchExecutor: inputs => inputs.Select(FakeCfmVelocity).ToArray(),
+                batchSize: 4,
+                maxBatchFrames: 1536,
+                batchWaitMs: 0.0);
+
+            const int frames = 4;
+            var x = RandomArray(100 * frames, 4001);
+            var pos = RandomArray(1024 * frames, 4002);
+            var neg = RandomArray(1024 * frames, 4003);
+
+            var leaderTask = Task.Factory.StartNew(() => cfm.Step(x, frames, 0.1f, pos), TaskCreationOptions.LongRunning);
+            Assert.True(leaderEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var stepWaiter = Task.Factory.StartNew(() => cfm.Step(x, frames, 0.1f, pos), TaskCreationOptions.LongRunning);
+            var pairWaiter = Task.Factory.StartNew(() => cfm.StepPair(x, frames, 0.1f, pos, neg), TaskCreationOptions.LongRunning);
+            Assert.True(SpinUntilCount(() => cfm.QueuedCount, 2));
+
+            cfm.Dispose();
+            releaseLeader.Set();
+
+            await leaderTask;
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => stepWaiter);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => pairWaiter);
+            Assert.Throws<ObjectDisposedException>(() => cfm.Step(x, frames, 0.1f, pos));
+            Assert.Throws<ObjectDisposedException>(() => cfm.StepPair(x, frames, 0.1f, pos, neg));
+        }
+
+        private sealed class FakeDeviceBuffer : IDisposable
+        {
+            public FakeDeviceBuffer(ulong size) => Size = size;
+            public ulong Size { get; }
+            public bool Disposed { get; private set; }
+            public void Dispose() => Disposed = true;
+        }
+
+        [Fact]
+        public void StaticCondLruCache_ThreeAlternatingStepPairStreams_UploadsOncePerStreamAndDisposesCleanly()
+        {
+            var allocated = new List<FakeDeviceBuffer>();
+            var cache = new StaticCondLruCache<FakeDeviceBuffer>(
+                capacity: VulkanV5CfmStep.StaticCacheCapacity,
+                maxBatchSize: VulkanV5CfmStep.MaxBatchSize,
+                allocate: size =>
+                {
+                    var buf = new FakeDeviceBuffer(size);
+                    allocated.Add(buf);
+                    return buf;
+                },
+                getSize: buf => buf.Size);
+
+            const ulong bytesPerFrame = 1024UL * 4UL;
+            static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+
+            // Three concurrent CFG streams (6 distinct staticCond arrays).
+            var aPos = RandomArray(1024 * 64, 5001);
+            var aNeg = RandomArray(1024 * 64, 5002);
+            var bPos = RandomArray(1024 * 96, 5003);
+            var bNeg = RandomArray(1024 * 96, 5004);
+            var cPos = RandomArray(1024 * 128, 5005);
+            var cNeg = RandomArray(1024 * 128, 5006);
+            var x64 = new float[100 * 64];
+            var x96 = new float[100 * 96];
+            var x128 = new float[100 * 128];
+
+            var batchAB = new[]
+            {
+                new V5CfmStepInput(x64, 64, 0f, aPos),
+                new V5CfmStepInput(x64, 64, 0f, aNeg),
+                new V5CfmStepInput(x96, 96, 0f, bPos),
+                new V5CfmStepInput(x96, 96, 0f, bNeg),
+            };
+            var batchBC = new[]
+            {
+                new V5CfmStepInput(x96, 96, 0.25f, bPos),
+                new V5CfmStepInput(x96, 96, 0.25f, bNeg),
+                new V5CfmStepInput(x128, 128, 0f, cPos),
+                new V5CfmStepInput(x128, 128, 0f, cNeg),
+            };
+            var batchCA = new[]
+            {
+                new V5CfmStepInput(x128, 128, 0.25f, cPos),
+                new V5CfmStepInput(x128, 128, 0.25f, cNeg),
+                new V5CfmStepInput(x64, 64, 0.25f, aPos),
+                new V5CfmStepInput(x64, 64, 0.25f, aNeg),
+            };
+
+            // Step 0: A + B -> 4 H2D uploads.
+            var plan1 = cache.PrepareBatch(batchAB, bytesPerFrame, Align256);
+            Assert.False(plan1.ExactBStaticMatch);
+            Assert.True(plan1.StagingBytes > 0);
+            for (int i = 0; i < 4; i++)
+                Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, plan1.Slots[i].Action);
+            cache.CommitBatch(batchAB, plan1);
+
+            // Repeat exact same ordered batch A + B -> fast path (0 H2D, 0 D2D).
+            var planExact = cache.PrepareBatch(batchAB, bytesPerFrame, Align256);
+            Assert.True(planExact.ExactBStaticMatch);
+            Assert.Equal(0UL, planExact.StagingBytes);
+            cache.CommitBatch(batchAB, planExact);
+
+            // Next batch: B + C -> B hits device-local cache (D2D), C uploads (H2D).
+            var plan2 = cache.PrepareBatch(batchBC, bytesPerFrame, Align256);
+            Assert.False(plan2.ExactBStaticMatch);
+            Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, plan2.Slots[0].Action);
+            Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, plan2.Slots[1].Action);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, plan2.Slots[2].Action);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, plan2.Slots[3].Action);
+            cache.CommitBatch(batchBC, plan2);
+
+            // Next batch: C + A -> ALL 4 hit device-local cache (D2D only, 0 staging bytes!).
+            var plan3 = cache.PrepareBatch(batchCA, bytesPerFrame, Align256);
+            Assert.False(plan3.ExactBStaticMatch);
+            Assert.Equal(0UL, plan3.StagingBytes);
+            for (int i = 0; i < 4; i++)
+                Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, plan3.Slots[i].Action);
+            cache.CommitBatch(batchCA, plan3);
+
+            // Next alternating batches (AB, BC, CA) -> ZERO H2D uploads!
+            foreach (var batch in new[] { batchAB, batchBC, batchCA })
+            {
+                var plan = cache.PrepareBatch(batch, bytesPerFrame, Align256);
+                Assert.False(plan.ExactBStaticMatch);
+                Assert.Equal(0UL, plan.StagingBytes);
+                for (int i = 0; i < 4; i++)
+                    Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, plan.Slots[i].Action);
+                cache.CommitBatch(batch, plan);
+            }
+
+            // Simulating _batchWorkspace resize invalidates _bStatic layout but preserves device-local LRU entries.
+            cache.InvalidateBStaticLayout();
+            var planAfterResize = cache.PrepareBatch(batchCA, bytesPerFrame, Align256);
+            Assert.False(planAfterResize.ExactBStaticMatch);
+            Assert.Equal(0UL, planAfterResize.StagingBytes);
+            for (int i = 0; i < 4; i++)
+                Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, planAfterResize.Slots[i].Action);
+            cache.CommitBatch(batchCA, planAfterResize);
+
+            Assert.Equal(6, allocated.Count);
+
+            // Failed submission (no CommitBatch) must not mark new entry as cached.
+            var dPos = RandomArray(1024 * 64, 5007);
+            var dBatch = new[] { new V5CfmStepInput(x64, 64, 0f, dPos) };
+            var failedPlan = cache.PrepareBatch(dBatch, bytesPerFrame, Align256);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, failedPlan.Slots[0].Action);
+            // Do NOT call CommitBatch!
+            var retryPlan = cache.PrepareBatch(dBatch, bytesPerFrame, Align256);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, retryPlan.Slots[0].Action);
+            cache.CommitBatch(dBatch, retryPlan);
+
+            // Dispose must release all allocated buffers.
+            cache.Dispose();
+            Assert.All(allocated, b => Assert.True(b.Disposed));
+        }
+
+        [Fact]
+        public void StaticCondLruCache_EvictsDistinctVictimsForMultipleMissesInFullCache()
+        {
+            var allocated = new List<FakeDeviceBuffer>();
+            using var cache = new StaticCondLruCache<FakeDeviceBuffer>(
+                capacity: 4,
+                maxBatchSize: 4,
+                allocate: size =>
+                {
+                    var buf = new FakeDeviceBuffer(size);
+                    allocated.Add(buf);
+                    return buf;
+                },
+                getSize: buf => buf.Size);
+
+            const ulong bytesPerFrame = 1024UL * 4UL;
+            static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+            var x = new float[100 * 16];
+
+            // Fill all 4 cache slots.
+            var first4 = Enumerable.Range(0, 4)
+                .Select(i => new V5CfmStepInput(x, 16, 0f, RandomArray(1024 * 16, 6000 + i)))
+                .ToArray();
+            var p1 = cache.PrepareBatch(first4, bytesPerFrame, Align256);
+            cache.CommitBatch(first4, p1);
+            Assert.Equal(4, allocated.Count);
+
+            // Now submit 2 hits (first4[2], first4[3]) + 2 misses (newA, newB) in one batch.
+            // Must evict 2 DISTINCT slots (0 and 1), never colliding with each other or the 2 hits!
+            var mixed = new[]
+            {
+                first4[2],
+                new V5CfmStepInput(x, 16, 0.5f, RandomArray(1024 * 16, 6100)),
+                first4[3],
+                new V5CfmStepInput(x, 16, 0.5f, RandomArray(1024 * 16, 6101)),
+            };
+            var p2 = cache.PrepareBatch(mixed, bytesPerFrame, Align256);
+            Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, p2.Slots[0].Action);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, p2.Slots[1].Action);
+            Assert.Equal(StaticSlotCopyAction.CopyFromCacheToBStatic, p2.Slots[2].Action);
+            Assert.Equal(StaticSlotCopyAction.UploadToCacheAndBStatic, p2.Slots[3].Action);
+            // All 4 slots must reference 4 distinct cache indices!
+            var indices = new[] { p2.Slots[0].CacheIndex, p2.Slots[1].CacheIndex, p2.Slots[2].CacheIndex, p2.Slots[3].CacheIndex };
+            Assert.Equal(4, indices.Distinct().Count());
+            // Buffers were reused (same size 16 frames), so no new allocation needed.
+            Assert.Equal(4, allocated.Count);
+            cache.CommitBatch(mixed, p2);
+        }
+
+        [Fact]
+        public void TransposeBatchInputs_DeduplicatesIdenticalXReferences_AndMatchesBaseline()
+        {
+            const int mel = 100;
+            const int fA = 17, fB = 65;
+            var xA = RandomArray(mel * fA, 7001);
+            var xB = RandomArray(mel * fB, 7002);
+            var cA1 = new float[1024 * fA];
+            var cA2 = new float[1024 * fA];
+            var cB1 = new float[1024 * fB];
+            var cB2 = new float[1024 * fB];
+
+            var inputs = new[]
+            {
+                new V5CfmStepInput(xA, fA, 0.25f, cA1),
+                new V5CfmStepInput(xA, fA, 0.25f, cA2),
+                new V5CfmStepInput(xB, fB, 0.50f, cB1),
+                new V5CfmStepInput(xB, fB, 0.50f, cB2),
+            };
+
+            uint[] meta = new uint[inputs.Length * 4];
+            int sumFrames = 0;
+            for (int b = 0; b < inputs.Length; b++)
+            {
+                meta[b * 4 + 0] = (uint)sumFrames;
+                meta[b * 4 + 1] = (uint)inputs[b].Frames;
+                sumFrames += inputs[b].Frames;
+            }
+
+            var actual = new float[sumFrames * mel];
+            int uniqueCount = VulkanV5CfmStep.TransposeBatchInputs(inputs, meta, actual);
+            Assert.Equal(2, uniqueCount);
+
+            var expected = new float[sumFrames * mel];
+            for (int b = 0; b < inputs.Length; b++)
+            {
+                int baseT = (int)meta[b * 4 + 0];
+                int f = inputs[b].Frames;
+                for (int c = 0; c < mel; c++)
+                {
+                    int src = c * f;
+                    for (int i = 0; i < f; i++)
+                        expected[(baseT + i) * mel + c] = inputs[b].X[src + i];
+                }
+            }
+
+            Assert.Equal(expected, actual);
+        }
+
+        [SkippableFact]
+        public async Task VulkanCfmStepPair_ConcurrentCoalescing_F32_MatchesSequential()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "cfm_step.safetensors")), "cfm_step weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string path = Path.Combine(models!, "cfm_step.safetensors");
+            using var vk = VulkanV5CfmStep.Load(path, runtime, "f32", batchSize: 4);
+
+            const int fA = 48, fB = 64, steps = 3;
+            var posA = RandomArray(1024 * fA, 8001);
+            var negA = RandomArray(1024 * fA, 8002);
+            var posB = RandomArray(1024 * fB, 8003);
+            var negB = RandomArray(1024 * fB, 8004);
+            var xsA = Enumerable.Range(0, steps).Select(s => RandomArray(100 * fA, 8100 + s)).ToArray();
+            var xsB = Enumerable.Range(0, steps).Select(s => RandomArray(100 * fB, 8200 + s)).ToArray();
+
+            using var barrier = new Barrier(2);
+            var resA = new (float[] Pos, float[] Neg)[steps];
+            var resB = new (float[] Pos, float[] Neg)[steps];
+
+            vk.BeginCfmSession();
+            vk.BeginCfmSession();
+            try
+            {
+                var tA = Task.Run(() =>
+                {
+                    for (int s = 0; s < steps; s++)
+                    {
+                        barrier.SignalAndWait();
+                        resA[s] = vk.StepPair(xsA[s], fA, s * 0.25f, posA, negA);
+                    }
+                });
+                var tB = Task.Run(() =>
+                {
+                    for (int s = 0; s < steps; s++)
+                    {
+                        barrier.SignalAndWait();
+                        resB[s] = vk.StepPair(xsB[s], fB, s * 0.25f, posB, negB);
+                    }
+                });
+                await Task.WhenAll(tA, tB);
+            }
+            finally
+            {
+                vk.EndCfmSession();
+                vk.EndCfmSession();
+            }
+
+            for (int s = 0; s < steps; s++)
+            {
+                float t = s * 0.25f;
+                var expPosA = vk.Step(xsA[s], fA, t, posA);
+                var expNegA = vk.Step(xsA[s], fA, t, negA);
+                var expPosB = vk.Step(xsB[s], fB, t, posB);
+                var expNegB = vk.Step(xsB[s], fB, t, negB);
+
+                var cmpPosA = Compare(expPosA, resA[s].Pos);
+                var cmpNegA = Compare(expNegA, resA[s].Neg);
+                var cmpPosB = Compare(expPosB, resB[s].Pos);
+                var cmpNegB = Compare(expNegB, resB[s].Neg);
+
+                Assert.True(cmpPosA.MaxAbs <= 1e-5 && cmpPosA.RelL2 <= 2e-5 && cmpPosA.Cos > 0.999999);
+                Assert.True(cmpNegA.MaxAbs <= 1e-5 && cmpNegA.RelL2 <= 2e-5 && cmpNegA.Cos > 0.999999);
+                Assert.True(cmpPosB.MaxAbs <= 1e-5 && cmpPosB.RelL2 <= 2e-5 && cmpPosB.Cos > 0.999999);
+                Assert.True(cmpNegB.MaxAbs <= 1e-5 && cmpNegB.RelL2 <= 2e-5 && cmpNegB.Cos > 0.999999);
+            }
         }
     }
 }

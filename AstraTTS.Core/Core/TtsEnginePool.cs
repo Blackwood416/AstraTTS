@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
+using AstraTTS.Inference;
 
 namespace AstraTTS.Core.Core
 {
@@ -17,11 +18,11 @@ namespace AstraTTS.Core.Core
             public LeaseWaiter(EngineLeasePriority priority)
             {
                 Priority = priority;
-                Tcs = new TaskCompletionSource<EngineLease>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Tcs = new TaskCompletionSource<(ITtsEngine Engine, bool IsCpuLease)>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
 
             public EngineLeasePriority Priority { get; }
-            public TaskCompletionSource<EngineLease> Tcs { get; }
+            public TaskCompletionSource<(ITtsEngine Engine, bool IsCpuLease)> Tcs { get; }
             public LinkedListNode<LeaseWaiter>? Node { get; set; }
             public bool Completed { get; set; }
             public CancellationTokenRegistration CancelRegistration { get; set; }
@@ -42,7 +43,9 @@ namespace AstraTTS.Core.Core
         private volatile bool _isInitialized;
         private volatile bool _disposed;
         private int _activeLeases;
+        private int _activeCpuLeases;
         private int _consecutiveHighGrants;
+        private readonly NativeBlas.ThreadBudgetCell _cpuBudgetCell = new();
 
         public TtsEnginePool(TTSConfig config)
             : this(config, null, null)
@@ -75,6 +78,17 @@ namespace AstraTTS.Core.Core
         public int ActiveLeases
         {
             get { lock (_stateLock) return _activeLeases; }
+        }
+
+        /// <summary>当前已租出的 CPU 引擎数量（不含已启用 Vulkan 的引擎）。</summary>
+        public int ActiveCpuLeases
+        {
+            get { lock (_stateLock) return _activeCpuLeases; }
+        }
+
+        private void UpdateCpuBudgetLocked()
+        {
+            _cpuBudgetCell.Divisor = _activeCpuLeases;
         }
 
         /// <summary>当前空闲引擎数量。</summary>
@@ -213,60 +227,180 @@ namespace AstraTTS.Core.Core
         /// 按指定优先级租借一个引擎实例。使用完毕后需 Dispose 返回的 Lease。
         /// 池空闲时零等待直通；池满时进入双优先级等待队列并受 MaxQueueDepth / QueueTimeoutMs 约束。
         /// </summary>
-        public async Task<EngineLease> LeaseAsync(EngineLeasePriority priority, CancellationToken cancellationToken = default)
+        public Task<EngineLease> LeaseAsync(EngineLeasePriority priority, CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!_isInitialized) await InitializeAsync(cancellationToken).ConfigureAwait(false);
-            ThrowIfDisposed();
-            cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed)
+                return Task.FromException<EngineLease>(new ObjectDisposedException(nameof(TtsEnginePool)));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<EngineLease>(cancellationToken);
 
-            LeaseWaiter? waiter = null;
-            lock (_stateLock)
+            if (_isInitialized)
+            {
+                LeaseWaiter? waiter = null;
+                ITtsEngine? immediateEngine = null;
+                bool immediateIsCpu = false;
+                lock (_stateLock)
+                {
+                    if (_disposed)
+                        return Task.FromException<EngineLease>(new ObjectDisposedException(nameof(TtsEnginePool)));
+                    if (cancellationToken.IsCancellationRequested)
+                        return Task.FromCanceled<EngineLease>(cancellationToken);
+
+                    if (_pool.Count > 0)
+                    {
+                        immediateEngine = _pool.Pop();
+                        _activeLeases++;
+                        immediateIsCpu = !immediateEngine.IsVulkanActive;
+                        if (immediateIsCpu)
+                        {
+                            _activeCpuLeases++;
+                            UpdateCpuBudgetLocked();
+                        }
+                    }
+                    else
+                    {
+                        var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
+                        int maxQueueDepth = ResolveLaneMaxQueueDepth(priority);
+                        if (maxQueueDepth >= 0 && queue.Count >= maxQueueDepth)
+                        {
+                            return Task.FromException<EngineLease>(
+                                new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds, priority));
+                        }
+
+                        waiter = new LeaseWaiter(priority);
+                        waiter.Node = queue.AddLast(waiter);
+                    }
+                }
+
+                if (immediateEngine != null)
+                {
+                    NativeBlas.ThreadCapScope scope = immediateIsCpu
+                        ? NativeBlas.BeginDynamicThreadCap(_cpuBudgetCell)
+                        : default;
+                    return Task.FromResult(new EngineLease(this, immediateEngine, immediateIsCpu, scope));
+                }
+
+                var deferredCap = NativeBlas.BeginDeferredThreadCap();
+                return WaitForLeaseAsync(waiter!, deferredCap, cancellationToken);
+            }
+
+            var coldDeferredCap = NativeBlas.BeginDeferredThreadCap();
+            return LeaseWithDeferredCapAsync(priority, coldDeferredCap, cancellationToken);
+        }
+
+        internal async Task<EngineLease> LeaseWithDeferredCapAsync(
+            EngineLeasePriority priority,
+            NativeBlas.DeferredThreadCap deferredCap,
+            CancellationToken cancellationToken)
+        {
+            try
             {
                 ThrowIfDisposed();
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!_isInitialized) await InitializeAsync(cancellationToken).ConfigureAwait(false);
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
 
-                if (_pool.Count > 0)
+                LeaseWaiter? waiter = null;
+                ITtsEngine? immediateEngine = null;
+                bool immediateIsCpu = false;
+                lock (_stateLock)
                 {
-                    var engine = _pool.Pop();
-                    _activeLeases++;
-                    return new EngineLease(this, engine);
+                    ThrowIfDisposed();
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (_pool.Count > 0)
+                    {
+                        immediateEngine = _pool.Pop();
+                        _activeLeases++;
+                        immediateIsCpu = !immediateEngine.IsVulkanActive;
+                        if (immediateIsCpu)
+                        {
+                            _activeCpuLeases++;
+                            UpdateCpuBudgetLocked();
+                        }
+                    }
+                    else
+                    {
+                        var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
+                        int maxQueueDepth = ResolveLaneMaxQueueDepth(priority);
+                        if (maxQueueDepth >= 0 && queue.Count >= maxQueueDepth)
+                        {
+                            throw new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds, priority);
+                        }
+
+                        waiter = new LeaseWaiter(priority);
+                        waiter.Node = queue.AddLast(waiter);
+                    }
                 }
 
-                var queue = priority == EngineLeasePriority.High ? _highQueue : _normalQueue;
-                int maxQueueDepth = ResolveLaneMaxQueueDepth(priority);
-                if (maxQueueDepth >= 0 && queue.Count >= maxQueueDepth)
+                if (immediateEngine != null)
                 {
-                    throw new TtsQueueFullException(maxQueueDepth, _config.QueueRetryAfterSeconds, priority);
+                    NativeBlas.ThreadCapScope scope;
+                    if (immediateIsCpu)
+                    {
+                        scope = deferredCap.Activate(_cpuBudgetCell);
+                    }
+                    else
+                    {
+                        deferredCap.Dispose();
+                        scope = default;
+                    }
+                    return new EngineLease(this, immediateEngine, immediateIsCpu, scope);
                 }
 
-                waiter = new LeaseWaiter(priority);
-                waiter.Node = queue.AddLast(waiter);
+                return await WaitForLeaseAsync(waiter!, deferredCap, cancellationToken).ConfigureAwait(false);
             }
-
-            if (cancellationToken.CanBeCanceled)
+            catch
             {
-                waiter.CancelRegistration = cancellationToken.Register(static state =>
-                {
-                    var (pool, w, ct) = ((TtsEnginePool, LeaseWaiter, CancellationToken))state!;
-                    pool.CancelWaiter(w, ct);
-                }, (this, waiter, cancellationToken));
+                deferredCap.Dispose();
+                throw;
             }
+        }
 
-            int timeoutMs = _config.QueueTimeoutMs;
-            if (timeoutMs > 0)
-            {
-                waiter.TimeoutTimer = new Timer(static state =>
-                {
-                    var (pool, w) = ((TtsEnginePool, LeaseWaiter))state!;
-                    pool.TimeoutWaiter(w);
-                }, (this, waiter), timeoutMs, Timeout.Infinite);
-            }
-
+        private async Task<EngineLease> WaitForLeaseAsync(
+            LeaseWaiter waiter,
+            NativeBlas.DeferredThreadCap deferredCap,
+            CancellationToken cancellationToken)
+        {
             try
             {
-                return await waiter.Tcs.Task.ConfigureAwait(false);
+                if (cancellationToken.CanBeCanceled)
+                {
+                    waiter.CancelRegistration = cancellationToken.Register(static state =>
+                    {
+                        var (pool, w, ct) = ((TtsEnginePool, LeaseWaiter, CancellationToken))state!;
+                        pool.CancelWaiter(w, ct);
+                    }, (this, waiter, cancellationToken));
+                }
+
+                int timeoutMs = _config.QueueTimeoutMs;
+                if (timeoutMs > 0)
+                {
+                    waiter.TimeoutTimer = new Timer(static state =>
+                    {
+                        var (pool, w) = ((TtsEnginePool, LeaseWaiter))state!;
+                        pool.TimeoutWaiter(w);
+                    }, (this, waiter), timeoutMs, Timeout.Infinite);
+                }
+
+                var (engine, isCpu) = await waiter.Tcs.Task.ConfigureAwait(false);
+                NativeBlas.ThreadCapScope scope;
+                if (isCpu)
+                {
+                    scope = deferredCap.Activate(_cpuBudgetCell);
+                }
+                else
+                {
+                    deferredCap.Dispose();
+                    scope = default;
+                }
+                return new EngineLease(this, engine, isCpu, scope);
+            }
+            catch
+            {
+                deferredCap.Dispose();
+                throw;
             }
             finally
             {
@@ -275,7 +409,7 @@ namespace AstraTTS.Core.Core
             }
         }
 
-        internal void Return(ITtsEngine engine)
+        internal void Return(ITtsEngine engine, bool wasCpuLease)
         {
             // 在持锁递减 _activeLeases 之前刷新池的最近使用时间：
             // 1. 避免在持有 _stateLock 时反向获取路由器 _gate（消除锁序死锁）；
@@ -283,12 +417,18 @@ namespace AstraTTS.Core.Core
             try { _onLeaseReturned?.Invoke(); } catch { /* best effort */ }
 
             LeaseWaiter? nextWaiter = null;
+            bool nextIsCpu = false;
             List<ITtsEngine>? toDispose = null;
             lock (_stateLock)
             {
                 if (_disposed)
                 {
                     if (_activeLeases > 0) _activeLeases--;
+                    if (wasCpuLease && _activeCpuLeases > 0)
+                    {
+                        _activeCpuLeases--;
+                        UpdateCpuBudgetLocked();
+                    }
                     // 池已销毁：不能立即释放模板（可能被其他共享租约使用），
                     // 等所有租约归还后一起释放。
                     _retired.Add(engine);
@@ -304,9 +444,24 @@ namespace AstraTTS.Core.Core
                     if (nextWaiter == null)
                     {
                         if (_activeLeases > 0) _activeLeases--;
+                        if (wasCpuLease && _activeCpuLeases > 0)
+                        {
+                            _activeCpuLeases--;
+                            UpdateCpuBudgetLocked();
+                        }
                         _pool.Push(engine);
                     }
-                    // 直接移交给 nextWaiter 时 _activeLeases 保持不变（归还 -1，新租约 +1）。
+                    else
+                    {
+                        // 直接移交给 nextWaiter 时 _activeLeases 保持不变（归还 -1，新租约 +1）。
+                        nextIsCpu = !engine.IsVulkanActive;
+                        if (wasCpuLease != nextIsCpu)
+                        {
+                            if (wasCpuLease && _activeCpuLeases > 0) _activeCpuLeases--;
+                            else if (nextIsCpu) _activeCpuLeases++;
+                            UpdateCpuBudgetLocked();
+                        }
+                    }
                 }
             }
 
@@ -319,10 +474,10 @@ namespace AstraTTS.Core.Core
             }
             else if (nextWaiter != null)
             {
-                if (!nextWaiter.Tcs.TrySetResult(new EngineLease(this, engine)))
+                if (!nextWaiter.Tcs.TrySetResult((engine, nextIsCpu)))
                 {
                     // 防御性分支：正常情况下 waiter.Completed 已在锁内标记，不会发生。
-                    Return(engine);
+                    Return(engine, nextIsCpu);
                 }
             }
         }
@@ -506,21 +661,38 @@ namespace AstraTTS.Core.Core
     public class EngineLease : IDisposable
     {
         private readonly TtsEnginePool _pool;
+        private readonly bool _isCpuLease;
+        private readonly NativeBlas.ThreadCapScope _threadCapScope;
         private ITtsEngine? _engine;
 
         public ITtsEngine Engine => _engine ?? throw new ObjectDisposedException(nameof(EngineLease));
 
-        internal EngineLease(TtsEnginePool pool, ITtsEngine engine)
+        internal EngineLease(
+            TtsEnginePool pool,
+            ITtsEngine engine,
+            bool isCpuLease,
+            NativeBlas.ThreadCapScope threadCapScope)
         {
             _pool = pool;
             _engine = engine;
+            _isCpuLease = isCpuLease;
+            _threadCapScope = threadCapScope;
         }
 
         public void Dispose()
         {
             var engine = Interlocked.Exchange(ref _engine, null);
             if (engine != null)
-                _pool.Return(engine);
+            {
+                try
+                {
+                    _threadCapScope.Dispose();
+                }
+                finally
+                {
+                    _pool.Return(engine, _isCpuLease);
+                }
+            }
         }
     }
 }

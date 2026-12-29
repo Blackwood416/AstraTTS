@@ -79,6 +79,19 @@ class TestVerifyAsrMultilingual(unittest.TestCase):
         res_ja = V.evaluate_candidates(["二十パーセント"], "20%", language="ja", normalize_numbers=True)
         self.assertEqual(res_ja["score"], 0.0)
 
+        # Inherited context-aware rules: Chinese years/hotlines & English ordinals/years (mixed case)
+        res_zh_year = V.evaluate_candidates(["二零二四年发布"], "2024年发布", language="zh", normalize_numbers=True)
+        self.assertEqual(res_zh_year["score"], 0.0)
+
+        res_zh_hotline = V.evaluate_candidates(["拨打一零零八六"], "拨打10086", language="zh", normalize_numbers=True)
+        self.assertEqual(res_zh_hotline["score"], 0.0)
+
+        res_en_ord = V.evaluate_candidates(["first place"], "1ST place", language="en", normalize_numbers=True)
+        self.assertEqual(res_en_ord["score"], 0.0)
+
+        res_en_year = V.evaluate_candidates(["in twenty twenty four"], "In 2024", language="en", normalize_numbers=True)
+        self.assertEqual(res_en_year["score"], 0.0)
+
     def test_cli_main_offline_asr_text_and_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             json_out = Path(tmp) / "report.json"
