@@ -257,26 +257,44 @@ namespace AstraTTS.Core.Core
         /// <summary>
         /// 按音色 ID 与优先级租借对应模型池的引擎实例。使用完毕后需 Dispose 返回的 Lease。
         /// </summary>
-        public async Task<EngineLease> LeaseAsync(
+        public Task<EngineLease> LeaseAsync(
             string? avatarId,
             EngineLeasePriority priority,
             CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-            cancellationToken.ThrowIfCancellationRequested();
-            ValidateAvatarId(avatarId);
-            EvictIdlePools();
+            var deferredCap = AstraTTS.Inference.NativeBlas.BeginDeferredThreadCap();
+            return LeaseWithDeferredCapAsync(avatarId, priority, deferredCap, cancellationToken);
+        }
 
-            var route = ResolveRoute(avatarId);
-            var slot = AcquireSlot(route);
+        private async Task<EngineLease> LeaseWithDeferredCapAsync(
+            string? avatarId,
+            EngineLeasePriority priority,
+            AstraTTS.Inference.NativeBlas.DeferredThreadCap deferredCap,
+            CancellationToken cancellationToken)
+        {
             try
             {
-                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-                return await slot.Pool.LeaseAsync(priority, cancellationToken).ConfigureAwait(false);
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
+                ValidateAvatarId(avatarId);
+                EvictIdlePools();
+
+                var route = ResolveRoute(avatarId);
+                var slot = AcquireSlot(route);
+                try
+                {
+                    await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+                    return await slot.Pool.LeaseWithDeferredCapAsync(priority, deferredCap, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseSlot(slot);
+                }
             }
-            finally
+            catch
             {
-                ReleaseSlot(slot);
+                deferredCap.Dispose();
+                throw;
             }
         }
 
