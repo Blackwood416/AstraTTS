@@ -110,7 +110,7 @@ public sealed partial class SafetensorsGptStepF32
     internal double BatchWaitMs
     {
         get => _batchWaitMs;
-        set => _batchWaitMs = Math.Clamp(value, 0.0, 50.0);
+        set => _batchWaitMs = Math.Clamp(value, 0.0, 5000.0);
     }
 
     internal int MaxConsecutiveHighBatches
