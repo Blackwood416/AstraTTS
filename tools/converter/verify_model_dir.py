@@ -278,6 +278,10 @@ V5_REQUIRED_ORT_PARITY_SUBGRAPHS: tuple[tuple[str, str], ...] = (
     ("cfm_step_masked", "cfm_step_masked_"),
     ("vocoder", "vocoder_"),
 )
+V5_CUSTOM_GPT_ORT_PARITY_SUBGRAPHS: tuple[tuple[str, str], ...] = (
+    ("gpt_encoder", "gpt_encoder_"),
+    ("gpt_step", "gpt_step_"),
+)
 VALUE_CHECK_CHUNK_BYTES = 1024 * 1024
 FLOAT_DTYPES = frozenset({"F32", "F16", "BF16", "F64"})
 
@@ -565,7 +569,7 @@ def _match_v5_ort_parity_subgraph(key: str) -> str | None:
         return "cfm_step_masked"
     if key.startswith("cfm_step_"):
         return "cfm_step"
-    for name, prefix in V5_REQUIRED_ORT_PARITY_SUBGRAPHS:
+    for name, prefix in V5_REQUIRED_ORT_PARITY_SUBGRAPHS + V5_CUSTOM_GPT_ORT_PARITY_SUBGRAPHS:
         if name in ("cfm_step", "cfm_step_masked"):
             continue
         if key.startswith(prefix):
@@ -642,6 +646,11 @@ def _validate_numeric_check(
         entry["numeric_check_max"] = max_err
 
     if fmt == "v5":
+        weights = export_options.get("weights")
+        is_custom_gpt = isinstance(weights, dict) and weights.get("gpt_source") == "custom"
+        required_subgraphs = V5_REQUIRED_ORT_PARITY_SUBGRAPHS + (
+            V5_CUSTOM_GPT_ORT_PARITY_SUBGRAPHS if is_custom_gpt else ()
+        )
         matched_subgraphs: set[str] = set()
         for check_name in numeric_check:
             if isinstance(check_name, str):
@@ -650,7 +659,7 @@ def _validate_numeric_check(
                     matched_subgraphs.add(subgraph)
         entry["ort_parity_subgraphs"] = sorted(matched_subgraphs)
         missing_subgraphs = [
-            name for name, _ in V5_REQUIRED_ORT_PARITY_SUBGRAPHS if name not in matched_subgraphs
+            name for name, _ in required_subgraphs if name not in matched_subgraphs
         ]
         if not matched_subgraphs:
             _err(
