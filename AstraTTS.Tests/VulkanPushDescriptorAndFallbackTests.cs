@@ -538,7 +538,7 @@ namespace AstraTTS.Tests
             Assert.Equal(0L, after - before);
             Assert.Equal(120, dispatches);
             Assert.Equal((2 + 3 + 4 + 8 + 5 + 7 + 2 + 5 + 4 + 1 + 3 + 2) * 10, totalBindings);
-            Assert.Equal((8 + 12 + 24 + 8 + 0 + 20 + 28 + 40 + 28 + 8 + 8 + 28) * 10, totalPushBytes);
+            Assert.Equal((8 + 12 + 24 + 8 + 0 + 20 + 28 + 48 + 28 + 8 + 8 + 28) * 10, totalPushBytes);
         }
 
         [Fact]
@@ -595,7 +595,7 @@ namespace AstraTTS.Tests
 
             Assert.Equal("conv1d_gemm_f32", recorded[2].Shader);
             Assert.Equal(5, recorded[2].Bindings);
-            Assert.Equal(VulkanCfmOps.Push(64u, 64u, 96u, 32u, 3u, 1u, 1u, 32u, 1u, VulkanCfmOps.F32Bits(0.1f)), recorded[2].PushConstants);
+            Assert.Equal(VulkanCfmOps.Push(64u, 64u, 96u, 32u, 3u, 1u, 1u, 32u, 1u, VulkanCfmOps.F32Bits(0.1f), 0u, VulkanCfmOps.F32Bits(0f)), recorded[2].PushConstants);
             Assert.Equal((1u, 1u, 1u), (recorded[2].Gx, recorded[2].Gy, recorded[2].Gz));
 
             Assert.Equal("fill_f32", recorded[3].Shader);

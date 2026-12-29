@@ -256,6 +256,14 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                 (uint)(conv.TapStrideBytes / 4), (uint)activation, leakySlope);
             return;
         }
+        if ((activation == VulkanActivation.None || activation == VulkanActivation.LeakyRelu) &&
+            conv.InC % 4 == 0 && conv.OutC % 4 == 0)
+        {
+            VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
+                frames, (uint)conv.InC, (uint)conv.OutC, (uint)conv.Kernel, (uint)conv.Dilation,
+                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, leakySlope, activation, 0f);
+            return;
+        }
         VulkanVocoderOps.PadTime(rec, input, padded, frames, (uint)conv.InC, (uint)conv.Pad, leakySlope);
         for (int k = 0; k < conv.Kernel; k++)
         {
@@ -265,16 +273,18 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         VulkanCfmOps.BiasAct(rec, convTmp, conv.Bias, output, frames, (uint)conv.OutC, activation);
     }
 
-    private void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice x,
+    private void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice input, VulkanBufferSlice output,
         VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
         uint frames, uint channels)
     {
-        var cur = x;
-        var alt = resAlt;
         uint count = checked(frames * channels);
         bool small = channels <= 32u && _useSmallConv;
         for (int i = 0; i < 3; i++)
         {
+            // i=0: input -> output (read-only input); i=1: output -> resAlt; i=2: resAlt -> output.
+            var cur = i == 0 ? input : (i == 1 ? output : resAlt);
+            var dst = i == 1 ? resAlt : output;
+
             // conv1: cur (leaky 0.1) -> temp
             var c1 = block.Conv1[i];
             if (small)
@@ -285,7 +295,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
             }
             else
             {
-                if (channels % 16u == 0u)
+                if (channels % 4u == 0u)
                 {
                     VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
                         frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
@@ -301,19 +311,19 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                 }
             }
 
-            // conv2: temp (leaky 0.1) -> convTmp, then cur + convTmp + bias -> alt
+            // conv2: temp (leaky 0.1) -> convTmp, then cur + convTmp + bias -> dst
             var c2 = block.Conv2[i];
             if (small)
             {
-                VulkanVocoderOps.ConvSmall(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                VulkanVocoderOps.ConvSmall(rec, temp, c2.Weight, c2.Bias, cur, dst,
                     frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
                     (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
             }
             else
             {
-                if (channels % 16u == 0u)
+                if (channels % 4u == 0u)
                 {
-                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, alt,
+                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, dst,
                         frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
                         (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
                 }
@@ -323,13 +333,10 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                     for (int k = 0; k < c2.Kernel; k++)
                         VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
                             frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, alt, count, channels);
+                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, dst, count, channels);
                 }
             }
-            (cur, alt) = (alt, cur);
         }
-        // 3 layers => result is in resAlt; copy back to x.
-        VulkanVocoderOps.Copy(rec, cur, x, count);
     }
 
     public float[] Synthesize(float[] deNormalizedMel, int frames)
@@ -372,19 +379,17 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
                     (uint)curFrames, (uint)outFrames, (uint)curCh, (uint)outCh,
                     (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
 
-                // branch0 -> A (overwrites previous active A after ups consumed it)
-                VulkanVocoderOps.Copy(rec, _u, _a, outCount);
-                RecordResBlock(rec, _resblocks[stage * 3], _a, _temp, _convTmp, _resAlt, _padded,
+                // branch0: _u (read-only) -> _a
+                RecordResBlock(rec, _resblocks[stage * 3], _u, _a, _temp, _convTmp, _resAlt, _padded,
                     (uint)outFrames, (uint)outCh);
-                // branch1 -> B1
-                VulkanVocoderOps.Copy(rec, _u, _b1, outCount);
-                RecordResBlock(rec, _resblocks[stage * 3 + 1], _b1, _temp, _convTmp, _resAlt, _padded,
+                // branch1: _u (read-only) -> _b1, accumulate into _a
+                RecordResBlock(rec, _resblocks[stage * 3 + 1], _u, _b1, _temp, _convTmp, _resAlt, _padded,
                     (uint)outFrames, (uint)outCh);
                 VulkanVocoderOps.AddInPlace(rec, _a, _b1, outCount);
-                // branch2 in-place on U
-                RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _temp, _convTmp, _resAlt, _padded,
+                // branch2: _u (read-only) -> _b1 (now free), accumulate and scale by 1/3
+                RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _b1, _temp, _convTmp, _resAlt, _padded,
                     (uint)outFrames, (uint)outCh);
-                VulkanVocoderOps.AddScaleInPlace(rec, _a, _u, outCount, 1f / 3f);
+                VulkanVocoderOps.AddScaleInPlace(rec, _a, _b1, outCount, 1f / 3f);
 
                 curFrames = outFrames;
                 curCh = outCh;
