@@ -296,8 +296,8 @@ namespace AstraTTS.Core.Core
         /// <summary>尾部静音告警阈值（供上层可选裁剪使用）。</summary>
         public int TrailingSilenceMs { get; init; } = 1200;
 
-        /// <summary>&gt;3 kHz 高通能量占总能量比例阈值。</summary>
-        public double HighFreqRatioThreshold { get; init; } = 0.80;
+        /// <summary>&gt;3 kHz 高通能量占总能量比例阈值（0.75 可覆盖真实 490 ms 擦音尾部的边缘样本）。</summary>
+        public double HighFreqRatioThreshold { get; init; } = 0.75;
 
         /// <summary>高频噪声判定所需的零交叉率阈值。</summary>
         public double HighFreqZcrThreshold { get; init; } = 0.20;

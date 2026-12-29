@@ -267,6 +267,24 @@ namespace AstraTTS.Tests
         [Theory]
         [InlineData(32000)]
         [InlineData(48000)]
+        public void Analyzer_BorderlineHighFreqNoise520ms_DetectsNoiseCollapse(int sampleRate)
+        {
+            // 模拟真实样本中 HF ratio 约 0.78 的 490 ms 擦音/气声拖尾：旧阈值 0.80 会漏检。
+            var high = HighPassNoise(sampleRate, 0.52, 0.010, seed: 17);
+            var low = Sine(sampleRate, 500.0, 0.0075, 0.52);
+            var audio = new float[high.Length];
+            for (int i = 0; i < audio.Length; i++)
+                audio[i] = high[i] + low[i];
+
+            var metrics = AudioQualityAnalyzer.Analyze(audio, sampleRate);
+            Assert.True(metrics.NoiseCollapseDetected,
+                $"NoiseCollapse=false, MaxRatio={metrics.MaxHighFreqRatio}, MaxHfRun={metrics.MaxHighFreqRunMs}");
+            Assert.InRange(metrics.OverallRms, 0.010, 0.013);
+        }
+
+        [Theory]
+        [InlineData(32000)]
+        [InlineData(48000)]
         public void Analyzer_HighPassNoise760ms_DetectsNoiseCollapse(int sampleRate)
         {
             var audio = HighPassNoise(sampleRate, 0.76, 0.01, seed: 42);
