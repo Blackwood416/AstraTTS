@@ -186,7 +186,10 @@ def _to_numpy(tensor: Any) -> np.ndarray:
     if isinstance(tensor, np.ndarray):
         return tensor
     if hasattr(tensor, "detach"):
-        return tensor.detach().cpu().numpy()
+        t = tensor.detach().cpu()
+        if str(getattr(t, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(t, "float"):
+            t = t.float()
+        return t.numpy()
     return np.asarray(tensor)
 
 
