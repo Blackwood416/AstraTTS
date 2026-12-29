@@ -462,6 +462,192 @@ namespace AstraTTS.Tests
             Assert.NotEqual(Symbols.GetId("UNK"), Symbols.GetId(predicted[0]));
         }
 
+        [Fact]
+        public void Process_CompoundSegmentation_GatesOnDictionaryAndMinLength_RoutesOovToNeuralG2P()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "water W AO1 T ER0",
+                "fall F AO1 L",
+                "token T OW1 K AH0 N",
+                "wen W EH1 N",
+                "ya Y AA1",
+                "ll EH1 L",
+                "all AO1 L",
+                "q K Y UW1"
+            }));
+            string customPath = temp.WriteFile("custom_dict.txt", "en\tastra\tAE1 S T R AH0\n");
+            string specialPath = temp.WriteFile("en_special_words.txt", "tts\tT IY1 T IY1 EH1 S\n");
+
+            string segDir = temp.CreateSubDir("wordsegment");
+            File.WriteAllText(Path.Combine(segDir, "unigrams.txt"), string.Join("\n", new[]
+            {
+                "water\t100000000",
+                "fall\t100000000",
+                "astra\t100000000",
+                "tts\t100000000",
+                "q\t100000000",
+                "wen\t100000000",
+                "kuber\t100000000",
+                "netes\t100000000",
+                "token\t100000000",
+                "izing\t100000000",
+                "ya\t100000000",
+                "ll\t100000000",
+                "y\t100000000",
+                "all\t100000000"
+            }));
+            File.WriteAllText(Path.Combine(segDir, "bigrams.txt"), string.Join("\n", new[]
+            {
+                "water fall\t50000000",
+                "ya ll\t50000000"
+            }));
+
+            string npzPath = Path.Combine(temp.Root, "neural_aa1.npz");
+            // Index 5 in EnglishNeuralG2P.Phonemes is "AA1".
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: 5, stopAfterFirstStep: true);
+
+            var g2p = new EnglishG2P(
+                cmuPath,
+                neuralG2PModelPath: npzPath,
+                customDictPath: customPath,
+                wordSegmentDir: segDir,
+                specialDictPath: specialPath);
+
+            int unkId = Symbols.GetId("UNK");
+
+            // Valid >=2-char dictionary-backed compounds succeed via Step 8
+            var waterfall = g2p.Process("waterfall", priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "W", "AO1", "T", "ER0", "F", "AO1", "L" }, waterfall.Phones);
+            Assert.Equal(waterfall.Phones.Count, waterfall.Word2Ph.Sum());
+
+            var waterfallPossessive = g2p.Process("waterfall's", priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "W", "AO1", "T", "ER0", "F", "AO1", "L", "Z" }, waterfallPossessive.Phones);
+            Assert.Equal(waterfallPossessive.Phones.Count, waterfallPossessive.Word2Ph.Sum());
+
+            // Custom + special dictionary-backed compound succeeds via Step 8
+            var astraTts = g2p.Process("astratts", priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "AE1", "S", "T", "R", "AH0", "T", "IY1", "T", "IY1", "EH1", "S" }, astraTts.Phones);
+            Assert.Equal(astraTts.Phones.Count, astraTts.Word2Ph.Sum());
+
+            // Rejected splits (1-char segment, unknown segment, or apostrophe contraction) route to neural G2P
+            foreach (var oov in new[] { "qwen", "Kubernetes", "tokenizing", "y'all" })
+            {
+                var res = g2p.Process(oov, priorityMode: null, padShortInput: false);
+                Assert.Equal(new[] { "AA1" }, res.Phones);
+                Assert.Equal(res.Phones.Count, res.Word2Ph.Sum());
+                Assert.All(res.PhoneIds, id => Assert.NotEqual(unkId, (int)id));
+            }
+        }
+
+        [Fact]
+        public void Process_FilteredAcronyms_SpellOutViaManualDict_AndRespectCustomAndSpecialOverrides()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "ae EY1",
+                "ai AY1",
+                "ar AA1 R",
+                "ios IY1 OW0 S",
+                "hud HH AH1 D",
+                "os AA1 S",
+                "a AH0",
+                "i AY1",
+                "o OW1",
+                "open OW1 P AH0 N"
+            }));
+
+            string segDir = temp.CreateSubDir("wordsegment");
+            File.WriteAllText(Path.Combine(segDir, "unigrams.txt"), string.Join("\n", new[]
+            {
+                "a\t100000000",
+                "e\t100000000",
+                "i\t100000000",
+                "r\t100000000",
+                "o\t100000000",
+                "s\t100000000",
+                "h\t100000000",
+                "u\t100000000",
+                "d\t100000000"
+            }));
+            File.WriteAllText(Path.Combine(segDir, "bigrams.txt"), string.Empty);
+
+            string npzPath = Path.Combine(temp.Root, "neural_aa1.npz");
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: 5, stopAfterFirstStep: true);
+
+            var g2p = new EnglishG2P(cmuPath, neuralG2PModelPath: npzPath, wordSegmentDir: segDir);
+
+            // Default Process("AI") pads short output with trailing SP
+            var aiPadded = g2p.Process("AI");
+            Assert.Equal(new[] { "EY1", "AY1", "SP" }, aiPadded.Phones);
+            Assert.Equal(aiPadded.Phones.Count, aiPadded.Word2Ph.Sum());
+
+            Assert.Equal(new[] { "EY1", "AY1" }, g2p.Process("AI", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "EY1", "AY1" }, g2p.Process("ai", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "EY1", "IY1" }, g2p.Process("AE", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "EY1", "AA1", "R" }, g2p.Process("AR", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "AY1", "OW1", "EH1", "S" }, g2p.Process("iOS", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "EY1", "CH", "Y", "UW1", "D", "IY1" }, g2p.Process("HUD", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "OW1", "EH1", "S" }, g2p.Process("OS", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "OW1", "P", "AH0", "N", "EY1", "AY1" }, g2p.Process("OpenAI", priorityMode: null, padShortInput: false).Phones);
+
+            // Custom and special dictionaries still take precedence over filtered-acronym spell-out
+            string customPath = temp.WriteFile("custom_dict.txt", "en\tai\tAA1 IY1\n");
+            string specialPath = temp.WriteFile("en_special_words.txt", "ios\tAY1 OW1 S\n");
+            var g2pWithOverrides = new EnglishG2P(
+                cmuPath,
+                neuralG2PModelPath: npzPath,
+                customDictPath: customPath,
+                wordSegmentDir: segDir,
+                specialDictPath: specialPath);
+
+            Assert.Equal(new[] { "AA1", "IY1" }, g2pWithOverrides.Process("AI", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "AY1", "OW1", "S" }, g2pWithOverrides.Process("iOS", priorityMode: null, padShortInput: false).Phones);
+        }
+
+        [Fact]
+        public void Process_PriorityModes_PreservedWithGatedSegmentation()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "hello HH AH0 L OW1",
+                "water W AO1 T ER0",
+                "fall F AO1 L",
+                "wen W EH1 N"
+            }));
+
+            string segDir = temp.CreateSubDir("wordsegment");
+            File.WriteAllText(Path.Combine(segDir, "unigrams.txt"), string.Join("\n", new[]
+            {
+                "water\t100000000",
+                "fall\t100000000",
+                "q\t100000000",
+                "wen\t100000000"
+            }));
+            File.WriteAllText(Path.Combine(segDir, "bigrams.txt"), "water fall\t50000000\n");
+
+            string npzPath = Path.Combine(temp.Root, "neural_aa1.npz");
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: 5, stopAfterFirstStep: true);
+
+            var g2p = new EnglishG2P(cmuPath, neuralG2PModelPath: npzPath, wordSegmentDir: segDir);
+
+            // PriorityMode 1 (dictionary-only): skips neural G2P, falls back to letter spell-out on rejected split
+            var qwenDictOnly = g2p.Process("qwen", priorityMode: 1, padShortInput: false);
+            Assert.Equal(new[] { "K", "Y", "UW1", "D", "AH1", "B", "L", "Y", "UW1", "IY1", "EH1", "N" }, qwenDictOnly.Phones);
+
+            // PriorityMode 1 still resolves dictionary-backed compounds
+            var waterfallDictOnly = g2p.Process("waterfall", priorityMode: 1, padShortInput: false);
+            Assert.Equal(new[] { "W", "AO1", "T", "ER0", "F", "AO1", "L" }, waterfallDictOnly.Phones);
+
+            // PriorityMode 2 (model-first): calls neural G2P before CMUDict, acronyms, and segmentation
+            Assert.Equal(new[] { "AA1" }, g2p.Process("hello", priorityMode: 2, padShortInput: false).Phones);
+            Assert.Equal(new[] { "AA1" }, g2p.Process("AI", priorityMode: 2, padShortInput: false).Phones);
+            Assert.Equal(new[] { "AA1" }, g2p.Process("waterfall", priorityMode: 2, padShortInput: false).Phones);
+        }
+
         #endregion
 
         #region Test Helpers
