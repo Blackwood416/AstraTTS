@@ -1265,9 +1265,12 @@ def _create_sibling_stage_dir(out_dir: Path) -> tuple[Path, list[Path]]:
 def _publish_staged_files(stage_dir: Path, out_dir: Path) -> None:
     """Publish all staged files into ``out_dir`` using ``os.replace``."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    for src in sorted(stage_dir.iterdir()):
-        if src.is_file():
-            os.replace(src, out_dir / src.name)
+    # Publish config.json last as the commit point so a mid-publish failure never leaves a
+    # config.json describing a partially-updated model directory.
+    staged_files = [src for src in stage_dir.iterdir() if src.is_file()]
+    staged_files.sort(key=lambda p: (p.name == "config.json", p.name))
+    for src in staged_files:
+        os.replace(src, out_dir / src.name)
 
 
 # ---------------------------------------------------------------------------

@@ -305,7 +305,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
         private static string ExpandTimes(string text)
         {
             // \b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.m\.|p\.m\.|am|pm))?(?!\w)
-            text = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.m\.|p\.m\.|am|pm))?(?!\w)", m =>
+            text = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.m\.?|p\.m\.?|am|pm))?(?!\w)", m =>
             {
                 int h = int.Parse(m.Groups[1].Value);
                 int min = int.Parse(m.Groups[2].Value);
@@ -324,7 +324,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             }, RegexOptions.IgnoreCase);
 
             // Compact and space-separated hour-only times (e.g. "9am", "10pm", "9 am", "10 pm", "9 a.m.")
-            text = Regex.Replace(text, @"(?<![\w.$£€])(1[0-2]|0?[1-9])[ \t]*(a\.m\.|p\.m\.|am|pm)(?!\w)", m =>
+            text = Regex.Replace(text, @"(?<![\w.$£€])(1[0-2]|0?[1-9])[ \t]*(a\.m\.?|p\.m\.?|am|pm)(?!\w)", m =>
             {
                 int h = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
                 string suffix = m.Groups[2].Value.IndexOf('p', StringComparison.OrdinalIgnoreCase) >= 0 ? "PM" : "AM";
@@ -332,8 +332,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
             }, RegexOptions.IgnoreCase);
 
             // Standalone dotted time suffixes (e.g. "a.m." / "p.m.")
-            text = Regex.Replace(text, @"\ba\.m\.(?!\w)", "AM", RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, @"\bp\.m\.(?!\w)", "PM", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\ba\.m\.?(?!\w)", "AM", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\bp\.m\.?(?!\w)", "PM", RegexOptions.IgnoreCase);
             return text;
         }
 

@@ -536,7 +536,7 @@ public sealed class SafetensorsSovits : ISovits
             if (_timing)
                 Console.WriteLine($"[sovits-stream-init] ge={tGe:F1}ms text={Stopwatch.GetElapsedTime(ti1).TotalMilliseconds:F1}ms");
             _contextCodes = ParseEnvInt("ASTRATTS_V2_STREAM_CONTEXT", 12, 0, 64);
-            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 4, 0, 16), _contextCodes);
+            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 2, 0, 16), _contextCodes);
             _lookaheadCodes = ParseEnvInt("ASTRATTS_V2_STREAM_LOOKAHEAD", 0, 0, 64);
 
             int maxOverlapSamples = _overlapCodes * SamplesPerCode;

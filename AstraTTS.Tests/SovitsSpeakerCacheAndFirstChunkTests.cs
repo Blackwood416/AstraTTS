@@ -349,14 +349,14 @@ namespace AstraTTS.Tests
         // ------------------------------------------------------------------
 
         [Fact]
-        public void ResolveSovitsFirstChunk_UsesTunedDefaultAndHonorsEnvOverride()
+        public void ResolveSovitsFirstChunk_UsesFullChunkDefaultAndHonorsEnvOverride()
         {
-            Assert.Equal(16, InferenceEngineV2.DefaultSovitsFirstChunk);
-            Assert.Equal(16, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: null));
-            Assert.Equal(16, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: ""));
-            Assert.Equal(16, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "0"));
-            Assert.Equal(16, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "-4"));
-            Assert.Equal(16, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "abc"));
+            Assert.Equal(24, InferenceEngineV2.DefaultSovitsFirstChunk);
+            Assert.Equal(24, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: null));
+            Assert.Equal(24, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: ""));
+            Assert.Equal(24, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "0"));
+            Assert.Equal(24, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "-4"));
+            Assert.Equal(24, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 24, envOverride: "abc"));
 
             // Clamped when chunkSize < default.
             Assert.Equal(10, InferenceEngineV2.ResolveSovitsFirstChunk(chunkSize: 10, envOverride: null));
@@ -368,7 +368,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task InferStream_DefaultFirstChunkIs16_AndChunk1RunsSynchronouslyWithFullThreads()
+        public async Task InferStream_DefaultFirstChunkIsFullChunk_AndChunk1RunsSynchronouslyWithFullThreads()
         {
             string? prevFirstChunk = Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK");
             Environment.SetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK", null);
@@ -403,20 +403,20 @@ namespace AstraTTS.Tests
 
                 Assert.True(sovits.PushRecords.Count >= 3, $"Expected at least 3 chunks, got {sovits.PushRecords.Count}");
 
-                // Chunk 1: 16 tokens, full threads (MaxThreads == 0), executed synchronously before next GPT step.
+                // Chunk 1: full 24-token chunk, full threads (MaxThreads == 0), executed synchronously before next GPT step.
                 var first = sovits.PushRecords[0];
-                Assert.Equal(16, first.CodeCount);
+                Assert.Equal(24, first.CodeCount);
                 Assert.Equal(0, first.MaxThreadsAtPush);
                 Assert.False(first.IsFinal);
                 Assert.Equal(callerThreadId, first.ThreadId);
 
-                // Chunk 2: also 16 tokens (sovitsLocalCalls == 1), runs overlapped with capped threads.
+                // Chunk 2: also 24 tokens (sovitsLocalCalls == 1), runs overlapped with capped threads.
                 var second = sovits.PushRecords[1];
-                Assert.Equal(16, second.CodeCount);
+                Assert.Equal(24, second.CodeCount);
                 Assert.False(second.IsFinal);
 
-                // Chunk 3+: 24 tokens (full chunkSize) or final tail.
-                Assert.Equal(24, sovits.PushRecords[2].CodeCount);
+                // Chunk 3: final tail.
+                Assert.Equal(8, sovits.PushRecords[2].CodeCount);
                 Assert.Equal(56, sovits.PushRecords.Sum(r => r.CodeCount));
                 Assert.NotEmpty(emitted);
             }

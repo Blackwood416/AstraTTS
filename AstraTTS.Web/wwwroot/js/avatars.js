@@ -619,6 +619,7 @@ const Avatars = {
         const strict = !!(options && options.strict);
         const checkValues = !!(options && options.checkValues);
         const isDeep = strict || checkValues;
+        const requestedUseV2 = this.getEditorUseV2();
         const origText = btn ? btn.textContent : '';
         if (btn) {
             btn.disabled = true;
@@ -628,6 +629,8 @@ const Avatars = {
             const params = new URLSearchParams();
             if (strict) params.set('strict', 'true');
             if (checkValues) params.set('checkValues', 'true');
+            // Disambiguate colliding models_v1/models_v2 model IDs.
+            params.set('source', requestedUseV2 ? 'models_v2' : 'models_v1');
             const qs = params.toString();
             const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify${qs ? '?' + qs : ''}`, {
                 method: 'POST',
@@ -643,7 +646,11 @@ const Avatars = {
             }
 
             const entry = await resp.json();
-            const useV2 = this.getEditorUseV2();
+            const useV2 = requestedUseV2;
+            // Ignore stale responses if the editor switched model/engine while the request was in flight.
+            if (modelId !== this.getEditorEffectiveModelId() || useV2 !== this.getEditorUseV2()) {
+                return;
+            }
             if (isDeep) {
                 this.deepVerificationResult = { modelId, useV2, entry };
             } else {
@@ -893,6 +900,10 @@ const Avatars = {
                 ? App.getProp(App.state.currentEditingAvatar, 'modelId').trim()
                 : '');
         const normalizedModelId = rawModelId || null;
+        if (normalizedModelId && !this.isCatalogModelId(normalizedModelId)) {
+            App.showToast('ModelId 只能使用内置模型目录 ID（字母、数字、_、-、.），不支持外部路径', 'error');
+            return;
+        }
 
         const updated = {
             id: elements['Id'].value,

@@ -191,6 +191,7 @@ function createHarness(fetchHandler) {
         localStorage,
         Headers,
         URL,
+        URLSearchParams,
         Option: FakeOption,
         console: { log() {}, warn() {}, error() {} },
         setTimeout() { return 0; },
@@ -554,7 +555,7 @@ async function flushMicrotasks() {
                 verifierError: null
             });
         }
-        if (url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true') {
+        if (url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true&source=models_v2') {
             return makeResponse(200, {
                 id: 'voice_v2', format: 'v2', source: 'models_v2', valid: false, validationAvailable: true,
                 errorCount: 1, warningCount: 0, errors: ['missing provenance'], warnings: []
@@ -594,7 +595,7 @@ async function flushMicrotasks() {
     });
     domMap.get('avatar-form').elements.UseEngineV2.value = 'true';
     await AvatarsObj.reverifyModel('voice_v2', null, { strict: true, checkValues: true });
-    assert.ok(fetchedUrls.some(c => c.url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true' && c.method === 'POST'));
+    assert.ok(fetchedUrls.some(c => c.url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true&source=models_v2' && c.method === 'POST'));
     const defaultV2 = appMock.state.modelCatalog.models.find(m => m.id === 'voice_v2');
     assert.equal(defaultV2.valid, true, 'Deep verify must not overwrite default cached catalog entry');
 
@@ -719,6 +720,7 @@ function createAvatarsHarness(fetchHandler) {
         localStorage,
         Headers,
         URL,
+        URLSearchParams,
         Option: FakeOption,
         console: { log() {}, warn() {}, error() {} },
         setTimeout() { return 0; },
@@ -759,7 +761,7 @@ function createAvatarsHarness(fetchHandler) {
         if (url === '/api/tts/fs/avatars/child_voice/references') {
             return makeResponse(200, []);
         }
-        if (url === '/api/tts/models/shared_v2/verify' && init?.method === 'POST') {
+        if (url === '/api/tts/models/shared_v2/verify?source=models_v2' && init?.method === 'POST') {
             return makeResponse(200, {
                 id: 'shared_v2',
                 source: 'models_v2',
@@ -833,11 +835,11 @@ function createAvatarsHarness(fetchHandler) {
     await flushMicrotasks();
 
     assert.ok(
-        h.calls.some(c => c.input === '/api/tts/models/shared_v2/verify' && c.init?.method === 'POST'),
+        h.calls.some(c => c.input === '/api/tts/models/shared_v2/verify?source=models_v2' && c.init?.method === 'POST'),
         'Re-verify must route to effectiveModelId (shared_v2), not avatar.id (child_voice)'
     );
     assert.equal(
-        h.calls.some(c => c.input === '/api/tts/models/child_voice/verify'),
+        h.calls.some(c => c.input === '/api/tts/models/child_voice/verify?source=models_v2'),
         false,
         'Re-verify must not call verify with avatar.id when ModelId is set'
     );
@@ -862,7 +864,7 @@ function createAvatarsHarness(fetchHandler) {
     assert.equal(savedBodies[2].modelId, null);
 }
 
-// 8. Absolute ModelId path outside catalog disables re-verify with explanation and is preserved on save
+// 8. Absolute ModelId path outside catalog disables re-verify with explanation and is rejected by the editor on save
 {
     const savedBodies = [];
     const h = createAvatarsHarness(async (url, init) => {
@@ -912,8 +914,8 @@ function createAvatarsHarness(fetchHandler) {
 
     await h.Avatars.save();
     assert.equal(h.confirms.length, 0, 'Saving external ModelId path should not trigger verifier confirm dialog');
-    assert.equal(savedBodies.length, 1);
-    assert.equal(savedBodies[0].modelId, '/opt/models/custom_v5');
+    assert.equal(savedBodies.length, 0, 'External ModelId path must not be posted to the server');
+    assert.ok(h.toasts.some(t => t.type === 'error' && String(t.msg).includes('ModelId')), 'Saving external ModelId path should show a validation error');
 
 }
 

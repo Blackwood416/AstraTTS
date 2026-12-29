@@ -332,7 +332,13 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 string? currentTag = isAlpha && alphaIdx < tags.Length ? tags[alphaIdx++] : null;
 
                 List<string> qRes;
-                if (Symbols.Punctuation.Contains(word))
+                if (word == ":" || word == ";")
+                {
+                    // ASCII colon/semicolon are not model symbols; keep them as a comma-like pause
+                    // (matching Chinese/Japanese normalization) instead of emitting UNK.
+                    qRes = new List<string> { "," };
+                }
+                else if (Symbols.Punctuation.Contains(word))
                 {
                     qRes = new List<string> { word
     };

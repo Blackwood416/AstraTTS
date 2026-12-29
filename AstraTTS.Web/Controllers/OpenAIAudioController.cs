@@ -286,6 +286,12 @@ namespace AstraTTS.Web.Controllers
 
             try
             {
+                // Acquire the ffmpeg slot before starting synthesis so queued ffmpeg requests do not
+                // hold a scarce TTS engine lease while waiting for an encoder slot.
+                using IDisposable? ffmpegSlot = isNativeFormat
+                    ? null
+                    : await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, ct).ConfigureAwait(false);
+
                 int sourceRate = await _sdk.GetSamplingRateAsync(avatarId, ct).ConfigureAwait(false);
                 if (sourceRate <= 0)
                     sourceRate = _sdk.SamplingRate;
@@ -366,7 +372,6 @@ namespace AstraTTS.Web.Controllers
                 }
                 else
                 {
-                    using var slot = await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
 
                     await StreamFfmpegProcessAsync(
@@ -738,7 +743,12 @@ namespace AstraTTS.Web.Controllers
             finally
             {
                 ArrayPool<byte>.Shared.Return(outBuf);
-                ObserveIfFaulted(writerTask);
+                // The writer may still be blocked in MoveNextAsync/WriteAsync when a cancellation,
+                // timeout or output error unwinds; kill ffmpeg and await it before the caller disposes
+                // the enumerator/process streams to avoid concurrent enumerator access.
+                TryKillProcessTree(proc);
+                try { await writerTask.ConfigureAwait(false); }
+                catch { /* exception already observed by normal path or intentionally cancelled */ }
                 ObserveIfFaulted(stderrTask);
             }
         }

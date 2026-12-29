@@ -1066,10 +1066,12 @@ namespace AstraTTS.Web.Tests
             Assert.False(observedCancellation.Task.IsCompleted);
 
             timeProvider.Advance(TimeSpan.FromSeconds(5));
-            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Caller/drain cancellation returns 503 promptly while the shared cold model load keeps running
+            // (decoupled from caller cancellation by PR #132) until router shutdown.
             var result = Assert.IsType<ObjectResult>(await createTask.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
             Assert.Equal("5", http.Response.Headers.RetryAfter.ToString());
+            Assert.False(observedCancellation.Task.IsCompleted, "Shared cold load must not be cancelled by caller drain token");
         }
 
         [Fact]

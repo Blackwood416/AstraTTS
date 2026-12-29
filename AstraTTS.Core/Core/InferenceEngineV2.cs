@@ -1104,13 +1104,15 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 流式推理 (生成器模式)
         // ============================================================
-        internal const int DefaultSovitsFirstChunk = 16;
+        internal const int DefaultSovitsFirstChunk = 24;
 
         internal static int ResolveSovitsFirstChunk(int chunkSize, string? envOverride = null)
         {
             if (int.TryParse(envOverride, out int sfc) && sfc > 0)
                 return Math.Min(sfc, chunkSize);
-            return Math.Min(DefaultSovitsFirstChunk, chunkSize);
+            // Keep the historical full-chunk first window by default; shortening to 16 without
+            // a CER/listening regression gate was not proven safe for the opening phrase.
+            return chunkSize;
         }
         /// <summary>
         /// 流式推理：生成音频块
@@ -1312,7 +1314,11 @@ namespace AstraTTS.Core.Core
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
                         // V5 与 native SoVITS 重叠管线均需每步检查在途任务是否落地，以便尽快吐出首块并衔接下一窗
-                        bool shouldEmit = v5Stream != null || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        int sovitsOutputCount = sovitsResampledTokens != null ? sovitsResampledTokens.Count : validTokens.Count;
+                        bool shouldEmit = v5Stream != null
+                            || (sovitsStream != null && streamPipeline)
+                            || (sovitsStream != null && sovitsResampler != null && sovitsOutputCount - sovitsEmittedTokens >= chunkSize)
+                            || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
@@ -1336,11 +1342,12 @@ namespace AstraTTS.Core.Core
                                 {
                                     var tokensForVocoder = validTokens.ToArray();
                                     bool vulkanV5Acoustic = HasActiveVulkanV5AcousticModules;
+                                    bool allVulkanV5Acoustic = AllV5AcousticModulesUseVulkan;
                                     if (ShouldDispatchV5WindowAsync(streamPipeline, v5Stream.Cursor, vulkanV5Acoustic))
                                     {
-                                        // Vulkan 声学在 GPU 上执行，不与 CPU gpt_step 竞争 BLAS 线程；
-                                        // 纯 CPU 重叠期间（非 EOS）按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, vulkanV5Acoustic);
+                                        // 仅当全部 V5 声学模块都在 GPU 上时才跳过 CPU BLAS 线程上限；混合 Vulkan/CPU
+                                        // fallback 仍有 CPU 模块参与，必须限流避免抢占 gpt_step 线程。
+                                        int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, allVulkanV5Acoustic);
                                         pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, overlapMaxThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
@@ -2290,6 +2297,11 @@ namespace AstraTTS.Core.Core
                 TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
             }
 
+            var (_, warmCfgRate) = ResolveV5SamplingOptions(
+                null, null,
+                _config?.Inference?.SampleSteps, _config?.Inference?.CfgRate,
+                _modelConfig?.ExportOptions?.SampleSteps, _modelConfig?.ExportOptions?.CfgRate);
+            int cfmWarmBatch = warmCfgRate > 0f ? 2 : 1;
             if (_v5CfmStepBackend != null && IsVulkanBackend(_v5CfmStepBackend))
             {
                 var vkStep = _v5CfmStepBackend;
@@ -2308,7 +2320,7 @@ namespace AstraTTS.Core.Core
                     cpu =>
                     {
                         if (cpu is SafetensorsV5CfmStep cpuStep)
-                            cpuStep.Warmup(1000, batch: 2);
+                            cpuStep.Warmup(1000, batch: cfmWarmBatch);
                         var warmCond = new float[1000 * 1024];
                         cpu.StepPair(new float[100 * 1000], 1000, 0.5f, warmCond, warmCond);
                     },
@@ -2317,7 +2329,7 @@ namespace AstraTTS.Core.Core
             }
             else if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
-                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000, batch: 2));
+                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000, batch: cfmWarmBatch));
                 TryWarm("cfm_step", () =>
                 {
                     var warmCond = new float[1000 * 1024];
@@ -2505,6 +2517,14 @@ namespace AstraTTS.Core.Core
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动后续最大核心窗口帧数。</summary>
         internal const int VulkanDefaultV5StreamCoreFramesMax = 568;
+
+        /// <summary>所有 V5 声学模块是否都在 Vulkan 上执行（用于决定是否跳过 CPU BLAS 线程上限）。</summary>
+        internal bool AllV5AcousticModulesUseVulkan =>
+            _v5CfmStepBackend != null && _v5VocoderBackend != null && _v5EncpBackend != null && _cfmCondBackend != null &&
+            IsVulkanComputeBackend(_v5CfmStepBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_v5VocoderBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_v5EncpBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_cfmCondBackend.ComputeBackend);
 
         /// <summary>当前引擎是否已加载任一 Vulkan V5 声学模块。</summary>
         internal bool HasActiveVulkanV5AcousticModules =>

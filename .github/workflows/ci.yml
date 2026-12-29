@@ -84,7 +84,6 @@ jobs:
             resources/shared/g2p
             resources/shared/custom_dict.txt
           key: g2p-resources-${{ env.RESOURCES_RELEASE_VERSION }}
-          save-always: true
 
       - name: Download G2P resources
         if: steps.g2p-cache.outputs.cache-hit != 'true'

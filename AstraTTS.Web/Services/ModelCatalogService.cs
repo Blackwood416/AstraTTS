@@ -82,6 +82,7 @@ namespace AstraTTS.Web.Services
         internal ConcurrentDictionary<string, CacheEntry> Entries { get; }
         internal ConcurrentDictionary<string, SemaphoreSlim> ModelLocks { get; }
         internal SemaphoreSlim ConcurrencyGate { get; }
+        internal SemaphoreSlim DeepConcurrencyGate { get; }
 
         public ModelCatalogCache(int maxConcurrency = 4)
         {
@@ -90,7 +91,13 @@ namespace AstraTTS.Web.Services
                 : StringComparer.Ordinal;
             Entries = new ConcurrentDictionary<string, CacheEntry>(comparer);
             ModelLocks = new ConcurrentDictionary<string, SemaphoreSlim>(comparer);
-            ConcurrencyGate = new SemaphoreSlim(Math.Max(1, maxConcurrency), Math.Max(1, maxConcurrency));
+            int gateSize = Math.Max(1, maxConcurrency);
+            ConcurrencyGate = new SemaphoreSlim(gateSize, gateSize);
+            // Deep (strict/check-values) verification is long-running (up to 120s) and bypasses the
+            // default cache; keep it to a small dedicated lane so it cannot starve regular catalog
+            // and post-conversion verification.
+            int deepGateSize = Math.Min(2, gateSize);
+            DeepConcurrencyGate = new SemaphoreSlim(deepGateSize, deepGateSize);
         }
 
         /// <summary>清空模型目录校验缓存条目。</summary>
@@ -328,7 +335,10 @@ namespace AstraTTS.Web.Services
                 {
                     var id = Path.GetFileName(dir);
                     if (!ValidateModelId(id) || !seenKeys.Add((source, id!))) continue;
-                    result.Add(new ModelDirectoryDescriptor(id!, Path.GetFullPath(dir), source));
+                    var fullDir = Path.GetFullPath(dir);
+                    // Ignore symlinks/junctions that escape the configured model root.
+                    if (!WebInputValidation.IsPathWithinRoot(fullDir, baseDir)) continue;
+                    result.Add(new ModelDirectoryDescriptor(id!, fullDir, source));
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -431,9 +441,10 @@ namespace AstraTTS.Web.Services
             ModelVerificationResult result;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(effectiveTimeout);
+            var gate = options.IsDefault ? _cache.ConcurrencyGate : _cache.DeepConcurrencyGate;
             try
             {
-                await _cache.ConcurrencyGate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await gate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
                 try
                 {
                     var raw = await _verifier(modelDir, options, timeoutCts.Token)
@@ -443,7 +454,7 @@ namespace AstraTTS.Web.Services
                 }
                 finally
                 {
-                    _cache.ConcurrencyGate.Release();
+                    gate.Release();
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)

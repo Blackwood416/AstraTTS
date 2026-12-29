@@ -599,7 +599,29 @@ namespace AstraTTS.Web.Controllers
             return (validIndices, validItems, results);
         }
 
-        private static void WriteBatchItemJson(
+        private string SanitizeBatchError(string? error)
+        {
+            if (string.IsNullOrEmpty(error)) return "synthesis failed";
+            if (IsDevelopmentEnvironment()) return error;
+            foreach (var root in new[]
+            {
+                _sdk.Config.ResourcesDir,
+                _sdk.Config.AvatarsDir,
+                Path.GetTempPath(),
+                AppContext.BaseDirectory,
+                Environment.CurrentDirectory
+            })
+            {
+                if (!string.IsNullOrWhiteSpace(root)
+                    && error.Contains(root, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "Synthesis failed.";
+                }
+            }
+            return error;
+        }
+
+        private void WriteBatchItemJson(
             Utf8JsonWriter writer,
             int index,
             string? id,
@@ -639,7 +661,7 @@ namespace AstraTTS.Web.Controllers
             else
             {
                 writer.WriteBoolean("success", false);
-                writer.WriteString("error", r.Error ?? "synthesis failed");
+                writer.WriteString("error", SanitizeBatchError(r.Error));
                 writer.WriteNull("sampleRate");
                 writer.WriteNull("audioDurationSec");
                 writer.WriteNull("synthesisTimeMs");
@@ -2841,6 +2863,28 @@ namespace AstraTTS.Web.Controllers
                             ? $"V1 ONNX 模型结构校验通过（{verifiedEntry.Format}）"
                             : $"native safetensors 结构校验通过（{verifiedEntry.Format}，no-ORT V2 引擎可直接加载）";
                         await SendEvent("info", passInfo);
+                    }
+                    else if (format == "v1")
+                    {
+                        var missingV1Msg = "V1 模型目录校验失败：未能找到或验证输出目录。";
+                        var failedV1Payload = new
+                        {
+                            id = avatarId,
+                            format = "v1",
+                            source = "models_v1",
+                            valid = false,
+                            validationAvailable = true,
+                            validationError = (string?)null,
+                            errorCount = 1,
+                            warningCount = 0,
+                            errors = new[] { "model directory: missing or unreadable" },
+                            warnings = Array.Empty<string>(),
+                            validatedAt = DateTimeOffset.UtcNow
+                        };
+                        await SendEvent("verification", missingV1Msg, verification: failedV1Payload);
+                        await SendEvent("error", missingV1Msg);
+                        await SendEvent("done", "Process finished with error.", "error");
+                        return;
                     }
                     else if (format != "v1")
                     {

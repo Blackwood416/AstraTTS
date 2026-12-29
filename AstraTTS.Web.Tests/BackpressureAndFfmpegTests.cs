@@ -936,6 +936,7 @@ namespace AstraTTS.Web.Tests
             foreach (var format in new[] { "wav", "pcm" })
             {
                 var http = new DefaultHttpContext();
+                http.Response.Body = new MemoryStream();
                 var ctrl = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, limiter)
                 {
                     ControllerContext = new ControllerContext { HttpContext = http }
@@ -947,20 +948,22 @@ namespace AstraTTS.Web.Tests
                     ResponseFormat = format
                 });
 
-                Assert.IsType<FileContentResult>(actionResult);
+                Assert.IsType<EmptyResult>(actionResult);
                 Assert.True(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
-                Assert.True(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+                Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+                Assert.True(((MemoryStream)http.Response.Body).Length > 0);
             }
 
             Assert.Equal(2, Volatile.Read(ref predictCalls));
         }
 
         [Fact]
-        public async Task OpenAIAudioController_Speech_PostSynthesisRace_Returns429WithRetryAfter_AndOmitsAudioHeaders()
+        public async Task OpenAIAudioController_Speech_SecondConcurrentFfmpegRequest_Returns429WithRetryAfter_AndOmitsAudioHeaders()
         {
             using var res = new TempResources();
             var enteredPredict = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releasePredict = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int predictCalls = 0;
 
             var cfg = new TTSConfig
             {
@@ -976,6 +979,7 @@ namespace AstraTTS.Web.Tests
             };
             using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine(async _ =>
             {
+                Interlocked.Increment(ref predictCalls);
                 enteredPredict.TrySetResult();
                 await releasePredict.Task;
             }));
@@ -992,35 +996,46 @@ namespace AstraTTS.Web.Tests
                 CreateNoWindow = true
             };
 
-            var http = new DefaultHttpContext();
-            var ctrl = new OpenAIAudioController(
+            var http1 = new DefaultHttpContext();
+            var ctrl1 = new OpenAIAudioController(
                 sdk,
                 NullLogger<OpenAIAudioController>.Instance,
                 limiter,
                 CreateUnusedFakeFfmpeg)
             {
-                ControllerContext = new ControllerContext { HttpContext = http }
+                ControllerContext = new ControllerContext { HttpContext = http1 }
             };
 
-            // Start request while ffmpeg limiter is empty so pre-synthesis guard passes.
-            var speechTask = ctrl.Speech(new OpenAISpeechRequest { Input = "race", ResponseFormat = "mp3" });
+            // First request acquires the only ffmpeg slot before synthesis and holds it while predicting.
+            var speechTask = ctrl1.Speech(new OpenAISpeechRequest { Input = "race", ResponseFormat = "mp3" });
             await enteredPredict.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Saturate ffmpeg limiter before synthesis completes to trigger post-synthesis race.
-            using var heldSlot = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
-            releasePredict.SetResult();
-
-            var actionResult = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
-            var obj = Assert.IsType<ObjectResult>(actionResult);
+            // A second concurrent mp3 request is rejected before synthesis (pre-synthesis admission).
+            var http2 = new DefaultHttpContext();
+            var ctrl2 = new OpenAIAudioController(
+                sdk,
+                NullLogger<OpenAIAudioController>.Instance,
+                limiter,
+                CreateUnusedFakeFfmpeg)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http2 }
+            };
+            var secondResult = await ctrl2.Speech(new OpenAISpeechRequest { Input = "race2", ResponseFormat = "mp3" })
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var obj = Assert.IsType<ObjectResult>(secondResult);
             Assert.Equal(429, obj.StatusCode);
-            Assert.Equal("5", http.Response.Headers.RetryAfter.ToString());
-            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
-            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+            Assert.Equal("5", http2.Response.Headers.RetryAfter.ToString());
+            Assert.False(http2.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http2.Response.Headers.ContainsKey("X-Audio-Duration"));
+            Assert.Equal(1, Volatile.Read(ref predictCalls));
 
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(obj.Value));
             var error = doc.RootElement.GetProperty("error");
             Assert.Equal("rate_limit_error", error.GetProperty("type").GetString());
             Assert.Contains("ffmpeg", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+
+            releasePredict.SetResult();
+            await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
         [Fact]
@@ -1154,22 +1169,21 @@ namespace AstraTTS.Web.Tests
             {
                 CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
                 var httpOk = new DefaultHttpContext();
+                httpOk.Response.Body = new MemoryStream();
                 var ctrlOk = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, limiter)
                 {
                     ControllerContext = new ControllerContext { HttpContext = httpOk }
                 };
 
                 var okResult = await ctrlOk.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "wav" });
-                Assert.IsType<FileContentResult>(okResult);
+                Assert.IsType<EmptyResult>(okResult);
 
                 string synthTime = httpOk.Response.Headers["X-Synthesis-Time"].ToString();
-                string audioDur = httpOk.Response.Headers["X-Audio-Duration"].ToString();
+                Assert.False(httpOk.Response.Headers.ContainsKey("X-Audio-Duration"));
                 Assert.DoesNotContain(",", synthTime);
-                Assert.DoesNotContain(",", audioDur);
                 Assert.Contains(".", synthTime);
-                Assert.Contains(".", audioDur);
                 Assert.True(double.TryParse(synthTime, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
-                Assert.Equal("0.010", audioDur);
+                Assert.True(((MemoryStream)httpOk.Response.Body).Length > 44);
             }
             finally
             {

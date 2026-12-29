@@ -954,6 +954,7 @@ class VerifyModelDirTests(unittest.TestCase):
 
         with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
                 mock.patch.object(native_safetensors, "convert_part"), \
+                mock.patch.object(verifier, "find_shared_bert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "export_options missing"):
                 native_safetensors.convert_model(no_opts_dir, fmt="v5", verify=True)
@@ -967,6 +968,7 @@ class VerifyModelDirTests(unittest.TestCase):
 
         with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
                 mock.patch.object(native_safetensors, "convert_part"), \
+                mock.patch.object(verifier, "find_shared_bert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "missing V5 ONNX Runtime parity keys"):
                 native_safetensors.convert_model(partial_dir, fmt="v5", verify=True)

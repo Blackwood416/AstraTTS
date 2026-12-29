@@ -234,6 +234,10 @@ namespace AstraTTS.Web.Tests
                 ConverterBaseDirectory = env.AppBaseDir,
                 ControllerContext = new ControllerContext { HttpContext = http }
             };
+            var fallbackModelDir = Path.Combine(env.ResourcesDir, "models_v1", "fallback_voice");
+            Directory.CreateDirectory(fallbackModelDir);
+            foreach (var name in new[] { "t2s_encoder.onnx", "t2s_first_stage_decoder.onnx", "t2s_stage_decoder.onnx", "vits.onnx" })
+                File.WriteAllText(Path.Combine(fallbackModelDir, name), "stub");
 
             await controller.ConverterRun(
                 ckpt: env.CkptFile,

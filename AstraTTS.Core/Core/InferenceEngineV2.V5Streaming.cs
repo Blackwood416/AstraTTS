@@ -237,7 +237,7 @@ namespace AstraTTS.Core.Core
             => Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (maxThreads > 0 && !_engine.HasActiveVulkanV5AcousticModules)
+                if (maxThreads > 0 && !_engine.AllV5AcousticModulesUseVulkan)
                 {
                     using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
                     return Push(tokensSoFar, finished, cancellationToken);

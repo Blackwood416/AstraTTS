@@ -976,21 +976,21 @@ namespace AstraTTS.Web.Tests
                 CultureInfo.CurrentCulture = commaCulture;
                 CultureInfo.CurrentUICulture = commaCulture;
 
-                var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+                var result = await controller.Speech(new OpenAISpeechRequest
                 {
                     Input = "hello world",
                     Voice = "default",
                     ResponseFormat = "wav"
-                }));
+                });
+                Assert.IsType<EmptyResult>(result);
 
-                Assert.Equal("audio/wav", result.ContentType);
+                Assert.Equal("audio/wav", http.Response.ContentType);
                 string synthTime = http.Response.Headers["X-Synthesis-Time"].ToString();
-                string audioDuration = http.Response.Headers["X-Audio-Duration"].ToString();
-
+                Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
                 Assert.Contains(".", synthTime, StringComparison.Ordinal);
                 Assert.DoesNotContain(",", synthTime, StringComparison.Ordinal);
-                Assert.Equal("0.100", audioDuration);
                 Assert.True(double.TryParse(synthTime, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
+                Assert.True(((MemoryStream)http.Response.Body!).Length > 44);
             }
             finally
             {

@@ -726,20 +726,25 @@ namespace AstraTTS.Core.Core
                 pool.Dispose();
             }
 
-            // 等待所有已入队的后台淘汰池释放完毕，再确定性释放共享 BERT / Vulkan 注册表。
-            _disposalQueue.Dispose();
-            _bertRegistry.Dispose();
-            _vulkanRegistry.Dispose();
+            // 后台冷加载仍可能使用共享 BERT / Vulkan 注册表与 disposal 队列，必须在所有
+            // in-flight 初始化完成后再释放这些共享资源，避免 ObjectDisposedException / native UAF。
+            void DisposeSharedResources()
+            {
+                try { _disposalQueue.Dispose(); } catch { /* best effort */ }
+                try { _bertRegistry.Dispose(); } catch { /* best effort */ }
+                try { _vulkanRegistry.Dispose(); } catch { /* best effort */ }
+                try { _shutdownCts.Dispose(); } catch { /* best effort */ }
+            }
 
             if (inFlightInits.Count == 0)
             {
-                _shutdownCts.Dispose();
+                DisposeSharedResources();
             }
             else
             {
                 _ = Task.WhenAll(inFlightInits).ContinueWith(
-                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
-                    _shutdownCts,
+                    static (_, state) => ((Action)state!)(),
+                    (Action)DisposeSharedResources,
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);

@@ -114,6 +114,14 @@ namespace AstraTTS.Web.Tests
                 => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
         }
 
+        private static void CreateMinimalV1ModelFiles(string resourcesDir, string avatarId)
+        {
+            var modelDir = Path.Combine(resourcesDir, "models_v1", avatarId);
+            Directory.CreateDirectory(modelDir);
+            foreach (var name in new[] { "t2s_encoder.onnx", "t2s_first_stage_decoder.onnx", "t2s_stage_decoder.onnx", "vits.onnx" })
+                File.WriteAllText(Path.Combine(modelDir, name), "stub");
+        }
+
         private sealed class ConverterTestEnv : IDisposable
         {
             public string Root { get; }
@@ -451,6 +459,7 @@ namespace AstraTTS.Web.Tests
 
             using var cts = new CancellationTokenSource();
             var detectingStream = new ConcurrentWriteDetectingStream();
+            CreateMinimalV1ModelFiles(env.ResourcesDir, "test_avatar");
             var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream, requestAborted: cts.Token);
             controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(50);
             using var _ = sdk;
@@ -686,6 +695,7 @@ namespace AstraTTS.Web.Tests
 
             Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
             File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            CreateMinimalV1ModelFiles(env.ResourcesDir, "default");
 
             var (v1Controller, v1Sdk, _, v1Body, _) = env.CreateController();
             using var _1 = v1Sdk;

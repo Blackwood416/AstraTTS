@@ -1126,7 +1126,7 @@ namespace AstraTTS.Core.Frontend.G2P
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Language.English;
             if (c == '$' || c == '£' || c == '€' || c == '@' || c == '&') return Language.English;
 
-            if (c == '〜')
+            if (c == '〜' || c == ':' || c == ';')
                 return Language.Punctuation;
 
             string s = c.ToString();

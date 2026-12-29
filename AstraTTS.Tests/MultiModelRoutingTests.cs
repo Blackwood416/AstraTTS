@@ -1441,8 +1441,8 @@ namespace AstraTTS.Tests
 
             var batchTask = sdk.PredictBatchAsync(items);
             await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            // 等待一小段时间让其余 worker 进入队列并触发 TtsQueueFullException，再放行第一个正在执行的请求。
-            await Task.Delay(50);
+            // 等待其余 worker 进入队列并触发 TtsQueueFullException（放宽等待以容忍全量并行测试时的线程池调度延迟），再放行第一个正在执行的请求。
+            await Task.Delay(500);
             releaseFirst.TrySetResult();
 
             await Assert.ThrowsAsync<TtsQueueFullException>(() => batchTask);

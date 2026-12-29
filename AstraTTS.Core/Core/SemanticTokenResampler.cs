@@ -10,6 +10,9 @@ namespace AstraTTS.Core.Core
     public sealed class SemanticTokenResampler
     {
         public const float UnitSpeedTolerance = 0.01f;
+        public const float MinSpeed = 0.25f;
+        public const float MaxSpeed = 4.0f;
+        public const int MaxStretchedTokens = 16384;
 
         private readonly float _speed;
         private readonly bool _bypass;
@@ -34,12 +37,12 @@ namespace AstraTTS.Core.Core
 
         public static void ValidateSpeed(float speed)
         {
-            if (!float.IsFinite(speed) || speed <= 0f)
+            if (!float.IsFinite(speed) || speed < MinSpeed || speed > MaxSpeed)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(speed),
                     speed,
-                    $"语速 speed 必须为正有限数，当前值: {speed}");
+                    $"语速 speed 必须在 [{MinSpeed}, {MaxSpeed}] 范围内，当前值: {speed}");
             }
         }
 
@@ -51,7 +54,11 @@ namespace AstraTTS.Core.Core
             ValidateSpeed(speed);
             if (sourceLength <= 0) return 0;
             if (IsUnitSpeed(speed)) return sourceLength;
-            return Math.Max(1, (int)Math.Round(sourceLength / speed));
+            int outputLength = Math.Max(1, (int)Math.Round(sourceLength / speed));
+            if (outputLength > MaxStretchedTokens)
+                throw new ArgumentOutOfRangeException(nameof(sourceLength), sourceLength,
+                    $"拉伸后的语义 token 数 {outputLength} 超过上限 {MaxStretchedTokens}。");
+            return outputLength;
         }
 
         /// <summary>
@@ -75,6 +82,9 @@ namespace AstraTTS.Core.Core
             if (IsUnitSpeed(speed)) return tokens;
 
             int newLen = Math.Max(1, (int)Math.Round(tokens.Length / speed));
+            if (newLen > MaxStretchedTokens)
+                throw new ArgumentOutOfRangeException(nameof(tokens), tokens.Length,
+                    $"拉伸后的语义 token 数 {newLen} 超过上限 {MaxStretchedTokens}。");
             long[] result = new long[newLen];
             for (int i = 0; i < newLen; i++)
             {
@@ -120,6 +130,9 @@ namespace AstraTTS.Core.Core
             }
 
             int targetLen = Math.Max(1, (int)Math.Round(n / _speed));
+            if (targetLen > MaxStretchedTokens)
+                throw new ArgumentOutOfRangeException("speed", _speed,
+                    $"拉伸后的语义 token 数 {targetLen} 超过上限 {MaxStretchedTokens}。");
             if (isFinal)
             {
                 _finalized = true;

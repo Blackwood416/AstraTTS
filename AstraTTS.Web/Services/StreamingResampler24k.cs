@@ -51,6 +51,8 @@ namespace AstraTTS.Web.Services
                 return input.ToArray();
             }
 
+            // In feed mode (SetFeedMode(true)), ResamplePrepare's first argument is the number of
+            // input samples available and its return value is the same input frame count.
             int framesNeeded = _resampler.ResamplePrepare(input.Length, 1, out float[] inBuffer, out int inBufferOffset);
             int toCopy = Math.Min(framesNeeded, input.Length);
             input[..toCopy].CopyTo(inBuffer.AsSpan(inBufferOffset, toCopy));

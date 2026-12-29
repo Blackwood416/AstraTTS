@@ -932,6 +932,8 @@ namespace AstraTTS.Core.Config
                 config = new TTSConfig();
             }
             config.ApplyEnvironmentOverrides();
+            if (Core.AudioBoundaryStitcher.ValidateSettings(config.SentencePauseMs, config.BoundaryFadeMs) is { } boundaryError)
+                throw new InvalidDataException($"Invalid audio boundary settings in config: {boundaryError}");
             return config;
         }
 
