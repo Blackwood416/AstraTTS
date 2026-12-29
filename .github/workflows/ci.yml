@@ -671,13 +671,19 @@ jobs:
             echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
 
             # Config changes are applied before they are persisted (PR #66). In the model-less slim
-            # CI container, ApplyConfigAsync fails with a missing-model error and the on-disk config
-            # must remain unchanged. When models are mounted, HTTP 200 must persist the new speed.
+            # CI container (Production), ApplyConfigAsync fails with a missing-model error, the HTTP
+            # 500 response redacts exception details (PR #135), the container log records the missing
+            # model directory, and the on-disk config must remain unchanged. When models are mounted,
+            # HTTP 200 must persist the new speed.
             if [ "${http_code}" -eq 200 ]; then
               docker exec "${name}" grep -Eq "^[[:space:]]*Speed:[[:space:]]*${speed//./\\.}([[:space:]]|$)" /app/config.yaml
             else
-              if [ "${http_code}" -ne 500 ] || ! grep -Fq "模型目录不存在" "${resp_file}"; then
+              if [ "${http_code}" -ne 500 ] \
+                || ! grep -Fq "An internal server error occurred." "${resp_file}" \
+                || grep -Fq "/app/resources" "${resp_file}" \
+                || ! docker logs "${name}" 2>&1 | grep -Fq "模型目录不存在"; then
                 echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
+                docker logs "${name}" || true
                 exit 1
               fi
               # Failed apply must not truncate or persist the rejected config.
