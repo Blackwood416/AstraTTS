@@ -53,6 +53,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
         private readonly int _helpers;
         private readonly Thread[] _workers;
         private readonly ManualResetEventSlim[] _wakeEvents;
+        private readonly int[] _workerSessions;
         private Action<int>? _job;
         private int _session;
         private int _gen;
@@ -74,6 +75,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             _helpers = _threads - 1;
             _workers = new Thread[_helpers];
             _wakeEvents = new ManualResetEventSlim[_helpers];
+            _workerSessions = new int[_helpers];
             for (int i = 0; i < _helpers; i++)
             {
                 var wakeEvent = new ManualResetEventSlim(false);
@@ -91,12 +93,13 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
 
         private void WorkerLoop(int tid, ManualResetEventSlim wakeEvent)
         {
+            int workerIndex = tid - 1;
             int lastSession = 0;
             while (true)
             {
                 wakeEvent.Wait();
                 if (Volatile.Read(ref _disposed) != 0) return;
-                int s = Volatile.Read(ref _session);
+                int s = Volatile.Read(ref _workerSessions[workerIndex]);
                 if (!Volatile.Read(ref _active) || s == lastSession)
                 {
                     Thread.Yield();
@@ -137,8 +140,11 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
             Volatile.Write(ref _gen, 0);
             Volatile.Write(ref _exited, 0);
             Volatile.Write(ref _done, 0);
+            int newSession = _session + 1;
+            for (int i = 0; i < activeHelpers; i++)
+                Volatile.Write(ref _workerSessions[i], newSession);
             Volatile.Write(ref _active, true);
-            Interlocked.Increment(ref _session);
+            Volatile.Write(ref _session, newSession);
             for (int i = 0; i < activeHelpers; i++)
                 _wakeEvents[i].Set();
             return activeThreads;
