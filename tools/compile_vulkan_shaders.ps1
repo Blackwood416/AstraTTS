@@ -19,7 +19,7 @@ $files = Get-ChildItem $ShaderDir -Filter "*.comp" | Sort-Object Name
 if (-not $files) { throw "No .comp shaders found in $ShaderDir" }
 foreach ($f in $files) {
     $out = Join-Path $OutDir ($f.BaseName + ".spv")
-    & $Glslc -O -fshader-stage=compute --target-env=vulkan1.3 $f.FullName -o $out
+    & $Glslc -O -fshader-stage=compute --target-env=vulkan1.2 $f.FullName -o $out
     if ($LASTEXITCODE -ne 0) { throw "glslc failed for $($f.Name)" }
     $hash = (Get-FileHash $out -Algorithm SHA256).Hash
     Write-Host ("{0} -> {1} ({2} bytes, sha256 {3})" -f $f.Name, (Split-Path $out -Leaf), (Get-Item $out).Length, $hash)

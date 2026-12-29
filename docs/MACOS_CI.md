@@ -64,6 +64,10 @@ V2Engine 的纯托管推理内核原先大量依赖 AVX2/FMA 快路径；Apple S
   `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR`（MoltenVK 枚举设备所需）。
 - **API 版本钳制**：`app.apiVersion` 取 `min(1.3, loaderVersion)`，避免向只支持 Vulkan 1.2 的
   MoltenVK 请求 1.3 导致实例创建失败。
+- **Shader 目标版本（Vulkan 1.2 / SPIR-V 1.5）**：所有内嵌计算着色器（`AstraTTS.Vulkan/Shaders/spv/*.spv`）
+  统一由 `tools/compile_vulkan_shaders.sh` / `tools/compile_vulkan_shaders.ps1` 以 `--target-env=vulkan1.2`
+  编译，生成 SPIR-V 1.5（`0x00010500`）或更低版本，避免 MoltenVK 等 Vulkan 1.2 驱动拒绝 SPIR-V 1.6 模块；
+  CI 单元测试会校验全部内嵌 `.spv` 的 SPIR-V 魔数与版本上限（不依赖 GPU 或 Vulkan SDK）。
 - **设备特性链按版本/扩展裁剪**：
   - `VkPhysicalDeviceVulkan11Features` / `Vulkan12Features` 仅在设备 API ≥ 1.2 时加入 `pNext`；
   - `Vulkan13Features` 仅在设备 API ≥ 1.3 时加入；
