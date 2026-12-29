@@ -552,8 +552,7 @@ namespace AstraTTS.Core.Core
 
             // 1. 优先在距离中点最近的次级标点后切分（保留标点在左半段，且不拆开 {...} 标签）
             int bestPuncIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: true,
-                c => Array.IndexOf(SecondarySplitPunctuation, c) >= 0 ||
-                     (allowSentencePunctuation && Array.IndexOf(InnerTagSentencePunctuation, c) >= 0));
+                (s, i) => IsValidPunctuationSplitIndex(s, i, allowSentencePunctuation));
             if (bestPuncIdx >= 0)
             {
                 left = trimmed[..(bestPuncIdx + 1)].Trim();
@@ -563,7 +562,7 @@ namespace AstraTTS.Core.Core
             }
 
             // 2. 其次在距离中点最近的空白字符处切分（适用于无逗号长英文句，且不拆开 {...} 标签）
-            int bestWsIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: false, char.IsWhiteSpace);
+            int bestWsIdx = FindBestSplitIndex(trimmed, mid, includeDelimiterInLeft: false, (s, i) => char.IsWhiteSpace(s[i]));
             if (bestWsIdx >= 0)
             {
                 left = trimmed[..bestWsIdx].Trim();
@@ -665,7 +664,41 @@ namespace AstraTTS.Core.Core
             return true;
         }
 
-        private static int FindBestSplitIndex(string text, int targetMid, bool includeDelimiterInLeft, Func<char, bool> isDelimiter)
+        private static bool IsValidPunctuationSplitIndex(string text, int index, bool allowSentencePunctuation)
+        {
+            char c = text[index];
+            bool isSecondary = Array.IndexOf(SecondarySplitPunctuation, c) >= 0;
+            bool isInnerSentence = allowSentencePunctuation && Array.IndexOf(InnerTagSentencePunctuation, c) >= 0;
+            if (!isSecondary && !isInnerSentence)
+                return false;
+
+            // 跳过数字之间的逗号与冒号（如 1,000,000、10:30、10：30、16:9）
+            if ((c == ',' || c == ':' || c == '：') &&
+                index > 0 && index + 1 < text.Length &&
+                char.IsAsciiDigit(text[index - 1]) && char.IsAsciiDigit(text[index + 1]))
+            {
+                return false;
+            }
+
+            // 成对/连续破折号与省略号（——、……）仅在末尾切分
+            if ((c == '—' || c == '…') &&
+                index + 1 < text.Length && text[index + 1] == c)
+            {
+                return false;
+            }
+
+            // 标签内允许句末标点切分时，连续句末标点（如 ？！、!!）仅在最后一个字符后切分
+            if (isInnerSentence &&
+                index + 1 < text.Length &&
+                Array.IndexOf(InnerTagSentencePunctuation, text[index + 1]) >= 0)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static int FindBestSplitIndex(string text, int targetMid, bool includeDelimiterInLeft, Func<string, int, bool> isDelimiter)
         {
             int bestIdx = -1;
             int bestDist = int.MaxValue;
@@ -676,7 +709,7 @@ namespace AstraTTS.Core.Core
                 char c = text[i];
                 if (c == '{') { braceDepth++; continue; }
                 if (c == '}') { if (braceDepth > 0) braceDepth--; continue; }
-                if (braceDepth != 0 || !isDelimiter(c)) continue;
+                if (braceDepth != 0 || !isDelimiter(text, i)) continue;
 
                 int leftEnd = includeDelimiterInLeft ? i + 1 : i;
                 int rightStart = i + 1;

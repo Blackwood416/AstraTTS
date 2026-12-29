@@ -505,6 +505,81 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void TrySplitOversizedChunk_PreservesNumericSeparatorsAndPairedPunctuation()
+        {
+            // 1. 千分位逗号（1,000,000）位于中点附近时，不拆开数字，回退到空白或子句逗号
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("The total is 1,000,000 today", out var lNumWs, out var rNumWs));
+            Assert.Equal("The total is", lNumWs);
+            Assert.Equal("1,000,000 today", rNumWs);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Total 1,000,000, tax 200", out var lNumClause, out var rNumClause));
+            Assert.Equal("Total 1,000,000,", lNumClause);
+            Assert.Equal("tax 200", rNumClause);
+
+            // 2. 时间与比例（10:30、10：30、16:9）位于中点附近时，不在数字间冒号处切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Meet at 10:30 sharp", out var lTimeAscii, out var rTimeAscii));
+            Assert.Equal("Meet at", lTimeAscii);
+            Assert.Equal("10:30 sharp", rTimeAscii);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("会议时间 10：30 开始", out var lTimeFullWidth, out var rTimeFullWidth));
+            Assert.Equal("会议时间", lTimeFullWidth);
+            Assert.Equal("10：30 开始", rTimeFullWidth);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Screen 16:9 ratio", out var lRatio, out var rRatio));
+            Assert.Equal("Screen", lRatio);
+            Assert.Equal("16:9 ratio", rRatio);
+
+            // 3. 成对破折号（——）与省略号（……）仅在完整成对标点后切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("这件事——我还没想好", out var lDash, out var rDash));
+            Assert.Equal("这件事——", lDash);
+            Assert.Equal("我还没想好", rDash);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("等等……我再想想吧", out var lEllipsis, out var rEllipsis));
+            Assert.Equal("等等……", lEllipsis);
+            Assert.Equal("我再想想吧", rEllipsis);
+
+            // 4. 非数字间冒号仍正常作为次级标点切分
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("Note: check the list", out var lColon, out var rColon));
+            Assert.Equal("Note:", lColon);
+            Assert.Equal("check the list", rColon);
+
+            // 5. {...} 语言标签内部同样保护数字分隔符、成对标点及连续句末标点
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Total is 1,000,000 today}", out var lTagNum, out var rTagNum));
+            Assert.Equal("{en Total is}", lTagNum);
+            Assert.Equal("{en 1,000,000 today}", rTagNum);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 会议时间10：30，请准时参加}", out var lTagTime, out var rTagTime));
+            Assert.Equal("{zh 会议时间10：30，}", lTagTime);
+            Assert.Equal("{zh 请准时参加}", rTagTime);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Ratio 16:9 screen}", out var lTagRatio, out var rTagRatio));
+            Assert.Equal("{en Ratio 16:9}", lTagRatio);
+            Assert.Equal("{en screen}", rTagRatio);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 这件事——我还没想好}", out var lTagDash, out var rTagDash));
+            Assert.Equal("{zh 这件事——}", lTagDash);
+            Assert.Equal("{zh 我还没想好}", rTagDash);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 等等……我再想想吧}", out var lTagEllipsis, out var rTagEllipsis));
+            Assert.Equal("{zh 等等……}", lTagEllipsis);
+            Assert.Equal("{zh 我再想想吧}", rTagEllipsis);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 真的吗？！我觉得很好}", out var lTagSentenceZh, out var rTagSentenceZh));
+            Assert.Equal("{zh 真的吗？！}", lTagSentenceZh);
+            Assert.Equal("{zh 我觉得很好}", rTagSentenceZh);
+
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{en Really?! I think so}", out var lTagSentenceEn, out var rTagSentenceEn));
+            Assert.Equal("{en Really?!}", lTagSentenceEn);
+            Assert.Equal("{en I think so}", rTagSentenceEn);
+
+            // 6. 仅有数字分隔符且无空白时，仍由中点兜底切分以保证终止
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("1,000,000", out var lFallback, out var rFallback));
+            Assert.False(string.IsNullOrEmpty(lFallback));
+            Assert.False(string.IsNullOrEmpty(rFallback));
+            Assert.Equal("1,000,000", lFallback + rFallback);
+        }
+
+        [Fact]
         public async Task PredictAsync_PunctuationOnlyAndQuotedInputs_DropPunctuationOnlyChunks()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_punc_drop_{Guid.NewGuid():N}");
