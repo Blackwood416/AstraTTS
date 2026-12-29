@@ -17,6 +17,7 @@ const guardMessages = JSON.parse(guardMessagesJson);
 const coreSource = fs.readFileSync(path.join(jsDir, 'core.js'), 'utf8');
 const dashboardSource = fs.readFileSync(path.join(jsDir, 'dashboard.js'), 'utf8');
 const playgroundSource = fs.readFileSync(path.join(jsDir, 'playground.js'), 'utf8');
+const avatarsSource = fs.readFileSync(path.join(jsDir, 'avatars.js'), 'utf8');
 
 class FakeOption {
     constructor(text, value = '', defaultSelected = false, selected = false) {
@@ -55,11 +56,17 @@ class FakeElement {
         this.tagName = tag.toUpperCase();
         this.textContent = '';
         this.value = initialValue;
+        this.className = '';
+        this.title = '';
+        this.disabled = false;
+        this.isConnected = true;
+        this.dataset = {};
         this.style = { display: '', background: '' };
         this.classList = new FakeClassList();
         this.children = [];
         this.options = [];
         this.onchange = null;
+        this.oninput = null;
         this.listeners = new Map();
     }
 
@@ -68,14 +75,38 @@ class FakeElement {
         this.listeners.get(type).push(fn);
     }
 
+    appendChild(node) {
+        if (node && node.tagName === '#DOCUMENT-FRAGMENT') {
+            this.children.push(...node.children);
+            return node;
+        }
+        this.children.push(node);
+        return node;
+    }
+
+    append(...nodes) {
+        for (const node of nodes) {
+            this.appendChild(node);
+        }
+    }
+
     replaceChildren(...nodes) {
-        this.children = [...nodes];
+        this.children = [];
+        for (const node of nodes) {
+            this.appendChild(node);
+        }
         if (this.tagName === 'SELECT') {
             this.options = nodes;
             const selectedOpt = nodes.find(o => o && o.selected) || nodes[0];
             this.value = selectedOpt ? selectedOpt.value : '';
         }
     }
+
+    querySelectorAll() {
+        return [];
+    }
+
+    scrollIntoView() {}
 }
 
 function makeResponse(status, body, contentType = 'application/json') {
@@ -439,6 +470,7 @@ async function flushMicrotasks() {
     );
 }
 
+
 // 7. Avatars.loadIdOptions refreshes modelCatalog even when already cached, and deep reverify keeps default catalog isolated
 {
     const avatarsSource = fs.readFileSync(path.join(jsDir, 'avatars.js'), 'utf8');
@@ -576,6 +608,313 @@ async function flushMicrotasks() {
     await ConverterObj.start();
     assert.equal(fetchCatalogCalls, 1, 'Failed conversion must refresh Avatars.fetchModelCatalog()');
     assert.equal(renderListCalls, 1, 'Failed conversion must re-render avatar list');
+}
+
+function findElementById(root, targetId) {
+    if (!root || typeof root !== 'object') return null;
+    if (root.id === targetId) return root;
+    if (Array.isArray(root.children)) {
+        for (const child of root.children) {
+            const found = findElementById(child, targetId);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+function collectText(node) {
+    if (node == null) return '';
+    if (typeof node === 'string') return node;
+    const parts = [];
+    if (node.textContent) parts.push(node.textContent);
+    if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+            parts.push(collectText(child));
+        }
+    }
+    return parts.join(' ');
+}
+
+function createAvatarsHarness(fetchHandler) {
+    const idSelect = new FakeElement('edit-avatar-id', 'select');
+    const nameInput = new FakeElement('edit-avatar-name', 'input');
+    const descInput = new FakeElement('edit-avatar-description', 'textarea');
+    const modelIdInput = new FakeElement('edit-avatar-model-id', 'input');
+    const engineSelect = new FakeElement('edit-avatar-engine', 'select', 'null');
+    const defaultRefSelect = new FakeElement('edit-avatar-default-ref', 'select', 'default');
+
+    const avatarForm = new FakeElement('avatar-form', 'form');
+    avatarForm.elements = {
+        Id: idSelect,
+        Name: nameInput,
+        Description: descInput,
+        ModelId: modelIdInput,
+        UseEngineV2: engineSelect,
+        DefaultReferenceId: defaultRefSelect
+    };
+
+    const elements = new Map([
+        ['toast', new FakeElement('toast')],
+        ['loading-overlay', new FakeElement('loading-overlay')],
+        ['loading-text', new FakeElement('loading-text')],
+        ['avatar-editor', new FakeElement('avatar-editor')],
+        ['editor-title', new FakeElement('editor-title', 'h2')],
+        ['edit-avatar-is-new', new FakeElement('edit-avatar-is-new', 'input', 'false')],
+        ['avatar-form', avatarForm],
+        ['edit-avatar-id', idSelect],
+        ['edit-avatar-model-id', modelIdInput],
+        ['avatar-model-id-options', new FakeElement('avatar-model-id-options', 'datalist')],
+        ['avatar-verification-banner', new FakeElement('avatar-verification-banner')],
+        ['reference-list-container', new FakeElement('reference-list-container')],
+        ['avatar-list-body', new FakeElement('avatar-list-body', 'tbody')]
+    ]);
+
+    const calls = [];
+    const toasts = [];
+    const confirms = [];
+    const storage = new Map();
+
+    const nativeFetch = async (input, init) => {
+        calls.push({ input, init });
+        return await fetchHandler(input, init);
+    };
+
+    const document = {
+        getElementById(id) {
+            return elements.get(id) || null;
+        },
+        createElement(tag) {
+            return new FakeElement('', tag);
+        },
+        createDocumentFragment() {
+            return new FakeElement('', '#document-fragment');
+        },
+        createTextNode(text) {
+            return String(text ?? '');
+        },
+        querySelector() {
+            return null;
+        },
+        querySelectorAll() {
+            return [];
+        },
+        addEventListener() {}
+    };
+
+    const windowObj = {
+        location: { href: 'http://example.test/', origin: 'http://example.test' },
+        fetch: nativeFetch,
+        __astrattsFetchWrapped: false
+    };
+
+    const localStorage = {
+        getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+        setItem(k, v) { storage.set(k, String(v)); },
+        removeItem(k) { storage.delete(k); }
+    };
+
+    const context = vm.createContext({
+        window: windowObj,
+        document,
+        localStorage,
+        Headers,
+        URL,
+        Option: FakeOption,
+        console: { log() {}, warn() {}, error() {} },
+        setTimeout() { return 0; },
+        clearTimeout() {},
+        setInterval() { return 0; },
+        confirm(msg) {
+            confirms.push(msg);
+            return true;
+        }
+    });
+    context.fetch = (...a) => windowObj.fetch(...a);
+
+    vm.runInContext(coreSource, context, { filename: 'core.js' });
+    vm.runInContext(avatarsSource, context, { filename: 'avatars.js' });
+
+    const App = vm.runInContext('App', context);
+    const Avatars = vm.runInContext('Avatars', context);
+
+    const origShowToast = App.showToast.bind(App);
+    App.showToast = (msg, type = 'success') => {
+        toasts.push({ msg, type });
+        return origShowToast(msg, type);
+    };
+    App.fetchAll = async () => {};
+
+    return { App, Avatars, elements, avatarForm, calls, toasts, confirms };
+}
+
+// 7. Avatar editor preserves ModelId, verifies shared model from catalog even when absent from lastFsAvatarEntries, and routes re-verify to effectiveModelId
+{
+    const savedBodies = [];
+    const h = createAvatarsHarness(async (url, init) => {
+        if (url === '/api/tts/fs/avatars?useV2=true') {
+            return makeResponse(200, [
+                { id: 'child_voice', hasModel: false, hasAvatar: true, valid: false }
+            ]);
+        }
+        if (url === '/api/tts/fs/avatars/child_voice/references') {
+            return makeResponse(200, []);
+        }
+        if (url === '/api/tts/models/shared_v2/verify' && init?.method === 'POST') {
+            return makeResponse(200, {
+                id: 'shared_v2',
+                source: 'models_v2',
+                format: 'v5',
+                valid: true,
+                validationAvailable: true,
+                errors: [],
+                warnings: []
+            });
+        }
+        if (url === '/api/tts/avatars' && init?.method === 'POST') {
+            savedBodies.push(JSON.parse(init.body));
+            return makeResponse(200, { status: 'ok' });
+        }
+        throw new Error('Unexpected URL: ' + url);
+    });
+
+    h.App.state.config = { useEngineV2: true, defaultAvatarId: 'child_voice' };
+    h.App.state.avatars = [
+        {
+            id: 'child_voice',
+            name: 'Child Voice',
+            description: 'Shares shared_v2',
+            modelId: 'shared_v2',
+            useEngineV2: true,
+            defaultReferenceId: 'default',
+            references: []
+        }
+    ];
+    h.App.state.modelCatalog = {
+        verifierAvailable: true,
+        verifierError: null,
+        models: [
+            {
+                id: 'shared_v2',
+                source: 'models_v2',
+                format: 'v5',
+                valid: true,
+                validationAvailable: true,
+                errors: [],
+                warnings: []
+            },
+            {
+                id: 'alt_v2',
+                source: 'models_v2',
+                format: 'v2',
+                valid: true,
+                validationAvailable: true,
+                errors: [],
+                warnings: ['minor warning']
+            }
+        ]
+    };
+
+    await h.Avatars.openEditor('child_voice');
+    await flushMicrotasks();
+
+    assert.equal(h.avatarForm.elements.ModelId.value, 'shared_v2');
+    const datalist = h.elements.get('avatar-model-id-options');
+    assert.deepEqual(datalist.children.map(o => o.value), ['alt_v2', 'shared_v2']);
+
+    const banner = h.elements.get('avatar-verification-banner');
+    assert.equal(banner.className, 'verify-banner verify-valid', 'Shared model in catalog should not show false missing-model banner');
+
+    const reverifyBtn = findElementById(banner, 'avatar-reverify-btn');
+    assert.ok(reverifyBtn, 'Expected #avatar-reverify-btn in verification banner');
+    assert.equal(reverifyBtn.disabled, false);
+    const clickHandlers = reverifyBtn.listeners.get('click') || [];
+    assert.equal(clickHandlers.length, 1);
+    await clickHandlers[0]();
+    await flushMicrotasks();
+
+    assert.ok(
+        h.calls.some(c => c.input === '/api/tts/models/shared_v2/verify' && c.init?.method === 'POST'),
+        'Re-verify must route to effectiveModelId (shared_v2), not avatar.id (child_voice)'
+    );
+    assert.equal(
+        h.calls.some(c => c.input === '/api/tts/models/child_voice/verify'),
+        false,
+        'Re-verify must not call verify with avatar.id when ModelId is set'
+    );
+
+    await h.Avatars.save();
+    assert.equal(savedBodies.length, 1);
+    assert.equal(savedBodies[0].id, 'child_voice');
+    assert.equal(savedBodies[0].modelId, 'shared_v2');
+
+    // Editing ModelId updates verification status and trims on save
+    h.avatarForm.elements.ModelId.value = '  alt_v2  ';
+    h.avatarForm.elements.ModelId.oninput();
+    assert.equal(banner.className, 'verify-banner verify-warn');
+    await h.Avatars.save();
+    assert.equal(savedBodies[1].modelId, 'alt_v2');
+
+    // Clearing ModelId falls back to avatar.id verification and saves modelId: null
+    h.avatarForm.elements.ModelId.value = '   ';
+    h.avatarForm.elements.ModelId.oninput();
+    assert.equal(banner.className, 'verify-banner verify-missing');
+    await h.Avatars.save();
+    assert.equal(savedBodies[2].modelId, null);
+}
+
+// 8. Absolute ModelId path outside catalog disables re-verify with explanation and is preserved on save
+{
+    const savedBodies = [];
+    const h = createAvatarsHarness(async (url, init) => {
+        if (url === '/api/tts/fs/avatars?useV2=true') {
+            return makeResponse(200, [
+                { id: 'ext_voice', hasModel: false, hasAvatar: true, valid: false }
+            ]);
+        }
+        if (url === '/api/tts/fs/avatars/ext_voice/references') {
+            return makeResponse(200, []);
+        }
+        if (url === '/api/tts/avatars' && init?.method === 'POST') {
+            savedBodies.push(JSON.parse(init.body));
+            return makeResponse(200, { status: 'ok' });
+        }
+        throw new Error('Unexpected URL: ' + url);
+    });
+
+    h.App.state.config = { useEngineV2: true, defaultAvatarId: 'ext_voice' };
+    h.App.state.avatars = [
+        {
+            id: 'ext_voice',
+            name: 'External Voice',
+            description: '',
+            modelId: '/opt/models/custom_v5',
+            useEngineV2: true,
+            defaultReferenceId: 'default',
+            references: []
+        }
+    ];
+    h.App.state.modelCatalog = {
+        verifierAvailable: true,
+        verifierError: null,
+        models: []
+    };
+
+    await h.Avatars.openEditor('ext_voice');
+    await flushMicrotasks();
+
+    const banner = h.elements.get('avatar-verification-banner');
+    assert.equal(banner.className, 'verify-banner verify-unavailable');
+    assert.ok(collectText(banner).includes('/opt/models/custom_v5'));
+
+    const reverifyBtn = findElementById(banner, 'avatar-reverify-btn');
+    assert.ok(reverifyBtn);
+    assert.equal(reverifyBtn.disabled, true, 'Re-verify button should be disabled for absolute ModelId path');
+
+    await h.Avatars.save();
+    assert.equal(h.confirms.length, 0, 'Saving external ModelId path should not trigger verifier confirm dialog');
+    assert.equal(savedBodies.length, 1);
+    assert.equal(savedBodies[0].modelId, '/opt/models/custom_v5');
+
 }
 
 console.log('ALL WEBUI BOOTSTRAP TESTS PASSED');

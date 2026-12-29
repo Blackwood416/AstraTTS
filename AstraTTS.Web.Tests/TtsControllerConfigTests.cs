@@ -498,5 +498,59 @@ namespace AstraTTS.Web.Tests
 
             Assert.True(logger.Entries.Count(e => e.Level == LogLevel.Error && e.Exception?.Message.Contains("Simulated reload failure") == true) >= 3);
         }
+
+        [Fact]
+        public async Task AddOrUpdateAvatar_NormalizesAndPersistsModelId()
+        {
+            using var ws = new TempWorkspace();
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default", Name = "Default" } }
+            };
+            initial.Save(ws.ConfigPath);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+
+            using var sdk = new AstraTtsSdk(loaded, _ => new ConfigurableFakeEngine(loadDelayMs: 0, () => false));
+            await sdk.InitializeAsync();
+            var controller = CreateController(sdk);
+
+            // 1. Trims and persists explicit shared ModelId
+            var saveShared = await controller.AddOrUpdateAvatar(new Avatar
+            {
+                Id = "child_voice",
+                Name = "Child Voice",
+                ModelId = "  shared_v2  "
+            });
+            Assert.IsType<OkObjectResult>(saveShared);
+            Assert.Equal("shared_v2", sdk.Config.Avatars.Single(a => a.Id == "child_voice").ModelId);
+            Assert.Equal("shared_v2", TTSConfig.Load(ws.ConfigPath).Avatars.Single(a => a.Id == "child_voice").ModelId);
+
+            // 2. Normalizes whitespace-only ModelId to null
+            var clearModelId = await controller.AddOrUpdateAvatar(new Avatar
+            {
+                Id = "child_voice",
+                Name = "Child Voice",
+                ModelId = "   "
+            });
+            Assert.IsType<OkObjectResult>(clearModelId);
+            Assert.Null(sdk.Config.Avatars.Single(a => a.Id == "child_voice").ModelId);
+            Assert.Null(TTSConfig.Load(ws.ConfigPath).Avatars.Single(a => a.Id == "child_voice").ModelId);
+
+            // 3. Rejects absolute/custom ModelId paths under the shared core path-confinement policy
+            var customPath = Path.Combine(ws.Root, "external_models", "custom_v5");
+            var saveAbsolute = await controller.AddOrUpdateAvatar(new Avatar
+            {
+                Id = "external_voice",
+                Name = "External Voice",
+                ModelId = $"  {customPath}  "
+            });
+            Assert.IsType<BadRequestObjectResult>(saveAbsolute);
+            Assert.DoesNotContain(sdk.Config.Avatars, a => a.Id == "external_voice");
+            Assert.DoesNotContain(TTSConfig.Load(ws.ConfigPath).Avatars, a => a.Id == "external_voice");
+        }
     }
 }

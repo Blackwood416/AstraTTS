@@ -1557,6 +1557,9 @@ namespace AstraTTS.Web.Controllers
             try
             {
                 var updatedConfig = _sdk.Config.Clone();
+                avatar.ModelId = string.IsNullOrWhiteSpace(avatar.ModelId)
+                    ? null
+                    : avatar.ModelId.Trim();
                 if (!WebInputValidation.TryValidateAvatarForMutation(avatar, updatedConfig, out var validationError))
                     return BadRequest(new { success = false, error = validationError, message = validationError });
 
