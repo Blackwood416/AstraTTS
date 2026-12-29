@@ -181,6 +181,7 @@ namespace AstraTTS.Web.Tests
                 builder.Services.AddSingleton<StreamSessionManager>();
                 builder.Services.AddSingleton<AdminEndpointGuard>();
                 builder.Services.AddSingleton<OpenAIApiKeyGuard>();
+                builder.Services.AddSingleton<TtsApiKeyGuard>();
 
                 builder.Services.AddControllers()
                     .ConfigureAstraOpenAIModelValidation()

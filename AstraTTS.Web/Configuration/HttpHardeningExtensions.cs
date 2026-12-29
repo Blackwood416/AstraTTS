@@ -62,6 +62,13 @@ namespace AstraTTS.Web.Configuration
             var windowSeconds = Math.Max(1, rateLimitConfig.WindowSeconds);
             var queueLimit = Math.Max(0, rateLimitConfig.QueueLimit);
 
+            var synthesisRateLimiter = new SynthesisRateLimiter(
+                rateLimitConfig.Enabled,
+                permitLimit,
+                windowSeconds,
+                queueLimit);
+            services.AddSingleton(synthesisRateLimiter);
+
             services.AddRateLimiter(options =>
             {
                 options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -98,20 +105,13 @@ namespace AstraTTS.Web.Configuration
 
                 options.AddPolicy(RateLimitingPolicyNames.Synthesis, httpContext =>
                 {
-                    if (!rateLimitConfig.Enabled)
+                    if (!synthesisRateLimiter.IsEnabled)
                     {
                         return RateLimitPartition.GetNoLimiter("disabled");
                     }
 
-                    var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-                    return RateLimitPartition.GetFixedWindowLimiter(clientIp, _ => new FixedWindowRateLimiterOptions
-                    {
-                        PermitLimit = permitLimit,
-                        Window = TimeSpan.FromSeconds(windowSeconds),
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = queueLimit,
-                        AutoReplenishment = true
-                    });
+                    var clientIp = SynthesisRateLimiter.ResolvePartitionKey(httpContext);
+                    return RateLimitPartition.Get(clientIp, key => (RateLimiter)synthesisRateLimiter.GetOrCreateLimiter(key));
                 });
             });
 
