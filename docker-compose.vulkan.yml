@@ -1,0 +1,71 @@
+# ==========================================
+# AstraTTS Vulkan GPU Docker Compose Template (Linux Hosts)
+# ==========================================
+# Usage:
+#   Intel / AMD GPU (/dev/dri):
+#     RENDER_GID=$(getent group render | cut -d: -f3) \
+#     VIDEO_GID=$(getent group video | cut -d: -f3) \
+#     ASTRATTS_ADMIN_API_KEY=<your-strong-key> \
+#     docker compose -f docker-compose.vulkan.yml --profile dri up -d --build
+#
+#   NVIDIA GPU (requires NVIDIA Container Toolkit on host):
+#     ASTRATTS_ADMIN_API_KEY=<your-strong-key> \
+#     docker compose -f docker-compose.vulkan.yml --profile nvidia up -d --build
+#
+# Notes:
+#   - Set ASTRATTS_DOCKER_TARGET=full-vulkan to include Python/PyTorch converter deps.
+#   - Mount a V2/V5 config.yaml (from config.template.yaml) with V2Accelerator: vulkan (or auto).
+#   - The container runs as non-root UID 1654 (app). Ensure ./resources and ./config.yaml are
+#     readable (and owned by 1654:1654 if WebUI writes are needed).
+#   - Windows/macOS Docker Desktop GPU passthrough is not supported by these Linux templates.
+
+x-astratts-vulkan-common: &astratts-vulkan-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: ${ASTRATTS_DOCKER_TARGET:-vulkan}
+  image: astratts-server:${ASTRATTS_DOCKER_TARGET:-vulkan}
+  ports:
+    - "${ASTRATTS_HOST_PORT:-5000}:5000"
+  volumes:
+    - "${ASTRATTS_RESOURCES_DIR:-./resources}:/app/resources"
+    - "${ASTRATTS_CONFIG_FILE:-./config.yaml}:/app/config.yaml"
+    - astratts_vk_cache:/app/vk_cache
+  restart: unless-stopped
+
+services:
+  # Intel Arc / Integrated & AMD GPUs via Linux DRM (/dev/dri)
+  astratts-dri:
+    <<: *astratts-vulkan-common
+    profiles: ["dri", "intel", "amd"]
+    container_name: astratts-vulkan-dri
+    environment:
+      ASTRATTS_ADMIN_API_KEY: "${ASTRATTS_ADMIN_API_KEY:-}"
+      ASTRATTS_VK_CACHE_DIR: /app/vk_cache
+    devices:
+      - /dev/dri:/dev/dri
+    # Host render and video group IDs granting non-root UID 1654 access to /dev/dri/*
+    group_add:
+      - "${RENDER_GID:-109}"
+      - "${VIDEO_GID:-44}"
+
+  # NVIDIA GPUs via NVIDIA Container Toolkit (host driver ICD injected at runtime)
+  astratts-nvidia:
+    <<: *astratts-vulkan-common
+    profiles: ["nvidia"]
+    container_name: astratts-vulkan-nvidia
+    environment:
+      ASTRATTS_ADMIN_API_KEY: "${ASTRATTS_ADMIN_API_KEY:-}"
+      ASTRATTS_VK_CACHE_DIR: /app/vk_cache
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,graphics"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  astratts_vk_cache:

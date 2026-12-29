@@ -769,6 +769,91 @@ jobs:
           docker rm -f astratts-ci astratts-ci-bind || true
           sudo rm -rf /tmp/astratts-ci-bind /tmp/astratts-ci-resp.json /tmp/astratts-ci-bind-resp.json || true
 
+  docker-vulkan:
+    name: docker-vulkan
+    if: github.event_name != 'workflow_dispatch' || inputs.real_models != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Vulkan Docker Compose template
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.vulkan.yml --profile dri config -q
+          docker compose -f docker-compose.vulkan.yml --profile nvidia config -q
+
+      - name: Build vulkan Docker image
+        run: docker build --target vulkan -t astratts-server:vulkan .
+
+      - name: Verify non-root user, ffmpeg, libvulkan.so.1, and /app/vk_cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          uid="$(docker run --rm --entrypoint id astratts-server:vulkan -u)"
+          echo "Container UID: ${uid}"
+          test "${uid}" -eq 1654
+
+          docker run --rm --entrypoint ffmpeg astratts-server:vulkan -version
+
+          docker run --rm --entrypoint sh astratts-server:vulkan -ec '
+            PATH="/sbin:/usr/sbin:$PATH" ldconfig -p | grep -F "libvulkan.so.1"
+            echo "ASTRATTS_VK_CACHE_DIR=${ASTRATTS_VK_CACHE_DIR:-}"
+            test "${ASTRATTS_VK_CACHE_DIR:-}" = "/app/vk_cache"
+            cache_owner="$(stat -c "%u:%g" /app/vk_cache)"
+            echo "/app/vk_cache owner: ${cache_owner}"
+            test "${cache_owner}" = "1654:1654"
+            touch /app/vk_cache/.write-probe && rm -f /app/vk_cache/.write-probe
+            app_owner="$(stat -c "%u:%g" /app)"
+            echo "/app owner: ${app_owner}"
+            test "${app_owner}" = "0:0"
+            if test -w /app; then
+              echo "/app must stay root-owned and non-writable by UID 1654"
+              exit 1
+            fi
+          '
+
+      - name: Verify /healthz and Docker HEALTHCHECK
+        shell: bash
+        run: |
+          set -euo pipefail
+          admin_key="ci-smoke-admin-key"
+
+          docker run -d --name astratts-ci-vulkan \
+            -p 5002:5000 \
+            -e "ASTRATTS_ADMIN_API_KEY=${admin_key}" \
+            --health-interval=2s \
+            --health-start-period=2s \
+            astratts-server:vulkan
+
+          healthy=0
+          for i in $(seq 1 30); do
+            status="$(docker inspect --format='{{.State.Health.Status}}' astratts-ci-vulkan)"
+            echo "[astratts-ci-vulkan] Attempt ${i}: health status = ${status}"
+            if [ "${status}" = "healthy" ]; then
+              curl -fsS "http://localhost:5002/healthz"
+              echo ""
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "${healthy}" -ne 1 ]; then
+            echo "Container astratts-ci-vulkan failed to become healthy:"
+            docker inspect --format='{{json .State.Health}}' astratts-ci-vulkan || true
+            docker logs astratts-ci-vulkan || true
+            exit 1
+          fi
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker rm -f astratts-ci-vulkan || true
+
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true

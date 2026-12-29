@@ -71,7 +71,27 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 ENTRYPOINT ["dotnet", "astra-server.dll"]
 
 # ==========================================
-# Stage 3: Full Runtime (adds Python + /opt/venv model converter deps)
+# Stage 3: Vulkan Runtime Base (adds Vulkan loader + Mesa ICDs + shader cache)
+# ==========================================
+FROM runtime-base AS runtime-vulkan
+USER root
+
+# Inherits APT_MIRROR configuration applied in runtime-base
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /app/vk_cache && \
+    chown -R app:app /app/vk_cache
+
+# Predictable persistent mount point for VulkanPipelineCache SPIR-V caches
+ENV ASTRATTS_VK_CACHE_DIR=/app/vk_cache
+
+USER app
+
+# ==========================================
+# Stage 4: Full Runtime (adds Python + /opt/venv model converter deps)
 # Build with: docker build --target full -t astratts-server:full .
 # ==========================================
 FROM runtime-base AS full
@@ -111,7 +131,53 @@ RUN PIP_ARGS="--no-cache-dir"; \
 USER app
 
 # ==========================================
-# Stage 4: Default Slim Runtime (no Python/PyTorch)
+# Stage 5: Full Vulkan Runtime (converter deps + Vulkan GPU support)
+# Build with: docker build --target full-vulkan -t astratts-server:full-vulkan .
+# ==========================================
+FROM runtime-vulkan AS full-vulkan
+USER root
+
+ARG PIP_INDEX_URL=""
+ARG PYTORCH_WHEEL_INDEX=""
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-venv \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ENV VIRTUAL_ENV=/opt/venv
+RUN python3 -m venv "$VIRTUAL_ENV"
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+
+RUN PIP_ARGS="--no-cache-dir"; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+        PIP_ARGS="${PIP_ARGS} -i ${PIP_INDEX_URL}"; \
+    fi; \
+    pip install ${PIP_ARGS} \
+        onnx onnxruntime onnxsim numpy safetensors transformers librosa soundfile && \
+    if [ -n "${PYTORCH_WHEEL_INDEX}" ]; then \
+        case "${PYTORCH_WHEEL_INDEX}" in \
+            */simple|*/simple/|*/whl/*) \
+                pip install --no-cache-dir torch --index-url "${PYTORCH_WHEEL_INDEX}" ;; \
+            *) \
+                pip install ${PIP_ARGS} torch -f "${PYTORCH_WHEEL_INDEX}" ;; \
+        esac; \
+    else \
+        pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
+    fi
+
+USER app
+
+# ==========================================
+# Stage 6: Slim Vulkan Runtime (no Python/PyTorch, adds Vulkan GPU support)
+# Build with: docker build --target vulkan -t astratts-server:vulkan .
+# ==========================================
+FROM runtime-vulkan AS vulkan
+
+# ==========================================
+# Stage 7: Default Slim Runtime (no Python/PyTorch, CPU-only)
 # Build with: docker build -t astratts-server:slim .
 # ==========================================
 FROM runtime-base AS slim
