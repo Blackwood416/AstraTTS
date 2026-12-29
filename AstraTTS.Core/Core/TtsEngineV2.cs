@@ -431,8 +431,12 @@ namespace AstraTTS.Core.Core
         {
             string refPath = reference.GetFullAudioPath(config.AvatarsDir, avatar.Id);
             if (string.IsNullOrWhiteSpace(refPath) || !File.Exists(refPath))
+            {
+                Console.Error.WriteLine(
+                    $"[TtsEngineV2] 参考音频文件不存在: '{refPath}'（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。");
                 throw new TtsValidationException(
-                    $"参考音频文件不存在: '{refPath}'（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。");
+                    $"参考音频文件不存在（音色 '{avatar.Id}'，参考音频 '{reference.Id}'）。");
+            }
             return refPath;
         }
 
