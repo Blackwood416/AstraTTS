@@ -32,14 +32,14 @@ namespace AstraTTS.Tests
                 config.Inference.V5StreamCoreFramesMax = 568;
                 config.Save(tempPath);
 
-                var loaded = TTSConfig.Load(tempPath);
+                var loaded = TTSConfig.DeserializeFile(tempPath);
                 Assert.Equal(160, loaded.Inference.V5StreamCoreFrames);
                 Assert.Equal(568, loaded.Inference.V5StreamCoreFramesMax);
 
                 // Unset values should load back as null.
                 var unsetConfig = new TTSConfig();
                 unsetConfig.Save(tempPath);
-                var loadedUnset = TTSConfig.Load(tempPath);
+                var loadedUnset = TTSConfig.DeserializeFile(tempPath);
                 Assert.Null(loadedUnset.Inference.V5StreamCoreFrames);
                 Assert.Null(loadedUnset.Inference.V5StreamCoreFramesMax);
             }

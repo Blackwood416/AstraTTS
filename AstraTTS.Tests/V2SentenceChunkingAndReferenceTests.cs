@@ -210,7 +210,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private sealed class RecordingSovits : ISovits
+        internal sealed class RecordingSovits : ISovits
         {
             public string ComputeBackend => "fake";
             public int CallCount { get; private set; }
@@ -923,7 +923,7 @@ namespace AstraTTS.Tests
             return path;
         }
 
-        private sealed class HookableBertEncoder : IBertEncoder
+        internal sealed class HookableBertEncoder : IBertEncoder
         {
             private readonly Action<int>? _onCall;
             private int _callCount;
@@ -948,7 +948,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private sealed class HookableGptEncoder : IGptEncoder
+        internal sealed class HookableGptEncoder : IGptEncoder
         {
             private readonly Action<int>? _onEncode;
             private int _callCount;
@@ -982,7 +982,7 @@ namespace AstraTTS.Tests
             }
         }
 
-        private static (TtsEngineV2 Tts, BertBatcher Batcher, RecordingSovits Sovits) CreatePipelineWithBert(
+        internal static (TtsEngineV2 Tts, BertBatcher Batcher, RecordingSovits Sovits) CreatePipelineWithBert(
             string tempDir,
             IBertEncoder bertEncoder,
             IGptEncoder gptEncoder,
@@ -1130,7 +1130,14 @@ namespace AstraTTS.Tests
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
         }
+    }
 
+    [CollectionDefinition("UnobservedTaskException", DisableParallelization = true)]
+    public sealed class UnobservedTaskExceptionCollectionDefinition { }
+
+    [Collection("UnobservedTaskException")]
+    public class V2SentenceChunkingUnobservedExceptionTests
+    {
         [Fact]
         public async Task PredictStreamAsync_CancelledMidStream_CancelsLookaheadAndLeavesFrontendScopeBalanced()
         {
@@ -1140,7 +1147,7 @@ namespace AstraTTS.Tests
                 using var lookaheadEntered = new ManualResetEventSlim(false);
                 using var releaseLookahead = new ManualResetEventSlim(false);
 
-                var bertEncoder = new HookableBertEncoder(idx =>
+                var bertEncoder = new V2SentenceChunkingAndReferenceTests.HookableBertEncoder(idx =>
                 {
                     if (idx == 2)
                     {
@@ -1148,9 +1155,9 @@ namespace AstraTTS.Tests
                         releaseLookahead.Wait(TimeSpan.FromSeconds(15));
                     }
                 });
-                var gptEncoder = new HookableGptEncoder();
+                var gptEncoder = new V2SentenceChunkingAndReferenceTests.HookableGptEncoder();
 
-                var (tts, batcher, _) = CreatePipelineWithBert(
+                var (tts, batcher, _) = V2SentenceChunkingAndReferenceTests.CreatePipelineWithBert(
                     tempDir, bertEncoder, gptEncoder, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
 
                 var unobservedExceptions = new ConcurrentQueue<Exception>();
