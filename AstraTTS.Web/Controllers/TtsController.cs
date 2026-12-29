@@ -126,14 +126,23 @@ namespace AstraTTS.Web.Controllers
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             TtsResult result;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
             try
             {
-                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, HttpContext.RequestAborted);
+                result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, linkedCts.Token);
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
-                return new EmptyResult();
+                if (HttpContext.RequestAborted.IsCancellationRequested)
+                {
+                    Response.StatusCode = 499;
+                    return new EmptyResult();
+                }
+
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    error = "Request cancelled by server."
+                });
             }
             sw.Stop();
 
@@ -210,9 +219,10 @@ namespace AstraTTS.Web.Controllers
 
             if (validItems.Count > 0)
             {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
                 try
                 {
-                    var batchResults = await _sdk.PredictBatchAsync(validItems, HttpContext.RequestAborted);
+                    var batchResults = await _sdk.PredictBatchAsync(validItems, linkedCts.Token);
                     for (int j = 0; j < batchResults.Length; j++)
                     {
                         int originalIndex = validIndices[j];
@@ -222,8 +232,16 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (OperationCanceledException)
                 {
-                    Response.StatusCode = 499;
-                    return new EmptyResult();
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Batch synthesis cancelled by server."
+                    });
                 }
             }
 
@@ -644,15 +662,24 @@ namespace AstraTTS.Web.Controllers
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(new { error = validationError });
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
             int sampleRate;
             try
             {
-                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, HttpContext.RequestAborted);
+                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, linkedCts.Token);
             }
             catch (OperationCanceledException)
             {
-                Response.StatusCode = 499;
-                return new EmptyResult();
+                if (HttpContext.RequestAborted.IsCancellationRequested)
+                {
+                    Response.StatusCode = 499;
+                    return new EmptyResult();
+                }
+
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    error = "Stream session creation cancelled by server."
+                });
             }
 
             if (!_sessionManager.TryCreateSession(
@@ -743,9 +770,10 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
+            CancellationToken sessionToken = CancellationToken.None;
             try
             {
-                if (!session.TryGetCancellationToken(out var sessionToken))
+                if (!session.TryGetCancellationToken(out sessionToken))
                 {
                     Response.StatusCode = StatusCodes.Status409Conflict;
                     await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
@@ -797,15 +825,20 @@ namespace AstraTTS.Web.Controllers
             {
                 if (!Response.HasStarted)
                 {
-                    if (DrainExpiredToken.IsCancellationRequested && !HttpContext.RequestAborted.IsCancellationRequested)
-                    {
-                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                        await Response.WriteAsync("Stream cancelled due to server shutdown");
-                    }
-                    else
+                    bool isClientOrSessionAbort = HttpContext.RequestAborted.IsCancellationRequested
+                        || (sessionToken.IsCancellationRequested && !DrainExpiredToken.IsCancellationRequested);
+                    if (isClientOrSessionAbort)
                     {
                         Response.StatusCode = 499;
                         await Response.WriteAsync("Stream cancelled by client");
+                    }
+                    else
+                    {
+                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                        await Response.WriteAsync(
+                            DrainExpiredToken.IsCancellationRequested
+                                ? "Stream cancelled due to server shutdown"
+                                : "Stream cancelled by server");
                     }
                 }
             }

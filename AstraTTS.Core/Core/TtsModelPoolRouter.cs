@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
@@ -52,6 +53,7 @@ namespace AstraTTS.Core.Core
         private readonly AsyncDisposalQueue _disposalQueue;
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
+        private readonly CancellationTokenSource _shutdownCts = new();
         private bool _disposed;
 
         internal SharedVulkanRuntimeRegistry VulkanRegistry => _vulkanRegistry;
@@ -72,7 +74,8 @@ namespace AstraTTS.Core.Core
             public string ModelId { get; }
             public bool UseEngineV2 { get; }
             public TtsEnginePool Pool { get; }
-            public SemaphoreSlim InitGate { get; } = new(1, 1);
+            public Task? InitTask;            // 受 _gate 保护：单飞共享初始化任务
+            public bool Initializing;         // 受 _gate 保护：共享初始化任务是否仍在运行
             public volatile bool Initialized;
             public volatile Exception? InitError;
             public int InUse;                 // 受 _gate 保护：正在初始化/租借中的请求数
@@ -352,7 +355,7 @@ namespace AstraTTS.Core.Core
                 {
                     if (string.Equals(pair.Key, defaultKey, StringComparison.Ordinal)) continue;
                     var slot = pair.Value;
-                    if (slot.Evicted || slot.InUse > 0 || !slot.Initialized) continue;
+                    if (slot.Evicted || slot.InUse > 0 || slot.Initializing || !slot.Initialized) continue;
                     if (slot.Pool.ActiveLeases > 0) continue;
                     if (utcNow - slot.LastUsedUtc < timeout) continue;
 
@@ -469,6 +472,7 @@ namespace AstraTTS.Core.Core
                             .Where(s => !string.Equals(s.Key, defaultKey, StringComparison.Ordinal)
                                         && !s.Evicted
                                         && s.InUse == 0
+                                        && !s.Initializing
                                         && s.Pool.ActiveLeases == 0)
                             .OrderBy(s => s.LastUsedUtc)
                             .ThenBy(s => s.Key, StringComparer.Ordinal)
@@ -540,41 +544,85 @@ namespace AstraTTS.Core.Core
             if (slot.Initialized && slot.InitError == null)
                 return;
 
-            await slot.InitGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (slot.InitError != null)
-                    throw slot.InitError;
-                if (slot.Initialized)
-                    return;
+            cancellationToken.ThrowIfCancellationRequested();
 
-                try
-                {
-                    await slot.Pool.InitializeAsync(cancellationToken).ConfigureAwait(false);
-                    slot.Initialized = true;
-                }
-                catch (Exception ex)
-                {
-                    // 初始化失败或被取消：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
-                    slot.InitError = ex;
-                    RemoveSlot(slot);
-                    slot.Pool.Dispose();
-                    throw;
-                }
-            }
-            finally
-            {
-                slot.InitGate.Release();
-            }
-        }
-
-        private void RemoveSlot(PoolSlot slot)
-        {
+            Task initTask;
             lock (_gate)
             {
-                slot.Evicted = true;
-                if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
-                    _pools.Remove(slot.Key);
+                if (slot.InitError != null)
+                    ExceptionDispatchInfo.Capture(slot.InitError).Throw();
+                if (slot.Initialized)
+                    return;
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+
+                initTask = slot.InitTask ??= StartSlotInitializationLocked(slot);
+            }
+
+            await initTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            var error = slot.InitError;
+            if (error != null)
+                ExceptionDispatchInfo.Capture(error).Throw();
+        }
+
+        private Task StartSlotInitializationLocked(PoolSlot slot)
+        {
+            slot.Initializing = true;
+            var shutdownToken = _shutdownCts.Token;
+            return Task.Run(() => RunSlotInitializationAsync(slot, shutdownToken));
+        }
+
+        private async Task RunSlotInitializationAsync(PoolSlot slot, CancellationToken shutdownToken)
+        {
+            Exception? error = null;
+            bool shouldDisposePool = false;
+
+            try
+            {
+                await slot.Pool.InitializeAsync(shutdownToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+                shouldDisposePool = true;
+            }
+
+            lock (_gate)
+            {
+                slot.Initializing = false;
+                if (error == null)
+                {
+                    if (_disposed || slot.Evicted)
+                    {
+                        error = new ObjectDisposedException(nameof(TtsModelPoolRouter));
+                        slot.InitError = error;
+                        shouldDisposePool = true;
+                    }
+                    else
+                    {
+                        slot.Initialized = true;
+                        slot.LastUsedUtc = _utcNow();
+                    }
+                }
+                else
+                {
+                    if (_disposed && error is OperationCanceledException && shutdownToken.IsCancellationRequested)
+                    {
+                        error = new ObjectDisposedException(nameof(TtsModelPoolRouter), error);
+                    }
+
+                    // 初始化失败或路由器已销毁：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
+                    slot.InitError = error;
+                    slot.Evicted = true;
+                    if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
+                        _pools.Remove(slot.Key);
+                }
+            }
+
+            if (shouldDisposePool)
+            {
+                try { slot.Pool.Dispose(); } catch { /* best effort */ }
             }
         }
 
@@ -598,13 +646,22 @@ namespace AstraTTS.Core.Core
         public void Dispose()
         {
             List<TtsEnginePool> pools;
+            List<Task> inFlightInits;
             lock (_gate)
             {
                 if (_disposed) return;
                 _disposed = true;
                 pools = _pools.Values.Select(s => s.Pool).ToList();
+                inFlightInits = _pools.Values
+                    .Where(s => s.InitTask != null && !s.InitTask.IsCompleted)
+                    .Select(s => s.InitTask!)
+                    .ToList();
+                foreach (var slot in _pools.Values)
+                    slot.Evicted = true;
                 _pools.Clear();
             }
+
+            try { _shutdownCts.Cancel(); } catch { /* best effort */ }
 
             foreach (var pool in pools)
             {
@@ -616,6 +673,20 @@ namespace AstraTTS.Core.Core
             _disposalQueue.Dispose();
             _bertRegistry.Dispose();
             _vulkanRegistry.Dispose();
+
+            if (inFlightInits.Count == 0)
+            {
+                _shutdownCts.Dispose();
+            }
+            else
+            {
+                _ = Task.WhenAll(inFlightInits).ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    _shutdownCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
 
         /// <summary>
