@@ -423,6 +423,10 @@ class ExportV5IntegrationTests(unittest.TestCase):
         precision: str,
         cancel_perturbation: bool = False,
         verify: bool = True,
+        out_dir: Path | None = None,
+        templates_dir: Path | None = None,
+        gpt_path: Path | None = None,
+        prepared_gpt: dict | None = None,
     ):
         vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
         param_snap = {k: v.detach().clone() for k, v in vits.named_parameters()}
@@ -432,25 +436,37 @@ class ExportV5IntegrationTests(unittest.TestCase):
         vocoder_file = tmp_dir / "dummy_vocoder.pth"
         sovits_file.write_bytes(b"synthetic-sovits")
         vocoder_file.write_bytes(b"synthetic-vocoder")
-        out_dir = tmp_dir / f"out_{precision}_{'verified' if verify else 'noverify'}"
+        if out_dir is None:
+            out_dir = tmp_dir / f"out_{precision}_{'verified' if verify else 'noverify'}"
 
         ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": "v5turbo"}}}
         hps = ckpt["config"]
 
-        with mock.patch.object(V, "bootstrap_upstream", return_value=tmp_dir), \
-             mock.patch.object(V, "detect_version", return_value="v5turbo"), \
-             mock.patch.object(V, "build_vits", return_value=(vits, hps)), \
-             mock.patch.object(V, "build_vocoder", return_value=gen), \
-             mock.patch.object(V, "_make_wrappers", return_value=wrappers), \
-             mock.patch.object(V, "round_modules_to_fp16", side_effect=AssertionError("must not round vits")) as mock_round:
+        patches = [
+            mock.patch.object(V, "bootstrap_upstream", return_value=tmp_dir),
+            mock.patch.object(V, "detect_version", return_value="v5turbo"),
+            mock.patch.object(V, "build_vits", return_value=(vits, hps)),
+            mock.patch.object(V, "build_vocoder", return_value=gen),
+            mock.patch.object(V, "_make_wrappers", return_value=wrappers),
+            mock.patch.object(V, "round_modules_to_fp16", side_effect=AssertionError("must not round vits")),
+        ]
+        if prepared_gpt is not None:
+            patches.append(mock.patch.object(V, "prepare_custom_gpt", return_value=prepared_gpt))
+
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in patches]
+            mock_round = mocks[5]
             result = V.export_v5(
                 sovits_path=str(sovits_file),
                 vocoder_path=str(vocoder_file),
                 out_dir=str(out_dir),
                 model_version="v5turbo",
+                templates_dir=str(templates_dir) if templates_dir is not None else None,
                 verify=verify,
                 ckpt=ckpt,
                 precision=precision,
+                gpt_path=str(gpt_path) if gpt_path is not None else None,
             )
             mock_round.assert_not_called()
 
@@ -544,6 +560,174 @@ class ExportV5IntegrationTests(unittest.TestCase):
             self.assertEqual(cfg["export_options"]["precision"], "fp32")
             self.assertNotIn("fp16_weights_summary", cfg["export_options"])
             self.assertIn("cfm_step_masked_pad_80_to_128", cfg["export_options"]["numeric_check"])
+
+    def test_verification_failure_leaves_populated_out_dir_byte_identical_and_cleans_stage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_populated_fail_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "existing_model"
+            out_dir.mkdir()
+
+            # Populate with pre-existing ONNX files, config.json, safetensors, and user files
+            preexisting = {
+                "v5_frontend.onnx": b"old-frontend-bytes",
+                "vq_encoder.onnx": b"old-vq-bytes",
+                "v5_encp.onnx": b"old-encp-bytes",
+                "cfm_cond.onnx": b"old-cfm-cond-bytes",
+                "cfm_step.onnx": b"old-cfm-step-bytes",
+                "cfm_step_masked.onnx": b"old-cfm-masked-bytes",
+                "vocoder_48k.onnx": b"old-vocoder-bytes",
+                "gpt_encoder.onnx": b"old-gpt-enc-bytes",
+                "gpt_step.onnx": b"old-gpt-step-bytes",
+                "config.json": b'{"model": {"version": "v5turbo"}, "sentinel": "keep-me"}\n',
+                "user_ref.wav": b"RIFF-user-audio-payload",
+            }
+            for name, content in preexisting.items():
+                (out_dir / name).write_bytes(content)
+
+            with self.assertRaises(AssertionError) as ctx:
+                self._run_synthetic_export(
+                    tmp_path,
+                    precision="fp16-weights",
+                    cancel_perturbation=True,
+                    out_dir=out_dir,
+                )
+            self.assertIn("--precision fp32", str(ctx.exception))
+
+            # Every pre-existing file and config.json must remain byte-identical
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), sorted(preexisting.keys()))
+            for name, expected in preexisting.items():
+                self.assertEqual((out_dir / name).read_bytes(), expected, f"{name} was modified on failure")
+
+            # No sibling staging directory left behind
+            leftover_staging = [p for p in tmp_path.iterdir() if ".staging_" in p.name]
+            self.assertEqual(leftover_staging, [], f"leftover staging dirs: {leftover_staging}")
+
+    def test_failure_on_nonexistent_out_dir_leaves_no_out_dir_or_staging_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_nonexistent_fail_") as tmp:
+            tmp_path = Path(tmp)
+            # 1. Verification failure on a non-existent out_dir (including nested missing parent)
+            nested_out = tmp_path / "nested_parent" / "fresh_model"
+            with self.assertRaises(AssertionError):
+                self._run_synthetic_export(
+                    tmp_path,
+                    precision="fp16-weights",
+                    cancel_perturbation=True,
+                    out_dir=nested_out,
+                )
+            self.assertFalse(nested_out.exists(), "out_dir must not be created on verification failure")
+            self.assertFalse(nested_out.parent.exists(), "newly-created empty parent must be cleaned up")
+            self.assertEqual([p for p in tmp_path.rglob("*.staging_*")], [])
+
+            # 2. Checkpoint loading failure on a non-existent out_dir
+            ckpt_fail_out = tmp_path / "ckpt_fail_model"
+            sovits_file = tmp_path / "bad_sovits.pth"
+            vocoder_file = tmp_path / "dummy_vocoder.pth"
+            sovits_file.write_bytes(b"bad")
+            vocoder_file.write_bytes(b"voc")
+            with mock.patch.object(V, "bootstrap_upstream", return_value=tmp_path), \
+                 mock.patch.object(V, "load_checkpoint", side_effect=RuntimeError("corrupt sovits")):
+                with self.assertRaisesRegex(RuntimeError, "corrupt sovits"):
+                    V.export_v5(
+                        sovits_path=str(sovits_file),
+                        vocoder_path=str(vocoder_file),
+                        out_dir=str(ckpt_fail_out),
+                        model_version="v5turbo",
+                    )
+            self.assertFalse(ckpt_fail_out.exists(), "out_dir must not be created on checkpoint load failure")
+            self.assertEqual([p for p in tmp_path.rglob("*.staging_*")], [])
+
+    def test_reexport_without_gpt_restores_shared_template_gpt_and_preserves_user_files(self) -> None:
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        def _make_tiny_gpt_model(tag_val: float) -> onnx.ModelProto:
+            w = np.full((2, 2), tag_val, dtype=np.float32)
+            x_in = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])
+            y_out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])
+            node = helper.make_node("MatMul", ["x", "w"], ["y"])
+            graph = helper.make_graph(
+                [node], "tiny_gpt", [x_in], [y_out], initializer=[numpy_helper.from_array(w, name="w")]
+            )
+            return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+        with tempfile.TemporaryDirectory(prefix="v5_gpt_reexport_") as tmp:
+            tmp_path = Path(tmp)
+            tmpl_dir = tmp_path / "templates"
+            tmpl_dir.mkdir()
+            tmpl_enc = _make_tiny_gpt_model(1.0)
+            tmpl_step = _make_tiny_gpt_model(2.0)
+            onnx.save(tmpl_enc, str(tmpl_dir / "gpt_encoder.onnx"))
+            onnx.save(tmpl_step, str(tmpl_dir / "gpt_step.onnx"))
+            (tmpl_dir / "bert.onnx").write_bytes(b"template-bert")
+            (tmpl_dir / "ssl.onnx").write_bytes(b"template-ssl")
+            (tmpl_dir / "sv_emb.npy").write_bytes(b"template-sv")
+
+            tmpl_enc_bytes = (tmpl_dir / "gpt_encoder.onnx").read_bytes()
+            tmpl_step_bytes = (tmpl_dir / "gpt_step.onnx").read_bytes()
+
+            custom_enc = _make_tiny_gpt_model(9.0)
+            custom_step = _make_tiny_gpt_model(10.0)
+            custom_gpt_ckpt = tmp_path / "custom_voice.ckpt"
+            custom_gpt_ckpt.write_bytes(b"custom-gpt-checkpoint")
+            prepared_gpt = {
+                "gpt_path": str(custom_gpt_ckpt),
+                "gpt_symbols": None,
+                "encoder_model": custom_enc,
+                "step_model": custom_step,
+                "encoder_stats": {"matched": 1, "total": 1, "ratio": 1.0},
+                "step_stats": {"matched": 1, "total": 1, "ratio": 1.0},
+            }
+
+            out_dir = tmp_path / "voice_model"
+
+            # 1. First export with custom --gpt
+            self._run_synthetic_export(
+                tmp_path,
+                precision="fp16-weights",
+                cancel_perturbation=False,
+                verify=False,
+                out_dir=out_dir,
+                templates_dir=tmpl_dir,
+                gpt_path=custom_gpt_ckpt,
+                prepared_gpt=prepared_gpt,
+            )
+            cfg_custom = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_custom["export_options"]["weights"]["gpt_source"], "custom")
+            self.assertNotEqual((out_dir / "gpt_encoder.onnx").read_bytes(), tmpl_enc_bytes)
+            self.assertNotEqual((out_dir / "gpt_step.onnx").read_bytes(), tmpl_step_bytes)
+
+            # Place unrelated user files inside out_dir
+            user_wav = out_dir / "reference_audio.wav"
+            user_note = out_dir / "notes.txt"
+            user_wav.write_bytes(b"RIFF-custom-reference-wav")
+            user_note.write_text("keep this user note", encoding="utf-8")
+
+            # 2. Re-export into the same out_dir WITHOUT --gpt
+            self._run_synthetic_export(
+                tmp_path,
+                precision="fp16-weights",
+                cancel_perturbation=False,
+                verify=False,
+                out_dir=out_dir,
+                templates_dir=tmpl_dir,
+                gpt_path=None,
+            )
+
+            # GPT files must now match shared templates and config.json must record shared_template
+            self.assertEqual((out_dir / "gpt_encoder.onnx").read_bytes(), tmpl_enc_bytes)
+            self.assertEqual((out_dir / "gpt_step.onnx").read_bytes(), tmpl_step_bytes)
+            cfg_shared = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            weights_cfg = cfg_shared["export_options"]["weights"]
+            self.assertEqual(weights_cfg["gpt_source"], "shared_template")
+            self.assertNotIn("gpt", weights_cfg)
+            self.assertNotIn("gpt_sha256", weights_cfg)
+
+            # Unrelated user files must survive untouched
+            self.assertEqual(user_wav.read_bytes(), b"RIFF-custom-reference-wav")
+            self.assertEqual(user_note.read_text(encoding="utf-8"), "keep this user note")
+
+            # No leftover staging directories
+            self.assertEqual([p for p in tmp_path.iterdir() if ".staging_" in p.name], [])
 
 
 def _make_v5_ckpt(declared_version: str | None = None) -> dict:

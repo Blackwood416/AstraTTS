@@ -441,6 +441,36 @@ class V5CustomGptTests(unittest.TestCase):
         self.assertFalse((out_custom / "gpt_encoder.onnx").exists())
         self.assertFalse((out_custom / "gpt_step.onnx").exists())
 
+    def test_copy_shared_models_overwrites_existing_gpt_when_include_gpt_true(self) -> None:
+        tmpl_dir = self.root / "templates_overwrite"
+        enc_tmpl, step_tmpl = _build_synthetic_templates(tmpl_dir)
+        out_dir = self.root / "out_existing_gpt"
+        out_dir.mkdir()
+
+        # Pre-populate with stale custom GPT files and existing non-GPT shared models
+        (out_dir / "gpt_encoder.onnx").write_bytes(b"stale-custom-gpt-encoder")
+        (out_dir / "gpt_step.onnx").write_bytes(b"stale-custom-gpt-step")
+        (out_dir / "bert.onnx").write_bytes(b"existing-bert")
+        (out_dir / "ssl.onnx").write_bytes(b"existing-ssl")
+        (out_dir / "sv_emb.npy").write_bytes(b"existing-sv")
+
+        # include_gpt=False must leave pre-existing custom GPT files untouched
+        v5_export.copy_shared_models(tmpl_dir, out_dir, include_gpt=False)
+        self.assertEqual((out_dir / "gpt_encoder.onnx").read_bytes(), b"stale-custom-gpt-encoder")
+        self.assertEqual((out_dir / "gpt_step.onnx").read_bytes(), b"stale-custom-gpt-step")
+        self.assertEqual((out_dir / "bert.onnx").read_bytes(), b"existing-bert")
+        self.assertEqual((out_dir / "ssl.onnx").read_bytes(), b"existing-ssl")
+        self.assertEqual((out_dir / "sv_emb.npy").read_bytes(), b"existing-sv")
+
+        # include_gpt=True must overwrite pre-existing GPT files with template copies
+        # while keeping existing non-GPT shared files untouched
+        v5_export.copy_shared_models(tmpl_dir, out_dir, include_gpt=True)
+        self.assertEqual((out_dir / "gpt_encoder.onnx").read_bytes(), enc_tmpl.read_bytes())
+        self.assertEqual((out_dir / "gpt_step.onnx").read_bytes(), step_tmpl.read_bytes())
+        self.assertEqual((out_dir / "bert.onnx").read_bytes(), b"existing-bert")
+        self.assertEqual((out_dir / "ssl.onnx").read_bytes(), b"existing-ssl")
+        self.assertEqual((out_dir / "sv_emb.npy").read_bytes(), b"existing-sv")
+
     def test_v2_converter_cli_passes_gpt_to_export_v5_before_native(self) -> None:
         tmpl_dir = self.root / "templates_cli"
         _build_synthetic_templates(tmpl_dir)

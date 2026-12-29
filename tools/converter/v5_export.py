@@ -47,7 +47,9 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -1005,6 +1007,46 @@ def ensure_output_not_templates_dir(out_dir: str | Path, templates_dir: str | Pa
         )
 
 
+def _create_sibling_stage_dir(out_dir: Path) -> tuple[Path, list[Path]]:
+    """Create a temporary staging directory next to ``out_dir`` on the same filesystem.
+
+    Returns ``(stage_dir, created_parents)`` where ``created_parents`` lists any
+    previously non-existent ancestor directories created to host the staging dir,
+    ordered deepest-first so they can be pruned if export fails before publish.
+    """
+    out_abs = Path(os.path.abspath(os.fspath(out_dir)))
+    if out_abs.exists():
+        resolved_out = out_abs.resolve()
+        stage_parent = resolved_out.parent
+        stage_base = resolved_out.name or "v5"
+    else:
+        stage_parent = out_abs.parent
+        stage_base = out_abs.name or "v5"
+
+    created_parents: list[Path] = []
+    if not stage_parent.exists():
+        missing: list[Path] = []
+        cursor = stage_parent
+        while not cursor.exists():
+            missing.append(cursor)
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+        stage_parent.mkdir(parents=True, exist_ok=True)
+        created_parents = missing
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{stage_base}.staging_", dir=str(stage_parent)))
+    return stage_dir, created_parents
+
+
+def _publish_staged_files(stage_dir: Path, out_dir: Path) -> None:
+    """Publish all staged files into ``out_dir`` using ``os.replace``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(stage_dir.iterdir()):
+        if src.is_file():
+            os.replace(src, out_dir / src.name)
+
+
 # ---------------------------------------------------------------------------
 # main conversion
 # ---------------------------------------------------------------------------
@@ -1025,6 +1067,8 @@ def export_v5(
     ensure_output_not_templates_dir(out_dir, templates_dir)
     if precision not in PRECISION_CHOICES:
         raise ValueError(f"precision 必须是 {PRECISION_CHOICES} 之一，收到 {precision!r}")
+    if templates_dir is not None and not Path(templates_dir).is_dir():
+        raise FileNotFoundError(f"共享模型目录不存在: {templates_dir}")
 
     gpt_path = gpt_path.strip() if isinstance(gpt_path, str) and gpt_path.strip() else None
     prepared_gpt = None
@@ -1040,7 +1084,6 @@ def export_v5(
     log.info("上游 checkout: %s", repo)
 
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
 
     if ckpt is None:
         ckpt = load_checkpoint(sovits_path, allow_unsafe_pickle=allow_unsafe_pickle)
@@ -1067,275 +1110,296 @@ def export_v5(
 
     reports = {}
     wrapper_reports = {}
-    out.mkdir(parents=True, exist_ok=True)
 
-    # ---------------- 1. reference frontend ----------------
-    log.info("[1/5] 导出 v5_frontend.onnx")
-    fe = W["RefFrontend"]().eval()
-    n_wav = REF_SR * 2
-    wav = (torch.randn(1, n_wav) * 0.1).clamp(-1, 1)
-    fe_path = str(out / "v5_frontend.onnx")
-    _export(
-        fe, (wav,), fe_path,
-        ["wav"], ["refer_spec", "refer_mel"],
-        {"wav": {1: "n_samples"},
-         "refer_spec": {2: "spec_len"},
-         "refer_mel": {2: "mel_len"}},
-    )
+    stage_dir, created_parents = _create_sibling_stage_dir(out)
+    published = False
+    try:
+        # ---------------- 1. reference frontend ----------------
+        log.info("[1/5] 导出 v5_frontend.onnx")
+        fe = W["RefFrontend"]().eval()
+        n_wav = REF_SR * 2
+        wav = (torch.randn(1, n_wav) * 0.1).clamp(-1, 1)
+        fe_path = str(stage_dir / "v5_frontend.onnx")
+        _export(
+            fe, (wav,), fe_path,
+            ["wav"], ["refer_spec", "refer_mel"],
+            {"wav": {1: "n_samples"},
+             "refer_spec": {2: "spec_len"},
+             "refer_mel": {2: "mel_len"}},
+        )
 
-    # ---------------- 2. VQ encoder ----------------
-    log.info("[2/5] 导出 vq_encoder.onnx")
-    vq = W["VqEncoder"](vits).eval()
-    ssl = torch.randn(1, 768, 200)
-    vq_path = str(out / "vq_encoder.onnx")
-    _export(
-        vq, (ssl,), vq_path,
-        ["ssl_content"], ["codes"],
-        {"ssl_content": {2: "ssl_time"}, "codes": {2: "time"}},
-    )
+        # ---------------- 2. VQ encoder ----------------
+        log.info("[2/5] 导出 vq_encoder.onnx")
+        vq = W["VqEncoder"](vits).eval()
+        ssl = torch.randn(1, 768, 200)
+        vq_path = str(stage_dir / "vq_encoder.onnx")
+        _export(
+            vq, (ssl,), vq_path,
+            ["ssl_content"], ["codes"],
+            {"ssl_content": {2: "ssl_time"}, "codes": {2: "time"}},
+        )
 
-    # ---------------- 3. encp / condition encoder ----------------
-    log.info("[3/5] 导出 v5_encp.onnx")
-    encp = W["EncpEncoder"](vits).eval()
-    ps = torch.randint(0, 700, (1, 1, 40), dtype=torch.long)
-    pp = torch.randint(0, 700, (1, 30), dtype=torch.long)
-    ts = torch.randint(0, 700, (1, 1, 55), dtype=torch.long)
-    tp = torch.randint(0, 700, (1, 45), dtype=torch.long)
-    rspec = torch.rand(1, 1025, 50) * 3
-    encp_path = str(out / "v5_encp.onnx")
-    _export(
-        encp, (ps, pp, ts, tp, rspec), encp_path,
-        ["prompt_semantic", "prompt_phones", "target_semantic", "target_phones", "refer_spec"],
-        ["fea_ref", "fea_todo", "ge"],
-        {
-            "prompt_semantic": {2: "prompt_sem_len"},
-            "prompt_phones": {1: "prompt_text_len"},
-            "target_semantic": {2: "target_sem_len"},
-            "target_phones": {1: "target_text_len"},
-            "refer_spec": {2: "ref_len"},
-            "fea_ref": {2: "fea_ref_len"},
-            "fea_todo": {2: "fea_todo_len"},
-        },
-    )
+        # ---------------- 3. encp / condition encoder ----------------
+        log.info("[3/5] 导出 v5_encp.onnx")
+        encp = W["EncpEncoder"](vits).eval()
+        ps = torch.randint(0, 700, (1, 1, 40), dtype=torch.long)
+        pp = torch.randint(0, 700, (1, 30), dtype=torch.long)
+        ts = torch.randint(0, 700, (1, 1, 55), dtype=torch.long)
+        tp = torch.randint(0, 700, (1, 45), dtype=torch.long)
+        rspec = torch.rand(1, 1025, 50) * 3
+        encp_path = str(stage_dir / "v5_encp.onnx")
+        _export(
+            encp, (ps, pp, ts, tp, rspec), encp_path,
+            ["prompt_semantic", "prompt_phones", "target_semantic", "target_phones", "refer_spec"],
+            ["fea_ref", "fea_todo", "ge"],
+            {
+                "prompt_semantic": {2: "prompt_sem_len"},
+                "prompt_phones": {1: "prompt_text_len"},
+                "target_semantic": {2: "target_sem_len"},
+                "target_phones": {1: "target_text_len"},
+                "refer_spec": {2: "ref_len"},
+                "fea_ref": {2: "fea_ref_len"},
+                "fea_todo": {2: "fea_todo_len"},
+            },
+        )
 
-    # ---------------- 4. CFM 条件预计算 + 单步 ----------------
-    log.info("[4/5] 导出 cfm_cond.onnx / cfm_step.onnx")
-    cond_net = W["CfmCond"](vits.cfm.estimator).eval()
-    cfm = W["CfmStep"](vits.cfm.estimator).eval()
-    T = 80
-    x0 = torch.randn(1, 100, T)
-    px0 = torch.randn(1, 100, T)
-    tt0 = torch.full((1,), 0.25)
-    cond0 = torch.randn(1, T, 512)
-    m0 = torch.ones(1, T)
-    st0, nst0 = cond_net(px0, cond0)
-    _export(
-        cond_net, (px0, cond0), str(out / "cfm_cond.onnx"),
-        ["prompt_x", "condition"], ["static", "negative_static"],
-        {
-            "prompt_x": {2: "frames"},
-            "condition": {1: "frames"},
-            "static": {1: "frames"},
-            "negative_static": {1: "frames"},
-        },
-        opset=18,
-    )
+        # ---------------- 4. CFM 条件预计算 + 单步 ----------------
+        log.info("[4/5] 导出 cfm_cond.onnx / cfm_step.onnx")
+        cond_net = W["CfmCond"](vits.cfm.estimator).eval()
+        cfm = W["CfmStep"](vits.cfm.estimator).eval()
+        T = 80
+        x0 = torch.randn(1, 100, T)
+        px0 = torch.randn(1, 100, T)
+        tt0 = torch.full((1,), 0.25)
+        cond0 = torch.randn(1, T, 512)
+        m0 = torch.ones(1, T)
+        st0, nst0 = cond_net(px0, cond0)
+        cond_path = str(stage_dir / "cfm_cond.onnx")
+        _export(
+            cond_net, (px0, cond0), cond_path,
+            ["prompt_x", "condition"], ["static", "negative_static"],
+            {
+                "prompt_x": {2: "frames"},
+                "condition": {1: "frames"},
+                "static": {1: "frames"},
+                "negative_static": {1: "frames"},
+            },
+            opset=18,
+        )
 
-    cfm_path = str(out / "cfm_step.onnx")
-    _export(
-        cfm, (x0, tt0, st0), cfm_path,
-        ["x", "t", "static"], ["velocity"],
-        {
-            "x": {2: "frames"},
-            "static": {1: "frames"},
-            "velocity": {2: "frames"},
-        },
-        opset=18,
-    )
+        cfm_path = str(stage_dir / "cfm_step.onnx")
+        _export(
+            cfm, (x0, tt0, st0), cfm_path,
+            ["x", "t", "static"], ["velocity"],
+            {
+                "x": {2: "frames"},
+                "static": {1: "frames"},
+                "velocity": {2: "frames"},
+            },
+            opset=18,
+        )
 
-    # ---------------- CFG / static-cache 等价性门禁 ----------------
-    _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], wrapper_reports)
+        # ---------------- CFG / static-cache 等价性门禁 ----------------
+        _assert_cfm_step_matches_upstream(vits, cond_net, cfm, W["torch"], wrapper_reports)
 
-    # ---------------- 4b. 带 padding mask 的变体（定长桶专用） ----------------
-    cfm_masked = W["CfmStepMasked"](vits.cfm.estimator).eval()
-    cfm_masked_path = str(out / "cfm_step_masked.onnx")
-    _export(
-        cfm_masked, (x0, tt0, st0, m0), cfm_masked_path,
-        ["x", "t", "static", "mask"], ["velocity"],
-        {
-            "x": {2: "frames"},
-            "static": {1: "frames"},
-            "mask": {1: "frames"},
-            "velocity": {2: "frames"},
-        },
-        opset=18,
-    )
-    _assert_masked_equals_padded(cfm, cfm_masked, W["torch"], wrapper_reports)
+        # ---------------- 4b. 带 padding mask 的变体（定长桶专用） ----------------
+        cfm_masked = W["CfmStepMasked"](vits.cfm.estimator).eval()
+        cfm_masked_path = str(stage_dir / "cfm_step_masked.onnx")
+        _export(
+            cfm_masked, (x0, tt0, st0, m0), cfm_masked_path,
+            ["x", "t", "static", "mask"], ["velocity"],
+            {
+                "x": {2: "frames"},
+                "static": {1: "frames"},
+                "mask": {1: "frames"},
+                "velocity": {2: "frames"},
+            },
+            opset=18,
+        )
+        _assert_masked_equals_padded(cfm, cfm_masked, W["torch"], wrapper_reports)
 
-    # ---------------- 5. 48 kHz vocoder ----------------
-    log.info("[5/5] 导出 vocoder_48k.onnx")
-    voc = W["VocoderGraph"](gen).eval()
-    mel0 = torch.randn(1, 100, 60) * 2
-    voc_path = str(out / "vocoder_48k.onnx")
-    _export(
-        voc, (mel0,), voc_path,
-        ["mel"], ["audio"],
-        {"mel": {2: "mel_frames"}, "audio": {2: "n_samples"}},
-    )
+        # ---------------- 5. 48 kHz vocoder ----------------
+        log.info("[5/5] 导出 vocoder_48k.onnx")
+        voc = W["VocoderGraph"](gen).eval()
+        mel0 = torch.randn(1, 100, 60) * 2
+        voc_path = str(stage_dir / "vocoder_48k.onnx")
+        _export(
+            voc, (mel0,), voc_path,
+            ["mel"], ["audio"],
+            {"mel": {2: "mel_frames"}, "audio": {2: "n_samples"}},
+        )
 
-    # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
-    fp16_summary = {}
-    if precision == "fp16-weights":
-        total_before = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
-            "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
-        for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx", "cfm_cond.onnx"):
-            if name in FP16_WEIGHT_SKIP:
-                continue
-            src = out / name
-            stats = shrink_weights_to_fp16(str(src))
-            fp16_summary[name] = stats
-            log.info(
-                "  %-18s fp16 权重: 转换 %d 个, 跳过 %d 个 (保留 fp32), %.1f -> %.1f MB",
-                name,
-                stats["converted"],
-                stats["skipped"],
-                stats["bytes_before"] / 1048576,
-                stats["bytes_after"] / 1048576,
-            )
-        total_after = sum(os.path.getsize(out / n) for n in (
-            "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
-            "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
-        log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
-
-    # ---------------- numeric verification against PyTorch ----------------
-    if verify:
-        log.info("ORT / PyTorch 数值对齐检查")
-        with torch.inference_mode():
-            for n in (REF_SR, int(REF_SR * 1.37)):
-                w = (torch.randn(1, n) * 0.1).clamp(-1, 1)
-                ref_s, ref_m = fe(w)
-                got = _ort_session(fe_path).run(None, {"wav": w.numpy()})
-                reports["v5_frontend_%d" % n] = max(
-                    _check("refer_spec", ref_s.numpy(), got[0], subgraph="v5_frontend.onnx", precision=precision),
-                    _check("refer_mel", ref_m.numpy(), got[1], subgraph="v5_frontend.onnx", precision=precision),
+        # ---------------- 精度压缩（权重 fp16 + fp32 计算）----------------
+        fp16_summary = {}
+        if precision == "fp16-weights":
+            total_before = sum(os.path.getsize(stage_dir / n) for n in (
+                "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
+                "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+            for name in ("vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx", "cfm_cond.onnx"):
+                if name in FP16_WEIGHT_SKIP:
+                    continue
+                src = stage_dir / name
+                stats = shrink_weights_to_fp16(str(src))
+                fp16_summary[name] = stats
+                log.info(
+                    "  %-18s fp16 权重: 转换 %d 个, 跳过 %d 个 (保留 fp32), %.1f -> %.1f MB",
+                    name,
+                    stats["converted"],
+                    stats["skipped"],
+                    stats["bytes_before"] / 1048576,
+                    stats["bytes_after"] / 1048576,
                 )
+            total_after = sum(os.path.getsize(stage_dir / n) for n in (
+                "vq_encoder.onnx", "v5_encp.onnx", "cfm_step.onnx", "cfm_step_masked.onnx",
+                "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
+            log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
 
-            vq_sess = _ort_session(vq_path)
-            for n in (200, 333):
-                s = torch.randn(1, 768, n)
-                ref_c = vq(s)
-                got_c = vq_sess.run(None, {"ssl_content": s.numpy()})[0]
-                if not (ref_c.numpy() == got_c).all():
-                    msg = "vq_encoder.onnx (codes): codes 与 PyTorch 不一致"
-                    if precision == "fp16-weights":
-                        msg += "（fp16-weights 量化漂移导致离散码不一致，请改用 --precision fp32 重试）"
-                    raise AssertionError(msg)
-                reports[f"vq_encoder_{n}"] = 0.0
-                log.info("  %-14s shape=%-18s codes 完全一致", "codes", str(ref_c.shape))
+        # ---------------- numeric verification against PyTorch ----------------
+        if verify:
+            log.info("ORT / PyTorch 数值对齐检查")
+            with torch.inference_mode():
+                fe_sess = _ort_session(fe_path)
+                for n in (REF_SR, int(REF_SR * 1.37)):
+                    w = (torch.randn(1, n) * 0.1).clamp(-1, 1)
+                    ref_s, ref_m = fe(w)
+                    got = fe_sess.run(None, {"wav": w.numpy()})
+                    reports["v5_frontend_%d" % n] = max(
+                        _check("refer_spec", ref_s.numpy(), got[0], subgraph="v5_frontend.onnx", precision=precision),
+                        _check("refer_mel", ref_m.numpy(), got[1], subgraph="v5_frontend.onnx", precision=precision),
+                    )
+                del fe_sess
 
-            encp_sess = _ort_session(encp_path)
-            for (p_tok, p_txt, t_tok, t_txt, r_len) in (
-                (40, 30, 55, 45, 50),
-                (17, 13, 96, 71, 137),
-            ):
-                a = torch.randint(0, 700, (1, 1, p_tok), dtype=torch.long)
-                b = torch.randint(0, 700, (1, p_txt), dtype=torch.long)
-                c = torch.randint(0, 700, (1, 1, t_tok), dtype=torch.long)
-                d = torch.randint(0, 700, (1, t_txt), dtype=torch.long)
-                e = torch.rand(1, 1025, r_len) * 3
-                refs = encp(a, b, c, d, e)
-                gots = encp_sess.run(None, {
-                    "prompt_semantic": a.numpy(), "prompt_phones": b.numpy(),
-                    "target_semantic": c.numpy(), "target_phones": d.numpy(),
-                    "refer_spec": e.numpy(),
-                })
-                tag = f"ref_len{r_len}"
-                reports["encp_fearef_" + tag] = _check(
-                    "fea_ref", refs[0].numpy(), gots[0], subgraph="v5_encp.onnx", precision=precision)
-                reports["encp_featodo_" + tag] = _check(
-                    "fea_todo", refs[1].numpy(), gots[1], subgraph="v5_encp.onnx", precision=precision)
-                reports["encp_ge_" + tag] = _check(
-                    "ge", refs[2].numpy(), gots[2], subgraph="v5_encp.onnx", precision=precision)
+                vq_sess = _ort_session(vq_path)
+                for n in (200, 333):
+                    s = torch.randn(1, 768, n)
+                    ref_c = vq(s)
+                    got_c = vq_sess.run(None, {"ssl_content": s.numpy()})[0]
+                    if not (ref_c.numpy() == got_c).all():
+                        msg = "vq_encoder.onnx (codes): codes 与 PyTorch 不一致"
+                        if precision == "fp16-weights":
+                            msg += "（fp16-weights 量化漂移导致离散码不一致，请改用 --precision fp32 重试）"
+                        raise AssertionError(msg)
+                    reports[f"vq_encoder_{n}"] = 0.0
+                    log.info("  %-14s shape=%-18s codes 完全一致", "codes", str(ref_c.shape))
+                del vq_sess
 
-            cfm_sess = _ort_session(cfm_path)
-            cfm_masked_sess = _ort_session(cfm_masked_path)
-            cond_sess = _ort_session(str(out / "cfm_cond.onnx"))
-            for frames, pad_to in ((80, 128), (173, 192)):
-                xx = torch.randn(1, 100, frames)
-                pxx = torch.randn(1, 100, frames)
-                pxx[..., 33:] = 0
-                tv = torch.full((1,), 0.5)
-                cc = torch.randn(1, frames, 512)
-                st, nst = cond_net(pxx, cc)
-                rv = cfm(xx, tv, st)
-                gst, gnst = cond_sess.run(None, {"prompt_x": pxx.numpy(), "condition": cc.numpy()})
-                reports[f"cfm_cond_{frames}"] = _check(
-                    "static", st.numpy(), gst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
-                reports[f"cfm_cond_neg_{frames}"] = _check(
-                    "negative_static", nst.numpy(), gnst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
-                gv = cfm_sess.run(None, {
-                    "x": xx.numpy(), "t": tv.numpy(), "static": gst,
-                })[0]
-                reports[f"cfm_step_{frames}"] = _check(
-                    "velocity", rv.numpy(), gv, subgraph="cfm_step.onnx", precision=precision)
+                encp_sess = _ort_session(encp_path)
+                for (p_tok, p_txt, t_tok, t_txt, r_len) in (
+                    (40, 30, 55, 45, 50),
+                    (17, 13, 96, 71, 137),
+                ):
+                    a = torch.randint(0, 700, (1, 1, p_tok), dtype=torch.long)
+                    b = torch.randint(0, 700, (1, p_txt), dtype=torch.long)
+                    c = torch.randint(0, 700, (1, 1, t_tok), dtype=torch.long)
+                    d = torch.randint(0, 700, (1, t_txt), dtype=torch.long)
+                    e = torch.rand(1, 1025, r_len) * 3
+                    refs = encp(a, b, c, d, e)
+                    gots = encp_sess.run(None, {
+                        "prompt_semantic": a.numpy(), "prompt_phones": b.numpy(),
+                        "target_semantic": c.numpy(), "target_phones": d.numpy(),
+                        "refer_spec": e.numpy(),
+                    })
+                    tag = f"ref_len{r_len}"
+                    reports["encp_fearef_" + tag] = _check(
+                        "fea_ref", refs[0].numpy(), gots[0], subgraph="v5_encp.onnx", precision=precision)
+                    reports["encp_featodo_" + tag] = _check(
+                        "fea_todo", refs[1].numpy(), gots[1], subgraph="v5_encp.onnx", precision=precision)
+                    reports["encp_ge_" + tag] = _check(
+                        "ge", refs[2].numpy(), gots[2], subgraph="v5_encp.onnx", precision=precision)
+                del encp_sess
 
-                ones = np.ones((1, frames), dtype=np.float32)
-                gm_ones = cfm_masked_sess.run(None, {
-                    "x": xx.numpy(), "t": tv.numpy(), "static": gst, "mask": ones,
-                })[0]
-                reports[f"cfm_step_masked_ones_{frames}"] = _check(
-                    "velocity", rv.numpy(), gm_ones, subgraph="cfm_step_masked.onnx", precision=precision)
+                cfm_sess = _ort_session(cfm_path)
+                cfm_masked_sess = _ort_session(cfm_masked_path)
+                cond_sess = _ort_session(cond_path)
+                for frames, pad_to in ((80, 128), (173, 192)):
+                    xx = torch.randn(1, 100, frames)
+                    pxx = torch.randn(1, 100, frames)
+                    pxx[..., 33:] = 0
+                    tv = torch.full((1,), 0.5)
+                    cc = torch.randn(1, frames, 512)
+                    st, nst = cond_net(pxx, cc)
+                    rv = cfm(xx, tv, st)
+                    gst, gnst = cond_sess.run(None, {"prompt_x": pxx.numpy(), "condition": cc.numpy()})
+                    reports[f"cfm_cond_{frames}"] = _check(
+                        "static", st.numpy(), gst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
+                    reports[f"cfm_cond_neg_{frames}"] = _check(
+                        "negative_static", nst.numpy(), gnst, tol=5e-3, subgraph="cfm_cond.onnx", precision=precision)
+                    gv = cfm_sess.run(None, {
+                        "x": xx.numpy(), "t": tv.numpy(), "static": gst,
+                    })[0]
+                    reports[f"cfm_step_{frames}"] = _check(
+                        "velocity", rv.numpy(), gv, subgraph="cfm_step.onnx", precision=precision)
 
-                xp = np.zeros((1, 100, pad_to), dtype=np.float32)
-                xp[..., :frames] = xx.numpy()
-                sp = np.zeros((1, pad_to, gst.shape[-1]), dtype=np.float32)
-                sp[:, :frames] = gst
-                mp = np.zeros((1, pad_to), dtype=np.float32)
-                mp[:, :frames] = 1.0
-                gm_pad = cfm_masked_sess.run(None, {
-                    "x": xp, "t": tv.numpy(), "static": sp, "mask": mp,
-                })[0][..., :frames]
-                reports[f"cfm_step_masked_pad_{frames}_to_{pad_to}"] = _check(
-                    "velocity", rv.numpy(), gm_pad, subgraph="cfm_step_masked.onnx", precision=precision)
+                    ones = np.ones((1, frames), dtype=np.float32)
+                    gm_ones = cfm_masked_sess.run(None, {
+                        "x": xx.numpy(), "t": tv.numpy(), "static": gst, "mask": ones,
+                    })[0]
+                    reports[f"cfm_step_masked_ones_{frames}"] = _check(
+                        "velocity", rv.numpy(), gm_ones, subgraph="cfm_step_masked.onnx", precision=precision)
 
-            voc_sess = _ort_session(voc_path)
-            for frames in (60, 131):
-                mm = torch.randn(1, 100, frames) * 2
-                ra = voc(mm)
-                ga = voc_sess.run(None, {"mel": mm.numpy()})[0]
-                reports[f"vocoder_{frames}"] = _check(
-                    "audio", ra.numpy(), ga, tol=5e-3, subgraph="vocoder_48k.onnx", precision=precision)
+                    xp = np.zeros((1, 100, pad_to), dtype=np.float32)
+                    xp[..., :frames] = xx.numpy()
+                    sp = np.zeros((1, pad_to, gst.shape[-1]), dtype=np.float32)
+                    sp[:, :frames] = gst
+                    mp = np.zeros((1, pad_to), dtype=np.float32)
+                    mp[:, :frames] = 1.0
+                    gm_pad = cfm_masked_sess.run(None, {
+                        "x": xp, "t": tv.numpy(), "static": sp, "mask": mp,
+                    })[0][..., :frames]
+                    reports[f"cfm_step_masked_pad_{frames}_to_{pad_to}"] = _check(
+                        "velocity", rv.numpy(), gm_pad, subgraph="cfm_step_masked.onnx", precision=precision)
+                del cfm_sess, cfm_masked_sess, cond_sess
 
-    # ---------------- custom GPT ONNX ----------------
-    if prepared_gpt is not None:
-        import onnx
+                voc_sess = _ort_session(voc_path)
+                for frames in (60, 131):
+                    mm = torch.randn(1, 100, frames) * 2
+                    ra = voc(mm)
+                    ga = voc_sess.run(None, {"mel": mm.numpy()})[0]
+                    reports[f"vocoder_{frames}"] = _check(
+                        "audio", ra.numpy(), ga, tol=5e-3, subgraph="vocoder_48k.onnx", precision=precision)
+                del voc_sess
 
-        enc_out = out / "gpt_encoder.onnx"
-        step_out = out / "gpt_step.onnx"
-        onnx.save(prepared_gpt["encoder_model"], str(enc_out))
-        onnx.save(prepared_gpt["step_model"], str(step_out))
-        log.info("已写入自定义 GPT 子图: %s, %s", enc_out.name, step_out.name)
+        # ---------------- custom GPT ONNX ----------------
+        if prepared_gpt is not None:
+            import onnx
 
-    # ---------------- config.json ----------------
-    write_config(
-        out,
-        ckpt,
-        hps,
-        version,
-        sovits_path,
-        vocoder_path,
-        reports,
-        precision,
-        fp16_summary=fp16_summary,
-        gpt_path=gpt_path,
-        verify=verify,
-        wrapper_reports=wrapper_reports,
-    )
+            enc_out = stage_dir / "gpt_encoder.onnx"
+            step_out = stage_dir / "gpt_step.onnx"
+            onnx.save(prepared_gpt["encoder_model"], str(enc_out))
+            onnx.save(prepared_gpt["step_model"], str(step_out))
+            log.info("已写入自定义 GPT 子图: %s, %s", enc_out.name, step_out.name)
 
-    # ---------------- shared base models ----------------
-    if templates_dir:
-        copy_shared_models(Path(templates_dir), out, include_gpt=(prepared_gpt is None))
+        # ---------------- config.json ----------------
+        write_config(
+            stage_dir,
+            ckpt,
+            hps,
+            version,
+            sovits_path,
+            vocoder_path,
+            reports,
+            precision,
+            fp16_summary=fp16_summary,
+            gpt_path=gpt_path,
+            verify=verify,
+            wrapper_reports=wrapper_reports,
+        )
+
+        # ---------------- shared base models ----------------
+        if templates_dir:
+            copy_shared_models(Path(templates_dir), stage_dir, include_gpt=(prepared_gpt is None))
+
+        # ---------------- atomic publish ----------------
+        _publish_staged_files(stage_dir, out)
+        published = True
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not published:
+            for parent in created_parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
 
     log.info("\n✅ V5 真实模型导出完成: %s", out.resolve())
     return {
@@ -1532,15 +1596,14 @@ GPT_SHARED_MODELS = ("gpt_encoder.onnx", "gpt_step.onnx")
 
 
 def copy_shared_models(templates: Path, out: Path, include_gpt: bool = True) -> None:
-    import shutil
-
     if not templates.is_dir():
         raise FileNotFoundError(f"共享模型目录不存在: {templates}")
     names = SHARED_MODELS if include_gpt else [n for n in SHARED_MODELS if n not in GPT_SHARED_MODELS]
     for name in names:
         src = templates / name
         dst = out / name
-        if src.is_file() and not dst.exists():
+        overwrite = include_gpt and name in GPT_SHARED_MODELS
+        if src.is_file() and (overwrite or not dst.exists()):
             log.info("复制共享模型: %s", name)
             shutil.copy2(src, dst)
 
