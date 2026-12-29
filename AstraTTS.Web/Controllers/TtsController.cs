@@ -1085,6 +1085,9 @@ namespace AstraTTS.Web.Controllers
                 PreserveFrozenConfigFields(newConfig, current);
                 newConfig.ApplyEnvironmentOverrides();
 
+                if (!WebInputValidation.TryValidateConfigForMutation(newConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
+
                 var previousConfig = current.Clone();
                 var updatedConfig = newConfig.Clone();
                 await ApplyAndSaveConfigAsync(updatedConfig, previousConfig, TTSConfig.LoadedPath);
@@ -1357,24 +1360,15 @@ namespace AstraTTS.Web.Controllers
         public async Task<IActionResult> AddOrUpdateAvatar([FromBody] Avatar avatar)
         {
             if (avatar is null)
-                return BadRequest(new { error = "Avatar body is required.", message = "Avatar body is required." });
-            if (!WebInputValidation.IsValidResourceId(avatar.Id))
-                return BadRequest(new
-                {
-                    error = "Avatar ID is required and may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
-                    message = "Invalid avatar ID."
-                });
-            if (avatar.References != null && avatar.References.Any(r => r == null || !WebInputValidation.IsValidResourceId(r.Id)))
-                return BadRequest(new
-                {
-                    error = "Reference IDs may only contain letters, digits, '_', '-', '.' (no path separators or '..').",
-                    message = "Invalid reference ID."
-                });
+                return BadRequest(new { success = false, error = "Avatar body is required.", message = "Avatar body is required." });
 
             await _configMutationLock.WaitAsync();
             try
             {
                 var updatedConfig = _sdk.Config.Clone();
+                if (!WebInputValidation.TryValidateAvatarForMutation(avatar, updatedConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
+
                 var existing = updatedConfig.Avatars.Find(a => a.Id == avatar.Id);
                 if (existing != null)
                 {
@@ -1431,15 +1425,13 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("avatars/{avatarId}/references")]
         public async Task<IActionResult> AddReference(string avatarId, [FromBody] ReferenceAudio reference)
         {
-            if (!WebInputValidation.IsValidResourceId(avatarId))
-                return BadRequest(new { error = "Invalid avatar ID.", message = "Invalid avatar ID." });
-            if (reference is null || !WebInputValidation.IsValidResourceId(reference.Id))
-                return BadRequest(new { error = "Invalid reference ID.", message = "Invalid reference ID." });
-
             await _configMutationLock.WaitAsync();
             try
             {
                 var updatedConfig = _sdk.Config.Clone();
+                if (!WebInputValidation.TryValidateReferenceForMutation(avatarId, reference, updatedConfig, out var validationError))
+                    return BadRequest(new { success = false, error = validationError, message = validationError });
+
                 var avatar = updatedConfig.Avatars.Find(a => a.Id == avatarId);
                 if (avatar == null) return NotFound($"Avatar '{avatarId}' not found.");
 

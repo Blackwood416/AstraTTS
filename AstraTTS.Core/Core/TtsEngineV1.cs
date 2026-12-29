@@ -158,13 +158,17 @@ namespace AstraTTS.Core.Core
             string refPath;
             string refText;
             string? refLanguage;
+            string resolvedAvatarId;
+            string resolvedReferenceId;
 
             if (avatar != null)
             {
                 var reference = avatar.GetReference(referenceId);
                 if (reference != null)
                 {
-                    refPath = reference.GetFullAudioPath(_config.AvatarsDir, avatarId);
+                    resolvedAvatarId = avatar.Id;
+                    resolvedReferenceId = reference.Id;
+                    refPath = reference.GetFullAudioPath(_config.AvatarsDir, avatar.Id);
                     refText = reference.Text;
                     refLanguage = reference.Language;
                 }
@@ -183,9 +187,10 @@ namespace AstraTTS.Core.Core
             // 自动补全语言标签
             refLanguage = DetectReferenceLanguage(refText, refLanguage);
 
-            if (!File.Exists(refPath))
+            if (string.IsNullOrWhiteSpace(refPath) || !File.Exists(refPath))
             {
-                throw new FileNotFoundException($"参考音频文件不存在: {refPath}。请检查 config.json 中的 Avatars 配置。");
+                throw new FileNotFoundException(
+                    $"参考音频文件不存在（音色 '{resolvedAvatarId}'，参考音频 '{resolvedReferenceId}'）。请检查配置中的 Avatars。");
             }
 
             _refAudio16k = AudioHelper.ReadWav(refPath, 16000);
