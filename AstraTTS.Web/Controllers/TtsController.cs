@@ -1780,9 +1780,7 @@ namespace AstraTTS.Web.Controllers
             var shellsDir = Path.Combine(converterDir, "templates");
             var templatesV2 = Path.Combine(_sdk.Config.ResourcesDir, "models_v2", "default");
 
-            bool isPythonAvailable = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
-                ? System.IO.File.Exists(pythonPath)
-                : (!Path.IsPathRooted(pythonPath) || System.IO.File.Exists(pythonPath)); // 系统 python3/python 按 PATH 解析，由调用方实际验证
+            bool isPythonAvailable = ConverterPythonPolicy.IsExecutableAvailable(pythonPath);
 
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
@@ -1794,6 +1792,7 @@ namespace AstraTTS.Web.Controllers
             return Ok(new
             {
                 available = v1Available,
+                pythonAvailable = isPythonAvailable,
                 pythonPath,
                 scriptPath = v1Script,
                 shellsDir,

@@ -311,6 +311,108 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public async Task GetCatalogAsync_DefaultRunner_WhenUnrootedPythonMissingFromPath_ReportsUnavailableWithoutSpawningProcess()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            temp.WriteV2Model("m2", V5ConfigJson);
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+            temp.Config.ConverterPython = "python3";
+
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(string.Empty);
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            var status = service.GetVerifierStatus();
+            Assert.False(status.Available);
+            Assert.Contains("Python", status.Error);
+
+            var catalog = await service.GetCatalogAsync(refresh: true, CancellationToken.None);
+            Assert.False(catalog.VerifierAvailable);
+            Assert.False(string.IsNullOrWhiteSpace(catalog.VerifierError));
+            Assert.Equal(2, catalog.Count);
+            Assert.All(catalog.Models, m =>
+            {
+                Assert.False(m.Valid);
+                Assert.False(m.ValidationAvailable);
+                Assert.Contains("Python", m.ValidationError);
+                Assert.DoesNotContain("Failed to start", m.ValidationError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
+        [SkippableFact]
+        public async Task GetCatalogAsync_OnNonWindows_WhenPythonOnPathIsNotExecutable_ReportsUnavailableWithoutSpawningProcess()
+        {
+            Skip.If(OperatingSystem.IsWindows(), "Non-Windows-only test");
+            Skip.If(File.Exists("/opt/venv/bin/python3"), "Host has /opt/venv/bin/python3");
+
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+
+            var pathDir = Path.Combine(temp.Root, "fake-path");
+            Directory.CreateDirectory(pathDir);
+            var nonExecPython = Path.Combine(pathDir, "python3");
+            File.WriteAllText(nonExecPython, "#!/bin/sh\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(nonExecPython,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                    UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(pathDir);
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            Assert.False(ModelCatalogService.TryResolveVerifierPython(converterDir, null, out _, out var resolveError));
+            Assert.Contains("python3", resolveError, StringComparison.OrdinalIgnoreCase);
+
+            var catalog = await service.GetCatalogAsync(refresh: true, CancellationToken.None);
+            Assert.False(catalog.VerifierAvailable);
+            Assert.False(string.IsNullOrWhiteSpace(catalog.VerifierError));
+            var entry = Assert.Single(catalog.Models);
+            Assert.False(entry.Valid);
+            Assert.False(entry.ValidationAvailable);
+            Assert.DoesNotContain("Failed to start", entry.ValidationError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void TryResolveVerifierPython_UnrootedCommand_WhenExecutableOnPath_ReturnsTrue()
+        {
+            using var temp = new TempResources();
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+
+            var pathDir = Path.Combine(temp.Root, "fake-path");
+            Directory.CreateDirectory(pathDir);
+            var execPython = Path.Combine(pathDir, OperatingSystem.IsWindows() ? "python3.exe" : "python3");
+            File.WriteAllText(execPython, "#!/bin/sh\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(execPython,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            temp.Config.ConverterPython = "python3";
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(pathDir);
+
+            Assert.True(ModelCatalogService.TryResolveVerifierPython(converterDir, "python3", out var resolved, out var error));
+            Assert.Equal("python3", resolved);
+            Assert.Null(error);
+
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+            var status = service.GetVerifierStatus();
+            Assert.True(status.Available);
+            Assert.Null(status.Error);
+        }
+
+        [Fact]
         public async Task GetModelAsync_VerifierThrows_ReturnsUnavailable()
         {
             using var temp = new TempResources();
