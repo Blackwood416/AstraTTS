@@ -88,14 +88,26 @@ def detect_format(model_dir: Path, templates: Path | None, explicit: str | None)
     if config_path.is_file():
         try:
             config = json.loads(config_path.read_text(encoding="utf-8"))
-            version = str(config.get("version") or config.get("model_version") or "").lower()
-            if version.startswith("v5"):
-                return "v5"
-            if version.startswith("v2"):
-                return "v2"
-            export_opts = config.get("export_options") or {}
-            if export_opts.get("model_version"):
-                return "v5"
+            if isinstance(config, dict):
+                model = config.get("model")
+                model_version = (
+                    model.get("version")
+                    if isinstance(model, dict) and isinstance(model.get("version"), str)
+                    else None
+                )
+                version = str(
+                    model_version
+                    or config.get("version")
+                    or config.get("model_version")
+                    or ""
+                ).strip().lower()
+                if version.startswith("v5"):
+                    return "v5"
+                if version.startswith("v2"):
+                    return "v2"
+                export_opts = config.get("export_options")
+                if isinstance(export_opts, dict) and export_opts.get("model_version"):
+                    return "v5"
         except Exception:
             pass
     if templates is not None and (templates / "sovits.onnx").is_file() and not (model_dir / "cfm_step.onnx").is_file():
@@ -305,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="skip post-conversion model directory verification")
     parser.add_argument("--allow-template-sv-emb", action="store_true",
                         help="explicitly allow copying template sv_emb.npy when missing")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true",
+                        help="CLI-only opt-in: allow weights_only=False fallback for trusted legacy checkpoints")
     args = parser.parse_args(argv)
 
     templates = args.templates
@@ -323,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
             only=only,
             verify=not args.skip_verify,
             allow_template_sv_emb=args.allow_template_sv_emb,
+            allow_unsafe_pickle=args.allow_unsafe_pickle,
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI surface
