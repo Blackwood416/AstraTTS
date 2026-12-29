@@ -173,6 +173,160 @@ namespace AstraTTS.Tests
             Assert.Equal(new[] { "K", "OW1", "D", "EH2", "K", "S" }, codex.Phones);
         }
 
+        [Fact]
+        public void Process_SingleQuotedWords_MatchUnquotedPhonemesAndWord2Ph()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "hello HH AH0 L OW1",
+                "world W ER1 L D",
+                "use Y UW1 Z",
+                "the DH AH0",
+                "command K AH0 M AE1 N D"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            var unquoted = g2p.Process("hello");
+            var asciiQuoted = g2p.Process("'hello'");
+            var curlyQuoted = g2p.Process("‘hello’");
+
+            Assert.Equal(unquoted.Phones, asciiQuoted.Phones);
+            Assert.Equal(unquoted.PhoneIds, asciiQuoted.PhoneIds);
+            Assert.Equal(unquoted.Word2Ph, asciiQuoted.Word2Ph);
+            Assert.Equal(unquoted.Phones, curlyQuoted.Phones);
+            Assert.Equal(unquoted.PhoneIds, curlyQuoted.PhoneIds);
+            Assert.Equal(unquoted.Word2Ph, curlyQuoted.Word2Ph);
+
+            var sentenceUnquoted = g2p.Process("Use the hello world command");
+            var sentenceAsciiQuoted = g2p.Process("Use the 'hello world' command");
+            var sentenceCurlyQuoted = g2p.Process("Use the ‘hello world’ command");
+
+            Assert.Equal(sentenceUnquoted.Phones, sentenceAsciiQuoted.Phones);
+            Assert.Equal(sentenceUnquoted.Word2Ph, sentenceAsciiQuoted.Word2Ph);
+            Assert.Equal(sentenceUnquoted.Phones, sentenceCurlyQuoted.Phones);
+            Assert.Equal(sentenceUnquoted.Word2Ph, sentenceCurlyQuoted.Word2Ph);
+            Assert.DoesNotContain("SP", sentenceAsciiQuoted.Phones);
+            Assert.Equal(sentenceAsciiQuoted.Phones.Count, sentenceAsciiQuoted.Word2Ph.Sum());
+        }
+
+        [Fact]
+        public void Process_QuotedHomographs_ReceiveSamePosTagsAndPhonemesAsUnquoted()
+        {
+            using var temp = new TempTestDir();
+            string posDir = temp.CreateSubDir("pos_quoted");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.weights.json"), "{}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.tagdict.json"),
+                "{\"I\":\"PRP\",\"read\":\"VBP\",\"it\":\"PRP\",\"yesterday\":\"NN\",\"will\":\"MD\"}");
+            File.WriteAllText(Path.Combine(posDir, "averaged_perceptron_tagger_eng.classes.json"),
+                "[\"NN\",\"VBP\",\"VB\",\"VBD\"]");
+
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "i AY1",
+                "it IH1 T",
+                "yesterday Y EH1 S T ER0 D EY2",
+                "will W IH1 L"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath, posTaggerDir: posDir);
+
+            var pastUnquoted = g2p.Process("I read it yesterday");
+            var pastAsciiQuoted = g2p.Process("I 'read' it yesterday");
+            var pastCurlyQuoted = g2p.Process("I ‘read’ it yesterday");
+
+            Assert.Equal(pastUnquoted.Phones, pastAsciiQuoted.Phones);
+            Assert.Equal(pastUnquoted.Phones, pastCurlyQuoted.Phones);
+            Assert.Contains("EH1", pastAsciiQuoted.Phones);
+            Assert.DoesNotContain("IY1", pastAsciiQuoted.Phones);
+
+            var futureUnquoted = g2p.Process("I will read it");
+            var futureAsciiQuoted = g2p.Process("I will 'read' it");
+            var futureCurlyQuoted = g2p.Process("I will ‘read’ it");
+
+            Assert.Equal(futureUnquoted.Phones, futureAsciiQuoted.Phones);
+            Assert.Equal(futureUnquoted.Phones, futureCurlyQuoted.Phones);
+            Assert.Contains("IY1", futureAsciiQuoted.Phones);
+            Assert.DoesNotContain("EH1", futureAsciiQuoted.Phones);
+        }
+
+        [Fact]
+        public void Process_TrailingApostrophePossessives_ResolveViaBaseWord()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "students S T UW1 D AH0 N T S",
+                "james JH EY1 M Z",
+                "books B UH1 K S",
+                "car K AA1 R"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            Assert.Equal(new[] { "S", "T", "UW1", "D", "AH0", "N", "T", "S" }, g2p.Process("students'").Phones);
+            Assert.Equal(new[] { "JH", "EY1", "M", "Z" }, g2p.Process("James'").Phones);
+
+            var phrase = g2p.Process("students' books");
+            Assert.Equal(new[] { "S", "T", "UW1", "D", "AH0", "N", "T", "S", "B", "UH1", "K", "S" }, phrase.Phones);
+            Assert.Equal(phrase.Phones.Count, phrase.Word2Ph.Sum());
+            Assert.DoesNotContain("SP", phrase.Phones);
+        }
+
+        [Fact]
+        public void Process_UppercaseAndCamelCasePossessives_PreserveBaseWordCasing()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "a AH0",
+                "am AE1 M",
+                "am's AE1 M Z",
+                "open OW1 P AH0 N",
+                "source S AO1 R S"
+            }));
+            string specialPath = temp.WriteFile("en_special_words.txt", "AI\tEY1 AY1\n");
+
+            var g2p = new EnglishG2P(cmuPath, specialDictPath: specialPath);
+
+            Assert.Equal(new[] { "EY1", "Z" }, g2p.Process("A's", priorityMode: null, padShortInput: false).Phones);
+            Assert.Equal(new[] { "EY1", "EH1", "M", "Z" }, g2p.Process("AM's").Phones);
+            Assert.Equal(new[] { "P", "IY1", "EH1", "M", "Z" }, g2p.Process("PM's").Phones);
+            Assert.Equal(new[] { "OW1", "P", "AH0", "N", "EY1", "AY1", "Z" }, g2p.Process("OpenAI's").Phones);
+            Assert.Equal(new[] { "OW1", "P", "AH0", "N", "S", "AO1", "R", "S", "AH0", "Z" }, g2p.Process("OpenSource's").Phones);
+        }
+
+        [Fact]
+        public void Process_ContractionsAndDictionaryElisions_RetainDictionaryPronunciations()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "don't D OW1 N T",
+                "it's IH1 T S",
+                "o'clock AH0 K L AA1 K",
+                "'tis T IH1 Z",
+                "'twas T W AH1 Z",
+                "'em AH0 M",
+                "'cause K AH0 Z",
+                "goin' G OW1 AH0 N"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            Assert.Equal(new[] { "D", "OW1", "N", "T" }, g2p.Process("don't").Phones);
+            Assert.Equal(new[] { "D", "OW1", "N", "T" }, g2p.Process("'don't'").Phones);
+            Assert.Equal(new[] { "IH1", "T", "S" }, g2p.Process("it's").Phones);
+            Assert.Equal(new[] { "AH0", "K", "L", "AA1", "K" }, g2p.Process("o'clock").Phones);
+            Assert.Equal(new[] { "T", "IH1", "Z" }, g2p.Process("'tis").Phones);
+            Assert.Equal(new[] { "T", "IH1", "Z" }, g2p.Process("''tis'").Phones);
+            Assert.Equal(new[] { "T", "W", "AH1", "Z" }, g2p.Process("'twas").Phones);
+            Assert.Equal(new[] { "AH0", "M", "SP" }, g2p.Process("'em").Phones);
+            Assert.Equal(new[] { "K", "AH0", "Z" }, g2p.Process("'cause").Phones);
+            Assert.Equal(new[] { "G", "OW1", "AH0", "N" }, g2p.Process("goin'").Phones);
+        }
+
         #endregion
 
         #region EnglishPosTagger Exact Past-Marker Matching
@@ -462,6 +616,28 @@ namespace AstraTTS.Tests
             Assert.NotEqual(Symbols.GetId("UNK"), Symbols.GetId(predicted[0]));
         }
 
+        [Fact]
+        public void NeuralG2P_Predict_SanitizesApostrophesAndNeverFeedsUnk()
+        {
+            using var temp = new TempTestDir();
+            string npzPath = Path.Combine(temp.Root, "unk_detector.npz");
+            CreateUnkDetectorNeuralModel(npzPath, cleanPhonemeIdx: 42 /* IY1 */, unkPhonemeIdx: 5 /* AA1 */);
+
+            var neural = new EnglishNeuralG2P();
+            neural.LoadModel(npzPath);
+
+            // Sanity check: an actual out-of-alphabet character triggers _unkIdx -> AA1.
+            Assert.Equal(new[] { "AA1" }, neural.Predict("brien#"));
+
+            // Apostrophes and curly single quotes are stripped before encoding and never trigger _unkIdx.
+            var baseline = neural.Predict("obrien");
+            Assert.Equal(new[] { "IY1" }, baseline);
+            Assert.Equal(baseline, neural.Predict("o'brien"));
+            Assert.Equal(baseline, neural.Predict("'obrien'"));
+            Assert.Equal(baseline, neural.Predict("‘obrien’"));
+            Assert.Equal(baseline, neural.Predict("obrien'"));
+        }
+
         #endregion
 
         #region Test Helpers
@@ -513,6 +689,69 @@ namespace AstraTTS.Tests
             WriteNpyEntry(archive, "dec_w_hh.npy", new float[3], new[] { 3, 1 });
             WriteNpyEntry(archive, "dec_b_ih.npy", decBIh, new[] { 3 });
             WriteNpyEntry(archive, "dec_b_hh.npy", new float[3], new[] { 3 });
+
+            WriteNpyEntry(archive, "fc_w.npy", fcW, new[] { phonemeCount, 1 });
+            WriteNpyEntry(archive, "fc_b.npy", fcB, new[] { phonemeCount });
+        }
+
+        /// <summary>
+        /// Builds a 1-hidden-unit synthetic GRU where enc_emb[unk=1] == 10.0 and all other graphemes are 0.0.
+        /// If _unkIdx is ever encoded, encoder hidden state becomes ~1.0 -> decoder picks unkPhonemeIdx;
+        /// otherwise encoder hidden state stays 0.0 -> decoder picks cleanPhonemeIdx.
+        /// </summary>
+        private static void CreateUnkDetectorNeuralModel(string npzPath, int cleanPhonemeIdx, int unkPhonemeIdx)
+        {
+            const int graphemeCount = 29;
+            const int phonemeCount = 74;
+            const int unkGraphemeIdx = 1;
+            const int eosIdx = 3; // "</s>"
+
+            float[] encEmb = new float[graphemeCount];
+            encEmb[unkGraphemeIdx] = 10.0f;
+
+            // Encoder GRU:
+            // - r = sigmoid(0) = 0.5
+            // - z = sigmoid(5 - 2 * x): when x == 0, z ~ 0.993 (preserves h); when x == 10, z ~ 0 (updates h to n)
+            // - n = tanh(10 * x): when x == 10, n = 1.0
+            // So h stays 0 if <unk> is never seen, and latches to ~1.0 if <unk> appears anywhere in the word.
+            float[] encWIh = { 0.0f, -2.0f, 10.0f };
+            float[] encWHh = { 0.0f, 0.0f, 0.0f };
+            float[] encBIh = { 0.0f, 5.0f, 0.0f };
+            float[] encBHh = { 0.0f, 0.0f, 0.0f };
+
+            // Decoder GRU:
+            // Step 0: dec_emb[<s>=2] == 0 -> z ~ 1 (preserves encoder h).
+            // Step 1: dec_emb[clean/unk] == -10 -> z ~ 0, n = -1 -> h becomes -1 -> fc picks </s> and stops.
+            float[] decEmb = new float[phonemeCount];
+            decEmb[cleanPhonemeIdx] = -10.0f;
+            decEmb[unkPhonemeIdx] = -10.0f;
+            float[] decWIh = { 0.0f, 2.0f, 10.0f };
+            float[] decWHh = { 0.0f, 0.0f, 0.0f };
+            float[] decBIh = { 0.0f, 5.0f, 0.0f };
+            float[] decBHh = { 0.0f, 0.0f, 0.0f };
+
+            // Linear head:
+            // h ~ 0  => logits[clean] = 5, logits[unk] = 0, logits[eos] = 0  => cleanPhonemeIdx
+            // h ~ 1  => logits[clean] = 5, logits[unk] = 15, logits[eos] = -15 => unkPhonemeIdx
+            // h ~ -1 => logits[clean] = 5, logits[unk] = -15, logits[eos] = 15 => eosIdx
+            float[] fcW = new float[phonemeCount];
+            float[] fcB = new float[phonemeCount];
+            fcB[cleanPhonemeIdx] = 5.0f;
+            fcW[unkPhonemeIdx] = 15.0f;
+            fcW[eosIdx] = -15.0f;
+
+            using var archive = ZipFile.Open(npzPath, ZipArchiveMode.Create);
+            WriteNpyEntry(archive, "enc_emb.npy", encEmb, new[] { graphemeCount, 1 });
+            WriteNpyEntry(archive, "enc_w_ih.npy", encWIh, new[] { 3, 1 });
+            WriteNpyEntry(archive, "enc_w_hh.npy", encWHh, new[] { 3, 1 });
+            WriteNpyEntry(archive, "enc_b_ih.npy", encBIh, new[] { 3 });
+            WriteNpyEntry(archive, "enc_b_hh.npy", encBHh, new[] { 3 });
+
+            WriteNpyEntry(archive, "dec_emb.npy", decEmb, new[] { phonemeCount, 1 });
+            WriteNpyEntry(archive, "dec_w_ih.npy", decWIh, new[] { 3, 1 });
+            WriteNpyEntry(archive, "dec_w_hh.npy", decWHh, new[] { 3, 1 });
+            WriteNpyEntry(archive, "dec_b_ih.npy", decBIh, new[] { 3 });
+            WriteNpyEntry(archive, "dec_b_hh.npy", decBHh, new[] { 3 });
 
             WriteNpyEntry(archive, "fc_w.npy", fcW, new[] { phonemeCount, 1 });
             WriteNpyEntry(archive, "fc_b.npy", fcB, new[] { phonemeCount });
