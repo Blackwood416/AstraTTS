@@ -156,7 +156,10 @@ namespace AstraTTS.Web.Tests
             }
 
             public (TtsController Controller, AstraTtsSdk Sdk, DefaultHttpContext Http, Stream Body, FakeResponseBodyFeature BodyFeature)
-                CreateController(Stream? customBody = null, CancellationToken requestAborted = default)
+                CreateController(
+                    Stream? customBody = null,
+                    CancellationToken requestAborted = default,
+                    ModelCatalogCache? catalogCache = null)
             {
                 var config = new TTSConfig
                 {
@@ -173,7 +176,7 @@ namespace AstraTTS.Web.Tests
                 var bodyFeature = new FakeResponseBodyFeature(body);
                 http.Features.Set<IHttpResponseBodyFeature>(bodyFeature);
 
-                var controller = new TtsController(sdk, new StreamSessionManager())
+                var controller = new TtsController(sdk, new StreamSessionManager(), catalogCache: catalogCache)
                 {
                     ControllerContext = new ControllerContext { HttpContext = http }
                 };
@@ -600,6 +603,210 @@ namespace AstraTTS.Web.Tests
             Assert.Contains("\"type\":\"log\"", v2Sse, StringComparison.Ordinal);
             Assert.Contains("\"data\":\"ok\"", v2Sse, StringComparison.Ordinal);
             Assert.DoesNotContain("共享基础模型模板目录", v2Sse, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_NonZeroExitTimeoutAndCancellation_InvalidateTargetModelCatalogCache()
+        {
+            static ModelCatalogCache SeedCache(string targetKey, string targetId, string otherKey, string otherId)
+            {
+                var cache = new ModelCatalogCache();
+                var now = DateTimeOffset.UtcNow;
+                cache.Entries[targetKey] = new ModelCatalogCache.CacheEntry(
+                    new ModelCatalogEntry(targetId, "v1", "models_v1", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), now),
+                    now.AddMinutes(5));
+                cache.Entries[otherKey] = new ModelCatalogCache.CacheEntry(
+                    new ModelCatalogEntry(otherId, "v1", "models_v1", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), now),
+                    now.AddMinutes(5));
+                return cache;
+            }
+
+            // 1. Non-zero exit code invalidates target model cache entry and forces re-verification on next GetModelAsync.
+            using (var failEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho boom >&2\nexit 1\n",
+                "@echo off\r\necho boom 1>&2\r\nexit /b 1\r\n"))
+            {
+                var modelDir = Path.Combine(failEnv.ResourcesDir, "models_v1", "reconv_fail");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_fail", "other-key", "other_model");
+                var (controller, sdk, _, _, _) = failEnv.CreateController(catalogCache: cache);
+                using var _ = sdk;
+
+                await controller.ConverterRun(failEnv.CkptFile, failEnv.PthFile, "reconv_fail", format: "v1");
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+
+                var catalogService = new ModelCatalogService(sdk.Config, cache: cache);
+                var rechecked = await catalogService.GetModelAsync("reconv_fail", refresh: false, CancellationToken.None);
+                Assert.NotNull(rechecked);
+                Assert.False(rechecked!.Valid);
+            }
+
+            // 2. Timeout invalidates target model cache entry.
+            using (var timeoutEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                var modelDir = Path.Combine(timeoutEnv.ResourcesDir, "models_v1", "reconv_timeout");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_timeout", "other-key", "other_model");
+                var (controller, sdk, _, _, _) = timeoutEnv.CreateController(catalogCache: cache);
+                controller.ConverterTimeout = TimeSpan.FromMilliseconds(250);
+                using var _ = sdk;
+
+                await controller.ConverterRun(timeoutEnv.CkptFile, timeoutEnv.PthFile, "reconv_timeout", format: "v1")
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+
+                if (File.Exists(timeoutEnv.PidFile) && int.TryParse((await File.ReadAllTextAsync(timeoutEnv.PidFile)).Trim(), out int pid))
+                {
+                    Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                }
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+            }
+
+            // 3. Client cancellation invalidates target model cache entry.
+            using (var cancelEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                var modelDir = Path.Combine(cancelEnv.ResourcesDir, "models_v1", "reconv_cancel");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_cancel", "other-key", "other_model");
+                using var cts = new CancellationTokenSource();
+                var (controller, sdk, _, _, _) = cancelEnv.CreateController(requestAborted: cts.Token, catalogCache: cache);
+                using var _ = sdk;
+
+                var runTask = controller.ConverterRun(cancelEnv.CkptFile, cancelEnv.PthFile, "reconv_cancel", format: "v1");
+                int pid = await WaitForPidFileAsync(cancelEnv.PidFile, TimeSpan.FromSeconds(5));
+                cts.Cancel();
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V1Conversion_EmitsVerificationSseEventWithV1FormatAndModelsV1Source()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "out_dir=\"\"\n" +
+                "while [ $# -gt 0 ]; do\n" +
+                "  if [ \"$1\" = \"--out\" ]; then shift; out_dir=\"$1\"; fi\n" +
+                "  shift\n" +
+                "done\n" +
+                "mkdir -p \"$out_dir\"\n" +
+                "for f in t2s_encoder.onnx t2s_first_stage_decoder.onnx t2s_stage_decoder.onnx vits.onnx; do\n" +
+                "  : > \"$out_dir/$f\"\n" +
+                "done\n",
+                "@echo off\r\n" +
+                "setlocal enabledelayedexpansion\r\n" +
+                "set out_dir=\r\n" +
+                ":loop\r\n" +
+                "if \"%~1\"==\"\" goto done\r\n" +
+                "if \"%~1\"==\"--out\" (set out_dir=%~2& shift)\r\n" +
+                "shift\r\n" +
+                "goto loop\r\n" +
+                ":done\r\n" +
+                "mkdir \"%out_dir%\" 2>nul\r\n" +
+                "for %%f in (t2s_encoder.onnx t2s_first_stage_decoder.onnx t2s_stage_decoder.onnx vits.onnx) do type nul > \"%out_dir%\\%%f\"\r\n");
+
+            // Even if a models_v2 directory with the same ID exists, V1 conversion must verify models_v1.
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "v1_voice"));
+            var cache = new ModelCatalogCache();
+            var (controller, sdk, _, body, _) = env.CreateController(catalogCache: cache);
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "v1_voice", format: "v1");
+
+            var rawSse = Encoding.UTF8.GetString(((MemoryStream)body).ToArray()).Replace("\r\n", "\n");
+            var verificationFrame = rawSse.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault(f => f.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+
+            using var doc = JsonDocument.Parse(verificationFrame!["data: ".Length..]);
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal("v1_voice", verification.GetProperty("id").GetString());
+            Assert.Equal("v1", verification.GetProperty("format").GetString());
+            Assert.Equal("models_v1", verification.GetProperty("source").GetString());
+            Assert.True(verification.GetProperty("valid").GetBoolean());
+            Assert.True(verification.GetProperty("validationAvailable").GetBoolean());
+            Assert.Equal(0, verification.GetProperty("errorCount").GetInt32());
+            Assert.Contains("\"type\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"success\"", rawSse, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("v2")]
+        [InlineData("v5")]
+        public async Task ConverterRun_FallbackMode_AcceptsSharedBertAndEmitsWarning(string format)
+        {
+            var filesWithoutBert = format == "v2"
+                ? "ssl.safetensors gpt_encoder.safetensors gpt_step.safetensors vq_encoder.safetensors sovits.safetensors sv_emb.npy"
+                : "ssl.safetensors gpt_encoder.safetensors gpt_step.safetensors vq_encoder.safetensors v5_frontend.safetensors cfm_cond.safetensors cfm_step.safetensors v5_encp.safetensors vocoder.safetensors";
+
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "out_dir=\"\"\n" +
+                "while [ $# -gt 0 ]; do\n" +
+                "  if [ \"$1\" = \"--out\" ]; then shift; out_dir=\"$1\"; fi\n" +
+                "  shift\n" +
+                "done\n" +
+                "mkdir -p \"$out_dir\"\n" +
+                $"for f in {filesWithoutBert}; do\n" +
+                "  : > \"$out_dir/$f\"\n" +
+                "done\n",
+                "@echo off\r\n" +
+                "setlocal enabledelayedexpansion\r\n" +
+                "set out_dir=\r\n" +
+                ":loop\r\n" +
+                "if \"%~1\"==\"\" goto done\r\n" +
+                "if \"%~1\"==\"--out\" (set out_dir=%~2& shift)\r\n" +
+                "shift\r\n" +
+                "goto loop\r\n" +
+                ":done\r\n" +
+                "mkdir \"%out_dir%\" 2>nul\r\n" +
+                $"for %%f in ({filesWithoutBert}) do type nul > \"%out_dir%\\%%f\"\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            // Do NOT create verify_model_dir.py so ConverterRun enters verifier-unavailable fallback mode.
+            var sharedBertDir = Path.Combine(env.ResourcesDir, "shared", "v1_extra", "bert");
+            Directory.CreateDirectory(sharedBertDir);
+            File.WriteAllText(Path.Combine(sharedBertDir, "bert.safetensors"), "shared-bert");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var (controller, sdk, _, body, _) = env.CreateController(catalogCache: new ModelCatalogCache());
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                $"shared_bert_{format}",
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null,
+                allowTemplateSvEmb: format == "v2");
+
+            var rawSse = Encoding.UTF8.GetString(((MemoryStream)body).ToArray()).Replace("\r\n", "\n");
+            Assert.DoesNotContain("\"type\":\"error\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"type\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("shared/v1_extra/bert/bert.safetensors", rawSse, StringComparison.Ordinal);
+
+            var verificationFrame = rawSse.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault(f => f.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+            Assert.DoesNotContain(env.Root, verificationFrame!, StringComparison.OrdinalIgnoreCase);
+            using var doc = JsonDocument.Parse(verificationFrame!["data: ".Length..]);
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal(1, verification.GetProperty("warningCount").GetInt32());
+            Assert.Contains("shared BERT", verification.GetProperty("warnings")[0].GetString(), StringComparison.OrdinalIgnoreCase);
         }
     }
 }

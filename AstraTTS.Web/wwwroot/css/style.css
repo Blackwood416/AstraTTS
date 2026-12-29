@@ -964,6 +964,13 @@ input[type="range"]::-webkit-slider-thumb {
     font-weight: 500;
 }
 
+.verify-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
 .verify-reverify-btn {
     padding: 0.3rem 0.75rem;
     border-radius: 6px;

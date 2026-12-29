@@ -486,5 +486,184 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(1, calls);
             Assert.All(all, entry => Assert.NotNull(entry));
         }
+
+        private static string ResolvePythonExecutable()
+        {
+            var candidates = OperatingSystem.IsWindows()
+                ? new[] { "python.exe", "python3.exe" }
+                : new[] { "python3", "python" };
+
+            var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                foreach (var name in candidates)
+                {
+                    var full = Path.Combine(dir, name);
+                    if (File.Exists(full))
+                        return full;
+                }
+            }
+
+            return OperatingSystem.IsWindows() ? "python" : "python3";
+        }
+
+        [Fact]
+        public async Task GetModelAsync_DefaultRunner_AppendsStrictAndCheckValuesFlagsOnlyWhenRequested()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            var argsLog = Path.Combine(temp.Root, "verifier_args.txt");
+            var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
+            File.WriteAllText(scriptPath, $$"""
+                import json, sys
+                with open({{System.Text.Json.JsonSerializer.Serialize(argsLog)}}, "w", encoding="utf-8") as fh:
+                    json.dump(sys.argv[1:], fh)
+                print(json.dumps({
+                    "valid": True,
+                    "format": "v2",
+                    "errors": [],
+                    "warnings": [],
+                    "files": {}
+                }))
+                """);
+            temp.Config.ConverterPython = ResolvePythonExecutable();
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            var defaultEntry = await service.GetModelAsync("m1", refresh: true, ModelVerificationOptions.Default, CancellationToken.None);
+            Assert.NotNull(defaultEntry);
+            Assert.True(defaultEntry!.Valid);
+            var defaultArgs = System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsLog))!;
+            Assert.Contains("--json", defaultArgs);
+            Assert.DoesNotContain("--strict", defaultArgs);
+            Assert.DoesNotContain("--check-values", defaultArgs);
+            Assert.DoesNotContain("--check-sources", defaultArgs);
+
+            var deepEntry = await service.GetModelAsync(
+                "m1",
+                refresh: true,
+                new ModelVerificationOptions(Strict: true, CheckValues: true),
+                CancellationToken.None);
+            Assert.NotNull(deepEntry);
+            Assert.True(deepEntry!.Valid);
+            var deepArgs = System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsLog))!;
+            Assert.Contains("--json", deepArgs);
+            Assert.Contains("--strict", deepArgs);
+            Assert.Contains("--check-values", deepArgs);
+            Assert.DoesNotContain("--check-sources", deepArgs);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_StrictAndDeepRuns_AreIsolatedFromDefaultCache()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var observedOptions = new List<ModelVerificationOptions>();
+            var service = new ModelCatalogService(
+                temp.Config,
+                cache: new ModelCatalogCache(),
+                optionsVerifier: (_, options, _) =>
+                {
+                    observedOptions.Add(options);
+                    if (options.Strict)
+                    {
+                        return Task.FromResult(new ModelVerificationResult
+                        {
+                            Valid = false,
+                            Format = "v2",
+                            Errors = new[] { "missing V2 provenance metadata" }
+                        });
+                    }
+                    return Task.FromResult(ValidV2Result());
+                });
+
+            // 1. Populate default cache with a valid shallow result.
+            var shallow = await service.GetModelAsync("m1", refresh: false, CancellationToken.None);
+            Assert.NotNull(shallow);
+            Assert.True(shallow!.Valid);
+            Assert.Single(observedOptions);
+
+            // 2. Strict check must bypass shallow cache and return strict failure.
+            var strictResult = await service.GetModelAsync(
+                "m1",
+                refresh: false,
+                new ModelVerificationOptions(Strict: true, CheckValues: false),
+                CancellationToken.None);
+            Assert.NotNull(strictResult);
+            Assert.False(strictResult!.Valid);
+            Assert.Contains("provenance", strictResult.Errors[0], StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, observedOptions.Count);
+
+            // 3. Default GET must still return the cached valid shallow entry without re-running verifier.
+            var cachedShallow = await service.GetModelAsync("m1", refresh: false, CancellationToken.None);
+            Assert.NotNull(cachedShallow);
+            Assert.True(cachedShallow!.Valid);
+            Assert.Equal(2, observedOptions.Count);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_CheckValues_UsesDedicatedDeepVerifyTimeout_AndRespectsConcurrencyGate()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            temp.WriteV2Model("m2");
+
+            // Verify CheckValues uses deepVerifyTimeout (longer than verifyTimeout).
+            var timeoutService = new ModelCatalogService(
+                temp.Config,
+                verifyTimeout: TimeSpan.FromMilliseconds(50),
+                deepVerifyTimeout: TimeSpan.FromSeconds(5),
+                cache: new ModelCatalogCache(),
+                optionsVerifier: async (_, options, ct) =>
+                {
+                    await Task.Delay(150, ct);
+                    return ValidV2Result();
+                });
+
+            var shallowTimeout = await timeoutService.GetModelAsync("m1", refresh: true, CancellationToken.None);
+            Assert.NotNull(shallowTimeout);
+            Assert.False(shallowTimeout!.ValidationAvailable);
+            Assert.Contains("timed out", shallowTimeout.ValidationError, StringComparison.OrdinalIgnoreCase);
+
+            var deepSuccess = await timeoutService.GetModelAsync(
+                "m1",
+                refresh: true,
+                new ModelVerificationOptions(Strict: false, CheckValues: true),
+                CancellationToken.None);
+            Assert.NotNull(deepSuccess);
+            Assert.True(deepSuccess!.ValidationAvailable);
+            Assert.True(deepSuccess.Valid);
+
+            // Verify ConcurrencyGate limits concurrent deep verify runs.
+            int active = 0;
+            int maxActive = 0;
+            var gateService = new ModelCatalogService(
+                temp.Config,
+                cache: new ModelCatalogCache(maxConcurrency: 1),
+                optionsVerifier: async (_, _, ct) =>
+                {
+                    int current = Interlocked.Increment(ref active);
+                    int prev;
+                    do
+                    {
+                        prev = Volatile.Read(ref maxActive);
+                    } while (current > prev && Interlocked.CompareExchange(ref maxActive, current, prev) != prev);
+                    try
+                    {
+                        await Task.Delay(80, ct);
+                        return ValidV2Result();
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref active);
+                    }
+                });
+
+            var t1 = gateService.GetModelAsync("m1", true, new ModelVerificationOptions(true, true), CancellationToken.None);
+            var t2 = gateService.GetModelAsync("m2", true, new ModelVerificationOptions(true, true), CancellationToken.None);
+            await Task.WhenAll(t1, t2);
+            Assert.Equal(1, maxActive);
+        }
     }
 }

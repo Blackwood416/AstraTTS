@@ -428,10 +428,11 @@ const Converter = {
         }
     },
 
-    renderVerificationSummary(verification, modelId) {
+    renderVerificationSummary(verification, modelId, options = {}) {
         const card = document.getElementById('converter-verification-card');
         if (!card || !verification) return;
 
+        const isDeep = !!(options && options.deep);
         const id = App.getProp(verification, 'id') || modelId || '';
         const format = App.getProp(verification, 'format') || 'v2';
         const source = App.getProp(verification, 'source') || 'models_v2';
@@ -442,6 +443,7 @@ const Converter = {
         const warnings = App.getProp(verification, 'warnings') || [];
         const errorCount = App.getProp(verification, 'errorCount') ?? errors.length;
         const warningCount = App.getProp(verification, 'warningCount') ?? warnings.length;
+        const modeTag = isDeep ? '深度校验' : '模型校验';
 
         let state;
         let icon;
@@ -453,15 +455,15 @@ const Converter = {
         } else if (!valid) {
             state = 'fail';
             icon = '✕';
-            title = `模型校验未通过 (${source} / ${format}) · ${id}`;
+            title = `${modeTag}未通过 (${source} / ${format}) · ${id}`;
         } else if (warningCount > 0) {
             state = 'warn';
             icon = '⚠';
-            title = `模型校验通过，存在警告 (${source} / ${format}) · ${id}`;
+            title = `${modeTag}通过，存在警告 (${source} / ${format}) · ${id}`;
         } else {
             state = 'valid';
             icon = '✓';
-            title = `模型校验通过 (${source} / ${format}) · ${id}`;
+            title = `${modeTag}通过 (${source} / ${format}) · ${id}`;
         }
 
         card.className = `card verify-banner converter-verify-card verify-${state}`;
@@ -485,6 +487,9 @@ const Converter = {
             titleWrap.appendChild(metaSpan);
         }
 
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'verify-banner-actions';
+
         const reverifyBtn = document.createElement('button');
         reverifyBtn.type = 'button';
         reverifyBtn.id = 'conv-reverify-btn';
@@ -492,8 +497,21 @@ const Converter = {
         reverifyBtn.textContent = '↻ 重新校验';
         reverifyBtn.disabled = !id;
         reverifyBtn.addEventListener('click', () => this.reverifyModel(id, reverifyBtn));
+        actionsWrap.appendChild(reverifyBtn);
 
-        header.append(titleWrap, reverifyBtn);
+        if (source !== 'models_v1') {
+            const deepBtn = document.createElement('button');
+            deepBtn.type = 'button';
+            deepBtn.id = 'conv-deep-verify-btn';
+            deepBtn.className = 'verify-reverify-btn verify-deep-btn';
+            deepBtn.textContent = '🔍 深度校验';
+            deepBtn.title = '启用 --strict 与 --check-values 深度校验（检查权重 NaN/Inf 与严格元数据）';
+            deepBtn.disabled = !id;
+            deepBtn.addEventListener('click', () => this.reverifyModel(id, deepBtn, { strict: true, checkValues: true }));
+            actionsWrap.appendChild(deepBtn);
+        }
+
+        header.append(titleWrap, actionsWrap);
 
         const fragment = document.createDocumentFragment();
         fragment.appendChild(header);
@@ -544,15 +562,22 @@ const Converter = {
         card.replaceChildren(fragment);
     },
 
-    async reverifyModel(modelId, btn) {
+    async reverifyModel(modelId, btn, options = {}) {
         if (!modelId) return;
+        const strict = !!(options && options.strict);
+        const checkValues = !!(options && options.checkValues);
+        const isDeep = strict || checkValues;
         const origText = btn ? btn.textContent : '';
         if (btn) {
             btn.disabled = true;
-            btn.textContent = '校验中...';
+            btn.textContent = isDeep ? '深度校验中...' : '校验中...';
         }
         try {
-            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+            const params = new URLSearchParams();
+            if (strict) params.set('strict', 'true');
+            if (checkValues) params.set('checkValues', 'true');
+            const qs = params.toString();
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify${qs ? '?' + qs : ''}`, {
                 method: 'POST',
                 cache: 'no-cache'
             });
@@ -568,9 +593,9 @@ const Converter = {
             const entry = await resp.json();
             this.lastVerification = entry;
             this.lastVerifiedModelId = modelId;
-            this.renderVerificationSummary(entry, modelId);
+            this.renderVerificationSummary(entry, modelId, { deep: isDeep });
 
-            if (typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
+            if (!isDeep && typeof Avatars !== 'undefined' && typeof Avatars.upsertModelCatalogEntry === 'function') {
                 Avatars.upsertModelCatalogEntry(entry);
                 Avatars.renderList();
             }
@@ -578,21 +603,22 @@ const Converter = {
             const valid = !!App.getProp(entry, 'valid');
             const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
             const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            const label = isDeep ? '深度校验' : '校验';
             if (!validationAvailable) {
                 App.showToast('校验器不可用，无法完成模型校验', 'info');
             } else if (valid) {
-                App.showToast(`模型 [${modelId}] 校验通过`);
+                App.showToast(`模型 [${modelId}] ${label}通过`);
             } else {
-                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+                App.showToast(`模型 [${modelId}] ${label}未通过（${errorCount} 个错误）`, 'error');
             }
         } catch (err) {
             if (!err || !err.isAdminAuthError) {
-                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+                App.showToast((isDeep ? '深度校验失败: ' : '重新校验失败: ') + (err && err.message ? err.message : String(err)), 'error');
             }
         } finally {
             if (btn && btn.isConnected) {
                 btn.disabled = false;
-                btn.textContent = origText || '↻ 重新校验';
+                btn.textContent = origText || (isDeep ? '🔍 深度校验' : '↻ 重新校验');
             }
         }
     },
@@ -698,6 +724,8 @@ const Converter = {
             let verifiedSuccess = false;
             let sawError = false;
             let sawDone = false;
+            let conversionStarted = false;
+            let conversionSucceeded = false;
 
             const onSseEvent = (payload) => {
                 try {
@@ -710,6 +738,7 @@ const Converter = {
                         clearInterval(timerTask);
                         const isSuccess = status === 'success' || (status === undefined && verifiedSuccess && !sawError);
                         if (isSuccess && verifiedSuccess && !sawError) {
+                            conversionSucceeded = true;
                             if (postActions) postActions.style.display = 'flex';
                             if (importHint) importHint.style.display = 'block';
                         } else {
@@ -762,6 +791,7 @@ const Converter = {
             };
 
             try {
+                conversionStarted = true;
                 await App.fetchSse('/api/tts/converter/run?' + query.toString(), onSseEvent, {
                     method: 'POST',
                     signal: controller.signal
@@ -779,6 +809,18 @@ const Converter = {
                     }
                 } else {
                     throw err;
+                }
+            } finally {
+                if (conversionStarted && !conversionSucceeded
+                    && typeof Avatars !== 'undefined'
+                    && typeof Avatars.fetchModelCatalog === 'function') {
+                    try {
+                        await Avatars.fetchModelCatalog();
+                        if (typeof Avatars.renderList === 'function') Avatars.renderList();
+                        if (typeof Avatars.renderEditorVerification === 'function') Avatars.renderEditorVerification();
+                    } catch (refreshErr) {
+                        console.warn('[Converter] Failed to refresh model catalog:', refreshErr);
+                    }
                 }
             }
         } catch (err) {

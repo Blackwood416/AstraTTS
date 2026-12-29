@@ -439,4 +439,143 @@ async function flushMicrotasks() {
     );
 }
 
+// 7. Avatars.loadIdOptions refreshes modelCatalog even when already cached, and deep reverify keeps default catalog isolated
+{
+    const avatarsSource = fs.readFileSync(path.join(jsDir, 'avatars.js'), 'utf8');
+    const converterSource = fs.readFileSync(path.join(jsDir, 'converter.js'), 'utf8');
+
+    const domMap = new Map([
+        ['edit-avatar-id', new FakeElement('edit-avatar-id', 'select')],
+        ['avatar-verification-banner', new FakeElement('avatar-verification-banner', 'div')],
+        ['avatar-form', { elements: { UseEngineV2: { value: 'false' } } }],
+        ['conv-format', new FakeElement('conv-format', 'select', 'v1')],
+        ['conv-ckpt', new FakeElement('conv-ckpt', 'input', '/tmp/a.ckpt')],
+        ['conv-pth', new FakeElement('conv-pth', 'input', '/tmp/a.pth')],
+        ['conv-vocoder', new FakeElement('conv-vocoder', 'input', '')],
+        ['conv-ref-audio', new FakeElement('conv-ref-audio', 'input', '')],
+        ['conv-sv-emb', new FakeElement('conv-sv-emb', 'input', '')],
+        ['conv-allow-template-sv', Object.assign(new FakeElement('conv-allow-template-sv', 'input'), { checked: false })],
+        ['conv-avatar-id', new FakeElement('conv-avatar-id', 'input', 'voice_v1')],
+        ['conv-simplify', Object.assign(new FakeElement('conv-simplify', 'input'), { checked: false })],
+        ['conv-quantize', Object.assign(new FakeElement('conv-quantize', 'input'), { checked: false })],
+        ['conv-clean', Object.assign(new FakeElement('conv-clean', 'input'), { checked: false })],
+        ['conv-precision', new FakeElement('conv-precision', 'select', 'fp16-weights')],
+        ['conv-upstream', new FakeElement('conv-upstream', 'input', '')],
+        ['conv-python', new FakeElement('conv-python', 'input', '')],
+        ['conv-start-btn', Object.assign(new FakeElement('conv-start-btn', 'button'), { disabled: false })],
+        ['conv-cancel-btn', Object.assign(new FakeElement('conv-cancel-btn', 'button'), { disabled: false })],
+        ['converter-log', Object.assign(new FakeElement('converter-log', 'div'), { appendChild(n) { this.children.push(n); return n; }, scrollHeight: 0, scrollTop: 0 })],
+        ['converter-timer', new FakeElement('converter-timer', 'span')],
+        ['conv-time-val', new FakeElement('conv-time-val', 'span')],
+        ['converter-post-actions', new FakeElement('converter-post-actions', 'div')],
+        ['import-hint', new FakeElement('import-hint', 'div')],
+        ['converter-verification-card', new FakeElement('converter-verification-card', 'div')],
+        ['avatar-list-body', new FakeElement('avatar-list-body', 'tbody')]
+    ]);
+
+    const makeDomNode = (tag) => {
+        const el = new FakeElement('', tag);
+        el.append = (...nodes) => el.children.push(...nodes);
+        el.appendChild = (node) => { el.children.push(node); return node; };
+        el.isConnected = true;
+        return el;
+    };
+
+    const doc = {
+        getElementById(id) { return domMap.get(id) || null; },
+        createElement(tag) { return makeDomNode(tag); },
+        createDocumentFragment() { return makeDomNode('fragment'); },
+        createTextNode(t) { return { textContent: t }; }
+    };
+
+    const fetchedUrls = [];
+    const toasts = [];
+    const appMock = {
+        state: {
+            config: { useEngineV2: false },
+            avatars: [],
+            modelCatalog: { models: [], verifierAvailable: true, verifierError: null }
+        },
+        getProp(obj, key) {
+            if (!obj) return undefined;
+            if (key in obj) return obj[key];
+            const pascal = key[0].toUpperCase() + key.slice(1);
+            return obj[pascal];
+        },
+        showToast(msg, type = 'success') { toasts.push({ msg, type }); },
+        async fetchSse(url, onEvent) {
+            fetchedUrls.push({ url, sse: true });
+            onEvent(JSON.stringify({ type: 'error', data: 'Conversion failed with exit code: 1' }));
+            onEvent(JSON.stringify({ type: 'done', data: 'Process finished with error.', status: 'error' }));
+        }
+    };
+
+    const mockFetch = async (url, init) => {
+        fetchedUrls.push({ url, method: init?.method || 'GET' });
+        if (String(url).startsWith('/api/tts/fs/avatars')) {
+            return makeResponse(200, [{ id: 'voice_v1', hasModel: true, hasAvatar: true }]);
+        }
+        if (url === '/api/tts/models') {
+            return makeResponse(200, {
+                models: [{ id: 'voice_v1', format: 'v1', source: 'models_v1', valid: true, validationAvailable: true, errorCount: 0, warningCount: 0, errors: [], warnings: [] }],
+                verifierAvailable: true,
+                verifierError: null
+            });
+        }
+        if (url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true') {
+            return makeResponse(200, {
+                id: 'voice_v2', format: 'v2', source: 'models_v2', valid: false, validationAvailable: true,
+                errorCount: 1, warningCount: 0, errors: ['missing provenance'], warnings: []
+            });
+        }
+        throw new Error('Unexpected fetch in test 7: ' + url);
+    };
+
+    const ctx = vm.createContext({
+        window: {},
+        document: doc,
+        fetch: mockFetch,
+        URLSearchParams,
+        AbortController,
+        Option: FakeOption,
+        App: appMock,
+        console: { log() {}, warn() {}, error() {} },
+        setInterval() { return 1; },
+        clearInterval() {},
+        Date
+    });
+
+    vm.runInContext(avatarsSource, ctx, { filename: 'avatars.js' });
+    vm.runInContext(converterSource, ctx, { filename: 'converter.js' });
+    const AvatarsObj = vm.runInContext('Avatars', ctx);
+    const ConverterObj = vm.runInContext('Converter', ctx);
+
+    // 7a. loadIdOptions fetches fresh catalog even though App.state.modelCatalog was non-null
+    await AvatarsObj.loadIdOptions('voice_v1', true);
+    assert.ok(fetchedUrls.some(c => c.url === '/api/tts/models'), 'loadIdOptions must refresh /api/tts/models');
+    const opt = domMap.get('edit-avatar-id').options.find(o => o.value === 'voice_v1');
+    assert.ok(opt && opt.text.includes('已校验 ✓'), `Expected verified V1 option label, got: ${opt?.text}`);
+
+    // 7b. Deep reverify sends ?strict=true&checkValues=true and does not overwrite default catalog entry
+    appMock.state.modelCatalog.models.push({
+        id: 'voice_v2', format: 'v2', source: 'models_v2', valid: true, validationAvailable: true, errorCount: 0, warningCount: 0, errors: [], warnings: []
+    });
+    domMap.get('avatar-form').elements.UseEngineV2.value = 'true';
+    await AvatarsObj.reverifyModel('voice_v2', null, { strict: true, checkValues: true });
+    assert.ok(fetchedUrls.some(c => c.url === '/api/tts/models/voice_v2/verify?strict=true&checkValues=true' && c.method === 'POST'));
+    const defaultV2 = appMock.state.modelCatalog.models.find(m => m.id === 'voice_v2');
+    assert.equal(defaultV2.valid, true, 'Deep verify must not overwrite default cached catalog entry');
+
+    // 7c. Failed conversion refreshes Avatars.fetchModelCatalog() and re-renders list
+    let fetchCatalogCalls = 0;
+    let renderListCalls = 0;
+    const origFetchCatalog = AvatarsObj.fetchModelCatalog.bind(AvatarsObj);
+    AvatarsObj.fetchModelCatalog = async () => { fetchCatalogCalls++; return origFetchCatalog(); };
+    AvatarsObj.renderList = () => { renderListCalls++; };
+
+    await ConverterObj.start();
+    assert.equal(fetchCatalogCalls, 1, 'Failed conversion must refresh Avatars.fetchModelCatalog()');
+    assert.equal(renderListCalls, 1, 'Failed conversion must re-render avatar list');
+}
+
 console.log('ALL WEBUI BOOTSTRAP TESTS PASSED');

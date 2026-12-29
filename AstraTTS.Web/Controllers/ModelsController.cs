@@ -96,8 +96,10 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("verify")]
         public Task<IActionResult> VerifyModelFromQuery(
             [FromQuery] string? modelId,
-            CancellationToken cancellationToken = default)
-            => VerifyModelCore(modelId, cancellationToken);
+            CancellationToken cancellationToken = default,
+            [FromQuery] bool strict = false,
+            [FromQuery] bool checkValues = false)
+            => VerifyModelCore(modelId, new ModelVerificationOptions(strict, checkValues), cancellationToken);
 
         /// <summary>管理员强制重新校验指定模型：POST /api/tts/models/{modelId}/verify</summary>
         [AdminEndpoint]
@@ -105,8 +107,10 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("{modelId}/verify")]
         public Task<IActionResult> VerifyModel(
             string modelId,
-            CancellationToken cancellationToken = default)
-            => VerifyModelCore(modelId, cancellationToken);
+            CancellationToken cancellationToken = default,
+            [FromQuery] bool strict = false,
+            [FromQuery] bool checkValues = false)
+            => VerifyModelCore(modelId, new ModelVerificationOptions(strict, checkValues), cancellationToken);
 
         /// <summary>
         /// 当前配置的默认音色/模型目录校验摘要，便于服务端就绪检查。
@@ -144,12 +148,15 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
-        private async Task<IActionResult> VerifyModelCore(string? modelId, CancellationToken cancellationToken)
+        private async Task<IActionResult> VerifyModelCore(
+            string? modelId,
+            ModelVerificationOptions options,
+            CancellationToken cancellationToken)
         {
             if (!ModelCatalogService.ValidateModelId(modelId))
                 return BadRequest(new { error = InvalidModelIdMessage, message = InvalidModelIdMessage });
 
-            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, cancellationToken);
+            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, options, cancellationToken);
             if (entry == null)
             {
                 var message = $"Model '{modelId}' not found.";
