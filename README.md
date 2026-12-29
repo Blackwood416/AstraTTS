@@ -25,30 +25,37 @@
 
 ---
 
-## 🚧 开发中（main 分支，尚未随版本发布）
+## 📢 新版本 v1.3.0 发布！
 
+AstraTTS v1.3.0 是 V2 引擎完成去 ONNX 后的首个正式版本，也是首个提供 Vulkan GPU 后端、原生批处理与全链路流式能力的版本。
+
+### ✨ 新增与性能
 - 🧩 **V2 全面去 ONNX**：V5 全部 10 个子图与 v2ProPlus 全部 6 个子图均已迁移为纯托管
-  `.safetensors` 推理（`AstraTTS.Inference`），V2 引擎已移除 ONNX Runtime 路径；
-  仅 V1 保留 ONNX Runtime 兼容。
+  `.safetensors` 推理（`AstraTTS.Inference`），V2 引擎已移除 ONNX Runtime 路径；仅 V1 保留 ONNX Runtime 兼容。
 - ⚡ **Vulkan GPU 后端（AstraTTS.Vulkan）**：默认通用 F32 着色器路径，支持 V5
   `cfm_step`/`cfm_cond`/`vocoder`/`v5_encp`/`gpt_encoder` 与 v2ProPlus `sovits`；
   cooperative matrix FP16 为可选加速。
-- 🚀 **流式性能**：V5 全 native 流式 RTF 0.888（短句）/ 0.778（长句）；Vulkan F32 下
-  80 字长文本 V5 RTF 0.173、v2ProPlus RTF 0.293，ASR CER 0.000。
-- 🌊 **流式能力**：V5 窗口式流式（上游 `stream_v5_windows` 移植）+ v2ProPlus 增量原生
-  SoVITS 流式；支持 1024-slot GPT KV cache 长文本。
-- 🛠️ **工程化**：按请求切换音色/参考音频、SDK/引擎池生命周期、原生转换器整合、
-  OpenAI Audio 兼容端点（`/v1/audio/speech`、`/v1/models`）、管理端点保护与流式会话管理。
+- 🚀 **批处理与流式**：V5 gpt_step / CFM ragged 批处理、按模型分组与长度分桶调度；V5 窗口式流式
+  （上游 `stream_v5_windows` 移植）+ v2ProPlus 增量原生 SoVITS 流式；支持 1024-slot GPT KV cache 长文本。
+- 🛠️ **工程化**：按请求切换音色/参考音频、SDK/引擎池生命周期、OpenAI Audio 兼容端点
+  （`/v1/audio/speech` 原生格式与 SSE、`/v1/models`、`/v1/models/{model}`）、模型目录校验与
+  WebUI 转换器、管理端点保护、流式会话管理、G2P 规范化与转换器严格验证/INT8 自定义 GPT 支持。
 - 📄 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md)、
-  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md)、[docs/ENGINEERING.md](docs/ENGINEERING.md)。
+  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md)、[docs/ENGINEERING.md](docs/ENGINEERING.md)、[docs/BATCH_API.md](docs/BATCH_API.md)。
+
+### ⚠️ 行为与兼容性变更
+- 原生 `/api/tts/*` 端点鉴权默认收紧：无密钥时非直连回环/反代请求返回 403；配置 `OpenAIApiKey` 时所有原生端点会要求密钥。
+- 音色 `Avatar.ModelId` 与参考音频路径严格限制在配置的模型/音色目录内，不再接受外部绝对路径；非法资源 ID 返回 400。
+- OpenAI `/v1/audio/speech` 改为流式输出：移除 `X-Audio-Duration` 响应头，`X-Synthesis-Time` 表示首块延迟，WAV 流使用未知长度（`0xFFFFFFFF`）头。
+- 默认启用 `SentencePauseMs=200` / `BoundaryFadeMs=10`（可设为 0 关闭）；V1 流式末句不再额外追加 200ms 静音。
+- 旧 V5 模型目录重转时若缺少新版 parity/验证元数据，请显式使用 `--no-strict`（或重新验证后再发布）。
+- 其余历史版本记录见 GitHub Releases。
 
 ---
 
-## 📢新版本 v1.2.2 发布！
+## v1.2.2 历史版本
 
-新增MacOS支持，来自 [#3](https://github.com/Blackwood416/AstraTTS/pull/3)
-
-非常感谢 [Domination888](https://github.com/Domination888) 提交的PR！
+新增 macOS 支持，来自 [#3](https://github.com/Blackwood416/AstraTTS/pull/3)，感谢 [Domination888](https://github.com/Domination888) 提交的 PR。
 
 ## v1.2.1 更新日志
 
@@ -106,7 +113,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 - **获取链接**: [https://pan.quark.cn/s/416fa9f65f3b](https://pan.quark.cn/s/416fa9f65f3b)
 - **提取码**: `y8Wx`
 
-#### 对于 Windows 用户 (`-win64.zip`)：
+#### 对于 Windows 用户 (`-win-x64.zip`)：
 1. **下载并解压** 整合包。
 2. **启动 Web 控制面板**: 运行 `astra-server.exe`。
 3. **访问界面**: 浏览器打开 `http://localhost:5000`。
@@ -114,8 +121,8 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
    - 在“音色库管理”页可上传参考音频并调整参数。
 4. **命令行单次播音**: 运行 `astra-cli.exe` 进行本地低延迟朗读。
 
-#### 对于 Linux 用户 (`-linux64.tar.gz`)：
-1. **下载并直接解压**: `tar -xzvf AstraTTS-v*-linux64.tar.gz`
+#### 对于 Linux 用户 (`-linux-x64.tar.gz`)：
+1. **下载并直接解压**: `tar -xzvf AstraTTS-v*-linux-x64.tar.gz`
 2. **初始化模型转换环境**: 
    - Linux 环境由于未内嵌数百 MB 的 Python 构建环境，需要手动初始化依赖。
    - 在解压后的根目录运行：`./init-env.sh` (此脚本将在 `tools/converter/.venv` 下自动搭建所需的轻量级虚拟环境)。
@@ -141,7 +148,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
    - Web 服务：`./astra-server`，浏览器访问 `http://localhost:5000`。
    - CLI 体验：`./astra-cli "你好世界"`。
 
-> 注意：macOS 版仅启用 **v1 推理引擎**，v2 / v2ProPlus 暂未在 macOS 上启用。
+> 注意：macOS 上 V1 与 V2 CPU 推理均可用；Vulkan 需要系统提供 Vulkan 驱动（如 MoltenVK），未启用时自动回退 CPU。
 
 ### 2. Docker 部署 (推荐服务器使用)
 项目内置了多阶段构建的 `Dockerfile`，提供两个运行目标：

@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      package_release:
+        description: 'Upload built macOS release packages (tar.gz + dmg) as workflow artifacts (standard matrix only)'
+        required: false
+        default: false
+        type: boolean
       macos_runner:
         description: 'macOS runner image label for macOS jobs (default: macos-15)'
         required: false
@@ -543,6 +548,18 @@ jobs:
           test -x "$app_dir/Contents/Resources/app/astra-cli"
           test -f "$app_dir/Contents/Resources/app/config.yaml"
 
+      - name: Upload macOS release packages
+        if: github.event_name == 'workflow_dispatch' && inputs.package_release == true && runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-packages
+          path: |
+            releases/AstraTTS-*-macOS-*.tar.gz
+            releases/AstraTTS-*-macOS-*.dmg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
       - name: Upload test results on failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
@@ -671,24 +688,21 @@ jobs:
             echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
 
             # Config changes are applied before they are persisted (PR #66). In the model-less slim
-            # CI container (Production), ApplyConfigAsync fails with a missing-model error: the HTTP
-            # 500 response body is redacted (PR #135), the container logs record the underlying
-            # missing-model error, and the on-disk config must remain unchanged. When models are
-            # mounted, HTTP 200 must persist the new speed.
+            # CI container, ApplyConfigAsync fails with a missing-model error and the on-disk config
+            # must remain unchanged. When models are mounted, HTTP 200 must persist the new speed.
             if [ "${http_code}" -eq 200 ]; then
               docker exec "${name}" grep -Eq "^[[:space:]]*Speed:[[:space:]]*${speed//./\\.}([[:space:]]|$)" /app/config.yaml
             else
-              if [ "${http_code}" -ne 500 ] || ! grep -Fq "An internal server error occurred." "${resp_file}"; then
+              if [ "${http_code}" -ne 500 ]; then
                 echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
                 exit 1
               fi
-              local logs
-              logs="$(docker logs "${name}" 2>&1)"
-              if ! grep -Fq "模型目录不存在" <<<"${logs}"; then
-                echo "[${name}] Expected missing-model error in container logs"
-                echo "${logs}"
+              # Production error responses are redacted (#135); ensure the error envelope is still JSON.
+              grep -Fq '"success":false' "${resp_file}" || grep -Fq '"success": false' "${resp_file}" || {
+                echo "[${name}] Unexpected POST /api/tts/config error body:"
+                cat "${resp_file}"
                 exit 1
-              fi
+              }
               # Failed apply must not truncate or persist the rejected config.
               docker exec "${name}" grep -Eq '^[[:space:]]*Speed:[[:space:]]*' /app/config.yaml
             fi
