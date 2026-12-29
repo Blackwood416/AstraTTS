@@ -107,6 +107,31 @@ namespace AstraTTS.Tests
         [InlineData("气温-10.5度", "气温负十点五度")]
         [InlineData("图-1", "图-一")]
         [InlineData("编号-2", "编号-二")]
+        // 中文单位范围与负数豁免
+        [InlineData("10月-12月", "十月到十二月")]
+        [InlineData("100元-200元", "一百元到两百元")]
+        [InlineData("3岁-6岁", "三岁到六岁")]
+        [InlineData("50万-100万", "五十万到一百万")]
+        [InlineData("2月-6月", "二月到六月")]
+        [InlineData("2岁-6岁", "两岁到六岁")]
+        [InlineData("10月-20日", "十月-二十日")]
+        // 分数边界保护（多段斜杠与小数分母不误判，保留末尾句点）
+        [InlineData("2024/13/45", "两千零二十四/十三/四十五")]
+        [InlineData("1/2/3", "一/二/三")]
+        [InlineData("1/2.5", "一/二点五")]
+        [InlineData("1/2.", "二分之一.")]
+        // 人民币符号后可选“元”不重复
+        [InlineData("￥100元", "一百元")]
+        [InlineData("￥100-￥200元", "一百到两百元")]
+        [InlineData("￥100元-￥200元", "一百到两百元")]
+        // 单字母单位大小写对齐（M->兆、m->米、L/l->升）且不与多字母单位冲突
+        [InlineData("100M", "一百兆")]
+        [InlineData("2l", "二升")]
+        [InlineData("10M-20M", "十到二十兆")]
+        [InlineData("10l-20l", "十到二十升")]
+        [InlineData("10M~20m", "十兆~二十米")]
+        [InlineData("2.4MHz", "二点四兆赫兹")]
+        [InlineData("500mg", "五百毫克")]
         public void Normalize_HandlesStructuredChineseText(string input, string expected)
         {
             Assert.Equal(expected, ChineseTextNormalizer.Normalize(input));
@@ -117,6 +142,42 @@ namespace AstraTTS.Tests
         {
             Assert.Equal("一零零零零零零零零零零零零零零零零",
                 ChineseTextNormalizer.ConvertCardinal("10000000000000000"));
+        }
+
+        [Fact]
+        public void Normalize_CoversAllMixedLanguageNumericUnitSuffixes_WithoutRawLetters()
+        {
+            var router = new MixedLanguageG2P(null!, null!, null, new[] { "zh", "en", "ja" });
+            string[] suffixes =
+            {
+                "kg", "KG", "mg", "MG", "km", "KM", "cm", "CM", "mm", "MM",
+                "ml", "mL", "ML", "L", "l", "m", "M",
+                "GHz", "ghz", "MHz", "mhz", "Hz", "hz", "kW", "KW"
+            };
+
+            foreach (string suffix in suffixes)
+            {
+                string input = $"数值10{suffix}";
+                var segments = router.SplitByLanguage(input);
+                Assert.Single(segments);
+                Assert.Equal(MixedLanguageG2P.Language.Chinese, segments[0].lang);
+
+                string normalized = ChineseTextNormalizer.Normalize(segments[0].segment);
+                Assert.DoesNotContain(normalized, char.IsAsciiLetter);
+            }
+
+            // End-to-end routing + normalization for M / l single-letter units and ranges
+            var broadband = router.SplitByLanguage("宽带速度是100M");
+            Assert.Single(broadband);
+            Assert.Equal("宽带速度是一百兆", ChineseTextNormalizer.Normalize(broadband[0].segment));
+
+            var cola = router.SplitByLanguage("买了2l可乐");
+            Assert.Single(cola);
+            Assert.Equal("买了二升可乐", ChineseTextNormalizer.Normalize(cola[0].segment));
+
+            var traffic = router.SplitByLanguage("流量10M-20M");
+            Assert.Single(traffic);
+            Assert.Equal("流量十到二十兆", ChineseTextNormalizer.Normalize(traffic[0].segment));
         }
     }
 
