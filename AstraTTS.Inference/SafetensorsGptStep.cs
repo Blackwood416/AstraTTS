@@ -40,6 +40,15 @@ public interface IGptStep
     void EndDecodeSession() { }
 
     /// <summary>
+    /// Temporarily pauses an active autoregressive decode session (for example during a synchronous
+    /// acoustic decode call) so peer requests do not wait in the batch leader loop.
+    /// </summary>
+    void PauseDecodeSession() => EndDecodeSession();
+
+    /// <summary>Resumes a previously paused autoregressive decode session.</summary>
+    void ResumeDecodeSession() => BeginDecodeSession();
+
+    /// <summary>
     /// Runs one decoding step, optionally writing the per-layer new K/V rows into caller-owned
     /// buffers of length <c>24 * 512</c> each to avoid per-step heap allocations.
     /// </summary>

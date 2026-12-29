@@ -173,6 +173,23 @@ public sealed partial class SafetensorsGptStep
         }
     }
 
+    public void PauseDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            if (_activeSessions > 0) _activeSessions--;
+            Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    public void ResumeDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            _activeSessions++;
+        }
+    }
+
     public bool IsActive => Volatile.Read(ref _activeStepCalls) > 0 || _pool.IsActive;
     public int WorkerThreads => _pool.ThreadCount;
 
