@@ -713,6 +713,137 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertIn("numeric_check.vocoder_60", joined)
         self.assertIn("numeric_check.encp_ge", joined)
 
+    def test_allow_unverified_export_and_native_forwarding(self) -> None:
+        import native_safetensors
+
+        # V5 --no_verify config: verified=False and numeric_check={}.
+        cfg_no_verify = make_v5_config()
+        cfg_no_verify["export_options"]["precision"] = "fp16-weights"
+        cfg_no_verify["export_options"]["verified"] = False
+        cfg_no_verify["export_options"]["numeric_check"] = {}
+        no_verify_dir = make_model_dir(self.root / "cfg_v5_no_verify", "v5", config=cfg_no_verify)
+
+        # Default (allow_unverified_export=False): must reject both fields.
+        default_report = self._verify(no_verify_dir)
+        self.assertFalse(default_report["valid"])
+        self.assertTrue(
+            any("export_options.verified is false" in e for e in default_report["errors"]),
+            default_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in default_report["errors"]),
+            default_report["errors"],
+        )
+
+        # allow_unverified_export=True with strict=False: passes with warnings.
+        allowed_report = self._verify(no_verify_dir, allow_unverified_export=True, strict=False)
+        self.assertTrue(allowed_report["valid"], allowed_report["errors"])
+        self.assertEqual(allowed_report["errors"], [])
+        self.assertTrue(
+            any("export_options.verified is false" in w for w in allowed_report["warnings"]),
+            allowed_report["warnings"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in w for w in allowed_report["warnings"]),
+            allowed_report["warnings"],
+        )
+
+        # strict=True overrides allow_unverified_export=True and rejects both.
+        strict_report = self._verify(no_verify_dir, allow_unverified_export=True, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("export_options.verified is false" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+
+        # Contradictory verified=True with empty numeric_check={} must still fail even when allow_unverified_export=True.
+        cfg_contradictory = make_v5_config()
+        cfg_contradictory["export_options"]["verified"] = True
+        cfg_contradictory["export_options"]["numeric_check"] = {}
+        contradictory_dir = make_model_dir(self.root / "cfg_v5_contradictory", "v5", config=cfg_contradictory)
+        contradictory_report = self._verify(contradictory_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(contradictory_report["valid"])
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in contradictory_report["errors"]),
+            contradictory_report["errors"],
+        )
+
+        # Missing verified with empty numeric_check={} must also fail even when allow_unverified_export=True.
+        cfg_empty_only = make_v5_config()
+        cfg_empty_only["export_options"]["numeric_check"] = {}
+        empty_only_dir = make_model_dir(self.root / "cfg_v5_empty_only", "v5", config=cfg_empty_only)
+        empty_only_report = self._verify(empty_only_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(empty_only_report["valid"])
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in empty_only_report["errors"]),
+            empty_only_report["errors"],
+        )
+
+        # Non-boolean verified with empty numeric_check={} must still fail even when allow_unverified_export=True.
+        cfg_bad_ver = make_v5_config()
+        cfg_bad_ver["export_options"]["verified"] = "false"
+        cfg_bad_ver["export_options"]["numeric_check"] = {}
+        bad_ver_dir = make_model_dir(self.root / "cfg_v5_bad_ver_allow", "v5", config=cfg_bad_ver)
+        bad_ver_report = self._verify(bad_ver_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(bad_ver_report["valid"])
+        self.assertTrue(
+            any("export_options.verified must be a boolean" in e for e in bad_ver_report["errors"]),
+            bad_ver_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in bad_ver_report["errors"]),
+            bad_ver_report["errors"],
+        )
+
+        # Out-of-tolerance numeric_check with verified=False must still fail when allow_unverified_export=True.
+        cfg_bad_tol = make_v5_config()
+        cfg_bad_tol["export_options"]["verified"] = False
+        cfg_bad_tol["export_options"]["numeric_check"] = {"cfm_step_80": 0.25}
+        bad_tol_dir = make_model_dir(self.root / "cfg_v5_bad_tol_allow", "v5", config=cfg_bad_tol)
+        bad_tol_report = self._verify(bad_tol_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(bad_tol_report["valid"])
+        self.assertTrue(
+            any("numeric_check.cfm_step_80" in e for e in bad_tol_report["errors"]),
+            bad_tol_report["errors"],
+        )
+
+        # Legacy wrapper-only numeric_check with verified=False must still fail when allow_unverified_export=True.
+        cfg_legacy_unver = make_v5_config()
+        cfg_legacy_unver["export_options"]["verified"] = False
+        cfg_legacy_unver["export_options"]["numeric_check"] = {"cfm_upstream_eq_80_pos": 1.0e-6}
+        legacy_unver_dir = make_model_dir(self.root / "cfg_v5_legacy_unver", "v5", config=cfg_legacy_unver)
+        legacy_unver_report = self._verify(legacy_unver_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(legacy_unver_report["valid"])
+        self.assertTrue(
+            any("contains no V5 ONNX Runtime parity keys" in e for e in legacy_unver_report["errors"]),
+            legacy_unver_report["errors"],
+        )
+
+        # native_safetensors.convert_model forwards allow_unverified_export to verify_model_dir (default False).
+        captured_kwargs: dict = {}
+
+        def spy_verify(path, **kwargs):
+            captured_kwargs.clear()
+            captured_kwargs.update(kwargs)
+            return {"valid": True, "errors": [], "warnings": [], "files": {}, "sources": {}}
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(no_verify_dir, fmt="v5", verify=True)
+            self.assertIs(captured_kwargs.get("allow_unverified_export"), False)
+
+            native_safetensors.convert_model(
+                no_verify_dir, fmt="v5", verify=True, allow_unverified_export=True
+            )
+            self.assertIs(captured_kwargs.get("allow_unverified_export"), True)
+
     def test_check_sources_and_native_converter_enables_provenance_and_values(self) -> None:
         import hashlib
         import native_safetensors
