@@ -24,6 +24,18 @@ public interface IV5Encp
         V5PromptKey? cacheKey)
         => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
 
+    (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+    }
+
     /// <summary>
     /// Computes or retrieves only <c>FeaRef</c> (for streaming synthesizer initialization)
     /// without cloning an unused <c>FeaTodo</c> or <c>Ge</c>.
@@ -38,6 +50,17 @@ public interface IV5Encp
         return (feaRef, feaRefFrames);
     }
 
+    (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ComputeReference(promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+    }
+
     /// <summary>
     /// Computes only <c>FeaTodo</c> (for streaming windows) without cloning or returning <c>FeaRef</c> or <c>Ge</c>.
     /// </summary>
@@ -50,5 +73,17 @@ public interface IV5Encp
         var (_, _, feaTodo, feaTodoFrames, _) = Compute(
             promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
         return (feaTodo, feaTodoFrames);
+    }
+
+    (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ComputeTarget(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
     }
 }

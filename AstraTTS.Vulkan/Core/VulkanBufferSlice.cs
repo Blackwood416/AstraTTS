@@ -16,5 +16,14 @@ public readonly struct VulkanBufferSlice
         Size = size;
     }
 
+    private VulkanBufferSlice(ulong offset, ulong size)
+    {
+        Buffer = null!;
+        Offset = offset;
+        Size = size;
+    }
+
+    internal static VulkanBufferSlice CreateForTest(ulong offset, ulong size) => new(offset, size);
+
     public static VulkanBufferSlice Whole(VulkanBuffer buffer) => new(buffer, 0, buffer.Size);
 }

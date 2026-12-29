@@ -38,6 +38,16 @@ public interface IGptEncoder
     GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
         float[]? kCacheDest, float[]? vCacheDest)
         => Encode(phonemeIds, prompts, bertFeature);
+
+    GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return (kCacheDest != null && vCacheDest != null)
+            ? Encode(phonemeIds, prompts, bertFeature, kCacheDest, vCacheDest)
+            : Encode(phonemeIds, prompts, bertFeature);
+    }
 }
 
 /// <summary>

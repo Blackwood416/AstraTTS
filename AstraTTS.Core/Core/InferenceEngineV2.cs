@@ -852,7 +852,8 @@ namespace AstraTTS.Core.Core
         // BERT 特征提取
         // ============================================================
         private (float[] TopkValues, long[] TopkIndices, float[]? Logits, float[] KCache, float[] VCache, long[] XLen, long[] YLen, bool Pooled)
-            RunGptEncoder(long[] phonemeIds, long[] promptCodes, float[,] bertFeature)
+            RunGptEncoder(long[] phonemeIds, long[] promptCodes, float[,] bertFeature,
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             if (_gptEncoderBackend == null) throw new InvalidOperationException("GPT Encoder 模型未加载");
             int cacheSeq = _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : 1024;
@@ -863,7 +864,7 @@ namespace AstraTTS.Core.Core
                 float[] vDest = pool.Rent();
                 try
                 {
-                    var enc = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature), kDest, vDest);
+                    var enc = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature), kDest, vDest, cancellationToken, priority);
                     bool pooled = ReferenceEquals(enc.KCache, kDest) && ReferenceEquals(enc.VCache, vDest);
                     if (!pooled)
                     {
@@ -879,7 +880,7 @@ namespace AstraTTS.Core.Core
                     throw;
                 }
             }
-            var unpooled = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature));
+            var unpooled = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature), null, null, cancellationToken, priority);
             return (unpooled.TopkValues, unpooled.TopkIndices, unpooled.Logits, unpooled.KCache, unpooled.VCache, unpooled.XLen, unpooled.YLen, false);
         }
 
@@ -1516,7 +1517,8 @@ namespace AstraTTS.Core.Core
             bool kvPooled;
 
             long encT0 = Stopwatch.GetTimestamp();
-            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(
+                allPhonemeIds, promptCodes, allBertFeature, cancellationToken, BatchPriority.High);
             Stats.GptEncoderMs += Stopwatch.GetElapsedTime(encT0).TotalMilliseconds;
 
             DebugLog($"GPT Encoder 完成，耗时: {sw.ElapsedMilliseconds}ms");
@@ -1592,7 +1594,9 @@ namespace AstraTTS.Core.Core
 
                         if (useNativeSovitsStream)
                         {
-                            sovitsStream = _sovitsBackend!.CreateStream(phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale);
+                            sovitsStream = _sovitsBackend!.CreateStream(
+                                phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale,
+                                cancellationToken, BatchPriority.High);
                         }
                         SemanticTokenResampler? sovitsResampler = useNativeSovitsStream && !SemanticTokenResampler.IsUnitSpeed(speed)
                             ? new SemanticTokenResampler(speed)
@@ -1835,7 +1839,7 @@ namespace AstraTTS.Core.Core
                                                 float[] firstAudio;
                                                 using (gptKvCache.PauseSession(resumeOnDispose: !finalNow))
                                                 {
-                                                    firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken);
+                                                    firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken, BatchPriority.High);
                                                 }
                                                 Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                                 Stats.SovitsCalls++;
@@ -1860,7 +1864,7 @@ namespace AstraTTS.Core.Core
                                                 pendingSovits = Task.Run(() =>
                                                 {
                                                     long st = Stopwatch.GetTimestamp();
-                                                    var audio = streamRef.Push(deltaTokens, finalNow, cancellationToken);
+                                                    var audio = streamRef.Push(deltaTokens, finalNow, cancellationToken, BatchPriority.High);
                                                     return (audio, Stopwatch.GetElapsedTime(st).TotalMilliseconds);
                                                 }, cancellationToken);
                                                 Stats.StreamOverlapWindows++;
@@ -1892,7 +1896,7 @@ namespace AstraTTS.Core.Core
                                         float[] chunkAudio;
                                         using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
                                         {
-                                            chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken);
+                                            chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken, BatchPriority.High);
                                         }
                                         Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                         Stats.SovitsCalls++;
@@ -2005,7 +2009,7 @@ namespace AstraTTS.Core.Core
                                 delta = Array.Empty<long>();
                             }
                             long st = Stopwatch.GetTimestamp();
-                            var tailAudio = sovitsStream.Push(delta, true, cancellationToken);
+                            var tailAudio = sovitsStream.Push(delta, true, cancellationToken, BatchPriority.High);
                             Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                             Stats.SovitsCalls++;
                             if (tailAudio.Length > 0)
@@ -2208,7 +2212,8 @@ namespace AstraTTS.Core.Core
             long[] topkIndices, xLen, yLen;
             bool kvPooled;
 
-            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(
+                allPhonemeIds, promptCodes, allBertFeature, cancellationToken, BatchPriority.Normal);
 
             bool success = false;
             long[]? finalResult = null;
@@ -2397,7 +2402,9 @@ namespace AstraTTS.Core.Core
             var flatSpec = new float[checked(nativeSpecDim * nativeSpecLen)];
             Buffer.BlockCopy(referSpec, 0, flatSpec, 0, flatSpec.Length * sizeof(float));
             long st0 = Stopwatch.GetTimestamp();
-            var nativeAudio = _sovitsBackend.Synthesize(predSemantic, textSeq, flatSpec, nativeSpecLen, svEmb, noiseScale);
+            var nativeAudio = _sovitsBackend.Synthesize(
+                predSemantic, textSeq, flatSpec, nativeSpecLen, svEmb, noiseScale,
+                cancellationToken, BatchPriority.Normal);
             Stats.SovitsMs += Stopwatch.GetElapsedTime(st0).TotalMilliseconds;
             Stats.SovitsCalls++;
             return nativeAudio;
@@ -2446,14 +2453,17 @@ namespace AstraTTS.Core.Core
             long[] promptSemantic, long[] promptPhones,
             long[] targetSemantic, long[] targetPhones,
             float[] referSpec, int referSpecLen,
-            V5PromptKey? cacheKey)
+            V5PromptKey? cacheKey,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
         {
             if (_v5EncpBackend == null)
                 throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
 
             long t0 = Stopwatch.GetTimestamp();
             var (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe) = _v5EncpBackend.Compute(
-                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey,
+                cancellationToken, priority);
             Stats.EncpCalls++;
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出（native）: fea_ref=[1,512,{nFeaRefFrames}], fea_todo=[1,512,{nFeaTodoFrames}]");
@@ -2463,14 +2473,17 @@ namespace AstraTTS.Core.Core
         internal (float[] FeaRef, int FeaRefFrames) RunV5EncpReference(
             long[] promptSemantic, long[] promptPhones,
             float[] referSpec, int referSpecLen,
-            V5PromptKey? cacheKey = null)
+            V5PromptKey? cacheKey = null,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
         {
             if (_v5EncpBackend == null)
                 throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
 
             long t0 = Stopwatch.GetTimestamp();
             var (nFeaRef, nFeaRefFrames) = _v5EncpBackend.ComputeReference(
-                promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+                promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey,
+                cancellationToken, priority);
             Stats.EncpCalls++;
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp ref 输出（native）: fea_ref=[1,512,{nFeaRefFrames}]");
@@ -2481,14 +2494,17 @@ namespace AstraTTS.Core.Core
             long[] promptSemantic, long[] promptPhones,
             long[] targetSemantic, long[] targetPhones,
             float[] referSpec, int referSpecLen,
-            V5PromptKey? cacheKey = null)
+            V5PromptKey? cacheKey = null,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
         {
             if (_v5EncpBackend == null)
                 throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
 
             long t0 = Stopwatch.GetTimestamp();
             var (nFeaTodo, nFeaTodoFrames) = _v5EncpBackend.ComputeTarget(
-                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey,
+                cancellationToken, priority);
             Stats.EncpCalls++;
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp target 输出（native）: fea_todo=[1,512,{nFeaTodoFrames}]");
@@ -2534,7 +2550,8 @@ namespace AstraTTS.Core.Core
             // ---------- 1. 条件编码 (decode_encp) ----------
             var (feaRef, feaRefFrames, feaTodo, feaTodoFrames, _) =
                 RunV5Encp(v5PromptState.PromptSemantic, v5PromptState.PromptPhones, targetSemantic, targetPhones,
-                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen, v5PromptState.EncpCacheKey);
+                          v5PromptState.ReferSpec, v5PromptState.ReferSpecLen, v5PromptState.EncpCacheKey,
+                          cancellationToken, BatchPriority.Normal);
 
             // ---------- 2. 参考 mel / 参考特征对齐并裁剪到 500 帧 ----------
             int refFrames = Math.Min(feaRefFrames, v5PromptState.ReferMelFrames);
@@ -2630,7 +2647,7 @@ namespace AstraTTS.Core.Core
                 denorm[i] = (mel[i] + 1f) * 0.5f * span + v5.SpecMin;
 
             long vocT0 = Stopwatch.GetTimestamp();
-            var audio = RunV5Vocoder(denorm, melCh, melFrames);
+            var audio = RunV5Vocoder(denorm, melCh, melFrames, cancellationToken: cancellationToken, priority: BatchPriority.Normal);
             Stats.VocoderCalls++;
             Stats.VocoderMs += Stopwatch.GetElapsedTime(vocT0).TotalMilliseconds;
 
@@ -2962,11 +2979,12 @@ namespace AstraTTS.Core.Core
             Console.WriteLine($"[V5] native 预热完成（{wsw.ElapsedMilliseconds}ms）");
         }
 
-        internal float[] RunV5Vocoder(float[] denorm, int melCh, int melFrames, int padToFrames = 0)
+        internal float[] RunV5Vocoder(float[] denorm, int melCh, int melFrames, int padToFrames = 0,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             var backend = _v5VocoderBackend
                 ?? throw new InvalidOperationException("V5 声码器后端未加载");
-            return backend.Synthesize(denorm, melFrames);
+            return backend.Synthesize(denorm, melFrames, cancellationToken, priority);
         }
 
         /// <summary>
@@ -2994,7 +3012,7 @@ namespace AstraTTS.Core.Core
 
             cancellationToken.ThrowIfCancellationRequested();
             long c0 = Stopwatch.GetTimestamp();
-            var (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition);
+            var (stat, neg) = _cfmCondBackend.Compute(promptFull, frames, condition, cancellationToken, priority);
             Stats.CfmCondCalls++;
             Stats.CfmCondMs += Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
             return RunV5CfmInferenceStatic(stat, neg, frames, promptLen, steps, cfg, melCh, stepSize, cancellationToken, priority);

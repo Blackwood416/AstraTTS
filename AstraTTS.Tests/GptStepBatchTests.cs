@@ -470,14 +470,23 @@ namespace AstraTTS.Tests
             var batchSizes = new ConcurrentQueue<int>();
             batched.OnBatchExecutingForTest = inputs => batchSizes.Enqueue(inputs.Count);
 
+            using var secondReady = new ManualResetEventSlim(false);
+            using var releaseSecond = new ManualResetEventSlim(false);
+            var tSecond = new Thread(() =>
+            {
+                secondReady.Set();
+                releaseSecond.Wait();
+                batched.Step(inputB.Token, inputB.KCache, inputB.VCache, inputB.XLen, inputB.YLen, inputB.Idx);
+            });
+            tSecond.Start();
+            Assert.True(secondReady.Wait(30000), "tSecond did not become ready");
+
             var tFirst = new Thread(() =>
                 batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx));
             tFirst.Start();
-            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 5000));
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 30000));
 
-            var tSecond = new Thread(() =>
-                batched.Step(inputB.Token, inputB.KCache, inputB.VCache, inputB.XLen, inputB.YLen, inputB.Idx));
-            tSecond.Start();
+            releaseSecond.Set();
 
             Assert.True(tFirst.Join(30000), "tFirst did not finish");
             Assert.True(tSecond.Join(30000), "tSecond did not finish");
