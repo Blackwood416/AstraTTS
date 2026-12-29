@@ -25,32 +25,35 @@
 
 ---
 
-## 🚧 In Development (main branch, not released yet)
+## 📢 New Version v1.3.0 Released!
 
-- 🧩 **V2 fully de-ONNX**: all 10 V5 subgraphs and all 6 v2ProPlus subgraphs now run on
-  pure managed `.safetensors` inference (`AstraTTS.Inference`); the V2 engine has removed
-  its ONNX Runtime path, while V1 keeps ONNX Runtime for compatibility.
+AstraTTS v1.3.0 is the first release after the V2 engine removed ONNX Runtime, and the first with a Vulkan GPU backend, native batching, and full native streaming.
+
+### ✨ Features & Performance
+- 🧩 **V2 fully de-ONNX**: all 10 V5 subgraphs and all 6 v2ProPlus subgraphs run on pure managed
+  `.safetensors` inference (`AstraTTS.Inference`); the V2 engine has removed its ONNX Runtime path, while V1 keeps ONNX Runtime for compatibility.
 - ⚡ **Vulkan GPU backend (`AstraTTS.Vulkan`)**: generic F32 shader path by default for V5
-  `cfm_step`/`cfm_cond`/`vocoder`/`v5_encp`/`gpt_encoder` and v2ProPlus `sovits`;
-  cooperative-matrix FP16 is an opt-in acceleration.
-- 🚀 **Streaming performance**: all-native V5 streaming RTF 0.888 (short) / 0.778 (long);
-  on Vulkan F32, 80-character long text reaches V5 RTF 0.173 and v2ProPlus RTF 0.293
-  with ASR CER 0.000.
-- 🌊 **Streaming**: V5 windowed streaming (port of upstream `stream_v5_windows`) and
-  incremental native SoVITS streaming for v2ProPlus; 1024-slot GPT KV cache for long text.
-- 🛠️ **Engineering**: per-request avatar/reference switching, SDK/pool lifecycle,
-  unified native converter, OpenAI Audio-compatible endpoints (`/v1/audio/speech`,
-  `/v1/models`), admin endpoint protection and streaming session management.
+  `cfm_step`/`cfm_cond`/`vocoder`/`v5_encp`/`gpt_encoder` and v2ProPlus `sovits`; cooperative-matrix FP16 is opt-in.
+- 🚀 **Batching & streaming**: V5 gpt_step / CFM ragged batching, route-grouped and length-bucketed dispatch; V5 windowed streaming (port of upstream `stream_v5_windows`) and incremental native SoVITS streaming for v2ProPlus; 1024-slot GPT KV cache for long text.
+- 🛠️ **Engineering**: per-request avatar/reference switching, SDK/pool lifecycle, OpenAI Audio-compatible endpoints
+  (`/v1/audio/speech` native formats + SSE, `/v1/models`, `/v1/models/{model}`), model catalog verification and WebUI converter,
+  admin endpoint protection, streaming session management, G2P normalization improvements, and strict converter verification/INT8 custom GPT support.
 - 📄 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PERFORMANCE_V2.md](docs/PERFORMANCE_V2.md),
-  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) and [docs/ENGINEERING.md](docs/ENGINEERING.md).
+  [docs/VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md), [docs/ENGINEERING.md](docs/ENGINEERING.md), [docs/BATCH_API.md](docs/BATCH_API.md).
+
+### ⚠️ Behavior & Compatibility Changes
+- Native `/api/tts/*` endpoints now enforce API-key authentication by default: non-loopback/proxy requests without a key return 403; configuring `OpenAIApiKey` also requires a key for all native endpoints.
+- `Avatar.ModelId` and reference audio paths are confined to configured model/avatar directories; external absolute paths are rejected and invalid resource IDs return 400.
+- OpenAI `/v1/audio/speech` now streams responses: `X-Audio-Duration` is removed, `X-Synthesis-Time` reports first-chunk latency, and streaming WAV uses unknown-length (`0xFFFFFFFF`) headers.
+- Defaults now enable `SentencePauseMs=200` / `BoundaryFadeMs=10` (set to 0 to disable); V1 streaming no longer appends an extra 200ms tail on the final sentence.
+- Re-converting older V5 model directories without the new parity/verification metadata requires `--no-strict` (or re-verification before publishing).
+- Historical release notes are available in GitHub Releases.
 
 ---
 
-## 📢 New Version v1.2.2 Released!
+## v1.2.2 Historical Release
 
-Added macOS support, from [#3](https://github.com/Blackwood416/AstraTTS/pull/3)
-
-Big thanks to [Domination888](https://github.com/Domination888) for submitting the PR!
+Added macOS support, from [#3](https://github.com/Blackwood416/AstraTTS/pull/3); thanks to [Domination888](https://github.com/Domination888) for the PR.
 
 ## v1.2.1 Changelog
 
@@ -108,7 +111,7 @@ For users in mainland China, it is highly recommended to download the fully inte
 - **Download Link**: [https://pan.quark.cn/s/416fa9f65f3b](https://pan.quark.cn/s/416fa9f65f3b)
 - **Access Code**: `y8Wx`
 
-#### For Windows Users (`-win64.zip`):
+#### For Windows Users (`-win-x64.zip`):
 1. **Download and Extract** the integration package.
 2. **Start Web Dashboard**: Run `astra-server.exe`.
 3. **Access Interface**: Open `http://localhost:5000` in your browser.
@@ -116,8 +119,8 @@ For users in mainland China, it is highly recommended to download the fully inte
    - Use the "Avatars" tab to upload reference audios and tune parameters.
 4. **CLI Single Playback**: Run `astra-cli.exe` for local low-latency reading.
 
-#### For Linux Users (`-linux64.tar.gz`):
-1. **Download and Directly Extract**: `tar -xzvf AstraTTS-v*-linux64.tar.gz`
+#### For Linux Users (`-linux-x64.tar.gz`):
+1. **Download and Directly Extract**: `tar -xzvf AstraTTS-v*-linux-x64.tar.gz`
 2. **Initialize Converter Environment**: 
    - Because the Linux environment does not embed the hundreds of MBs required for the Python build environment, you need to manually initialize the dependencies.
    - Run in the extracted root directory: `./init-env.sh` (this script will automatically set up the required lightweight virtual environment under `tools/converter/.venv`).
