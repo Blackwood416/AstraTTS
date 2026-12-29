@@ -56,7 +56,7 @@ namespace AstraTTS.Tests
                 }
 
                 // Process-scoped minimal jieba dictionary fallback containing the union of words
-                // needed by self-contained ChineseG2P and MixedLanguageRoutingAndBert tests.
+                // needed by self-contained ChineseG2P, MixedLanguageRoutingAndBert, V1 parity, and V2 chunking tests.
                 string dir = Path.Combine(Path.GetTempPath(), $"astratts_test_jieba_{Environment.ProcessId}");
                 Directory.CreateDirectory(dir);
 
@@ -68,6 +68,8 @@ namespace AstraTTS.Tests
                     "银行 100 n",
                     "今天 100 t", "天气 100 n", "真好 100 a", "我们 100 r", "吃 100 v",
                     "吧 100 y", "了 100 u", "漂亮 100 a", "東 100 n", "京 100 n",
+                    "你 100 r", "你好 100 n", "世界 100 n", "测试 100 n", "中文 100 n",
+                    "他说 100 v", "一 100 m", "二 100 m", "三 100 m",
                 }, Encoding.UTF8);
 
                 File.WriteAllText(Path.Combine(dir, "pos_prob_start.json"), "{\"S-n\": -1.0}", Encoding.UTF8);
