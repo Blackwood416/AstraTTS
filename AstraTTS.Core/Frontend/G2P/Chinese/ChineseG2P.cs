@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -28,6 +29,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
 
         // User Custom Dictionary
         private readonly Dictionary<string, string[]> _customWordToPinyin;
+
+        private static readonly ConcurrentDictionary<string, byte> SkippedCustomDictLogged = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         public ChineseG2P(string vocabPath, string pinyinDictPath, string customDictPath, string polyphonicJsonPath, string jiebaDictDir)
         {
@@ -104,7 +107,7 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     _segmenter.AddWord(entry.Word);
                 }
             }
-            if (skipped > 0)
+            if (skipped > 0 && SkippedCustomDictLogged.TryAdd($"zh:{Path.GetFullPath(customDictPath)}", 0))
             {
                 Console.WriteLine($"[ChineseG2P] Skipped {skipped} non-Chinese custom dictionary entries from {customDictPath}");
             }

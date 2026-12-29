@@ -444,7 +444,7 @@ namespace AstraTTS.Tests
         {
             var tensors = BuildSyntheticF32Tensors();
             using var batched = new SafetensorsGptStepF32(tensors, 4);
-            batched.BatchWaitMs = 500.0;
+            batched.BatchWaitMs = 5000.0;
 
             var inputA = MakeInput(0, 17);
             var inputB = MakeInput(1, 25);

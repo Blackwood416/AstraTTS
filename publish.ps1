@@ -111,10 +111,20 @@ if (Test-Path "resources-minimal") {
     Copy-Item -Path "resources-minimal" -Destination "$PublishDir/resources" -Recurse -Force
 }
 
-# 复制工具目录
-if (Test-Path "tools") {
-    Write-Host "📦 正在复制工具目录..." -ForegroundColor Yellow
-    Copy-Item -Path "tools" -Destination "$PublishDir/tools" -Recurse -Force
+# 复制工具目录：仅打包运行/模型转换所需的 tools/converter（含模板与内置 Python runtime），
+# 不整目录复制 tools/，避免把 tools/seed_eval 及其 bin/obj 构建产物（约 300MB）带入发布包。
+if (Test-Path "tools/converter") {
+    Write-Host "📦 正在复制转换工具 (tools/converter)..." -ForegroundColor Yellow
+    $converterDest = Join-Path $PublishDir "tools/converter"
+    New-Item -ItemType Directory -Path $converterDest -Force | Out-Null
+    Get-ChildItem -Path "tools/converter" -Force | Where-Object {
+        $_.Name -ne "seed_eval" -and
+        $_.Name -ne "__pycache__" -and
+        $_.Name -notlike "test_*.py" -and
+        $_.Name -notlike "*.pyc"
+    } | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination $converterDest -Recurse -Force
+    }
 }
 
 Write-Host "`n✅ 发布完成！所有文件已整合至: $(Resolve-Path $PublishDir)" -ForegroundColor Green

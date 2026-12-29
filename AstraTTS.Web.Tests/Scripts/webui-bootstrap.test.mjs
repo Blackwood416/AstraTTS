@@ -919,4 +919,157 @@ function createAvatarsHarness(fetchHandler) {
 
 }
 
+// 9. Config control center renders/saves V2 accelerator and Vulkan precision with camelCase API fields and PascalCase writes
+{
+    const configSource = fs.readFileSync(path.join(jsDir, 'config.js'), 'utf8');
+    const langCheckboxes = ['zh', 'en', 'ja'].map(value => ({ value, checked: value !== 'ja' }));
+    const makeField = (value = '') => ({ value, checked: false });
+    const form = {
+        ResourcesDir: makeField('resources'),
+        UseEngineV2: makeField(),
+        GraphOptimizationLevel: makeField('1'),
+        IntraOpNumThreads: makeField('0'),
+        InterOpNumThreads: makeField('0'),
+        V2Accelerator: makeField('cpu'),
+        VulkanPrecision: makeField('f32'),
+        VulkanFallbackToCpu: makeField(),
+        PoolCapacity: makeField('1'),
+        ReuseMemory: makeField(),
+        Speed: makeField('1.0'),
+        NoiseScale: makeField('0.35'),
+        TopK: makeField('15'),
+        Temperature: makeField('1.0'),
+        StreamingChunkSize: makeField('22'),
+        StreamingPreBufferChunks: makeField('2'),
+        'Inference.MaxRetries': makeField('3'),
+        'Inference.MinTokenMultiplierChinese': makeField('2.1'),
+        'Inference.MinTokenMultiplierJapanese': makeField('2.0'),
+        'Inference.MinTokenMultiplierEnglish': makeField('1.3'),
+        'Inference.MinTokenMultiplierOther': makeField('0.5'),
+        DebugMode: makeField(),
+        'G2P.CustomDictPath': makeField(''),
+        'G2P.PriorityMode': makeField('0'),
+        DefaultAvatarId: new FakeElement('DefaultAvatarId', 'select'),
+        querySelectorAll(sel) {
+            if (sel.includes('G2P.Languages')) {
+                return sel.includes(':checked') ? langCheckboxes.filter(cb => cb.checked) : langCheckboxes;
+            }
+            return [];
+        }
+    };
+    const speedVal = new FakeElement('cfg-speed-val', 'span');
+    const document = {
+        getElementById(id) {
+            if (id === 'config-form') return form;
+            if (id === 'cfg-speed-val') return speedVal;
+            return null;
+        },
+        querySelectorAll() {
+            return [];
+        },
+        addEventListener() {}
+    };
+    const savedBodies = [];
+    const nativeFetch = async (url, init) => {
+        if (url === '/api/tts/config' && init?.method === 'POST') {
+            savedBodies.push(JSON.parse(init.body));
+            return makeResponse(200, { success: true });
+        }
+        throw new Error('Unexpected fetch in test 9: ' + url);
+    };
+    const windowObj = {
+        location: { href: 'http://example.test/', origin: 'http://example.test' },
+        fetch: nativeFetch,
+        __astrattsFetchWrapped: false
+    };
+    const context = vm.createContext({
+        window: windowObj,
+        document,
+        localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+        Option: FakeOption,
+        console: { log() {}, warn() {}, error() {} },
+        setTimeout() { return 0; },
+        clearTimeout() {}
+    });
+    context.fetch = (...a) => windowObj.fetch(...a);
+
+    vm.runInContext(coreSource, context, { filename: 'core.js' });
+    vm.runInContext(configSource, context, { filename: 'config.js' });
+    const App = vm.runInContext('App', context);
+    const Config = vm.runInContext('Config', context);
+    App.showLoading = () => {};
+    App.hideLoading = () => {};
+    App.showToast = () => {};
+    App.fetchAllWithRetry = async () => {};
+
+    // Null / missing fields fall back to compatible defaults; explicit false fallback is preserved
+    App.state.config = {
+        defaultAvatarId: 'default',
+        useEngineV2: true,
+        v2Accelerator: null,
+        vulkanPrecision: null,
+        vulkanFallbackToCpu: false,
+        avatars: []
+    };
+    App.state.avatars = [];
+    Config.renderForm();
+    assert.equal(form.V2Accelerator.value, 'cpu', 'null v2Accelerator must default to cpu');
+    assert.equal(form.VulkanPrecision.value, 'f32', 'null vulkanPrecision must default to f32');
+    assert.equal(form.VulkanFallbackToCpu.checked, false, 'explicit false vulkanFallbackToCpu must be preserved');
+
+    App.state.config = { defaultAvatarId: 'default', useEngineV2: true, avatars: [] };
+    Config.renderForm();
+    assert.equal(form.V2Accelerator.value, 'cpu');
+    assert.equal(form.VulkanPrecision.value, 'f32');
+    assert.equal(form.VulkanFallbackToCpu.checked, true);
+
+    // PascalCase payload compatibility via App.getProp
+    App.state.config = {
+        DefaultAvatarId: 'default',
+        UseEngineV2: true,
+        V2Accelerator: 'vulkan',
+        VulkanPrecision: 'fp16',
+        VulkanFallbackToCpu: true,
+        Avatars: []
+    };
+    App.state.avatars = [];
+    Config.renderForm();
+    assert.equal(form.V2Accelerator.value, 'vulkan');
+    assert.equal(form.VulkanPrecision.value, 'fp16');
+    assert.equal(form.VulkanFallbackToCpu.checked, true);
+
+    // save() writes PascalCase keys and preserves unexposed config fields
+    App.state.config = {
+        defaultAvatarId: 'default',
+        useEngineV2: true,
+        v2Accelerator: 'cpu',
+        vulkanPrecision: 'f32',
+        vulkanFallbackToCpu: true,
+        hiddenField: 'keep-me',
+        vulkanDeviceIndex: 2,
+        vulkanModules: ['cfm'],
+        avatars: []
+    };
+    App.state.avatars = [];
+    Config.renderForm();
+    form.V2Accelerator.value = 'auto';
+    form.VulkanPrecision.value = 'fp16';
+    form.VulkanFallbackToCpu.checked = false;
+    await Config.save();
+
+    assert.equal(savedBodies.length, 1, 'Config.save() must POST /api/tts/config');
+    const body = savedBodies[0];
+    assert.equal(body.V2Accelerator, 'auto');
+    assert.equal(body.VulkanPrecision, 'fp16');
+    assert.equal(body.VulkanFallbackToCpu, false);
+    assert.equal(
+        Object.keys(body).some(k => k.toLowerCase() === 'v2accelerator' && k !== 'V2Accelerator'),
+        false,
+        'save() must not keep duplicate camelCase/PascalCase keys'
+    );
+    assert.equal(body.hiddenField, 'keep-me', 'Unexposed config fields must be preserved');
+    assert.equal(body.vulkanDeviceIndex, 2, 'Unexposed Vulkan fields must be preserved');
+    assert.deepEqual(body.vulkanModules, ['cfm'], 'Unexposed Vulkan modules must be preserved');
+}
+
 console.log('ALL WEBUI BOOTSTRAP TESTS PASSED');

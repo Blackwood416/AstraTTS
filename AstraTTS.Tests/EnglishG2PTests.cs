@@ -1056,6 +1056,105 @@ namespace AstraTTS.Tests
             stream.Write(dataBytes, 0, dataBytes.Length);
         }
 
+        [Fact]
+        public void Process_AdjacentSpelledOutAcronyms_InsertSingleBoundarySp()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "ort AO1 R T",
+                "cpu S IY2 P IY2 Y UW1",
+                "what W AH1 T",
+                "are AA1 R",
+                "you Y UW1",
+                "doing D UW1 IH0 NG",
+                "hello HH AH0 L OW1",
+                "world W ER1 L D",
+                "i AY1",
+                "am AE1 M",
+                "us AH1 S",
+                "it IH1 T",
+                "vulkan V AH1 L K AH0 N"
+            }));
+            string specialPath = temp.WriteFile("en_special_words.txt", "onnx\tAA1 N IH1 K S\n");
+
+            var g2p = new EnglishG2P(cmuPath, specialDictPath: specialPath);
+
+            // Dictionary-backed known acronyms: exactly one SP between ORT and CPU.
+            var ortCpu = g2p.Process("ORT CPU", priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "AO1", "R", "T", "SP", "S", "IY2", "P", "IY2", "Y", "UW1" }, ortCpu.Phones);
+            Assert.Equal(ortCpu.Phones.Count, ortCpu.Word2Ph.Sum());
+            Assert.Equal(1, ortCpu.Phones.Count(p => p == "SP"));
+
+            // Special-dict known acronym ONNX also gets a single boundary SP before CPU.
+            var onnxCpu = g2p.Process("ONNX CPU", priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "AA1", "N", "IH1", "K", "S", "SP", "S", "IY2", "P", "IY2", "Y", "UW1" }, onnxCpu.Phones);
+            Assert.Equal(onnxCpu.Phones.Count, onnxCpu.Word2Ph.Sum());
+            Assert.Equal(1, onnxCpu.Phones.Count(p => p == "SP"));
+
+            // Punctuation already separates tokens; do not add another SP.
+            var punctuated = g2p.Process("ORT, CPU", priorityMode: null, padShortInput: false);
+            Assert.DoesNotContain("SP", punctuated.Phones);
+            Assert.Equal(punctuated.Phones.Count, punctuated.Word2Ph.Sum());
+        }
+
+        [Fact]
+        public void Process_AdjacentOovSpelledOutAcronyms_InsertSingleBoundarySpAndKeepAlignment()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Empty);
+            var g2p = new EnglishG2P(cmuPath);
+
+            // Reproduces the issue shape: ORT (5 phones) + CPU (6 phones) without any separator.
+            var res = g2p.Process("ORT CPU", priorityMode: null, padShortInput: false);
+            Assert.Equal(12, res.Phones.Count);
+            Assert.Equal(1, res.Phones.Count(p => p == "SP"));
+            Assert.Equal("SP", res.Phones[5]);
+            Assert.Equal(res.Phones.Count, res.Word2Ph.Sum());
+            Assert.Equal(2, res.Word2Ph.Length);
+            Assert.DoesNotContain(res.PhoneIds, id => id == Symbols.GetId("UNK"));
+        }
+
+        [Fact]
+        public void Process_OrdinaryUppercaseWordsAndSingleAcronyms_DoNotInsertSp()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "ort AO1 R T",
+                "cpu S IY2 P IY2 Y UW1",
+                "what W AH1 T",
+                "are AA1 R",
+                "you Y UW1",
+                "doing D UW1 IH0 NG",
+                "hello HH AH0 L OW1",
+                "world W ER1 L D",
+                "i AY1",
+                "am AE1 M",
+                "us AH1 S",
+                "it IH1 T",
+                "vulkan V AH1 L K AH0 N"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            foreach (string input in new[]
+            {
+                "WHAT ARE YOU DOING",
+                "HELLO WORLD",
+                "I AM",
+                "US IT",
+                "ORT",
+                "CPU",
+                "Vulkan GPU"
+            })
+            {
+                var res = g2p.Process(input, priorityMode: null, padShortInput: false);
+                Assert.DoesNotContain("SP", res.Phones);
+                Assert.Equal(res.Phones.Count, res.Word2Ph.Sum());
+            }
+        }
+
         private sealed class TempTestDir : IDisposable
         {
             public string Root { get; } = Path.Combine(Path.GetTempPath(), $"astratts_en_g2p_{Guid.NewGuid():N}");

@@ -853,5 +853,87 @@ namespace AstraTTS.Tests
             Assert.Equal(".", res.Phones[^1]);
             Assert.NotEqual(".", res.Phones[^2]);
         }
+
+        private static void AssertNoAdjacentSpAndAligned(G2PResult res)
+        {
+            Assert.Equal(res.Phones.Count, res.PhoneIds.Length);
+            Assert.Equal(res.Phones.Count, res.LanguageTags!.Length);
+            Assert.Equal(res.Phones.Count, res.Word2Ph.Sum());
+
+            long spId = Symbols.GetId("SP");
+            for (int i = 1; i < res.PhoneIds.Length; i++)
+            {
+                Assert.False(res.PhoneIds[i - 1] == spId && res.PhoneIds[i] == spId,
+                    $"Adjacent SP phones at {i - 1},{i} for: {res.NormalizedText}");
+            }
+
+            var segments = res.Segments ?? new System.Collections.Generic.List<LanguageSegment>();
+            Assert.NotEmpty(segments);
+            foreach (var seg in segments)
+            {
+                Assert.True(seg.StartPhoneIndex >= 0 && seg.StartPhoneIndex + seg.PhoneCount <= res.Phones.Count,
+                    $"Segment '{seg.Text}' range [{seg.StartPhoneIndex}..{seg.StartPhoneIndex + seg.PhoneCount}) out of bounds ({res.Phones.Count})");
+                Assert.Equal(seg.PhoneCount, seg.Word2Ph.Sum());
+                if (seg.PhoneSpans == null) continue;
+                foreach (var span in seg.PhoneSpans)
+                {
+                    Assert.True(span.PhoneStart >= 0 && span.PhoneCount >= 0 && span.PhoneStart + span.PhoneCount <= seg.PhoneCount,
+                        $"PhoneSpan [{span.PhoneStart}..{span.PhoneStart + span.PhoneCount}) out of segment '{seg.Text}' bounds ({seg.PhoneCount})");
+                }
+                Assert.Equal(seg.PhoneCount, seg.PhoneSpans.Sum(s => s.PhoneCount));
+            }
+        }
+
+        [SkippableFact]
+        public void Process_MixedZhEnSpacesAndAdjacentAcronyms_NoAdjacentSpAndAlignedSegments()
+        {
+            EnsureResources();
+
+            foreach (string input in new[]
+            {
+                "使用 Vulkan 后端和 ORT CPU 对比",
+                "使用Vulkan后端和ORT的CPU版对比"
+            })
+            {
+                var res = Mixed.Process(input);
+                AssertNoAdjacentSpAndAligned(res);
+                Assert.Contains("SP", res.Phones);
+            }
+        }
+
+        [SkippableFact]
+        public void Process_ZhSpaceJaBoundary_NoAdjacentSpAndAlignedSegments()
+        {
+            EnsureJapaneseResources();
+
+            foreach (string input in new[]
+            {
+                "使用 はっぴょう",
+                "我们今天学习 はっぴょう"
+            })
+            {
+                var res = Mixed.Process(input);
+                AssertNoAdjacentSpAndAligned(res);
+            }
+
+            // Chinese segment with trailing space followed by a Japanese segment must not emit SP SP.
+            var zhJa = Mixed.Process("我们今天学习 はっぴょう");
+            Assert.Contains(zhJa.Segments!, s => s.Language == PhoneLanguage.Chinese);
+            Assert.Contains(zhJa.Segments!, s => s.Language == PhoneLanguage.Japanese);
+        }
+
+        [SkippableFact]
+        public void Process_ZhEnBoundarySpaces_PhonesMatchUnspacedLayout()
+        {
+            EnsureResources();
+
+            var spaced = Mixed.Process("使用 Vulkan 后端");
+            var unspaced = Mixed.Process("使用Vulkan后端");
+
+            AssertNoAdjacentSpAndAligned(spaced);
+            Assert.Equal(unspaced.Phones, spaced.Phones);
+            Assert.Equal(unspaced.PhoneIds, spaced.PhoneIds);
+            Assert.DoesNotContain(spaced.Segments!, s => s.Text.StartsWith(" ") || s.Text.EndsWith(" "));
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -98,6 +99,30 @@ namespace AstraTTS.Core.Frontend.G2P.English
         {
             "ae", "ai", "ar", "ios", "hud", "os"
         };
+
+        // 保守的相邻缩写边界规则：仅对明确的技术缩写/拼读缩写插入单个 SP，
+        // 避免普通全大写句子或常见全大写词被误加停顿。
+        private static readonly HashSet<string> KnownAcronyms = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CPU", "GPU", "API", "SDK", "CLI", "ORT", "NPU", "LLM", "ASR", "TTS",
+            "SQL", "URL", "HTML", "HTTP", "JSON", "YAML", "ONNX", "AI", "IO", "OS",
+            "RAM", "VRAM", "ROM", "USB", "SSD", "HDD", "BIOS", "FPGA", "CUDA",
+            "CSS", "XML", "CSV", "PDF", "UUID", "GUID"
+        };
+
+        private static readonly HashSet<string> CommonUppercaseWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "WHAT", "ARE", "YOU", "DOING", "HELLO", "WORLD", "I", "AM", "PM", "US", "IT",
+            "IS", "THE", "AND", "OR", "BUT", "FOR", "NOT", "YES", "NO", "OK", "HI",
+            "HOW", "WHO", "WHY", "WHEN", "WHERE", "THIS", "THAT", "THESE", "THOSE",
+            "WE", "THEY", "HE", "SHE", "ME", "MY", "YOUR", "OUR", "THEIR",
+            "WAS", "WERE", "BE", "BEEN", "DO", "DOES", "DID", "HAVE", "HAS", "HAD",
+            "CAN", "WILL", "WOULD", "SHOULD", "COULD", "MAY", "MIGHT", "MUST",
+            "ON", "IN", "AT", "TO", "OF", "BY", "UP", "SO", "IF", "AS", "AN",
+            "A", "GO", "NOW", "THEN", "THERE", "HERE", "ALL", "ANY", "SOME", "ONE"
+        };
+
+        private static readonly ConcurrentDictionary<string, byte> SkippedCustomDictLogged = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         // 单字母发音词典 (用于字母拼读保底)
         private static readonly Dictionary<string, string[]> _manualDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
@@ -205,7 +230,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     _customDict[entry.Word] = entry.Tokens;
                 }
                 Console.WriteLine($"[EnglishG2P] Loaded {_customDict.Count} custom English words.");
-                if (skipped > 0)
+                if (skipped > 0 && SkippedCustomDictLogged.TryAdd($"en:{Path.GetFullPath(customDictPath)}", 0))
                 {
                     Console.WriteLine($"[EnglishG2P] Skipped {skipped} non-English custom dictionary entries from {customDictPath}.");
                 }
@@ -322,6 +347,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             }
 
             int alphaIdx = 0;
+            bool prevTokenWasSpelledOutAcronym = false;
 
             for (int i = 0; i < words.Length; i++)
             {
@@ -352,8 +378,21 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     qRes = QueryWord(word, currentTag, effectiveMode);
                 }
 
+                bool isSpelledOutAcronym = false;
                 if (qRes.Count > 0)
                 {
+                    isSpelledOutAcronym = isAlpha && IsSpelledOutAcronymToken(word);
+
+                    // 仅在相邻两个已拼读缩写之间插入单个 SP，避免 ORT CPU 这类缩写粘连；
+                    // 普通英文词之间仍保持连续音素（no-SP 回归边界见下方注释）。
+                    if (isSpelledOutAcronym && prevTokenWasSpelledOutAcronym &&
+                        phones.Count > 0 && phones[^1] != "SP" && !Symbols.Punctuation.Contains(phones[^1]) &&
+                        qRes[0] != "SP")
+                    {
+                        phones.Add("SP");
+                        word2ph[^1] += 1;
+                    }
+
                     phones.AddRange(qRes);
 
                     // 记录当前词对应的音素数量。
@@ -363,6 +402,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     int phCount = qRes.Count;
                     word2ph.Add(phCount);
                 }
+
+                prevTokenWasSpelledOutAcronym = isSpelledOutAcronym;
             }
 
             if (padShortInput)
@@ -451,6 +492,20 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return _customDict.ContainsKey(lower) ||
                    _specialDict.ContainsKey(lower) ||
                    _cmuDict.ContainsKey(lower);
+        }
+
+        private bool IsSpelledOutAcronymToken(string token)
+        {
+            if (token.Length < 2) return false;
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                if (c < 'A' || c > 'Z') return false;
+            }
+
+            if (CommonUppercaseWords.Contains(token)) return false;
+            if (KnownAcronyms.Contains(token) || FilteredAcronyms.Contains(token)) return true;
+            return !HasDictionaryEntry(token);
         }
 
         private string StripOuterSingleQuotes(string token)

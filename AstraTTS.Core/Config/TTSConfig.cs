@@ -653,6 +653,41 @@ namespace AstraTTS.Core.Config
             /// 留空时：启用 Vulkan V5 声学模块自动选 568，纯 CPU 保持模型 config.json 默认值。
             /// </summary>
             public int? V5StreamCoreFramesMax { get; set; }
+
+            /// <summary>
+            /// 是否启用 V2 合成质量守护（语义 token 重复/EOS 防护、音频静音门禁与高频异常检测，默认 true）。
+            /// </summary>
+            public bool EnableQualityGuards { get; set; } = true;
+
+            /// <summary>
+            /// 音频层连续静音上限（毫秒，默认 2000）。超过上限的静音会被裁剪；设为 0 禁用静音裁剪。
+            /// </summary>
+            public int QualityGuardMaxSilenceMs { get; set; } = 2000;
+
+            /// <summary>
+            /// 语义 token 连续相同达到该次数时强制早停（默认 63，约 2.5 秒；设为 0 禁用单码连击早停）。
+            /// </summary>
+            public int QualityGuardMaxIdenticalTokens { get; set; } = 63;
+
+            /// <summary>
+            /// 高频噪声坍缩（持续高频白噪/啸叫）判定持续时长（毫秒，默认 500；设为 0 禁用）。
+            /// </summary>
+            public int QualityGuardNoiseCollapseMs { get; set; } = 500;
+
+            /// <summary>
+            /// 异常拖长擦音尾音判定持续时长（毫秒，默认 700；设为 0 禁用）。
+            /// </summary>
+            public int QualityGuardSibilanceMs { get; set; } = 700;
+
+            /// <summary>
+            /// 质量门禁触发时是否自动重试（默认 false；流式路径仅在尚未吐出任何音频前重试，非流式可整句重试）。
+            /// </summary>
+            public bool QualityGuardAutoRetry { get; set; } = false;
+
+            /// <summary>
+            /// 质量门禁触发的自动重试次数上限（默认 1，合法范围 0-5）。
+            /// </summary>
+            public int QualityGuardMaxRetries { get; set; } = 1;
         }
 
         // ============================================================
@@ -934,6 +969,18 @@ namespace AstraTTS.Core.Config
             config.ApplyEnvironmentOverrides();
             if (Core.AudioBoundaryStitcher.ValidateSettings(config.SentencePauseMs, config.BoundaryFadeMs) is { } boundaryError)
                 throw new InvalidDataException($"Invalid audio boundary settings in config: {boundaryError}");
+
+            var quality = config.Inference ?? new InferenceConfig();
+            if (quality.QualityGuardMaxSilenceMs < 0 || quality.QualityGuardMaxSilenceMs > 30000)
+                throw new InvalidDataException("Invalid Inference.QualityGuardMaxSilenceMs: expected 0-30000 ms.");
+            if (quality.QualityGuardMaxIdenticalTokens < 0 || quality.QualityGuardMaxIdenticalTokens > 512)
+                throw new InvalidDataException("Invalid Inference.QualityGuardMaxIdenticalTokens: expected 0-512.");
+            if (quality.QualityGuardNoiseCollapseMs < 0 || quality.QualityGuardNoiseCollapseMs > 10000)
+                throw new InvalidDataException("Invalid Inference.QualityGuardNoiseCollapseMs: expected 0-10000 ms.");
+            if (quality.QualityGuardSibilanceMs < 0 || quality.QualityGuardSibilanceMs > 10000)
+                throw new InvalidDataException("Invalid Inference.QualityGuardSibilanceMs: expected 0-10000 ms.");
+            if (quality.QualityGuardMaxRetries < 0 || quality.QualityGuardMaxRetries > 5)
+                throw new InvalidDataException("Invalid Inference.QualityGuardMaxRetries: expected 0-5.");
             return config;
         }
 
@@ -1279,6 +1326,13 @@ namespace AstraTTS.Core.Config
                 CfgRate = source.CfgRate,
                 V5StreamCoreFrames = source.V5StreamCoreFrames,
                 V5StreamCoreFramesMax = source.V5StreamCoreFramesMax,
+                EnableQualityGuards = source.EnableQualityGuards,
+                QualityGuardMaxSilenceMs = source.QualityGuardMaxSilenceMs,
+                QualityGuardMaxIdenticalTokens = source.QualityGuardMaxIdenticalTokens,
+                QualityGuardNoiseCollapseMs = source.QualityGuardNoiseCollapseMs,
+                QualityGuardSibilanceMs = source.QualityGuardSibilanceMs,
+                QualityGuardAutoRetry = source.QualityGuardAutoRetry,
+                QualityGuardMaxRetries = source.QualityGuardMaxRetries,
             };
         }
 
