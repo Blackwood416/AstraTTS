@@ -113,6 +113,23 @@ namespace AstraTTS.Core.Core
             get { lock (_gate) return _pools.Keys.ToList(); }
         }
 
+        /// <summary>
+        /// 获取当前已加载（已创建且未驱逐）的模型池路由 key 集合快照。
+        /// </summary>
+        internal HashSet<string> GetLoadedRouteKeys()
+        {
+            lock (_gate)
+            {
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var pair in _pools)
+                {
+                    if (!pair.Value.Evicted)
+                        keys.Add(pair.Key);
+                }
+                return keys;
+            }
+        }
+
         /// <summary>所有模型池当前已租出的引擎数量之和。</summary>
         public int ActiveLeases
         {

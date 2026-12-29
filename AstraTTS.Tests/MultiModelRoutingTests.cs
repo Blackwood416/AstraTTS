@@ -29,6 +29,7 @@ namespace AstraTTS.Tests
             public int DisposeCount => Volatile.Read(ref _disposeCount);
             public int SamplingRate { get; set; } = 32000;
             public Func<TTSConfig, Task>? OnLoad { get; set; }
+            public Func<string, TtsOptions, Task>? OnPredict { get; set; }
             public Action? OnDispose { get; set; }
 
             public async Task LoadAsync(TTSConfig config)
@@ -39,16 +40,18 @@ namespace AstraTTS.Tests
                     await OnLoad(config).ConfigureAwait(false);
             }
 
-            public Task<TtsResult> PredictAsync(string text, TtsOptions options)
+            public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
             {
                 LastText = text;
                 LastOptions = options;
-                return Task.FromResult(new TtsResult
+                if (OnPredict != null)
+                    await OnPredict(text, options).ConfigureAwait(false);
+                return new TtsResult
                 {
                     Audio = new[] { 0.1f },
                     TokenCount = 1,
                     SampleRate = SamplingRate
-                });
+                };
             }
 
             public async IAsyncEnumerable<float[]> PredictStreamAsync(
@@ -1122,6 +1125,317 @@ namespace AstraTTS.Tests
             predictResolved = TtsEngineV2.ResolveReference(loadedPoolConfig, config.DefaultAvatarId, null);
             Assert.Equal("chenxing", predictResolved.Value.Avatar.Id);
             Assert.Equal("ref1", predictResolved.Value.Reference.Id);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_GroupsByResolvedRoute_RunsLoadedPoolsFirst_AndPreservesInputOrder()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 1;
+            config.Avatars.Add(new Avatar { Id = "default_alias" }); // 无专属模型目录 -> 共享 v2:default
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+            config.Avatars.Add(new Avatar { Id = "alice_alt", ModelId = "alice_model" });
+            config.Avatars.Add(new Avatar { Id = "bob", ModelId = "bob_model" });
+
+            var dispatchLog = new List<(string ModelId, string Text)>();
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                SamplingRate = cfg.RuntimeModelId switch
+                {
+                    "alice_model" => 44100,
+                    "bob_model" => 48000,
+                    _ => 32000
+                },
+                OnPredict = (text, _) =>
+                {
+                    lock (dispatchLog)
+                        dispatchLog.Add((cfg.RuntimeModelId!, text));
+                    return Task.CompletedTask;
+                }
+            });
+
+            // 仅预热默认模型池：v2:default 已加载，alice_model / bob_model 尚未加载。
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("a-short", AvatarId: "alice"),
+                new TtsBatchRequestItem("b-short", AvatarId: "bob"),
+                new TtsBatchRequestItem("d-short", AvatarId: "default"),
+                new TtsBatchRequestItem("a-much-longer-utterance", Options: new TtsOptions { AvatarId = "alice_alt" }),
+                new TtsBatchRequestItem("d-much-longer-utterance", AvatarId: "default_alias"),
+                new TtsBatchRequestItem("b-much-longer-utterance", AvatarId: "bob"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            // 调度顺序：已加载的 default 组优先，其次按首次出现顺序执行未加载的 alice_model / bob_model 组；
+            // 每组内部按文本长度降序。
+            Assert.Equal(
+                new (string, string)[]
+                {
+                    ("default", "d-much-longer-utterance"),
+                    ("default", "d-short"),
+                    ("alice_model", "a-much-longer-utterance"),
+                    ("alice_model", "a-short"),
+                    ("bob_model", "b-much-longer-utterance"),
+                    ("bob_model", "b-short"),
+                },
+                dispatchLog);
+
+            // 返回数组严格保持调用方输入索引顺序与对应模型结果。
+            Assert.Equal(items.Length, results.Length);
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.True(results[i].Success);
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+                Assert.NotNull(results[i].Result);
+            }
+            Assert.Equal(44100, results[0].Result!.SampleRate);
+            Assert.Equal(48000, results[1].Result!.SampleRate);
+            Assert.Equal(32000, results[2].Result!.SampleRate);
+            Assert.Equal(44100, results[3].Result!.SampleRate);
+            Assert.Equal(32000, results[4].Result!.SampleRate);
+            Assert.Equal(48000, results[5].Result!.SampleRate);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_MaxLoadedModelsTwo_DrainsActiveGroupBeforeEvicting_AndSucceedsForInterleavedModels()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 4;
+            config.MaxLoadedModels = 2;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+            config.Avatars.Add(new Avatar { Id = "m3", ModelId = "model3" });
+
+            var activeModels = new ConcurrentDictionary<string, int>();
+            int maxConcurrentDistinctModels = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                SamplingRate = cfg.RuntimeModelId switch
+                {
+                    "model1" => 24000,
+                    "model2" => 44100,
+                    "model3" => 48000,
+                    _ => 32000
+                },
+                OnPredict = async (_, _) =>
+                {
+                    string modelId = cfg.RuntimeModelId!;
+                    activeModels.AddOrUpdate(modelId, 1, (_, v) => v + 1);
+                    int distinct = activeModels.Count(kv => kv.Value > 0);
+                    int prev;
+                    while (distinct > (prev = Volatile.Read(ref maxConcurrentDistinctModels)))
+                        Interlocked.CompareExchange(ref maxConcurrentDistinctModels, distinct, prev);
+
+                    await Task.Delay(15).ConfigureAwait(false);
+                    activeModels.AddOrUpdate(modelId, 0, (_, v) => Math.Max(0, v - 1));
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("m1-a", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-a", AvatarId: "m2"),
+                new TtsBatchRequestItem("m3-a", AvatarId: "m3"),
+                new TtsBatchRequestItem("def-a", AvatarId: "default"),
+                new TtsBatchRequestItem("m2-longer-b", AvatarId: "m2"),
+                new TtsBatchRequestItem("m1-longer-b", AvatarId: "m1"),
+                new TtsBatchRequestItem("def-longer-b", AvatarId: "default"),
+                new TtsBatchRequestItem("m3-longer-b", AvatarId: "m3"),
+                new TtsBatchRequestItem("m3-longest-item-c", AvatarId: "m3"),
+                new TtsBatchRequestItem("m1-longest-item-c", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-longest-item-c", AvatarId: "m2"),
+                new TtsBatchRequestItem("def-longest-item-c", AvatarId: "default"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.All(results, r => Assert.True(r.Success, r.Error));
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+            }
+            Assert.Equal(1, maxConcurrentDistinctModels);
+            Assert.True(sdk.GetModelPools().Count <= 2);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_MaxLoadedModelsOne_DrainsActiveGroupBeforeEvicting_WhenDefaultNotLoaded()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 2;
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine
+            {
+                OnPredict = async (_, _) => await Task.Delay(15).ConfigureAwait(false)
+            });
+
+            // 未调用 InitializeAsync：所有模型均未加载，包含默认模型与两个非默认模型且交错提交。
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-1", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-1", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-1", AvatarId: "m2"),
+                new TtsBatchRequestItem("m1-2-longer", AvatarId: "m1"),
+                new TtsBatchRequestItem("def-2-longer", AvatarId: "default"),
+                new TtsBatchRequestItem("m2-2-longer", AvatarId: "m2"),
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.All(results, r => Assert.True(r.Success, r.Error));
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.Equal(i, results[i].Index);
+                Assert.Equal(items[i].Text, results[i].Text);
+            }
+            Assert.Single(sdk.GetModelPools());
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_SortsByDescendingTextLengthWithinGroup_AndIsolatesPerItemErrors()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 1;
+
+            var dispatchedTexts = new List<string>();
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine
+            {
+                OnPredict = (text, _) =>
+                {
+                    lock (dispatchedTexts)
+                        dispatchedTexts.Add(text);
+                    if (text.StartsWith("boom", StringComparison.Ordinal))
+                        throw new InvalidOperationException("simulated synthesis failure");
+                    return Task.CompletedTask;
+                }
+            });
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("short"),                                  // 0: len 5 (valid)
+                new TtsBatchRequestItem("   "),                                    // 1: whitespace (validation error)
+                new TtsBatchRequestItem("this is the longest sentence in batch"),  // 2: len 37 (valid)
+                new TtsBatchRequestItem("boom-medium-failing-item"),               // 3: len 24 (engine throws)
+                new TtsBatchRequestItem("ghost-avatar-utterance", AvatarId: "ghost"), // 4: unknown avatar (validation error)
+                new TtsBatchRequestItem("medium length text"),                     // 5: len 18 (valid)
+            };
+
+            var results = await sdk.PredictBatchAsync(items);
+
+            // 到达引擎的条目按文本长度严格降序调度。
+            Assert.Equal(
+                new[]
+                {
+                    "this is the longest sentence in batch",
+                    "boom-medium-failing-item",
+                    "medium length text",
+                    "short",
+                },
+                dispatchedTexts);
+
+            Assert.Equal(items.Length, results.Length);
+            Assert.True(results[0].Success);
+            Assert.Equal(0, results[0].Index);
+            Assert.Equal("short", results[0].Text);
+
+            Assert.False(results[1].Success);
+            Assert.Equal(1, results[1].Index);
+            Assert.Contains("empty", results[1].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.True(results[2].Success);
+            Assert.Equal(2, results[2].Index);
+            Assert.Equal("this is the longest sentence in batch", results[2].Text);
+
+            Assert.False(results[3].Success);
+            Assert.Equal(3, results[3].Index);
+            Assert.Contains("simulated synthesis failure", results[3].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.False(results[4].Success);
+            Assert.Equal(4, results[4].Index);
+            Assert.Contains("ghost", results[4].Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.True(results[5].Success);
+            Assert.Equal(5, results[5].Index);
+            Assert.Equal("medium length text", results[5].Text);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchAsync_BackpressureCancelsSiblingWorkers_WhenGroupDrainIsActive()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 4;
+            config.MaxQueueDepth = 1;
+            config.MaxNormalQueueDepth = 1;
+            config.QueueTimeoutMs = 5000;
+            config.MaxLoadedModels = 2;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int m1Loads = 0;
+            int m2Loads = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                OnLoad = c =>
+                {
+                    if (c.RuntimeModelId == "model1") Interlocked.Increment(ref m1Loads);
+                    if (c.RuntimeModelId == "model2") Interlocked.Increment(ref m2Loads);
+                    return Task.CompletedTask;
+                },
+                OnPredict = async (_, _) =>
+                {
+                    firstStarted.TrySetResult();
+                    await releaseFirst.Task.ConfigureAwait(false);
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-1", AvatarId: "default"),
+                new TtsBatchRequestItem("def-2", AvatarId: "default"),
+                new TtsBatchRequestItem("def-3", AvatarId: "default"),
+                new TtsBatchRequestItem("def-4", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-1", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-1", AvatarId: "m2"),
+            };
+
+            var batchTask = sdk.PredictBatchAsync(items);
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // 等待一小段时间让其余 worker 进入队列并触发 TtsQueueFullException，再放行第一个正在执行的请求。
+            await Task.Delay(50);
+            releaseFirst.TrySetResult();
+
+            await Assert.ThrowsAsync<TtsQueueFullException>(() => batchTask);
+            Assert.Equal(0, Volatile.Read(ref m1Loads));
+            Assert.Equal(0, Volatile.Read(ref m2Loads));
         }
     }
 }
