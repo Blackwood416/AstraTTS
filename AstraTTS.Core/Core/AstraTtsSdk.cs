@@ -364,8 +364,111 @@ namespace AstraTTS.Core.Core
             }
         }
 
+        private readonly record struct BatchDispatchEntry(
+            int OriginalIndex,
+            TtsBatchRequestItem Item,
+            int TextLength);
+
+        private sealed class BatchDispatchGroup
+        {
+            public BatchDispatchGroup(string routeKey, bool isLoaded, int firstOrder)
+            {
+                RouteKey = routeKey;
+                IsLoaded = isLoaded;
+                FirstOrder = firstOrder;
+            }
+
+            public string RouteKey { get; }
+            public bool IsLoaded { get; }
+            public int FirstOrder { get; }
+            public List<BatchDispatchEntry> Entries { get; } = new();
+        }
+
+        private readonly record struct BatchDispatchPlan(
+            List<BatchDispatchGroup> Groups,
+            bool RequiresGroupDrain);
+
+        private static BatchDispatchPlan BuildBatchDispatchPlan(
+            IReadOnlyList<TtsBatchRequestItem> items,
+            TtsModelPoolRouter router,
+            TTSConfig config)
+        {
+            var loadedRouteKeys = router.GetLoadedRouteKeys();
+            var groupMap = new Dictionary<string, BatchDispatchGroup>(StringComparer.Ordinal);
+            var groups = new List<BatchDispatchGroup>();
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                string? effectiveAvatarId = item.AvatarId ?? item.Options?.AvatarId ?? config.DefaultAvatarId;
+                string routeKey = router.ResolveRoute(effectiveAvatarId).Key;
+
+                if (!groupMap.TryGetValue(routeKey, out var group))
+                {
+                    group = new BatchDispatchGroup(routeKey, loadedRouteKeys.Contains(routeKey), groups.Count);
+                    groupMap[routeKey] = group;
+                    groups.Add(group);
+                }
+
+                group.Entries.Add(new BatchDispatchEntry(i, item, item.Text?.Length ?? 0));
+            }
+
+            foreach (var group in groups)
+            {
+                group.Entries.Sort(static (a, b) =>
+                {
+                    int lenCmp = b.TextLength.CompareTo(a.TextLength);
+                    return lenCmp != 0 ? lenCmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
+                });
+            }
+
+            int maxLoadedModels = config.MaxLoadedModels;
+            string? unloadedDefaultKey = null;
+            if (maxLoadedModels == 1)
+            {
+                string defaultKey = router.ResolveRoute(null).Key;
+                if (!loadedRouteKeys.Contains(defaultKey))
+                    unloadedDefaultKey = defaultKey;
+            }
+
+            groups.Sort((a, b) =>
+            {
+                // 已加载的模型池优先，减少冷启动和不必要的驱逐。
+                int loadedCmp = b.IsLoaded.CompareTo(a.IsLoaded);
+                if (loadedCmp != 0) return loadedCmp;
+
+                // MaxLoadedModels == 1 且默认池尚未加载时，将默认池排在未加载组末尾，
+                // 避免默认池提前固定占位导致后续非默认组无法驱逐。
+                if (unloadedDefaultKey != null && !a.IsLoaded)
+                {
+                    bool aIsDefault = string.Equals(a.RouteKey, unloadedDefaultKey, StringComparison.Ordinal);
+                    bool bIsDefault = string.Equals(b.RouteKey, unloadedDefaultKey, StringComparison.Ordinal);
+                    if (aIsDefault != bIsDefault)
+                        return aIsDefault ? 1 : -1;
+                }
+
+                return a.FirstOrder.CompareTo(b.FirstOrder);
+            });
+
+            int unloadedGroupCount = 0;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                if (!groups[i].IsLoaded)
+                    unloadedGroupCount++;
+            }
+
+            bool requiresGroupDrain = maxLoadedModels > 0
+                && groups.Count > 1
+                && unloadedGroupCount > 0
+                && (loadedRouteKeys.Count + unloadedGroupCount) > maxLoadedModels;
+
+            return new BatchDispatchPlan(groups, requiresGroupDrain);
+        }
+
         /// <summary>
         /// 并发执行多个请求并隔离单项失败。底层通过池容量并发，共享后端会自动批处理 gpt_step；
+        /// 调度前按目标模型路由分组（已加载模型池优先），组内按文本长度降序分桶以最大化批处理合并；
+        /// 启用 <see cref="TTSConfig.MaxLoadedModels"/> 且模型数超过槽位时，按组排空后再切换新模型以避免驱逐失败。
         /// 单次调用受 <see cref="TTSConfig.MaxBatchConcurrency"/>（默认 PoolCapacity）限制扇出，
         /// 避免大批量请求瞬间打满等待队列。结果顺序与输入 items 一致。
         /// </summary>
@@ -381,40 +484,73 @@ namespace AstraTTS.Core.Core
                     throw new ArgumentNullException(nameof(items), "batch item is null");
             }
 
-            int maxConcurrency = ResolveBatchConcurrency();
-            int workerCount = Math.Min(maxConcurrency, items.Count);
+            TtsModelPoolRouter router;
+            TTSConfig config;
+            int maxConcurrency;
+            lock (_lock)
+            {
+                ThrowIfDisposed();
+                router = _router!;
+                config = _config;
+                maxConcurrency = config.MaxBatchConcurrency > 0
+                    ? config.MaxBatchConcurrency
+                    : Math.Max(1, router.Capacity);
+            }
+
+            var plan = BuildBatchDispatchPlan(items, router, config);
             var results = new TtsBatchItemResult[items.Count];
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var ct = linkedCts.Token;
-            int nextIndex = -1;
             Exception? backpressureFailure = null;
 
-            var workers = new Task[workerCount];
-            for (int w = 0; w < workerCount; w++)
+            Task RunEntriesAsync(IReadOnlyList<BatchDispatchEntry> entries)
             {
-                workers[w] = Task.Run(async () =>
+                int workerCount = Math.Min(maxConcurrency, entries.Count);
+                int nextIndex = -1;
+                var workers = new Task[workerCount];
+                for (int w = 0; w < workerCount; w++)
                 {
-                    while (true)
+                    workers[w] = Task.Run(async () =>
                     {
-                        int index = Interlocked.Increment(ref nextIndex);
-                        if (index >= items.Count) break;
-                        try
+                        while (true)
                         {
-                            results[index] = await RunBatchItemAsync(index, items[index], ct).ConfigureAwait(false);
+                            int pos = Interlocked.Increment(ref nextIndex);
+                            if (pos >= entries.Count) break;
+                            var entry = entries[pos];
+                            try
+                            {
+                                results[entry.OriginalIndex] = await RunBatchItemAsync(entry.OriginalIndex, entry.Item, ct)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is TtsQueueFullException or TtsQueueTimeoutException)
+                            {
+                                Interlocked.CompareExchange(ref backpressureFailure, ex, null);
+                                linkedCts.Cancel();
+                                throw;
+                            }
                         }
-                        catch (Exception ex) when (ex is TtsQueueFullException or TtsQueueTimeoutException)
-                        {
-                            Interlocked.CompareExchange(ref backpressureFailure, ex, null);
-                            linkedCts.Cancel();
-                            throw;
-                        }
-                    }
-                }, CancellationToken.None);
+                    }, CancellationToken.None);
+                }
+                return Task.WhenAll(workers);
             }
 
             try
             {
-                await Task.WhenAll(workers).ConfigureAwait(false);
+                if (plan.RequiresGroupDrain)
+                {
+                    foreach (var group in plan.Groups)
+                    {
+                        await RunEntriesAsync(group.Entries).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    var flattened = new List<BatchDispatchEntry>(items.Count);
+                    foreach (var group in plan.Groups)
+                        flattened.AddRange(group.Entries);
+
+                    await RunEntriesAsync(flattened).ConfigureAwait(false);
+                }
             }
             catch
             {
@@ -646,6 +782,8 @@ namespace AstraTTS.Core.Core
                 CfgRate = source.CfgRate,
                 V5StreamCoreFrames = source.V5StreamCoreFrames,
                 V5StreamCoreFramesMax = source.V5StreamCoreFramesMax,
+                SentencePauseMs = source.SentencePauseMs,
+                BoundaryFadeMs = source.BoundaryFadeMs,
             };
         }
 

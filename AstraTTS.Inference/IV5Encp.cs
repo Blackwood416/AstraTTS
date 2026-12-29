@@ -37,6 +37,31 @@ public interface IV5Encp
     }
 
     /// <summary>
+    /// Computes or retrieves only <c>FeaRef</c> (for streaming synthesizer initialization)
+    /// without cloning an unused <c>FeaTodo</c> or <c>Ge</c>.
+    /// </summary>
+    (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null)
+    {
+        var (feaRef, feaRefFrames, _, _, _) = Compute(
+            promptSemantic, promptPhones, promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+        return (feaRef, feaRefFrames);
+    }
+
+    (float[] FeaRef, int FeaRefFrames) ComputeReference(
+        long[] promptSemantic, long[] promptPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ComputeReference(promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+    }
+
+    /// <summary>
     /// Computes only <c>FeaTodo</c> (for streaming windows) without cloning or returning <c>FeaRef</c> or <c>Ge</c>.
     /// </summary>
     (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(

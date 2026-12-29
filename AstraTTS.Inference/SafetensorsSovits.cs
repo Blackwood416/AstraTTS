@@ -141,18 +141,21 @@ public sealed class SafetensorsSovits : ISovits
     private readonly int[] _upPaddings = new int[5];
     private readonly VitsResBlock1[] _resblocks;
     private readonly Conv1d _decPost;
+    private readonly SpeakerGeCache _speakerCache;
 
     public string ComputeBackend => NativeBlas.BackendName;
+    internal SpeakerGeCache SpeakerCache => _speakerCache;
 
-    public static SafetensorsSovits Load(string path, int? blasThreads = null)
+    public static SafetensorsSovits Load(string path, int? blasThreads = null, int? speakerCacheCapacity = null)
     {
         NativeBlas.Initialize(blasThreads);
         var tensors = SafeTensorFile.LoadSovits(path);
-        return new SafetensorsSovits(tensors);
+        return new SafetensorsSovits(tensors, speakerCacheCapacity);
     }
 
-    private SafetensorsSovits(Dictionary<string, SafeTensor> tensors)
+    private SafetensorsSovits(Dictionary<string, SafeTensor> tensors, int? speakerCacheCapacity = null)
     {
+        _speakerCache = new SpeakerGeCache(SpeakerGeCache.ResolveCapacity(speakerCacheCapacity));
         _t = tensors;
         Require("quantizer.vq.layers.0._codebook.embed", 1024, 768);
         _codebook = tensors["quantizer.vq.layers.0._codebook.embed"].Data;
@@ -281,7 +284,7 @@ public sealed class SafetensorsSovits : ISovits
         var sw = timing ? Stopwatch.StartNew() : null;
 
         // 1. ge = PReLU(ref_enc(refer_spec[:, :704]) + sv_emb @ W_sv + b_sv) + ge_to512
-        var (ge, ge512) = ComputeGe(referSpec, referSpecLen, svEmb, po);
+        var (ge, ge512) = GetGe(referSpec, referSpecLen, svEmb, po);
         double tGe = sw?.Elapsed.TotalMilliseconds ?? 0;
 
         // 2-5. quantizer/enc_p/flow/dec
@@ -292,6 +295,12 @@ public sealed class SafetensorsSovits : ISovits
         if (sw != null)
             Console.WriteLine($"[sovits] codes={codes.Length} frames={codes.Length * 2} ge={tGe:F1}ms encp={tEncP:F1}ms flow={tFlow:F1}ms dec={tDec:F1}ms");
         return audio;
+    }
+
+    private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb, ParallelOptions po)
+    {
+        var key = SpeakerGeCacheKey.Compute(referSpec, referSpecLen, svEmb);
+        return _speakerCache.GetOrAdd(key, () => ComputeGe(referSpec, referSpecLen, svEmb, po));
     }
 
     private (float[] Ge, float[] Ge512) ComputeGe(float[] referSpec, int referSpecLen, float[]? svEmb, ParallelOptions po)
@@ -545,7 +554,7 @@ public sealed class SafetensorsSovits : ISovits
             _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
             var initPo = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, NativeBlas.Threads) };
             long ti0 = _timing ? Stopwatch.GetTimestamp() : 0;
-            (_ge, _ge512) = owner.ComputeGe(referSpec, referSpecLen, svEmb, initPo);
+            (_ge, _ge512) = owner.GetGe(referSpec, referSpecLen, svEmb, initPo);
             double tGe = _timing ? Stopwatch.GetElapsedTime(ti0).TotalMilliseconds : 0;
             long ti1 = _timing ? Stopwatch.GetTimestamp() : 0;
             _phoneFrames = textSeq.Length;

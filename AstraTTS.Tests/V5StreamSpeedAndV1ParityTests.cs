@@ -20,8 +20,8 @@ namespace AstraTTS.Tests
 {
     /// <summary>
     /// Unit tests for:
-    /// 1) V5 streaming speed fallback in InferenceEngineV2.InferStream (unit speed keeps CreateV5Streaming,
-    ///    non-unit speed falls back to RunSoVITS with StretchSemanticTokens).
+    /// 1) V5 native streaming across unit and non-unit speeds in InferenceEngineV2.InferStream
+    ///    (both keep CreateV5Streaming active and match RunSoVITS duration via incremental speed interpolation).
     /// 2) TtsEngineV1 parity: BERT alignment across spaces via PhoneSpans, corner-quote reference language
     ///    detection, and padShortInput: false for short reference prompts.
     /// </summary>
@@ -183,9 +183,11 @@ namespace AstraTTS.Tests
         }
 
         [Theory]
+        [InlineData(0.75f, 27)] // Math.Round(20 / 0.75) = 27
         [InlineData(0.8f, 25)]  // Math.Round(20 / 0.8) = 25
         [InlineData(1.25f, 16)] // Math.Round(20 / 1.25) = 16
-        public async Task InferStream_V5NonUnitSpeed_SkipsCreateV5StreamingAndMatchesRunSoVITSDuration(
+        [InlineData(1.5f, 13)]  // Math.Round(20 / 1.5) = 13
+        public async Task InferStream_V5NonUnitSpeed_KeepsCreateV5StreamingAndMatchesRunSoVITSDuration(
             float speed, int expectedStretchedTokens)
         {
             var (engine, encp, prompt) = CreateFakeV5Engine(validTokens: 20);
@@ -195,7 +197,7 @@ namespace AstraTTS.Tests
                 var refBert = new float[1024, prompt.PromptPhones.Length];
                 var targetBert = new float[1024, targetPhones.Length];
                 var langTags = Enumerable.Repeat(PhoneLanguage.Chinese, targetPhones.Length).ToArray();
-                var options = new TtsOptions { Speed = speed, MaxRetries = 1, SampleSteps = 4, CfgRate = 0f };
+                var options = new TtsOptions { Speed = speed, MaxRetries = 3, SampleSteps = 4, CfgRate = 0f };
 
                 var streamedChunks = new List<float[]>();
                 await foreach (var chunk in engine.InferStream(
@@ -208,8 +210,8 @@ namespace AstraTTS.Tests
                 }
 
                 // CreateV5Streaming immediately invokes RunV5Encp with promptPhones as targetPhones;
-                // non-unit speed must skip CreateV5Streaming so no such call occurs.
-                Assert.DoesNotContain(encp.Calls, c => c.TargetPhones.SequenceEqual(prompt.PromptPhones));
+                // non-unit speed must keep native V5 streaming active.
+                Assert.Contains(encp.Calls, c => c.TargetPhones.SequenceEqual(prompt.PromptPhones));
                 Assert.NotEmpty(encp.Calls);
                 Assert.Equal(expectedStretchedTokens, encp.Calls[^1].TargetSemantic.Length);
 
@@ -431,15 +433,6 @@ namespace AstraTTS.Tests
             Directory.CreateDirectory(tempDir);
             try
             {
-                string jiebaDir = Path.Combine(tempDir, "jieba");
-                Directory.CreateDirectory(jiebaDir);
-                File.WriteAllText(Path.Combine(jiebaDir, "dict.txt"), "你 100 r\n好 100 a\n");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_emit.json"), "{\"S-n\": {}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "char_state_tab.json"), "{}");
-                File.WriteAllText(Path.Combine(jiebaDir, "prob_trans.json"), "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
 
                 string vocabPath = Path.Combine(tempDir, "vocab.txt");
                 File.WriteAllText(vocabPath, "ni\tn i\nhao\th ao\n");
@@ -450,7 +443,7 @@ namespace AstraTTS.Tests
                 string cmuPath = Path.Combine(tempDir, "cmudict.dict");
                 File.WriteAllText(cmuPath, "hello HH AH0 L OW1\n");
 
-                var zh = new ChineseG2P(vocabPath, pinyinPath, "", polyPath, jiebaDir);
+                var zh = new ChineseG2P(vocabPath, pinyinPath, "", polyPath, TestJiebaResources.ResolveJiebaDir());
                 var en = new EnglishG2P(cmuPath);
                 var mixed = new MixedLanguageG2P(zh, en, null, new[] { "zh", "en" });
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Inference;
@@ -25,7 +26,10 @@ namespace AstraTTS.Core.Core
         /// <summary>交叉淡化帧数（4 帧 = 1920 样本 @48 kHz）。</summary>
         public int? OverlapFrames { get; set; }
 
-        /// <summary>等待语义 token 的提前量帧数。</summary>
+        /// <summary>首窗等待语义 token 的提前量帧数；缺省为 0（仅消费 core + lookahead）。</summary>
+        public int? FirstWindowHoldbackFrames { get; set; }
+
+        /// <summary>等待语义 token 的提前量帧数（用于后续稳态窗口；若显式指定且未单独指定首窗提前量，则同时作用于首窗）。</summary>
         public int? HoldbackFrames { get; set; }
 
         /// <summary>声码器重算的历史帧数下限。</summary>
@@ -36,6 +40,9 @@ namespace AstraTTS.Core.Core
 
         /// <summary>CFG 系数，0 表示关闭。</summary>
         public float? CfgRate { get; set; }
+
+        /// <summary>语速倍率（&gt; 0，1.0 ± 0.01 时旁路重采样保持原样输出）。</summary>
+        public float? Speed { get; set; }
     }
 
     /// <summary>
@@ -55,6 +62,9 @@ namespace AstraTTS.Core.Core
         private readonly V5PromptState _prompt;
         private readonly int _steps;
         private readonly float _cfg;
+        private readonly float _speed;
+        private readonly SemanticTokenResampler? _resampler;
+        private readonly List<long>? _resampledTokens;
 
         private readonly long[] _targetPhones;
         private readonly int _melCh;
@@ -63,6 +73,7 @@ namespace AstraTTS.Core.Core
         private readonly int _coreFrames;
         private readonly int _coreFramesMax;
         private readonly int _futureFrames;
+        private readonly int _firstWindowHoldbackFrames;
         private readonly int _holdbackFrames;
         private readonly int _historyLimit;
 
@@ -102,10 +113,11 @@ namespace AstraTTS.Core.Core
 
             _futureFrames = Math.Max(0, options.LookaheadFrames ?? v5.StreamLookaheadFrames);
             _holdbackFrames = Math.Max(0, options.HoldbackFrames ?? v5.StreamHoldbackFrames);
+            _firstWindowHoldbackFrames = Math.Max(0,
+                options.FirstWindowHoldbackFrames ?? options.HoldbackFrames ?? v5.StreamFirstWindowHoldbackFrames);
 
             // count = min(500, fea_ref, refer_mel)，取尾部帧
-            var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
-                _prompt.PromptSemantic, _prompt.PromptPhones,
+            var (feaRef, feaRefFrames) = engine.RunV5EncpReference(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 _prompt.ReferSpec, _prompt.ReferSpecLen,
                 _prompt.EncpCacheKey,
@@ -148,6 +160,13 @@ namespace AstraTTS.Core.Core
 
             _steps = options.SampleSteps ?? 4;
             _cfg = options.CfgRate ?? 0f;
+            _speed = options.Speed ?? 1.0f;
+            SemanticTokenResampler.ValidateSpeed(_speed);
+            if (!SemanticTokenResampler.IsUnitSpeed(_speed))
+            {
+                _resampler = new SemanticTokenResampler(_speed);
+                _resampledTokens = new List<long>();
+            }
 
             // Native CPU backend has no accelerator fixed-shape buckets.
             _cfmFixedFrames = 0;
@@ -165,21 +184,45 @@ namespace AstraTTS.Core.Core
         /// <summary>首窗之后实际使用的核心窗口上限（帧）。</summary>
         public int EffectiveMaxCoreFrames => _coreFramesMax;
 
+        /// <summary>首窗实际使用的提前量帧数。</summary>
+        public int EffectiveFirstWindowHoldbackFrames => _firstWindowHoldbackFrames;
+
+        /// <summary>后续窗口实际使用的提前量帧数。</summary>
+        public int EffectiveHoldbackFrames => _holdbackFrames;
+
         /// <summary>已输出的采样总数。</summary>
         public long EmittedSamples { get; private set; }
 
-        /// <summary>首次产出音频所需的最小 token 数。</summary>
-        public int MinimumTokensForFirstBlock =>
-            (int)((_coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+        /// <summary>首次产出音频所需的最小原始语义 token 数。</summary>
+        public int MinimumTokensForFirstBlock
+        {
+            get
+            {
+                int stretchedNeeded = (int)((_coreFrames + _futureFrames + _firstWindowHoldbackFrames + _framesPerToken - 1) / _framesPerToken);
+                return _resampler != null
+                    ? SemanticTokenResampler.ComputeRequiredSourceTokens(stretchedNeeded, _speed)
+                    : stretchedNeeded;
+            }
+        }
 
         private int CoreFramesForNextWindow => _cursor == 0 ? _coreFrames : _coreFramesMax;
 
+        private int HoldbackFramesForNextWindow => _cursor == 0 ? _firstWindowHoldbackFrames : _holdbackFrames;
+
         /// <summary>
-        /// 下一次 <see cref="Push"/> 至少需要的 token 数（不足时 Push 会立即返回、什么都不做）。
+        /// 下一次 <see cref="Push"/> 至少需要的原始语义 token 数（不足时 Push 会立即返回、什么都不做）。
         /// 调用方可以先用它做廉价判断，避免把不会产出音频的窗口丢到后台线程。
         /// </summary>
-        public int TokensNeededToEmit =>
-            (int)((_cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+        public int TokensNeededToEmit
+        {
+            get
+            {
+                int stretchedNeeded = (int)((_cursor + CoreFramesForNextWindow + _futureFrames + HoldbackFramesForNextWindow + _framesPerToken - 1) / _framesPerToken);
+                return _resampler != null
+                    ? SemanticTokenResampler.ComputeRequiredSourceTokens(stretchedNeeded, _speed)
+                    : stretchedNeeded;
+            }
+        }
 
         /// <summary>
         /// 在后台线程执行一次 <see cref="Push"/>，供流式管线与语义 token 生成重叠。
@@ -196,7 +239,11 @@ namespace AstraTTS.Core.Core
             => Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
+                if (maxThreads > 0 && !_engine.AllV5AcousticModulesUseVulkan)
+                {
+                    using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
+                    return Push(tokensSoFar, finished, cancellationToken);
+                }
                 return Push(tokensSoFar, finished, cancellationToken);
             }, cancellationToken);
 
@@ -218,15 +265,48 @@ namespace AstraTTS.Core.Core
             if (n < _previousTokens)
                 throw new InvalidOperationException(
                     $"语义流回退：本次 {n} 个 token 少于上一次的 {_previousTokens} 个");
+
+            int deltaLen = n - _previousTokens;
+            if (_resampler != null)
+            {
+                if (deltaLen > 0 || (finished && !_resampler.IsFinalized))
+                {
+                    long[] stretchedDelta;
+                    if (deltaLen == 0)
+                    {
+                        stretchedDelta = _resampler.Push(ReadOnlySpan<long>.Empty, finished);
+                    }
+                    else if (tokensSoFar is long[] arr)
+                    {
+                        stretchedDelta = _resampler.Push(arr.AsSpan(_previousTokens, deltaLen), finished);
+                    }
+                    else if (tokensSoFar is List<long> list)
+                    {
+                        stretchedDelta = _resampler.Push(CollectionsMarshal.AsSpan(list).Slice(_previousTokens, deltaLen), finished);
+                    }
+                    else
+                    {
+                        var rawDelta = new long[deltaLen];
+                        for (int i = 0; i < deltaLen; i++) rawDelta[i] = tokensSoFar[_previousTokens + i];
+                        stretchedDelta = _resampler.Push(rawDelta, finished);
+                    }
+
+                    if (stretchedDelta.Length > 0)
+                        _resampledTokens!.AddRange(stretchedDelta);
+                }
+            }
             _previousTokens = n;
 
-            // 上游: needed = ceil((cursor + core + future + holdback) * speed / 4)，speed 已在 encp 图里折叠为 1
-            long neededFrames = _cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames;
+            int stretchedCount = _resampledTokens != null ? _resampledTokens.Count : n;
+
+            // 声学帧网格基于变速后的语义 token 数（speed 已在 encp 图里折叠为 1）：
+            // 每个变速后 token 对应 _framesPerToken 帧，不足一个核心窗口 + 前视 + 提前量时不触发 encp。
+            long neededFrames = _cursor + CoreFramesForNextWindow + _futureFrames + HoldbackFramesForNextWindow;
             long neededTokens = (neededFrames + _framesPerToken - 1) / _framesPerToken;
-            if (!finished && n < neededTokens)
+            if (!finished && stretchedCount < neededTokens)
                 return emitted;
 
-            long expectedTotal = (long)n * _framesPerToken;
+            long expectedTotal = (long)stretchedCount * _framesPerToken;
             if (_cursor >= expectedTotal)
             {
                 if (finished && _pending != null)
@@ -238,8 +318,16 @@ namespace AstraTTS.Core.Core
                 return emitted;
             }
 
-            var targetTokens = new long[n];
-            for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
+            long[] targetTokens;
+            if (_resampledTokens != null)
+            {
+                targetTokens = _resampledTokens.ToArray();
+            }
+            else
+            {
+                targetTokens = new long[n];
+                for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
             var (feaTodo, feaTodoFrames) = _engine.RunV5EncpTarget(
@@ -251,9 +339,10 @@ namespace AstraTTS.Core.Core
                 BatchPriority.High);
 
             int total = feaTodoFrames;
-            int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
+            int SafeEndForNextWindow() =>
+                finished ? total : Math.Max(0, total - _futureFrames - HoldbackFramesForNextWindow);
 
-            while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= safeEnd))
+            while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= SafeEndForNextWindow()))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int core = CoreFramesForNextWindow;
@@ -456,10 +545,12 @@ namespace AstraTTS.Core.Core
                 MaxCoreFrames = resolvedMaxCore,
                 LookaheadFrames = opts.LookaheadFrames,
                 OverlapFrames = opts.OverlapFrames,
+                FirstWindowHoldbackFrames = opts.FirstWindowHoldbackFrames,
                 HoldbackFrames = opts.HoldbackFrames,
                 LeftContextFrames = opts.LeftContextFrames,
                 SampleSteps = steps,
-                CfgRate = cfg
+                CfgRate = cfg,
+                Speed = opts.Speed
             };
 
             var prompt = promptState ?? _v5PromptState

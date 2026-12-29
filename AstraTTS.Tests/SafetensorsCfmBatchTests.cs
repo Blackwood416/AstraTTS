@@ -243,4 +243,186 @@ namespace AstraTTS.Tests
             Assert.Throws<ArgumentException>(() => _cfm.StepPair(x, 4, 0.5f, cond, new float[1024]));
         }
     }
+
+    /// <summary>
+    /// Isolated warmup and workspace non-reallocation tests for <see cref="SafetensorsV5CfmStep.Warmup(int, int)"/>.
+    /// Uses its own fixture instance in the sequential SyntheticSafetensors collection so 1000-frame warmup
+    /// workspaces do not affect <see cref="SafetensorsCfmBatchTests"/> pool-sizing assertions.
+    /// </summary>
+    [Collection("SyntheticSafetensors")]
+    public class SafetensorsCfmWarmupTests : IClassFixture<SyntheticCfmStepFixture>
+    {
+        private static readonly bool FastSimd = Avx2.IsSupported && Fma.IsSupported;
+        private readonly SafetensorsV5CfmStep _cfm;
+
+        public SafetensorsCfmWarmupTests(SyntheticCfmStepFixture fixture)
+        {
+            _cfm = fixture.Model ?? throw new ObjectDisposedException(nameof(SyntheticCfmStepFixture));
+        }
+
+        private static object[] GetPooledWorkspaces(SafetensorsV5CfmStep cfm)
+        {
+            var poolField = typeof(SafetensorsV5CfmStep).GetField("_workspacePool", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(poolField);
+            var poolObj = poolField!.GetValue(cfm);
+            Assert.NotNull(poolObj);
+            return ((IEnumerable)poolObj!).Cast<object>().ToArray();
+        }
+
+        private static void ClearPooledWorkspaces(SafetensorsV5CfmStep cfm)
+        {
+            var poolField = typeof(SafetensorsV5CfmStep).GetField("_workspacePool", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(poolField);
+            var poolObj = poolField!.GetValue(cfm);
+            Assert.NotNull(poolObj);
+            var clearMethod = poolObj!.GetType().GetMethod("Clear");
+            Assert.NotNull(clearMethod);
+            clearMethod!.Invoke(poolObj, null);
+        }
+
+        [Fact]
+        public void Warmup_ValidatesArguments()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => _cfm.Warmup(0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => _cfm.Warmup(-1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => _cfm.Warmup(16, batch: 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => _cfm.Warmup(16, batch: -2));
+        }
+
+        [Fact]
+        public void Warmup_Batch2_AvoidsReallocationOnStepPair800Frames()
+        {
+            ClearPooledWorkspaces(_cfm);
+
+            // Pre-warm for 1000 frames at batch = 2 (RowCapacity = 2000).
+            _cfm.Warmup(1000, batch: 2);
+
+            var workspaces = GetPooledWorkspaces(_cfm);
+            var ws = Assert.Single(workspaces);
+            var cfmWs = ws.GetType().GetField("Cfm")!.GetValue(ws)!;
+            var attnWs = ws.GetType().GetField("Attn")!.GetValue(ws)!;
+            var cfmType = cfmWs.GetType();
+            var attnType = attnWs.GetType();
+
+            Assert.Equal(1000, (int)cfmType.GetField("BranchFrames")!.GetValue(cfmWs)!);
+            Assert.Equal(2000, (int)cfmType.GetField("RowCapacity")!.GetValue(cfmWs)!);
+            Assert.Equal(1000, (int)attnType.GetProperty("Capacity")!.GetValue(attnWs)!);
+            Assert.Equal(2, (int)attnType.GetProperty("BatchCapacity")!.GetValue(attnWs)!);
+
+            string[] cfmArrayFields =
+            [
+                "XT", "Hidden", "ChannelMajor", "Conv1", "Conv2",
+                "RopeCos", "RopeSin", "Norm", "Qkv", "AttnOut",
+                "Proj", "Inter", "FfOut", "Mod", "ModNext", "ModOut", "VelT"
+            ];
+            var beforeCfmArrays = cfmArrayFields.ToDictionary(
+                name => name,
+                name => (float[])cfmType.GetField(name)!.GetValue(cfmWs)!);
+            var beforeAttnQ = (float[][])attnType.GetField("Q")!.GetValue(attnWs)!;
+            var beforeAttnQSlot31 = beforeAttnQ[31];
+            Assert.Equal(32, beforeAttnQ.Length);
+
+            // Run StepPair with frames = 800 in AVX2/FMA mode (smaller in portable scalar mode):
+            // must reuse every pre-allocated array from Warmup(1000, batch: 2).
+            int frames = FastSimd ? 800 : 8;
+            var x = new float[100 * frames];
+            var posCond = new float[1024 * frames];
+            var negCond = new float[1024 * frames];
+            for (int i = 0; i < x.Length; i++) x[i] = ((i % 17) - 8) * 0.01f;
+            for (int i = 0; i < posCond.Length; i++)
+            {
+                posCond[i] = ((i % 23) - 11) * 0.01f;
+                negCond[i] = ((i % 19) - 9) * 0.01f;
+            }
+
+            var (posOut, negOut) = _cfm.StepPair(x, frames, 0.5f, posCond, negCond);
+            Assert.Equal(100 * frames, posOut.Length);
+            Assert.Equal(100 * frames, negOut.Length);
+            Assert.All(posOut, v => Assert.False(float.IsNaN(v) || float.IsInfinity(v)));
+            Assert.All(negOut, v => Assert.False(float.IsNaN(v) || float.IsInfinity(v)));
+
+            var afterWorkspaces = GetPooledWorkspaces(_cfm);
+            var afterWs = Assert.Single(afterWorkspaces);
+            Assert.Same(ws, afterWs);
+            Assert.Equal(1000, (int)cfmType.GetField("BranchFrames")!.GetValue(cfmWs)!);
+            Assert.Equal(2000, (int)cfmType.GetField("RowCapacity")!.GetValue(cfmWs)!);
+            Assert.Equal(1000, (int)attnType.GetProperty("Capacity")!.GetValue(attnWs)!);
+            Assert.Equal(2, (int)attnType.GetProperty("BatchCapacity")!.GetValue(attnWs)!);
+
+            foreach (var name in cfmArrayFields)
+            {
+                var afterArr = (float[])cfmType.GetField(name)!.GetValue(cfmWs)!;
+                Assert.True(ReferenceEquals(beforeCfmArrays[name], afterArr),
+                    $"CfmWorkspace.{name} was reallocated on StepPair(frames={frames}) after Warmup(1000, batch: 2)");
+            }
+
+            var afterAttnQ = (float[][])attnType.GetField("Q")!.GetValue(attnWs)!;
+            Assert.Same(beforeAttnQ, afterAttnQ);
+            Assert.Same(beforeAttnQSlot31, afterAttnQ[31]);
+        }
+
+        [Fact]
+        public void Step_SingleBranch_WorksAfterWarmupBatch2_AndPreservesParity()
+        {
+            int frames = FastSimd ? 12 : 4;
+            var rng = new Random(901);
+            var x = new float[100 * frames];
+            var cond = new float[1024 * frames];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            for (int i = 0; i < cond.Length; i++) cond[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+            var single = _cfm.Step(x, frames, 0.25f, cond);
+            var (pos, neg) = _cfm.StepPair(x, frames, 0.25f, cond, cond);
+
+            for (int i = 0; i < single.Length; i++)
+            {
+                Assert.InRange(MathF.Abs(single[i] - pos[i]), 0f, 1e-4f);
+                Assert.InRange(MathF.Abs(single[i] - neg[i]), 0f, 1e-4f);
+            }
+        }
+
+        [Fact]
+        public void Warmup_Batch1_GrowsCleanlyWhenSubsequentCallExceedsCapacity()
+        {
+            ClearPooledWorkspaces(_cfm);
+            int warmFrames = FastSimd ? 8 : 3;
+            _cfm.Warmup(warmFrames);
+
+            var ws = Assert.Single(GetPooledWorkspaces(_cfm));
+            var cfmWs = ws.GetType().GetField("Cfm")!.GetValue(ws)!;
+            var attnWs = ws.GetType().GetField("Attn")!.GetValue(ws)!;
+            Assert.Equal(warmFrames, (int)cfmWs.GetType().GetField("BranchFrames")!.GetValue(cfmWs)!);
+            Assert.Equal(warmFrames, (int)cfmWs.GetType().GetField("RowCapacity")!.GetValue(cfmWs)!);
+            Assert.Equal(warmFrames, (int)attnWs.GetType().GetProperty("Capacity")!.GetValue(attnWs)!);
+            Assert.Equal(1, (int)attnWs.GetType().GetProperty("BatchCapacity")!.GetValue(attnWs)!);
+
+            // Exceed warmed frames and batch: must grow cleanly and match sequential Step.
+            int frames = FastSimd ? 14 : 5;
+            var rng = new Random(902);
+            var x = new float[100 * frames];
+            var posCond = new float[1024 * frames];
+            var negCond = new float[1024 * frames];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            for (int i = 0; i < posCond.Length; i++)
+            {
+                posCond[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                negCond[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            }
+
+            var (gotPos, gotNeg) = _cfm.StepPair(x, frames, 0.3f, posCond, negCond);
+            var expPos = _cfm.Step(x, frames, 0.3f, posCond);
+            var expNeg = _cfm.Step(x, frames, 0.3f, negCond);
+
+            Assert.Equal(frames, (int)cfmWs.GetType().GetField("BranchFrames")!.GetValue(cfmWs)!);
+            Assert.Equal(2 * frames, (int)cfmWs.GetType().GetField("RowCapacity")!.GetValue(cfmWs)!);
+            Assert.Equal(frames, (int)attnWs.GetType().GetProperty("Capacity")!.GetValue(attnWs)!);
+            Assert.Equal(2, (int)attnWs.GetType().GetProperty("BatchCapacity")!.GetValue(attnWs)!);
+
+            for (int i = 0; i < expPos.Length; i++)
+            {
+                Assert.InRange(MathF.Abs(expPos[i] - gotPos[i]), 0f, 1e-4f);
+                Assert.InRange(MathF.Abs(expNeg[i] - gotNeg[i]), 0f, 1e-4f);
+            }
+        }
+    }
 }

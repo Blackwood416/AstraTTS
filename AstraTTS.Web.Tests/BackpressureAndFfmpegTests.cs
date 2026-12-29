@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AstraTTS.Core.Config;
@@ -383,35 +384,18 @@ namespace AstraTTS.Web.Tests
 
             ProcessStartInfo CreateFakeFfmpeg(int sampleRate, string format)
             {
-                if (OperatingSystem.IsWindows())
+                return SubprocessTestHarness.CreateDirectStartInfo(new SubprocessStubOptions
                 {
-                    return new ProcessStartInfo
-                    {
-                        FileName = "cmd.exe",
-                        Arguments = "/c \"ping -n 2 127.0.0.1 >nul & echo ID3FAKE\"",
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                }
-
-                return new ProcessStartInfo
-                {
-                    FileName = "/bin/sh",
-                    ArgumentList = { "-c", "cat >/dev/null; sleep 0.15; printf 'ID3FAKE'" },
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
+                    DrainStdin = true,
+                    SleepMs = 150,
+                    StdoutText = "ID3FAKE"
+                });
             }
 
             var tasks = Enumerable.Range(0, 6).Select(_ => Task.Run(async () =>
             {
                 var http = new DefaultHttpContext();
+                http.Response.Body = new MemoryStream();
                 var ctrl = new OpenAIAudioController(
                     sdk,
                     NullLogger<OpenAIAudioController>.Instance,
@@ -422,9 +406,9 @@ namespace AstraTTS.Web.Tests
                 };
 
                 var result = await ctrl.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" });
-                var file = Assert.IsType<FileContentResult>(result);
-                Assert.Equal("audio/mpeg", file.ContentType);
-                Assert.True(file.FileContents.Length > 0);
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal("audio/mpeg", http.Response.ContentType);
+                Assert.True(((MemoryStream)http.Response.Body).Length > 0);
             })).ToArray();
 
             await Task.WhenAll(tasks);
@@ -456,30 +440,12 @@ namespace AstraTTS.Web.Tests
             string pidFile = Path.Combine(res.Root, "child.pid");
             ProcessStartInfo CreateLongRunningFakeFfmpeg(int sampleRate, string format)
             {
-                if (OperatingSystem.IsWindows())
+                return SubprocessTestHarness.CreateDirectStartInfo(new SubprocessStubOptions
                 {
-                    return new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        ArgumentList = { "-NoProfile", "-Command", $"$PID | Set-Content -Path '{pidFile}'; Start-Sleep -Seconds 30" },
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                }
-
-                return new ProcessStartInfo
-                {
-                    FileName = "/bin/sh",
-                    ArgumentList = { "-c", $"echo $$ > '{pidFile}'; exec sleep 30" },
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
+                    PidFile = pidFile,
+                    DrainStdin = true,
+                    SleepMs = 30_000
+                });
             }
 
             using var abortCts = new CancellationTokenSource();
@@ -493,41 +459,38 @@ namespace AstraTTS.Web.Tests
                 ControllerContext = new ControllerContext { HttpContext = http }
             };
 
+            int childPid = 0;
             var speechTask = ctrl.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" });
 
-            // Wait for the child process to write its PID file.
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            int childPid = -1;
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(pidFile))
-                {
-                    string text = File.ReadAllText(pidFile).Trim();
-                    if (int.TryParse(text, out childPid) && childPid > 0)
-                        break;
-                }
-                await Task.Delay(10);
-            }
-            Assert.True(childPid > 0, "Child process did not start within timeout.");
-
-            abortCts.Cancel();
-            var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.IsType<EmptyResult>(result);
-            Assert.Equal(499, http.Response.StatusCode);
-            Assert.Equal(0, limiter.ActiveCount);
-
-            // Verify child process is terminated.
-            bool stillRunning = false;
             try
             {
-                using var p = Process.GetProcessById(childPid);
-                stillRunning = !p.HasExited;
+                childPid = await SubprocessTestHarness.WaitForPidFileAsync(pidFile, TimeSpan.FromSeconds(10));
+                Assert.True(childPid > 0, "Child process did not start within timeout.");
+
+                abortCts.Cancel();
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(499, http.Response.StatusCode);
+                Assert.Equal(0, limiter.ActiveCount);
+
+                Assert.True(
+                    await SubprocessTestHarness.WaitForProcessExitAsync(childPid, TimeSpan.FromSeconds(5)),
+                    $"Child process {childPid} should have been terminated on cancellation.");
             }
-            catch (ArgumentException)
+            finally
             {
-                stillRunning = false;
+                if (!abortCts.IsCancellationRequested)
+                    abortCts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(childPid);
             }
-            Assert.False(stillRunning, $"Child process {childPid} should have been terminated on cancellation.");
         }
 
         [Fact]
@@ -762,6 +725,484 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(3, limiter.ActiveCount);
 
             lease3.Dispose();
+        }
+
+        [Fact]
+        public async Task FfmpegProcessLimiter_AcquireAsync_ThrowsQueueFull_WhenDepthReached_EvenWithoutTimeout()
+        {
+            using var limiter = new FfmpegProcessLimiter(maxConcurrency: 1, maxQueueDepth: 1, retryAfterSeconds: 7);
+
+            using var lease1 = await limiter.AcquireAsync(timeoutMs: 0, CancellationToken.None);
+            Assert.Equal(1, limiter.ActiveCount);
+            Assert.Equal(0, limiter.QueuedCount);
+
+            // First waiter fits within MaxQueueDepth = 1 even with timeoutMs <= 0.
+            var waiter1 = limiter.AcquireAsync(timeoutMs: 0, CancellationToken.None);
+            Assert.Equal(1, limiter.QueuedCount);
+
+            // Subsequent callers exceed MaxQueueDepth = 1 and fail fast with TtsQueueFullException
+            // even when QueueTimeoutMs is 0 or negative.
+            var exZero = await Assert.ThrowsAsync<TtsQueueFullException>(
+                () => limiter.AcquireAsync(timeoutMs: 0, CancellationToken.None));
+            Assert.Equal(1, exZero.MaxQueueDepth);
+            Assert.Equal(7, exZero.RetryAfterSeconds);
+            Assert.Contains("ffmpeg", exZero.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Engine pool", exZero.Message, StringComparison.OrdinalIgnoreCase);
+
+            var exNegative = await Assert.ThrowsAsync<TtsQueueFullException>(
+                () => limiter.AcquireAsync(timeoutMs: -1, CancellationToken.None));
+            Assert.Equal(1, exNegative.MaxQueueDepth);
+            Assert.Equal(7, exNegative.RetryAfterSeconds);
+            Assert.Equal(1, limiter.QueuedCount);
+
+            lease1.Dispose();
+            using var lease2 = await waiter1.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, limiter.ActiveCount);
+            Assert.Equal(0, limiter.QueuedCount);
+
+            lease2.Dispose();
+            Assert.Equal(0, limiter.ActiveCount);
+            Assert.Equal(0, limiter.QueuedCount);
+        }
+
+        [Fact]
+        public async Task FfmpegProcessLimiter_MaxQueueDepth_ZeroRejectsImmediately_NegativeIsUnbounded()
+        {
+            using (var zeroCap = new FfmpegProcessLimiter(maxConcurrency: 1, maxQueueDepth: 0, retryAfterSeconds: 4))
+            {
+                using var lease = await zeroCap.AcquireAsync(timeoutMs: 0, CancellationToken.None);
+
+                var preEx = Assert.Throws<TtsQueueFullException>(() => zeroCap.ThrowIfQueueFull());
+                Assert.Equal(0, preEx.MaxQueueDepth);
+                Assert.Equal(4, preEx.RetryAfterSeconds);
+
+                var acqEx = await Assert.ThrowsAsync<TtsQueueFullException>(
+                    () => zeroCap.AcquireAsync(timeoutMs: 0, CancellationToken.None));
+                Assert.Equal(0, acqEx.MaxQueueDepth);
+                Assert.Equal(4, acqEx.RetryAfterSeconds);
+                Assert.Equal(0, zeroCap.QueuedCount);
+            }
+
+            using (var unbounded = new FfmpegProcessLimiter(maxConcurrency: 1, maxQueueDepth: -1, retryAfterSeconds: 2))
+            {
+                var lease = await unbounded.AcquireAsync(timeoutMs: 0, CancellationToken.None);
+                var w1 = unbounded.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+                var w2 = unbounded.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+                var w3 = unbounded.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+
+                Assert.Equal(3, unbounded.QueuedCount);
+                unbounded.ThrowIfQueueFull();
+
+                lease.Dispose();
+                using (await w1.WaitAsync(TimeSpan.FromSeconds(5))) { }
+                using (await w2.WaitAsync(TimeSpan.FromSeconds(5))) { }
+                using (await w3.WaitAsync(TimeSpan.FromSeconds(5))) { }
+
+                Assert.Equal(0, unbounded.ActiveCount);
+                Assert.Equal(0, unbounded.QueuedCount);
+            }
+        }
+
+        [Fact]
+        public async Task FfmpegProcessLimiter_EnforcesUpdatedQueueDepthAndRetryAfter_AfterSdkConfigReload()
+        {
+            using var res = new TempResources();
+            var initialCfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                MaxConcurrentFfmpeg = 1,
+                MaxFfmpegQueueDepth = 2,
+                QueueRetryAfterSeconds = 2,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(initialCfg, _ => new GatedEngine());
+            await sdk.InitializeAsync();
+            using var limiter = new FfmpegProcessLimiter(sdk);
+
+            Assert.Equal(2, limiter.MaxQueueDepth);
+            Assert.Equal(2, limiter.RetryAfterSeconds);
+
+            var lease1 = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
+            var waiter1 = limiter.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+            Assert.Equal(1, limiter.ActiveCount);
+            Assert.Equal(1, limiter.QueuedCount);
+
+            // Reduce MaxFfmpegQueueDepth 2 -> 1 and update QueueRetryAfterSeconds 2 -> 5.
+            // In-flight lease and already-queued waiter must remain intact.
+            var tighterCfg = initialCfg.Clone();
+            tighterCfg.MaxFfmpegQueueDepth = 1;
+            tighterCfg.QueueRetryAfterSeconds = 5;
+            await sdk.ApplyConfigAsync(tighterCfg);
+
+            Assert.Equal(1, limiter.MaxQueueDepth);
+            Assert.Equal(5, limiter.RetryAfterSeconds);
+            Assert.Equal(1, limiter.ActiveCount);
+            Assert.Equal(1, limiter.QueuedCount);
+
+            var preEx = Assert.Throws<TtsQueueFullException>(() => limiter.ThrowIfQueueFull());
+            Assert.Equal(1, preEx.MaxQueueDepth);
+            Assert.Equal(5, preEx.RetryAfterSeconds);
+
+            var acqEx = await Assert.ThrowsAsync<TtsQueueFullException>(
+                () => limiter.AcquireAsync(timeoutMs: 0, CancellationToken.None));
+            Assert.Equal(1, acqEx.MaxQueueDepth);
+            Assert.Equal(5, acqEx.RetryAfterSeconds);
+
+            // Expand MaxFfmpegQueueDepth 1 -> 2 and QueueRetryAfterSeconds 5 -> 9.
+            var widerCfg = initialCfg.Clone();
+            widerCfg.MaxFfmpegQueueDepth = 2;
+            widerCfg.QueueRetryAfterSeconds = 9;
+            await sdk.ApplyConfigAsync(widerCfg);
+
+            Assert.Equal(2, limiter.MaxQueueDepth);
+            Assert.Equal(9, limiter.RetryAfterSeconds);
+            limiter.ThrowIfQueueFull();
+
+            var waiter2 = limiter.AcquireAsync(timeoutMs: 5000, CancellationToken.None);
+            Assert.Equal(2, limiter.QueuedCount);
+
+            var overflowEx = await Assert.ThrowsAsync<TtsQueueFullException>(
+                () => limiter.AcquireAsync(timeoutMs: 0, CancellationToken.None));
+            Assert.Equal(2, overflowEx.MaxQueueDepth);
+            Assert.Equal(9, overflowEx.RetryAfterSeconds);
+
+            lease1.Dispose();
+            using (await waiter1.WaitAsync(TimeSpan.FromSeconds(5))) { }
+            using (await waiter2.WaitAsync(TimeSpan.FromSeconds(5))) { }
+            Assert.Equal(0, limiter.ActiveCount);
+            Assert.Equal(0, limiter.QueuedCount);
+        }
+
+        [Fact]
+        public async Task OpenAIAudioController_Speech_PreSynthesisGuard_Returns429WithRetryAfter_WithoutInvokingPredict()
+        {
+            using var res = new TempResources();
+            int predictCalls = 0;
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 2,
+                MaxConcurrentFfmpeg = 1,
+                MaxFfmpegQueueDepth = 0,
+                QueueRetryAfterSeconds = 6,
+                QueueTimeoutMs = 0,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine(_ =>
+            {
+                Interlocked.Increment(ref predictCalls);
+                return Task.CompletedTask;
+            }));
+            await sdk.InitializeAsync();
+            using var limiter = new FfmpegProcessLimiter(sdk);
+
+            // Occupy the single ffmpeg slot so the queue (depth 0) is already full.
+            using var heldSlot = await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None);
+
+            foreach (var format in new[] { "mp3", "opus", "aac", "flac" })
+            {
+                var http = new DefaultHttpContext();
+                var ctrl = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, limiter)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http }
+                };
+
+                var actionResult = await ctrl.Speech(new OpenAISpeechRequest
+                {
+                    Input = "hello",
+                    ResponseFormat = format
+                });
+
+                var obj = Assert.IsType<ObjectResult>(actionResult);
+                Assert.Equal(429, obj.StatusCode);
+                Assert.Equal("6", http.Response.Headers.RetryAfter.ToString());
+                Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+
+                using var doc = JsonDocument.Parse(JsonSerializer.Serialize(obj.Value));
+                var error = doc.RootElement.GetProperty("error");
+                Assert.Equal("rate_limit_error", error.GetProperty("type").GetString());
+                Assert.Contains("ffmpeg", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            Assert.Equal(0, Volatile.Read(ref predictCalls));
+
+            // wav and pcm do not use FfmpegProcessLimiter and must still succeed.
+            foreach (var format in new[] { "wav", "pcm" })
+            {
+                var http = new DefaultHttpContext();
+                http.Response.Body = new MemoryStream();
+                var ctrl = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, limiter)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http }
+                };
+
+                var actionResult = await ctrl.Speech(new OpenAISpeechRequest
+                {
+                    Input = "hello",
+                    ResponseFormat = format
+                });
+
+                Assert.IsType<EmptyResult>(actionResult);
+                Assert.True(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+                Assert.True(((MemoryStream)http.Response.Body).Length > 0);
+            }
+
+            Assert.Equal(2, Volatile.Read(ref predictCalls));
+        }
+
+        [Fact]
+        public async Task OpenAIAudioController_Speech_SecondConcurrentFfmpegRequest_Returns429WithRetryAfter_AndOmitsAudioHeaders()
+        {
+            using var res = new TempResources();
+            var enteredPredict = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePredict = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int predictCalls = 0;
+
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 2,
+                MaxConcurrentFfmpeg = 1,
+                MaxFfmpegQueueDepth = 0,
+                QueueRetryAfterSeconds = 5,
+                QueueTimeoutMs = 0,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine(async _ =>
+            {
+                Interlocked.Increment(ref predictCalls);
+                enteredPredict.TrySetResult();
+                await releasePredict.Task;
+            }));
+            await sdk.InitializeAsync();
+            using var limiter = new FfmpegProcessLimiter(sdk);
+
+            static ProcessStartInfo CreateUnusedFakeFfmpeg(int sampleRate, string format) => new()
+            {
+                FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            var http1 = new DefaultHttpContext();
+            var ctrl1 = new OpenAIAudioController(
+                sdk,
+                NullLogger<OpenAIAudioController>.Instance,
+                limiter,
+                CreateUnusedFakeFfmpeg)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http1 }
+            };
+
+            // First request acquires the only ffmpeg slot before synthesis and holds it while predicting.
+            var speechTask = ctrl1.Speech(new OpenAISpeechRequest { Input = "race", ResponseFormat = "mp3" });
+            await enteredPredict.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // A second concurrent mp3 request is rejected before synthesis (pre-synthesis admission).
+            var http2 = new DefaultHttpContext();
+            var ctrl2 = new OpenAIAudioController(
+                sdk,
+                NullLogger<OpenAIAudioController>.Instance,
+                limiter,
+                CreateUnusedFakeFfmpeg)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http2 }
+            };
+            var secondResult = await ctrl2.Speech(new OpenAISpeechRequest { Input = "race2", ResponseFormat = "mp3" })
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var obj = Assert.IsType<ObjectResult>(secondResult);
+            Assert.Equal(429, obj.StatusCode);
+            Assert.Equal("5", http2.Response.Headers.RetryAfter.ToString());
+            Assert.False(http2.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http2.Response.Headers.ContainsKey("X-Audio-Duration"));
+            Assert.Equal(1, Volatile.Read(ref predictCalls));
+
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(obj.Value));
+            var error = doc.RootElement.GetProperty("error");
+            Assert.Equal("rate_limit_error", error.GetProperty("type").GetString());
+            Assert.Contains("ffmpeg", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+
+            releasePredict.SetResult();
+            await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Fact]
+        public async Task OpenAIAudioController_Speech_OmitsAudioHeadersOnEncodingErrors_AndUsesInvariantCultureOnSuccess()
+        {
+            using var res = new TempResources();
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 2,
+                MaxConcurrentFfmpeg = 1,
+                MaxFfmpegQueueDepth = 4,
+                QueueTimeoutMs = 50,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new GatedEngine());
+            await sdk.InitializeAsync();
+            using var limiter = new FfmpegProcessLimiter(sdk);
+
+            static ProcessStartInfo CreateFailingFakeFfmpeg(int sampleRate, string format) => OperatingSystem.IsWindows()
+                ? new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/c \"exit /b 1\"",
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+                : new ProcessStartInfo
+                {
+                    FileName = "/bin/sh",
+                    ArgumentList = { "-c", "exit 1" },
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+
+            static ProcessStartInfo CreateSlowFakeFfmpeg(int sampleRate, string format) => OperatingSystem.IsWindows()
+                ? new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    ArgumentList = { "-NoProfile", "-Command", "Start-Sleep -Seconds 5" },
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+                : new ProcessStartInfo
+                {
+                    FileName = "/bin/sh",
+                    ArgumentList = { "-c", "exec sleep 5" },
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+
+            // 1. 503: ffmpeg queue timeout
+            using (await limiter.AcquireAsync(timeoutMs: 1000, CancellationToken.None))
+            {
+                var http503 = new DefaultHttpContext();
+                var ctrl503 = new OpenAIAudioController(
+                    sdk, NullLogger<OpenAIAudioController>.Instance, limiter, CreateFailingFakeFfmpeg)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http503 }
+                };
+                var res503 = Assert.IsType<ObjectResult>(
+                    await ctrl503.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" }));
+                Assert.Equal(503, res503.StatusCode);
+                Assert.False(http503.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(http503.Response.Headers.ContainsKey("X-Audio-Duration"));
+            }
+
+            // 2. 500: ffmpeg unavailable
+            {
+                var httpUnavail = new DefaultHttpContext();
+                var ctrlUnavail = new OpenAIAudioController(
+                    sdk, NullLogger<OpenAIAudioController>.Instance, findFfmpeg: () => null)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = httpUnavail }
+                };
+                var resUnavail = Assert.IsType<ObjectResult>(
+                    await ctrlUnavail.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" }));
+                Assert.Equal(500, resUnavail.StatusCode);
+                Assert.False(httpUnavail.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(httpUnavail.Response.Headers.ContainsKey("X-Audio-Duration"));
+            }
+
+            // 3. 504: ffmpeg process execution timeout
+            {
+                var http504 = new DefaultHttpContext();
+                var ctrl504 = new OpenAIAudioController(
+                    sdk, NullLogger<OpenAIAudioController>.Instance, limiter, CreateSlowFakeFfmpeg)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http504 },
+                    FfmpegTimeout = TimeSpan.FromMilliseconds(100)
+                };
+                var res504 = Assert.IsType<ObjectResult>(
+                    await ctrl504.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" }));
+                Assert.Equal(504, res504.StatusCode);
+                Assert.False(http504.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(http504.Response.Headers.ContainsKey("X-Audio-Duration"));
+            }
+
+            // 4. 500: ffmpeg non-zero exit
+            {
+                var http500 = new DefaultHttpContext();
+                var ctrl500 = new OpenAIAudioController(
+                    sdk, NullLogger<OpenAIAudioController>.Instance, limiter, CreateFailingFakeFfmpeg)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http500 }
+                };
+                var res500 = Assert.IsType<ObjectResult>(
+                    await ctrl500.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" }));
+                Assert.Equal(500, res500.StatusCode);
+                Assert.False(http500.Response.Headers.ContainsKey("X-Synthesis-Time"));
+                Assert.False(http500.Response.Headers.ContainsKey("X-Audio-Duration"));
+            }
+
+            // 5. Success under comma-decimal culture formats headers with CultureInfo.InvariantCulture.
+            var previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+                var httpOk = new DefaultHttpContext();
+                httpOk.Response.Body = new MemoryStream();
+                var ctrlOk = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, limiter)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = httpOk }
+                };
+
+                var okResult = await ctrlOk.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "wav" });
+                Assert.IsType<EmptyResult>(okResult);
+
+                string synthTime = httpOk.Response.Headers["X-Synthesis-Time"].ToString();
+                Assert.False(httpOk.Response.Headers.ContainsKey("X-Audio-Duration"));
+                Assert.DoesNotContain(",", synthTime);
+                Assert.Contains(".", synthTime);
+                Assert.True(double.TryParse(synthTime, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
+                Assert.True(((MemoryStream)httpOk.Response.Body).Length > 44);
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [Fact]
+        public void TTSConfig_CloneAndCreatePoolConfig_PreserveMaxFfmpegQueueDepth()
+        {
+            var cfg = new TTSConfig();
+            Assert.Equal(16, cfg.MaxFfmpegQueueDepth);
+
+            cfg.MaxFfmpegQueueDepth = 7;
+            var cloned = cfg.Clone();
+            Assert.Equal(7, cloned.MaxFfmpegQueueDepth);
+
+            var poolConfig = TtsModelPoolRouter.CreatePoolConfig(cfg, "default", useEngineV2: true);
+            Assert.Equal(7, poolConfig.MaxFfmpegQueueDepth);
         }
 
         private static async Task<(int StatusCode, string RetryAfter, string Body)> InvokeThroughMiddlewareAsync(

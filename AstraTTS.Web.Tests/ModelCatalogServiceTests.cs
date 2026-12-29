@@ -311,6 +311,108 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public async Task GetCatalogAsync_DefaultRunner_WhenUnrootedPythonMissingFromPath_ReportsUnavailableWithoutSpawningProcess()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            temp.WriteV2Model("m2", V5ConfigJson);
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+            temp.Config.ConverterPython = "python3";
+
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(string.Empty);
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            var status = service.GetVerifierStatus();
+            Assert.False(status.Available);
+            Assert.Contains("Python", status.Error);
+
+            var catalog = await service.GetCatalogAsync(refresh: true, CancellationToken.None);
+            Assert.False(catalog.VerifierAvailable);
+            Assert.False(string.IsNullOrWhiteSpace(catalog.VerifierError));
+            Assert.Equal(2, catalog.Count);
+            Assert.All(catalog.Models, m =>
+            {
+                Assert.False(m.Valid);
+                Assert.False(m.ValidationAvailable);
+                Assert.Contains("Python", m.ValidationError);
+                Assert.DoesNotContain("Failed to start", m.ValidationError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
+        [SkippableFact]
+        public async Task GetCatalogAsync_OnNonWindows_WhenPythonOnPathIsNotExecutable_ReportsUnavailableWithoutSpawningProcess()
+        {
+            Skip.If(OperatingSystem.IsWindows(), "Non-Windows-only test");
+            Skip.If(File.Exists("/opt/venv/bin/python3"), "Host has /opt/venv/bin/python3");
+
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+
+            var pathDir = Path.Combine(temp.Root, "fake-path");
+            Directory.CreateDirectory(pathDir);
+            var nonExecPython = Path.Combine(pathDir, "python3");
+            File.WriteAllText(nonExecPython, "#!/bin/sh\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(nonExecPython,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                    UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(pathDir);
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            Assert.False(ModelCatalogService.TryResolveVerifierPython(converterDir, null, out _, out var resolveError));
+            Assert.Contains("python3", resolveError, StringComparison.OrdinalIgnoreCase);
+
+            var catalog = await service.GetCatalogAsync(refresh: true, CancellationToken.None);
+            Assert.False(catalog.VerifierAvailable);
+            Assert.False(string.IsNullOrWhiteSpace(catalog.VerifierError));
+            var entry = Assert.Single(catalog.Models);
+            Assert.False(entry.Valid);
+            Assert.False(entry.ValidationAvailable);
+            Assert.DoesNotContain("Failed to start", entry.ValidationError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void TryResolveVerifierPython_UnrootedCommand_WhenExecutableOnPath_ReturnsTrue()
+        {
+            using var temp = new TempResources();
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            File.WriteAllText(Path.Combine(converterDir, "verify_model_dir.py"), "# stub");
+
+            var pathDir = Path.Combine(temp.Root, "fake-path");
+            Directory.CreateDirectory(pathDir);
+            var execPython = Path.Combine(pathDir, OperatingSystem.IsWindows() ? "python3.exe" : "python3");
+            File.WriteAllText(execPython, "#!/bin/sh\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(execPython,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+
+            temp.Config.ConverterPython = "python3";
+            using var pathScope = ConverterPythonPolicy.OverridePathForTest(pathDir);
+
+            Assert.True(ModelCatalogService.TryResolveVerifierPython(converterDir, "python3", out var resolved, out var error));
+            Assert.Equal("python3", resolved);
+            Assert.Null(error);
+
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+            var status = service.GetVerifierStatus();
+            Assert.True(status.Available);
+            Assert.Null(status.Error);
+        }
+
+        [Fact]
         public async Task GetModelAsync_VerifierThrows_ReturnsUnavailable()
         {
             using var temp = new TempResources();
@@ -485,6 +587,297 @@ namespace AstraTTS.Web.Tests
 
             Assert.Equal(1, calls);
             Assert.All(all, entry => Assert.NotNull(entry));
+        }
+
+
+        [Fact]
+        public async Task GetCatalogAsync_WithCollidingV1AndV2Ids_ReturnsBothEntries()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            var verifierCalls = new List<string>();
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (dir, _) =>
+                {
+                    verifierCalls.Add(dir);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            var catalog = await service.GetCatalogAsync(false, CancellationToken.None);
+
+            Assert.Equal(2, catalog.Count);
+            Assert.Single(verifierCalls);
+
+            var v2 = catalog.Models[0];
+            Assert.Equal("shared", v2.Id);
+            Assert.Equal("models_v2", v2.Source);
+            Assert.Equal("v2", v2.Format);
+            Assert.True(v2.Valid);
+
+            var v1 = catalog.Models[1];
+            Assert.Equal("shared", v1.Id);
+            Assert.Equal("models_v1", v1.Source);
+            Assert.Equal("v1", v1.Format);
+            Assert.True(v1.Valid);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_WithSourceFilter_ResolvesRequestedSourceWithoutCrossSourceFallback()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            temp.WriteV2Model("only_v2", V2ConfigJson);
+            temp.WriteV1Model("only_v1", complete: true);
+
+            var calls = 0;
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (_, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            // Explicit models_v1 resolves shadowed V1 entry without invoking V2 verifier
+            var sharedV1 = await service.GetModelAsync("shared", false, CancellationToken.None, source: "models_v1");
+            Assert.NotNull(sharedV1);
+            Assert.Equal("models_v1", sharedV1!.Source);
+            Assert.Equal("v1", sharedV1.Format);
+            Assert.Equal(0, calls);
+
+            // Explicit models_v2 resolves V2 entry
+            var sharedV2 = await service.GetModelAsync("shared", false, CancellationToken.None, source: "models_v2");
+            Assert.NotNull(sharedV2);
+            Assert.Equal("models_v2", sharedV2!.Source);
+            Assert.Equal("v2", sharedV2.Format);
+            Assert.Equal(1, calls);
+
+            // Omitting source preserves models_v2-first fallback behavior (and hits cache)
+            var sharedDefault = await service.GetModelAsync("shared", false, CancellationToken.None);
+            Assert.NotNull(sharedDefault);
+            Assert.Equal("models_v2", sharedDefault!.Source);
+            Assert.Equal(1, calls);
+
+            var onlyV1Default = await service.GetModelAsync("only_v1", false, CancellationToken.None);
+            Assert.NotNull(onlyV1Default);
+            Assert.Equal("models_v1", onlyV1Default!.Source);
+
+            // Explicit source never falls back to opposite source
+            Assert.Null(await service.GetModelAsync("only_v2", false, CancellationToken.None, source: "models_v1"));
+            Assert.Null(await service.GetModelAsync("only_v1", false, CancellationToken.None, source: "models_v2"));
+            Assert.Equal(1, calls);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" ")]
+        [InlineData("v2")]
+        [InlineData("models_v3")]
+        [InlineData("MODELS_V2")]
+        public async Task GetModelAsync_RejectsInvalidSource_WithoutCallingVerifier(string invalidSource)
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("shared", V2ConfigJson);
+            temp.WriteV1Model("shared", complete: true);
+            var calls = 0;
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: (_, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(ValidV2Result());
+                },
+                cache: new ModelCatalogCache());
+
+            var entry = await service.GetModelAsync("shared", false, CancellationToken.None, source: invalidSource);
+
+            Assert.Null(entry);
+            Assert.Equal(0, calls);
+            Assert.False(ModelCatalogService.ValidateSource(invalidSource));
+        }
+        private static string ResolvePythonExecutable()
+        {
+            var candidates = OperatingSystem.IsWindows()
+                ? new[] { "python.exe", "python3.exe" }
+                : new[] { "python3", "python" };
+
+            var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                foreach (var name in candidates)
+                {
+                    var full = Path.Combine(dir, name);
+                    if (File.Exists(full))
+                        return full;
+                }
+            }
+
+            return OperatingSystem.IsWindows() ? "python" : "python3";
+        }
+
+        [Fact]
+        public async Task GetModelAsync_DefaultRunner_AppendsStrictAndCheckValuesFlagsOnlyWhenRequested()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var converterDir = Path.Combine(temp.Root, "tools", "converter");
+            Directory.CreateDirectory(converterDir);
+            var argsLog = Path.Combine(temp.Root, "verifier_args.txt");
+            var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
+            File.WriteAllText(scriptPath, $$"""
+                import json, sys
+                with open({{System.Text.Json.JsonSerializer.Serialize(argsLog)}}, "w", encoding="utf-8") as fh:
+                    json.dump(sys.argv[1:], fh)
+                print(json.dumps({
+                    "valid": True,
+                    "format": "v2",
+                    "errors": [],
+                    "warnings": [],
+                    "files": {}
+                }))
+                """);
+            temp.Config.ConverterPython = ResolvePythonExecutable();
+            var service = new ModelCatalogService(temp.Config, cache: new ModelCatalogCache());
+
+            var defaultEntry = await service.GetModelAsync("m1", refresh: true, ModelVerificationOptions.Default, CancellationToken.None);
+            Assert.NotNull(defaultEntry);
+            Assert.True(defaultEntry!.Valid);
+            var defaultArgs = System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsLog))!;
+            Assert.Contains("--json", defaultArgs);
+            Assert.DoesNotContain("--strict", defaultArgs);
+            Assert.DoesNotContain("--check-values", defaultArgs);
+            Assert.DoesNotContain("--check-sources", defaultArgs);
+
+            var deepEntry = await service.GetModelAsync(
+                "m1",
+                refresh: true,
+                new ModelVerificationOptions(Strict: true, CheckValues: true),
+                CancellationToken.None);
+            Assert.NotNull(deepEntry);
+            Assert.True(deepEntry!.Valid);
+            var deepArgs = System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(argsLog))!;
+            Assert.Contains("--json", deepArgs);
+            Assert.Contains("--strict", deepArgs);
+            Assert.Contains("--check-values", deepArgs);
+            Assert.DoesNotContain("--check-sources", deepArgs);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_StrictAndDeepRuns_AreIsolatedFromDefaultCache()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var observedOptions = new List<ModelVerificationOptions>();
+            var service = new ModelCatalogService(
+                temp.Config,
+                cache: new ModelCatalogCache(),
+                optionsVerifier: (_, options, _) =>
+                {
+                    observedOptions.Add(options);
+                    if (options.Strict)
+                    {
+                        return Task.FromResult(new ModelVerificationResult
+                        {
+                            Valid = false,
+                            Format = "v2",
+                            Errors = new[] { "missing V2 provenance metadata" }
+                        });
+                    }
+                    return Task.FromResult(ValidV2Result());
+                });
+
+            // 1. Populate default cache with a valid shallow result.
+            var shallow = await service.GetModelAsync("m1", refresh: false, CancellationToken.None);
+            Assert.NotNull(shallow);
+            Assert.True(shallow!.Valid);
+            Assert.Single(observedOptions);
+
+            // 2. Strict check must bypass shallow cache and return strict failure.
+            var strictResult = await service.GetModelAsync(
+                "m1",
+                refresh: false,
+                new ModelVerificationOptions(Strict: true, CheckValues: false),
+                CancellationToken.None);
+            Assert.NotNull(strictResult);
+            Assert.False(strictResult!.Valid);
+            Assert.Contains("provenance", strictResult.Errors[0], StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, observedOptions.Count);
+
+            // 3. Default GET must still return the cached valid shallow entry without re-running verifier.
+            var cachedShallow = await service.GetModelAsync("m1", refresh: false, CancellationToken.None);
+            Assert.NotNull(cachedShallow);
+            Assert.True(cachedShallow!.Valid);
+            Assert.Equal(2, observedOptions.Count);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_CheckValues_UsesDedicatedDeepVerifyTimeout_AndRespectsConcurrencyGate()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            temp.WriteV2Model("m2");
+
+            // Verify CheckValues uses deepVerifyTimeout (longer than verifyTimeout).
+            var timeoutService = new ModelCatalogService(
+                temp.Config,
+                verifyTimeout: TimeSpan.FromMilliseconds(50),
+                deepVerifyTimeout: TimeSpan.FromSeconds(5),
+                cache: new ModelCatalogCache(),
+                optionsVerifier: async (_, options, ct) =>
+                {
+                    await Task.Delay(150, ct);
+                    return ValidV2Result();
+                });
+
+            var shallowTimeout = await timeoutService.GetModelAsync("m1", refresh: true, CancellationToken.None);
+            Assert.NotNull(shallowTimeout);
+            Assert.False(shallowTimeout!.ValidationAvailable);
+            Assert.Contains("timed out", shallowTimeout.ValidationError, StringComparison.OrdinalIgnoreCase);
+
+            var deepSuccess = await timeoutService.GetModelAsync(
+                "m1",
+                refresh: true,
+                new ModelVerificationOptions(Strict: false, CheckValues: true),
+                CancellationToken.None);
+            Assert.NotNull(deepSuccess);
+            Assert.True(deepSuccess!.ValidationAvailable);
+            Assert.True(deepSuccess.Valid);
+
+            // Verify ConcurrencyGate limits concurrent deep verify runs.
+            int active = 0;
+            int maxActive = 0;
+            var gateService = new ModelCatalogService(
+                temp.Config,
+                cache: new ModelCatalogCache(maxConcurrency: 1),
+                optionsVerifier: async (_, _, ct) =>
+                {
+                    int current = Interlocked.Increment(ref active);
+                    int prev;
+                    do
+                    {
+                        prev = Volatile.Read(ref maxActive);
+                    } while (current > prev && Interlocked.CompareExchange(ref maxActive, current, prev) != prev);
+                    try
+                    {
+                        await Task.Delay(80, ct);
+                        return ValidV2Result();
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref active);
+                    }
+                });
+
+            var t1 = gateService.GetModelAsync("m1", true, new ModelVerificationOptions(true, true), CancellationToken.None);
+            var t2 = gateService.GetModelAsync("m2", true, new ModelVerificationOptions(true, true), CancellationToken.None);
+            await Task.WhenAll(t1, t2);
+            Assert.Equal(1, maxActive);
+
         }
     }
 }

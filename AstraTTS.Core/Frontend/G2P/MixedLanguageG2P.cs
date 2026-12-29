@@ -150,7 +150,7 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else if (lang == Language.English)
                     {
-                        string trimmed = segment.Trim();
+                        string trimmed = segment.Trim().Trim('\'');
                         bool letterInCjkContext = IsSingleLetterInCjkContext(subSegments, si, prevLang);
                         if (prevLang == Language.Chinese || prevLang == Language.Japanese)
                         {
@@ -201,7 +201,7 @@ namespace AstraTTS.Core.Frontend.G2P
                             "！" or "!" => "!",
                             "？" or "?" => "?",
                             "…" => "…",
-                            "—" or "–" or "-" or "_" => ",",
+                            "—" or "–" or "-" or "_" or "〜" => ",",
                             "《" or "》" or "【" or "】" or "（" or "）" or "(" or ")" or "[" or "]" or "\"" or "'" => "",
                             _ => ""
                         };
@@ -365,7 +365,7 @@ namespace AstraTTS.Core.Frontend.G2P
 
         private static bool IsSingleAsciiLetter(string segment)
         {
-            string trimmed = segment.Trim();
+            string trimmed = segment.Trim().Trim('\'');
             return trimmed.Length == 1 && char.IsAsciiLetter(trimmed[0]);
         }
 
@@ -421,7 +421,7 @@ namespace AstraTTS.Core.Frontend.G2P
             if (string.IsNullOrEmpty(text)) return false;
             foreach (char c in text)
             {
-                if (c != '，' && c != '、' && c != '；' && c != '：' && c != ',' && c != ';' && c != ':')
+                if (c != '，' && c != '、' && c != '；' && c != '：' && c != ',' && c != ';' && c != ':' && c != '〜')
                     return false;
             }
             return true;
@@ -1105,7 +1105,7 @@ namespace AstraTTS.Core.Frontend.G2P
         {
             char c = text[index];
             if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) ||
-                (c >= 0x31F0 && c <= 0x31FF) || c == 0x30FC)
+                (c >= 0x31F0 && c <= 0x31FF) || c == 0x30FC || c == 0x3005)
                 return Language.Japanese;
 
             if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
@@ -1125,6 +1125,9 @@ namespace AstraTTS.Core.Frontend.G2P
             if (char.IsDigit(c) || c == '￥' || c == '¥') return Language.Numeric;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Language.English;
             if (c == '$' || c == '£' || c == '€' || c == '@' || c == '&') return Language.English;
+
+            if (c == '〜' || c == ':' || c == ';')
+                return Language.Punctuation;
 
             string s = c.ToString();
             if (Symbols.Punctuation.Contains(s))

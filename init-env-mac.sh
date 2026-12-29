@@ -7,7 +7,7 @@
 #   2. 部署模型转换器必备的 Python 环境
 # ==========================================
 
-set -e
+set -eo pipefail
 
 echo "🚀 开始初始化 AstraTTS macOS 运行环境..."
 echo ""
@@ -55,12 +55,17 @@ source "$VENV_DIR/bin/activate"
 echo "✅ 已激活虚拟环境"
 
 # 5. 安装 Python 依赖 (mac 默认使用官方源，亦可手动改国内源)
-echo "📦 正在升级 pip 并安装依赖包 (onnx, numpy, safetensors, onnxsim, onnxruntime)..."
+echo "📦 正在升级 pip 并安装依赖包 (onnx, numpy, safetensors, onnxruntime)..."
 pip install --upgrade pip
-pip install onnx numpy safetensors onnxsim onnxruntime
+pip install onnx numpy safetensors onnxruntime
 
 echo "📦 正在安装核心依赖 (CPU 版 PyTorch)..."
 pip install torch
+
+echo "📦 正在安装可选依赖 (onnxsim，用于 ONNX 图简化)..."
+if ! pip install onnxsim; then
+    echo "⚠️  警告: onnxsim 安装失败，将跳过 ONNX 模型简化步骤（不影响核心转换功能）。"
+fi
 
 echo ""
 echo "🎉 初始化完成！模型转换器已准备就绪。"

@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
+using AstraTTS.Inference;
 using Xunit;
 
 namespace AstraTTS.Tests
@@ -37,17 +38,21 @@ namespace AstraTTS.Tests
         {
             private readonly Func<string, Task>? _onPredict;
             private readonly Func<string, CancellationToken, Task>? _onPredictStream;
+            private readonly bool _isVulkanActive;
             public int PredictCalls;
             public int PredictStreamCalls;
             public int DisposeCount;
             public int SamplingRate => 32000;
+            public bool IsVulkanActive => _isVulkanActive;
 
             public GatedEngine(
                 Func<string, Task>? onPredict = null,
-                Func<string, CancellationToken, Task>? onPredictStream = null)
+                Func<string, CancellationToken, Task>? onPredictStream = null,
+                bool isVulkanActive = false)
             {
                 _onPredict = onPredict;
                 _onPredictStream = onPredictStream;
+                _isVulkanActive = isVulkanActive;
             }
 
             public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
@@ -497,6 +502,363 @@ namespace AstraTTS.Tests
 
             active.Dispose();
             Assert.Equal(1, engine.DisposeCount);
+        }
+
+        [Fact]
+        public async Task Pool_DynamicCpuThreadCap_DividesUnder1_2_4ConcurrentLeases_AndRestoresOnDispose()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+            Assert.Equal(configured, NativeBlas.Threads);
+
+            var config = new TTSConfig
+            {
+                PoolCapacity = 4,
+                MaxQueueDepth = 8,
+                QueueTimeoutMs = 15000
+            };
+            using var pool = new TtsEnginePool(config, _ => new GatedEngine());
+            await pool.InitializeAsync();
+
+            var l1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l1After2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l1After4 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l1AfterRelease34 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l1AfterRelease2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var check2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var check4 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var checkAfter34 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var checkAfter2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseL1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseL2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseL34 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l3Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l4Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            int l1At1 = -1, l1At2 = -1, l1At4 = -1, l1BackAt2 = -1, l1BackAt1 = -1, l1AfterDispose = -1;
+            int l2At2 = -1, l3At4 = -1, l4At4 = -1;
+
+            var t1 = Task.Run(async () =>
+            {
+                using (var lease = await pool.LeaseAsync())
+                {
+                    l1At1 = NativeBlas.Threads;
+                    l1Entered.SetResult();
+
+                    await check2.Task;
+                    l1At2 = NativeBlas.Threads;
+                    l1After2.SetResult();
+
+                    await check4.Task;
+                    l1At4 = NativeBlas.Threads;
+                    l1After4.SetResult();
+
+                    await checkAfter34.Task;
+                    l1BackAt2 = NativeBlas.Threads;
+                    l1AfterRelease34.SetResult();
+
+                    await checkAfter2.Task;
+                    l1BackAt1 = NativeBlas.Threads;
+                    l1AfterRelease2.SetResult();
+
+                    await releaseL1.Task;
+                }
+                l1AfterDispose = NativeBlas.Threads;
+            });
+
+            await l1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, pool.ActiveCpuLeases);
+            Assert.Equal(Math.Max(1, configured / 1), l1At1);
+
+            var t2 = Task.Run(async () =>
+            {
+                using var lease = await pool.LeaseAsync();
+                l2At2 = NativeBlas.Threads;
+                l2Entered.SetResult();
+                await releaseL2.Task;
+            });
+
+            await l2Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, pool.ActiveCpuLeases);
+            check2.SetResult();
+            await l1After2.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(Math.Max(1, configured / 2), l2At2);
+            Assert.Equal(Math.Max(1, configured / 2), l1At2);
+
+            var t3 = Task.Run(async () =>
+            {
+                using var lease = await pool.LeaseAsync();
+                l3At4 = NativeBlas.Threads;
+                l3Entered.SetResult();
+                await releaseL34.Task;
+            });
+            var t4 = Task.Run(async () =>
+            {
+                using var lease = await pool.LeaseAsync();
+                await l3Entered.Task;
+                l4At4 = NativeBlas.Threads;
+                l4Entered.SetResult();
+                await releaseL34.Task;
+            });
+
+            await l4Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, pool.ActiveCpuLeases);
+            check4.SetResult();
+            await l1After4.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(Math.Max(1, configured / 4), l1At4);
+            Assert.Equal(Math.Max(1, configured / 4), l4At4);
+            Assert.InRange(l3At4, Math.Max(1, configured / 4), Math.Max(1, configured / 3));
+
+            releaseL34.SetResult();
+            await Task.WhenAll(t3, t4).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, pool.ActiveCpuLeases);
+            checkAfter34.SetResult();
+            await l1AfterRelease34.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(Math.Max(1, configured / 2), l1BackAt2);
+
+            releaseL2.SetResult();
+            await t2.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, pool.ActiveCpuLeases);
+            checkAfter2.SetResult();
+            await l1AfterRelease2.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(configured, l1BackAt1);
+
+            releaseL1.SetResult();
+            await t1.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, pool.ActiveCpuLeases);
+            Assert.Equal(configured, l1AfterDispose);
+            Assert.Equal(configured, NativeBlas.Threads);
+        }
+
+        [Fact]
+        public async Task Pool_VulkanLeases_DoNotThrottleCpuBudget()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+
+            int created = 0;
+            var config = new TTSConfig
+            {
+                PoolCapacity = 3,
+                MaxQueueDepth = 4,
+                QueueTimeoutMs = 15000
+            };
+            // Engine 0 & 1 are Vulkan-backed, Engine 2 is CPU-only (popped first from stack).
+            using var pool = new TtsEnginePool(config, _ =>
+            {
+                int idx = Interlocked.Increment(ref created) - 1;
+                return new GatedEngine(isVulkanActive: idx < 2);
+            });
+            await pool.InitializeAsync();
+
+            using var lease1 = await pool.LeaseAsync(); // CPU
+            Assert.False(lease1.Engine.IsVulkanActive);
+            Assert.Equal(1, pool.ActiveLeases);
+            Assert.Equal(1, pool.ActiveCpuLeases);
+            Assert.Equal(configured, NativeBlas.Threads);
+
+            using var lease2 = await pool.LeaseAsync(); // Vulkan
+            Assert.True(lease2.Engine.IsVulkanActive);
+            Assert.Equal(2, pool.ActiveLeases);
+            Assert.Equal(1, pool.ActiveCpuLeases);
+            Assert.Equal(configured, NativeBlas.Threads);
+
+            using var lease3 = await pool.LeaseAsync(); // Vulkan
+            Assert.True(lease3.Engine.IsVulkanActive);
+            Assert.Equal(3, pool.ActiveLeases);
+            Assert.Equal(1, pool.ActiveCpuLeases);
+            Assert.Equal(configured, NativeBlas.Threads);
+        }
+
+        [Fact]
+        public async Task Pool_QueuedWaiterHandoff_AppliesCapOnWaiterContext_AndDoesNotLeakToReturningThread()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+
+            var config = new TTSConfig
+            {
+                PoolCapacity = 2,
+                MaxQueueDepth = 8,
+                QueueTimeoutMs = 15000
+            };
+            using var pool = new TtsEnginePool(config, _ => new GatedEngine());
+            await pool.InitializeAsync();
+
+            var holder1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHolder1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHolder2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiterAcquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWaiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var checkWaiterAfterHolder2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiterCheckedAfterHolder2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            int holder1AfterDispose = -1;
+            int waiterAtHandoff = -1;
+            int waiterAfterHolder2Dispose = -1;
+            int waiterAfterOwnDispose = -1;
+
+            var holder1Task = Task.Run(async () =>
+            {
+                using (var lease = await pool.LeaseAsync())
+                {
+                    holder1Entered.SetResult();
+                    await releaseHolder1.Task;
+                }
+                // Returning thread must have its cap cleanly restored and must NOT inherit waiter's cap.
+                holder1AfterDispose = NativeBlas.Threads;
+            });
+
+            var holder2Task = Task.Run(async () =>
+            {
+                using var lease = await pool.LeaseAsync();
+                holder2Entered.SetResult();
+                await releaseHolder2.Task;
+            });
+
+            await Task.WhenAll(holder1Entered.Task, holder2Entered.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, pool.ActiveCpuLeases);
+
+            var waiterTask = Task.Run(async () =>
+            {
+                using (var lease = await pool.LeaseAsync())
+                {
+                    waiterAtHandoff = NativeBlas.Threads;
+                    waiterAcquired.SetResult();
+
+                    await checkWaiterAfterHolder2.Task;
+                    waiterAfterHolder2Dispose = NativeBlas.Threads;
+                    waiterCheckedAfterHolder2.SetResult();
+
+                    await releaseWaiter.Task;
+                }
+                waiterAfterOwnDispose = NativeBlas.Threads;
+            });
+
+            await WaitUntilAsync(() => pool.QueuedWaiters == 1);
+
+            // Release holder1 -> hands engine directly to queued waiter on a different thread.
+            releaseHolder1.SetResult();
+            await holder1Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await waiterAcquired.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(configured, holder1AfterDispose);
+            Assert.Equal(Math.Max(1, configured / 2), waiterAtHandoff);
+            Assert.Equal(2, pool.ActiveCpuLeases);
+
+            // Release holder2 -> waiter is now the sole CPU lease and dynamically regains full threads.
+            releaseHolder2.SetResult();
+            await holder2Task.WaitAsync(TimeSpan.FromSeconds(10));
+            checkWaiterAfterHolder2.SetResult();
+            await waiterCheckedAfterHolder2.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(configured, waiterAfterHolder2Dispose);
+
+            releaseWaiter.SetResult();
+            await waiterTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(configured, waiterAfterOwnDispose);
+            Assert.Equal(0, pool.ActiveCpuLeases);
+            Assert.Equal(configured, NativeBlas.Threads);
+        }
+
+        [Fact]
+        public async Task Pool_NestedBeginThreadCap_IntersectsWithLeaseCap_AndRestoresOnInnerDispose()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+
+            var config = new TTSConfig
+            {
+                PoolCapacity = 2,
+                MaxQueueDepth = 4,
+                QueueTimeoutMs = 15000
+            };
+            using var pool = new TtsEnginePool(config, _ => new GatedEngine());
+            await pool.InitializeAsync();
+
+            var holderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holderTask = Task.Run(async () =>
+            {
+                using var lease = await pool.LeaseAsync();
+                holderEntered.SetResult();
+                await releaseHolder.Task;
+            });
+
+            await holderEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            int expectedLeaseCap = Math.Max(1, configured / 2);
+            using (var lease = await pool.LeaseAsync())
+            {
+                Assert.Equal(expectedLeaseCap, NativeBlas.Threads);
+
+                // Tighter nested cap takes minimum (1) and restores to lease cap.
+                using (NativeBlas.BeginThreadCap(1))
+                    Assert.Equal(1, NativeBlas.Threads);
+                Assert.Equal(expectedLeaseCap, NativeBlas.Threads);
+
+                // Wider nested cap does not loosen the pool lease cap.
+                using (NativeBlas.BeginThreadCap(configured + 10))
+                    Assert.Equal(expectedLeaseCap, NativeBlas.Threads);
+                Assert.Equal(expectedLeaseCap, NativeBlas.Threads);
+
+                // Simulated V5Streaming.PushAsync background Task.Run nested BeginThreadCap.
+                int bgTight = await Task.Run(() =>
+                {
+                    using var _ = NativeBlas.BeginThreadCap(1);
+                    return NativeBlas.Threads;
+                });
+                int bgWide = await Task.Run(() =>
+                {
+                    using var _ = NativeBlas.BeginThreadCap(configured + 10);
+                    return NativeBlas.Threads;
+                });
+                Assert.Equal(1, bgTight);
+                Assert.Equal(expectedLeaseCap, bgWide);
+                Assert.Equal(expectedLeaseCap, NativeBlas.Threads);
+            }
+
+            Assert.Equal(configured, NativeBlas.Threads);
+            releaseHolder.SetResult();
+            await holderTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, pool.ActiveCpuLeases);
+        }
+
+        [Fact]
+        public async Task Router_LeaseAsync_PropagatesDynamicCpuThreadCap()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+
+            using var res = new TempResources();
+            var config = CreateConfig(res);
+            config.PoolCapacity = 2;
+            config.MaxQueueDepth = 4;
+            config.QueueTimeoutMs = 15000;
+
+            using var router = new TtsModelPoolRouter(config, _ => new GatedEngine());
+            await router.InitializeAsync();
+
+            var holderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holderTask = Task.Run(async () =>
+            {
+                using var lease = await router.LeaseAsync("default");
+                holderEntered.SetResult();
+                await releaseHolder.Task;
+            });
+
+            await holderEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            using (var lease = await router.LeaseAsync("default"))
+            {
+                Assert.Equal(Math.Max(1, configured / 2), NativeBlas.Threads);
+            }
+
+            Assert.Equal(configured, NativeBlas.Threads);
+            releaseHolder.SetResult();
+            await holderTask.WaitAsync(TimeSpan.FromSeconds(10));
         }
     }
 }

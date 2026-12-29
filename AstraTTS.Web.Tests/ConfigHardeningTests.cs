@@ -23,19 +23,23 @@ namespace AstraTTS.Web.Tests
         {
             private readonly string? _prevAdmin;
             private readonly string? _prevOpenAi;
+            private readonly string? _prevTts;
 
-            public EnvScope(string? adminKey, string? openAiKey)
+            public EnvScope(string? adminKey, string? openAiKey, string? ttsKey = null)
             {
                 _prevAdmin = Environment.GetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar);
                 _prevOpenAi = Environment.GetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar);
+                _prevTts = Environment.GetEnvironmentVariable(TTSConfig.TtsApiKeyEnvVar);
                 Environment.SetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar, adminKey);
                 Environment.SetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar, openAiKey);
+                Environment.SetEnvironmentVariable(TTSConfig.TtsApiKeyEnvVar, ttsKey);
             }
 
             public void Dispose()
             {
                 Environment.SetEnvironmentVariable(TTSConfig.AdminApiKeyEnvVar, _prevAdmin);
                 Environment.SetEnvironmentVariable(TTSConfig.OpenAIApiKeyEnvVar, _prevOpenAi);
+                Environment.SetEnvironmentVariable(TTSConfig.TtsApiKeyEnvVar, _prevTts);
             }
         }
 
@@ -101,19 +105,23 @@ namespace AstraTTS.Web.Tests
             {
                 ResourcesDir = ws.ResourcesDir,
                 AdminApiKey = null,
-                OpenAIApiKey = null
+                OpenAIApiKey = null,
+                TtsApiKey = null
             };
             initial.Save(ws.ConfigPath);
 
-            using var env = new EnvScope("env-admin-secret", "env-openai-secret");
+            using var env = new EnvScope("env-admin-secret", "env-openai-secret", "env-tts-secret");
 
             var loaded = TTSConfig.Load(ws.ConfigPath);
             Assert.Equal("env-admin-secret", loaded.AdminApiKey);
             Assert.Equal("env-openai-secret", loaded.OpenAIApiKey);
+            Assert.Equal("env-tts-secret", loaded.TtsApiKey);
             Assert.True(loaded.IsAdminApiKeyFromEnvironment);
             Assert.True(loaded.IsOpenAIApiKeyFromEnvironment);
+            Assert.True(loaded.IsTtsApiKeyFromEnvironment);
             Assert.Null(loaded.PersistedAdminApiKey);
             Assert.Null(loaded.PersistedOpenAIApiKey);
+            Assert.Null(loaded.PersistedTtsApiKey);
 
             // Saving must NOT write env-injected secrets back to disk
             loaded.Speed = 1.4f;
@@ -122,11 +130,13 @@ namespace AstraTTS.Web.Tests
             var diskContent = File.ReadAllText(ws.ConfigPath);
             Assert.DoesNotContain("env-admin-secret", diskContent);
             Assert.DoesNotContain("env-openai-secret", diskContent);
+            Assert.DoesNotContain("env-tts-secret", diskContent);
 
             var reloaded = TTSConfig.Reload();
             Assert.Equal(1.4f, reloaded.Speed);
             Assert.Equal("env-admin-secret", reloaded.AdminApiKey);
             Assert.Equal("env-openai-secret", reloaded.OpenAIApiKey);
+            Assert.Equal("env-tts-secret", reloaded.TtsApiKey);
         }
 
         [Fact]
@@ -198,7 +208,8 @@ namespace AstraTTS.Web.Tests
             var configWithKeys = new TTSConfig
             {
                 AdminApiKey = "super-secret-admin",
-                OpenAIApiKey = "super-secret-openai"
+                OpenAIApiKey = "super-secret-openai",
+                TtsApiKey = "super-secret-tts"
             };
             using var sdk1 = new AstraTtsSdk(configWithKeys);
             var controller1 = new TtsController(sdk1, new StreamSessionManager());
@@ -207,17 +218,21 @@ namespace AstraTTS.Web.Tests
             var json1 = JsonSerializer.Serialize(ok1.Value, CamelCaseOptions);
             Assert.DoesNotContain("super-secret-admin", json1);
             Assert.DoesNotContain("super-secret-openai", json1);
+            Assert.DoesNotContain("super-secret-tts", json1);
 
             using var doc1 = JsonDocument.Parse(json1);
             Assert.False(doc1.RootElement.TryGetProperty("adminApiKey", out _));
             Assert.False(doc1.RootElement.TryGetProperty("openAIApiKey", out _));
+            Assert.False(doc1.RootElement.TryGetProperty("ttsApiKey", out _));
             Assert.True(doc1.RootElement.GetProperty("adminApiKeyConfigured").GetBoolean());
             Assert.True(doc1.RootElement.GetProperty("openAIApiKeyConfigured").GetBoolean());
+            Assert.True(doc1.RootElement.GetProperty("ttsApiKeyConfigured").GetBoolean());
 
             var configWithoutKeys = new TTSConfig
             {
                 AdminApiKey = null,
-                OpenAIApiKey = null
+                OpenAIApiKey = null,
+                TtsApiKey = null
             };
             using var sdk2 = new AstraTtsSdk(configWithoutKeys);
             var controller2 = new TtsController(sdk2, new StreamSessionManager());
@@ -227,8 +242,10 @@ namespace AstraTTS.Web.Tests
             using var doc2 = JsonDocument.Parse(json2);
             Assert.False(doc2.RootElement.TryGetProperty("adminApiKey", out _));
             Assert.False(doc2.RootElement.TryGetProperty("openAIApiKey", out _));
+            Assert.False(doc2.RootElement.TryGetProperty("ttsApiKey", out _));
             Assert.False(doc2.RootElement.GetProperty("adminApiKeyConfigured").GetBoolean());
             Assert.False(doc2.RootElement.GetProperty("openAIApiKeyConfigured").GetBoolean());
+            Assert.False(doc2.RootElement.GetProperty("ttsApiKeyConfigured").GetBoolean());
         }
 
         [Fact]
@@ -292,6 +309,7 @@ namespace AstraTTS.Web.Tests
         [InlineData("resourcesDir", "/etc")]
         [InlineData("adminApiKey", "attacker-key")]
         [InlineData("openAIApiKey", "attacker-openai-key")]
+        [InlineData("ttsApiKey", "attacker-tts-key")]
         public async Task UpdateConfig_RejectsModifyingFrozenStringField_With403(string fieldName, string newValue)
         {
             using var ws = new TempWorkspace();
@@ -301,7 +319,8 @@ namespace AstraTTS.Web.Tests
                 ConverterPython = "/opt/venv/bin/python3",
                 ConverterUpstream = "/opt/gpt-sovits-upstream",
                 AdminApiKey = "real-admin-key",
-                OpenAIApiKey = "real-openai-key"
+                OpenAIApiKey = "real-openai-key",
+                TtsApiKey = "real-tts-key"
             }.Save(ws.ConfigPath);
 
             using var env = new EnvScope(null, null);

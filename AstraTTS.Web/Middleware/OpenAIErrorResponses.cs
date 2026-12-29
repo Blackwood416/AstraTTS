@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.AspNetCore.WebUtilities;
 
 namespace AstraTTS.Web.Middleware
 {
@@ -85,6 +86,44 @@ namespace AstraTTS.Web.Middleware
                 message,
                 InvalidRequestError,
                 param);
+        }
+
+        public static string ResolveStatusCodeMessage(int statusCode, HttpRequest? request = null)
+        {
+            return statusCode switch
+            {
+                StatusCodes.Status404NotFound => request != null && request.Path.HasValue
+                    ? $"The requested endpoint '{request.Path.Value}' was not found."
+                    : "The requested resource was not found.",
+                StatusCodes.Status405MethodNotAllowed => request != null && request.Path.HasValue
+                    ? $"Method '{request.Method}' is not allowed for '{request.Path.Value}'."
+                    : "Method not allowed.",
+                StatusCodes.Status415UnsupportedMediaType => "Unsupported media type. Expected 'application/json'.",
+                _ => ReasonPhrases.GetReasonPhrase(statusCode) is { Length: > 0 } phrase
+                    ? phrase
+                    : "Request failed."
+            };
+        }
+
+        public static ObjectResult CreateStatusCodeResult(int statusCode, HttpRequest? request = null)
+        {
+            return CreateResult(
+                statusCode,
+                ResolveStatusCodeMessage(statusCode, request),
+                ResolveErrorType(statusCode));
+        }
+
+        public static Task WriteStatusCodeAsync(
+            HttpContext context,
+            int statusCode,
+            CancellationToken cancellationToken = default)
+        {
+            return WriteAsync(
+                context,
+                statusCode,
+                ResolveStatusCodeMessage(statusCode, context.Request),
+                ResolveErrorType(statusCode),
+                cancellationToken: cancellationToken);
         }
 
         private static (string? Param, string Message) ExtractValidationFailure(ModelStateDictionary modelState)

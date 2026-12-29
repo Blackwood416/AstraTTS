@@ -192,5 +192,58 @@ namespace AstraTTS.Tests
             Assert.Contains(" and ", result);
             Assert.Contains(" percent ", result);
         }
+
+        [Theory]
+        [InlineData("v2.5", "v two point five")]
+        [InlineData("GPT3.5", "GPT three point five")]
+        [InlineData("1.2.3", "one point two point three")]
+        [InlineData("v1.2.3", "v one point two point three")]
+        [InlineData("v1.2.3.", "v one point two point three.")]
+        [InlineData("1.2.3.", "one point two point three.")]
+        [InlineData("1.10.2", "one point ten point two")]
+        [InlineData("1.02.3", "one point zero two point three")]
+        [InlineData("v2.5a", "v two point five a")]
+        [InlineData("Upgrade from v1.2.3 to GPT3.5 at 9am.", "Upgrade from v one point two point three to GPT three point five at nine AM.")]
+        [InlineData("example.com", "example.com")]
+        [InlineData("Visit example.com for details.", "Visit example.com for details.")]
+        public void Normalize_ExpandsVersionNumbersAndPreservesTrailingPeriodsAndDomains(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
+
+        [Theory]
+        [InlineData("H2O", "H two O")]
+        [InlineData("G2P", "G two P")]
+        [InlineData("B2B", "B two B")]
+        [InlineData("GPT4o", "GPT four o")]
+        [InlineData("MP3s", "MP three s")]
+        [InlineData("A1B2C3", "A one B two C three")]
+        public void Normalize_ExpandsMultiPartAlphanumericTokens(string input, string expected)
+        {
+            string actual = EnglishTextNormalizer.Normalize(input);
+            Assert.Equal(expected, actual);
+            Assert.DoesNotContain(actual, char.IsAsciiDigit);
+        }
+
+        [Theory]
+        [InlineData("9am", "nine AM")]
+        [InlineData("10pm", "ten PM")]
+        [InlineData("9 am", "nine AM")]
+        [InlineData("10 pm", "ten PM")]
+        [InlineData("12am", "twelve AM")]
+        [InlineData("12 pm", "twelve PM")]
+        [InlineData("9a.m.", "nine AM")]
+        [InlineData("10 p.m.", "ten PM")]
+        [InlineData("9am.", "nine AM.")]
+        [InlineData("10:30pm.", "ten thirty PM.")]
+        [InlineData("I am", "I am")]
+        [InlineData("I am ready", "I am ready")]
+        [InlineData("I am meeting at 9 am and leaving at 10pm.", "I am meeting at nine AM and leaving at ten PM.")]
+        [InlineData("$5 am", "five dollars am")]
+        [InlineData("2024 am", "twenty twenty four am")]
+        public void Normalize_ExpandsCompactAndSpacedHourOnlyTimesAndPreservesVerbAm(string input, string expected)
+        {
+            Assert.Equal(expected, EnglishTextNormalizer.Normalize(input));
+        }
     }
 }

@@ -63,8 +63,9 @@ python tools\converter\v2_converter.py `
     --templates resources\models_v2\default
     # 如需保留微调角色的自定义 GPT 韵律，追加：--gpt <custom_gpt.ckpt>
 
-# v2ProPlus（原路径不变）
-python tools\converter\v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --out <dir>
+# v2ProPlus（原路径不变，需提供说话人嵌入来源）
+python tools\converter\v2_converter.py --gpt <gpt.ckpt> --sovits <sovits.pth> --ref_audio <reference.wav> --out <dir>
+# 说话人嵌入替代方式：--sv_emb <path/to/sv_emb.npy>（传入已有嵌入）或 --allow_template_sv_emb（显式回退复制模板嵌入）
 ```
 
 > **native safetensors 自动生成**：`v2_converter.py` 默认在 ONNX 导出后调用
@@ -126,7 +127,9 @@ config.json            v5 元数据 + 子图文件名 + 权重 SHA256 + 数值�
 v5_frontend.onnx        0.3 MB   参考音频前端
 vq_encoder.onnx         7.5 MB   语义码编码
 v5_encp.onnx          174.1 MB   条件编码器（decode_encp）
-cfm_step.onnx        1290.5 MB   DiT 单步速度场（fp32）
+cfm_cond.onnx                    CFM 条件预计算（text_embed + 投影，每块执行一次）
+cfm_step.onnx        1290.5 MB   DiT 单步速度场（fp32，默认无掩码路径）
+cfm_step_masked.onnx             DiT 单步速度场（带 padding mask，定长桶专用，如 DirectML）
 vocoder_48k.onnx       55.1 MB   48 kHz 声码器
 bert.onnx / ssl.onnx / gpt_encoder.onnx / gpt_step.onnx / sv_emb.npy   共享资产（复制）
 ```
@@ -170,18 +173,44 @@ bert.onnx / ssl.onnx / gpt_encoder.onnx / gpt_step.onnx / sv_emb.npy   共享资
 `speed` 被**折叠为 1.0**：AstraTTS 与 v2 路径一致，用 `StretchSemanticTokens` 在语义码上做变速，
 这样 `y_lengths1 = 4·T+1 ≥ fea 长度`，`wns1` 的 mask 恒为全 1，可以安全省略。
 
-### 4.4 `cfm_step.onnx`
+### 4.4 CFM 子图（`cfm_cond.onnx` / `cfm_step.onnx` / `cfm_step_masked.onnx`）
+
+CFM 导出拆分了静态条件预计算与单步速度场（对应上游 `DiT.prepare_static_cache`）：
+
+#### 4.4.1 `cfm_cond.onnx`
+
+| 方向 | 名称 | 形状 | 说明 |
+| :--- | :--- | :--- | :--- |
+| in | `prompt_x` | `f32 [1, 100, T]` | 全零张量 + 前 `prompt_len` 帧 = prompt |
+| in | `condition` | `f32 [1, T, 512]` | `cat(fea, target).T` |
+| out | `static` | `f32 [1, T, 1024]` | 正分支预计算静态条件（供 ODE 各步复用） |
+| out | `negative_static` | `f32 [1, T, 1024]` | CFG 负分支预计算静态条件（对应全零 `prompt_x`） |
+
+`text_embed` 内的 ConvNeXtV2 含 GRN（跨帧全局响应归一化），因此 `cfm_cond.onnx` 必须在**真实长度 `T`** 上先算一次，不能随定长桶 padding 一起拉伸。
+
+#### 4.4.2 `cfm_step.onnx`（默认无掩码路径）
 
 | 方向 | 名称 | 形状 | 说明 |
 | :--- | :--- | :--- | :--- |
 | in | `x` | `f32 [1, 100, T]` | 当前带噪 mel |
-| in | `prompt_x` | `f32 [1, 100, T]` | 全零张量 + 前 `prompt_len` 帧 = prompt；CFG 负分支传全零 |
 | in | `t` | `f32 [1]` | 当前时间 `i/steps` |
-| in | `condition` | `f32 [1, T, 512]` | `cat(fea, target).T` |
+| in | `static` | `f32 [1, T, 1024]` | `cfm_cond.onnx` 产出的 `static` 或 `negative_static` |
 | out | `velocity` | `f32 [1, 100, T]` | 单步速度场 |
 
-**没有** `semantic` / `prompt_mel` / `spk_emb` / `x_lens` 输入：
-语义码已由 `v5_encp` 折算进 `condition`，`x_lens ≡ T` 使 attention mask 恒为全 1。
+**没有** `semantic` / `prompt_mel` / `spk_emb` / `x_lens` / `mask` 输入：
+语义码与参考条件已由 `v5_encp` + `cfm_cond` 折算进 `static`，无掩码默认路径中 `x_lens ≡ T` 使 attention mask 恒为全 1（避免向注意力传递 `[1, heads, T, T]` 掩码矩阵带来的额外开销）。
+
+#### 4.4.3 `cfm_step_masked.onnx`（定长桶 padding 专用）
+
+| 方向 | 名称 | 形状 | 说明 |
+| :--- | :--- | :--- | :--- |
+| in | `x` | `f32 [1, 100, T]` | 当前带噪 mel（右侧补零至桶长 `T`） |
+| in | `t` | `f32 [1]` | 当前时间 `i/steps` |
+| in | `static` | `f32 [1, T, 1024]` | `cfm_cond.onnx` 产出的条件张量（右侧补零至桶长 `T`） |
+| in | `mask` | `f32 [1, T]` | 有效帧为 `1.0`、填充帧为 `0.0`（图内按 `mask > 0.5` 生效） |
+| out | `velocity` | `f32 [1, 100, T]` | 单步速度场 |
+
+仅用于需要定长桶 padding 的场景（例如 DirectML 避免频繁重编着色器），在注意力 key-padding 与 `conv_pos_embed` 两层卷积之间均施加掩码；默认非分桶路径仍使用 `cfm_step.onnx`。
 
 ### 4.5 `vocoder_48k.onnx`
 
@@ -211,6 +240,8 @@ upsample_initial_channel=512, resblock_kernel_sizes=[3,7,11], gin_channels=0, is
       "vq_encoder": "vq_encoder.onnx",
       "encp": "v5_encp.onnx",
       "cfm_step": "cfm_step.onnx",
+      "cfm_step_masked": "cfm_step_masked.onnx",
+      "cfm_cond": "cfm_cond.onnx",
       "vocoder": "vocoder_48k.onnx"
     },
     "precision": "fp16-weights", // fp32 | fp16-weights（默认）
@@ -262,8 +293,9 @@ v5 的参考声学特征固定 32 kHz，48 kHz 只用于最终输出。
        chunk 0   : prompt = 原始参考 mel      , features = 原始参考 fea
        chunk i>0 : prompt = 原参考前段+滚动 32 帧 mel, features = 原参考前段+滚动 32 帧 fea
        condition = cat(features, target).T      （[1, T, 512]）
-       ODE：x = randn*0.875, 前 prompt_len 帧清零；每步 v=cfm_step(x, prompt_x, t, condition)
-             若 cfg>1e-5，再用全零 prompt_x 跑一次做 CFG 修正
+       static, negative_static = cfm_cond(prompt_x, condition)  （每块执行一次）
+       ODE：x = randn*0.875, 前 prompt_len 帧清零；每步 v=cfm_step(x, t, static)
+             若 cfg>1e-5，再用 negative_static 跑一次 cfm_step(x, t, negative_static) 做 CFG 修正
              丢弃 prompt 区（[..., prompt_len:]）得到本块 mel
 4. 拼接 → 反归一化 (x+1)/2*(2-(-12))+(-12) → vocoder_48k.onnx → 48 kHz PCM
 ```

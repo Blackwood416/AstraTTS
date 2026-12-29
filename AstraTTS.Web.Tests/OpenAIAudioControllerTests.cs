@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AstraTTS.Core.Config;
@@ -19,13 +20,19 @@ namespace AstraTTS.Web.Tests
         private sealed class FakeEngine : ITtsEngine
         {
             private readonly Func<string, TtsOptions, Task<TtsResult>> _predict;
+            private readonly Func<string, TtsOptions, CancellationToken, IAsyncEnumerable<float[]>>? _predictStream;
             public int SamplingRate { get; }
             public string? LastText { get; private set; }
             public TtsOptions? LastOptions { get; private set; }
+            public int PredictStreamCallCount { get; private set; }
 
-            public FakeEngine(int samplingRate = 24000, Func<string, TtsOptions, Task<TtsResult>>? predict = null)
+            public FakeEngine(
+                int samplingRate = 24000,
+                Func<string, TtsOptions, Task<TtsResult>>? predict = null,
+                Func<string, TtsOptions, CancellationToken, IAsyncEnumerable<float[]>>? predictStream = null)
             {
                 SamplingRate = samplingRate;
+                _predictStream = predictStream;
                 _predict = predict ?? ((text, options) => Task.FromResult(new TtsResult
                 {
                     Audio = new[] { 0.0f, 0.5f, -0.5f, 1.5f, -1.5f },
@@ -48,8 +55,22 @@ namespace AstraTTS.Web.Tests
                 TtsOptions options,
                 [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
             {
-                await Task.Yield();
-                yield return Array.Empty<float>();
+                PredictStreamCallCount++;
+                LastText = text;
+                LastOptions = options;
+                if (_predictStream != null)
+                {
+                    await foreach (var chunk in _predictStream(text, options, cancellationToken).WithCancellation(cancellationToken))
+                    {
+                        yield return chunk;
+                    }
+                    yield break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                var res = await _predict(text, options);
+                if (res.Audio.Length > 0)
+                    yield return res.Audio;
             }
 
             public void Dispose() { }
@@ -85,6 +106,15 @@ namespace AstraTTS.Web.Tests
             public string ResourcesDir { get; }
             public string FakeFfmpegPath { get; }
             public string PidFile { get; }
+
+            public FakeFfmpegEnv(Func<string, SubprocessStubOptions> buildStubOptions)
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-ffmpeg-test-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v2", "default"));
+                PidFile = Path.Combine(Root, "ffmpeg.pid");
+                FakeFfmpegPath = SubprocessTestHarness.DeployStubExecutable(Root, buildStubOptions(PidFile));
+            }
 
             public FakeFfmpegEnv(string scriptBodyUnix, string scriptBodyWindows)
             {
@@ -181,6 +211,7 @@ namespace AstraTTS.Web.Tests
             {
                 RequestAborted = requestAborted
             };
+            http.Response.Body = new MemoryStream();
             var controller = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance, findFfmpeg)
             {
                 ControllerContext = new ControllerContext { HttpContext = http }
@@ -192,41 +223,6 @@ namespace AstraTTS.Web.Tests
         {
             var json = JsonSerializer.Serialize(result.Value);
             return JsonDocument.Parse(json).RootElement.Clone();
-        }
-
-        private static async Task<int> WaitForPidFileAsync(string pidFile, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(pidFile))
-                {
-                    var text = (await File.ReadAllTextAsync(pidFile)).Trim();
-                    if (int.TryParse(text, out int pid) && pid > 0)
-                        return pid;
-                }
-                await Task.Delay(25);
-            }
-            throw new TimeoutException($"Timed out waiting for PID file: {pidFile}");
-        }
-
-        private static async Task<bool> WaitForProcessExitAsync(int pid, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                try
-                {
-                    using var p = Process.GetProcessById(pid);
-                    if (p.HasExited) return true;
-                }
-                catch (ArgumentException)
-                {
-                    return true;
-                }
-                await Task.Delay(25);
-            }
-            return false;
         }
 
         [Fact]
@@ -270,14 +266,18 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task Speech_WhenRequestAbortedDuringFfmpeg_KillsSubprocessAndReturns499()
         {
-            using var env = new FakeFfmpegEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new FakeFfmpegEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                DrainStdin = true,
+                SleepMs = 30_000
+            });
 
             using var cts = new CancellationTokenSource();
             var (controller, sdk, http) = await env.CreateControllerAsync(requestAborted: cts.Token);
             using var _ = sdk;
 
+            int pid = 0;
             var speechTask = controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello world",
@@ -285,45 +285,86 @@ namespace AstraTTS.Web.Tests
                 ResponseFormat = "mp3"
             });
 
-            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
-            cts.Cancel();
+            try
+            {
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(10));
+                cts.Cancel();
 
-            var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.IsType<EmptyResult>(result);
-            Assert.Equal(499, http.Response.StatusCode);
-            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(499, http.Response.StatusCode);
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
+            }
         }
 
         [Fact]
         public async Task Speech_WhenFfmpegTimesOut_KillsSubprocessAndReturns504()
         {
-            using var env = new FakeFfmpegEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new FakeFfmpegEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                DrainStdin = true,
+                SleepMs = 30_000
+            });
 
-            var (controller, sdk, _) = await env.CreateControllerAsync(timeout: TimeSpan.FromMilliseconds(300));
+            using var cts = new CancellationTokenSource();
+            var (controller, sdk, _) = await env.CreateControllerAsync(
+                requestAborted: cts.Token,
+                timeout: TimeSpan.FromMilliseconds(750));
             using var _ = sdk;
 
-            var result = await controller.Speech(new OpenAISpeechRequest
+            int pid = 0;
+            var speechTask = controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello world",
                 Voice = "default",
                 ResponseFormat = "mp3"
-            }).WaitAsync(TimeSpan.FromSeconds(5));
+            });
 
-            var objectResult = Assert.IsType<ObjectResult>(result);
-            Assert.Equal(504, objectResult.StatusCode);
-
-            var json = JsonSerializer.Serialize(objectResult.Value);
-            using var doc = JsonDocument.Parse(json);
-            var error = doc.RootElement.GetProperty("error");
-            Assert.Equal("server_error", error.GetProperty("type").GetString());
-            Assert.Equal("response_format", error.GetProperty("param").GetString());
-            Assert.Contains("timed out", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
-
-            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            try
             {
-                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                var objectResult = Assert.IsType<ObjectResult>(result);
+                Assert.Equal(504, objectResult.StatusCode);
+
+                var json = JsonSerializer.Serialize(objectResult.Value);
+                using var doc = JsonDocument.Parse(json);
+                var error = doc.RootElement.GetProperty("error");
+                Assert.Equal("server_error", error.GetProperty("type").GetString());
+                Assert.Equal("response_format", error.GetProperty("param").GetString());
+                Assert.Contains("timed out", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(2));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
             }
         }
 
@@ -393,20 +434,21 @@ namespace AstraTTS.Web.Tests
         [InlineData(4.0f, 2.0f)]
         public async Task Speech_ValidSpeed_ClampsToEngineRange(float requestedSpeed, float expectedSpeed)
         {
-            var (controller, sdk, engine, res, _) = await CreateControllerAsync();
+            var (controller, sdk, engine, res, http) = await CreateControllerAsync();
             using var _1 = sdk;
             using var _2 = res;
 
-            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            var result = Assert.IsType<EmptyResult>(await controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello",
                 ResponseFormat = "pcm",
                 Speed = requestedSpeed
             }));
 
-            Assert.Equal("audio/pcm", result.ContentType);
+            Assert.Equal("audio/pcm", http.Response.ContentType);
             Assert.NotNull(engine.LastOptions);
             Assert.Equal(expectedSpeed, engine.LastOptions!.Speed);
+            Assert.True(engine.PredictStreamCallCount > 0);
         }
 
         [Theory]
@@ -419,18 +461,18 @@ namespace AstraTTS.Web.Tests
         [InlineData("CustomVoice", "CustomVoice")]
         public async Task Speech_ResolvesStandardAndCustomVoices(string? requestedVoice, string expectedAvatarId)
         {
-            var (controller, sdk, engine, res, _) = await CreateControllerAsync();
+            var (controller, sdk, engine, res, http) = await CreateControllerAsync();
             using var _1 = sdk;
             using var _2 = res;
 
-            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            var result = Assert.IsType<EmptyResult>(await controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello",
                 Voice = requestedVoice,
                 ResponseFormat = "pcm"
             }));
 
-            Assert.Equal("audio/pcm", result.ContentType);
+            Assert.Equal("audio/pcm", http.Response.ContentType);
             Assert.Equal(expectedAvatarId, engine.LastOptions!.AvatarId);
         }
 
@@ -470,23 +512,24 @@ namespace AstraTTS.Web.Tests
             using var _1 = sdk;
             using var _2 = res;
 
-            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            Assert.IsType<EmptyResult>(await controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello world",
                 Voice = "alloy",
                 ResponseFormat = "wav"
             }));
 
-            Assert.Equal("audio/wav", result.ContentType);
-            Assert.Equal("speech.wav", result.FileDownloadName);
+            Assert.Equal("audio/wav", http.Response.ContentType);
+            Assert.Contains("speech.wav", http.Response.Headers["Content-Disposition"].ToString());
             Assert.True(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
-            Assert.True(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
 
-            using var ms = new MemoryStream(result.FileContents);
+            var bodyBytes = ((MemoryStream)http.Response.Body).ToArray();
+            using var ms = new MemoryStream(bodyBytes);
             using var br = new BinaryReader(ms, Encoding.ASCII);
             Assert.Equal("RIFF", new string(br.ReadChars(4)));
-            int riffSize = br.ReadInt32();
-            Assert.Equal(result.FileContents.Length - 8, riffSize);
+            uint riffSize = br.ReadUInt32();
+            Assert.Equal(0xFFFFFFFFu, riffSize);          // streaming WAV unknown RIFF size
             Assert.Equal("WAVE", new string(br.ReadChars(4)));
             Assert.Equal("fmt ", new string(br.ReadChars(4)));
             Assert.Equal(16, br.ReadInt32());
@@ -497,15 +540,16 @@ namespace AstraTTS.Web.Tests
             Assert.Equal((short)2, br.ReadInt16());       // block align
             Assert.Equal((short)16, br.ReadInt16());      // bits per sample
             Assert.Equal("data", new string(br.ReadChars(4)));
-            int dataBytes = br.ReadInt32();
-            Assert.Equal(result.FileContents.Length - 44, dataBytes);
-            Assert.True(dataBytes > 0 && dataBytes % 2 == 0);
+            uint dataSize = br.ReadUInt32();
+            Assert.Equal(0xFFFFFFFFu, dataSize);          // streaming WAV unknown data size
+            int pcmBytes = bodyBytes.Length - 44;
+            Assert.True(pcmBytes > 0 && pcmBytes % 2 == 0);
         }
 
         [Fact]
         public async Task Speech_PcmFormat_ClampsAndEncodes16BitLittleEndian()
         {
-            var (controller, sdk, _, res, _) = await CreateControllerAsync(
+            var (controller, sdk, _, res, http) = await CreateControllerAsync(
                 sampleRate: 24000,
                 predict: (_, _) => Task.FromResult(new TtsResult
                 {
@@ -516,19 +560,21 @@ namespace AstraTTS.Web.Tests
             using var _1 = sdk;
             using var _2 = res;
 
-            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            Assert.IsType<EmptyResult>(await controller.Speech(new OpenAISpeechRequest
             {
                 Input = "pcm test",
                 ResponseFormat = "pcm"
             }));
 
-            Assert.Equal("audio/pcm", result.ContentType);
-            Assert.Equal("speech.pcm", result.FileDownloadName);
-            Assert.Equal(10, result.FileContents.Length);
+            Assert.Equal("audio/pcm", http.Response.ContentType);
+            Assert.Contains("speech.pcm", http.Response.Headers["Content-Disposition"].ToString());
+
+            var bodyBytes = ((MemoryStream)http.Response.Body).ToArray();
+            Assert.Equal(10, bodyBytes.Length);
 
             short[] decoded = new short[5];
             for (int i = 0; i < 5; i++)
-                decoded[i] = BitConverter.ToInt16(result.FileContents, i * 2);
+                decoded[i] = BitConverter.ToInt16(bodyBytes, i * 2);
 
             Assert.Equal(new short[] { 0, 32767, -32767, 32767, -32767 }, decoded);
         }
@@ -855,21 +901,169 @@ namespace AstraTTS.Web.Tests
             using var sdk = new AstraTtsSdk(config, _ => engine);
             await sdk.InitializeAsync();
 
+            var http = new DefaultHttpContext();
+            http.Response.Body = new MemoryStream();
             var controller = new OpenAIAudioController(sdk, NullLogger<OpenAIAudioController>.Instance)
             {
-                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+                ControllerContext = new ControllerContext { HttpContext = http }
             };
 
-            var result = Assert.IsType<FileContentResult>(await controller.Speech(new OpenAISpeechRequest
+            Assert.IsType<EmptyResult>(await controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello",
                 Voice = voice,
                 ResponseFormat = "pcm"
             }));
 
-            Assert.Equal("audio/pcm", result.ContentType);
+            Assert.Equal("audio/pcm", http.Response.ContentType);
             Assert.NotNull(engine.LastOptions);
             Assert.Equal("chenxing", engine.LastOptions!.AvatarId);
+        }
+
+        [Fact]
+        public async Task GetModel_AstraTts_Returns200WithCanonicalMetadata()
+        {
+            var (controller, sdk, _, res, _) = await CreateControllerAsync();
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<OkObjectResult>(controller.GetModel("astra-tts"));
+            Assert.Equal(StatusCodes.Status200OK, result.StatusCode);
+
+            var root = SerializeResult(result);
+            Assert.Equal("astra-tts", root.GetProperty("id").GetString());
+            Assert.Equal("model", root.GetProperty("object").GetString());
+            Assert.Equal(0, root.GetProperty("created").GetInt32());
+            Assert.Equal("astratts", root.GetProperty("owned_by").GetString());
+        }
+
+        [Fact]
+        public async Task GetModel_UnknownModel_Returns404WithModelNotFoundError()
+        {
+            var (controller, sdk, _, res, _) = await CreateControllerAsync();
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<ObjectResult>(controller.GetModel("unknown-model"));
+            Assert.Equal(StatusCodes.Status404NotFound, result.StatusCode);
+
+            var error = SerializeResult(result).GetProperty("error");
+            Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
+            Assert.Equal("model", error.GetProperty("param").GetString());
+            Assert.Equal("model_not_found", error.GetProperty("code").GetString());
+            Assert.Contains("unknown-model", error.GetProperty("message").GetString()!, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task Speech_UnderCommaDecimalCulture_FormatsTimingHeadersWithInvariantCulture()
+        {
+            var (controller, sdk, _, res, http) = await CreateControllerAsync(
+                sampleRate: 24000,
+                predict: (_, _) => Task.FromResult(new TtsResult
+                {
+                    Audio = new float[2400],
+                    TokenCount = 4,
+                    SampleRate = 24000
+                }));
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var originalCulture = CultureInfo.CurrentCulture;
+            var originalUiCulture = CultureInfo.CurrentUICulture;
+            try
+            {
+                var commaCulture = CultureInfo.GetCultureInfo("de-DE");
+                CultureInfo.CurrentCulture = commaCulture;
+                CultureInfo.CurrentUICulture = commaCulture;
+
+                var result = await controller.Speech(new OpenAISpeechRequest
+                {
+                    Input = "hello world",
+                    Voice = "default",
+                    ResponseFormat = "wav"
+                });
+                Assert.IsType<EmptyResult>(result);
+
+                Assert.Equal("audio/wav", http.Response.ContentType);
+                string synthTime = http.Response.Headers["X-Synthesis-Time"].ToString();
+                Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+                Assert.Contains(".", synthTime, StringComparison.Ordinal);
+                Assert.DoesNotContain(",", synthTime, StringComparison.Ordinal);
+                Assert.True(double.TryParse(synthTime, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
+                Assert.True(((MemoryStream)http.Response.Body!).Length > 44);
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = originalCulture;
+                CultureInfo.CurrentUICulture = originalUiCulture;
+            }
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegUnavailable_OmitsTimingHeaders()
+        {
+            var (controller, sdk, _, res, http) = await CreateControllerAsync(findFfmpeg: () => null);
+            using var _1 = sdk;
+            using var _2 = res;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegFails_OmitsTimingHeaders()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho 'encoder failure' >&2\nexit 1\n",
+                "@echo off\r\necho encoder failure 1>&2\r\nexit /b 1\r\n");
+
+            var (controller, sdk, http) = await env.CreateControllerAsync();
+            using var _ = sdk;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }));
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+        }
+
+        [Fact]
+        public async Task Speech_WhenFfmpegTimesOut_OmitsTimingHeaders()
+        {
+            using var env = new FakeFfmpegEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+
+            var (controller, sdk, http) = await env.CreateControllerAsync(timeout: TimeSpan.FromMilliseconds(300));
+            using var _ = sdk;
+
+            var result = Assert.IsType<ObjectResult>(await controller.Speech(new OpenAISpeechRequest
+            {
+                Input = "hello",
+                Voice = "default",
+                ResponseFormat = "mp3"
+            }).WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.Equal(StatusCodes.Status504GatewayTimeout, result.StatusCode);
+            Assert.False(http.Response.Headers.ContainsKey("X-Synthesis-Time"));
+            Assert.False(http.Response.Headers.ContainsKey("X-Audio-Duration"));
+
+            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            {
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
         }
     }
 }

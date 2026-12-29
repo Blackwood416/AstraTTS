@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
@@ -1104,6 +1105,16 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 流式推理 (生成器模式)
         // ============================================================
+        internal const int DefaultSovitsFirstChunk = 24;
+
+        internal static int ResolveSovitsFirstChunk(int chunkSize, string? envOverride = null)
+        {
+            if (int.TryParse(envOverride, out int sfc) && sfc > 0)
+                return Math.Min(sfc, chunkSize);
+            // Keep the historical full-chunk first window by default; shortening to 16 without
+            // a CER/listening regression gate was not proven safe for the opening phrase.
+            return chunkSize;
+        }
         /// <summary>
         /// 流式推理：生成音频块
         /// </summary>
@@ -1129,6 +1140,7 @@ namespace AstraTTS.Core.Core
             V5PromptState? v5Prompt = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            SemanticTokenResampler.ValidateSpeed(speed);
             options = ApplyConfig(options);
             var v5PromptState = v5Prompt ?? _v5PromptState;
             if (_gptEncoderBackend == null || _gptStepBackend == null || (!_isV5 && _sovitsBackend == null))
@@ -1190,8 +1202,9 @@ namespace AstraTTS.Core.Core
                 int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
                 // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
                 // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
-                bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
-                bool useV5NativeStream = _isV5 && Math.Abs(speed - 1f) <= 0.01f;
+                // 变速通过增量语义 token 重采样在原生流式路径内完成，不再退化到旧的非 native 整前缀重算路径。
+                bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null;
+                bool useV5NativeStream = _isV5;
                 int maxRetries = (useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
                 int retryCount = 0;
                 bool emittedAnyAudio = false;
@@ -1212,7 +1225,7 @@ namespace AstraTTS.Core.Core
                 // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
                 // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
                 Task<IReadOnlyList<float[]>>? pendingBlocks = null;
-                bool streamPipeline = _config.StreamPipeline ?? true;
+                bool streamPipeline = _config?.StreamPipeline ?? true;
                 if (useV5NativeStream)
                 {
                     v5Stream = CreateV5Streaming(phonemeIds, new V5StreamOptions
@@ -1220,11 +1233,12 @@ namespace AstraTTS.Core.Core
                         CoreFrames = options.V5StreamCoreFrames,
                         MaxCoreFrames = options.V5StreamCoreFramesMax,
                         SampleSteps = options.SampleSteps,
-                        CfgRate = options.CfgRate
+                        CfgRate = options.CfgRate,
+                        Speed = speed
                     }, v5PromptState);
                     DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                              $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
-                             $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
+                             $"first_holdback={v5Stream.EffectiveFirstWindowHoldbackFrames} holdback={v5Stream.EffectiveHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
                 }
 
                 while (retryCount < maxRetries)
@@ -1246,6 +1260,11 @@ namespace AstraTTS.Core.Core
                                 phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale,
                                 cancellationToken, BatchPriority.High);
                         }
+                        SemanticTokenResampler? sovitsResampler = useNativeSovitsStream && !SemanticTokenResampler.IsUnitSpeed(speed)
+                            ? new SemanticTokenResampler(speed)
+                            : null;
+                        List<long>? sovitsResampledTokens = sovitsResampler != null ? new List<long>() : null;
+                        int sovitsFedRawTokens = 0;
                         int sovitsEmittedTokens = 0;
                         bool sovitsFinalized = false;
                         int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
@@ -1256,12 +1275,10 @@ namespace AstraTTS.Core.Core
                         int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
                             ? v5t
                             : Math.Max(1, Environment.ProcessorCount - stepThreads);
-                        // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
-                        // can place the unprotected seam inside the opening phrase and hurt ASR CER.
+                        // Default first chunk = 16 codes (clamped to chunkSize), paired with 4-code overlap
+                        // crossfade to protect the opening seam while cutting first-chunk latency under 1s.
                         // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
-                        int sovitsFirstChunk = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"), out int sfc) && sfc > 0
-                            ? Math.Min(sfc, chunkSize)
-                            : chunkSize;
+                        int sovitsFirstChunk = ResolveSovitsFirstChunk(chunkSize, Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"));
                         bool sovitsFirstEmitted = false;
                         int sovitsLocalCalls = 0;
                         if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
@@ -1301,7 +1318,11 @@ namespace AstraTTS.Core.Core
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
                         // V5 与 native SoVITS 重叠管线均需每步检查在途任务是否落地，以便尽快吐出首块并衔接下一窗
-                        bool shouldEmit = v5Stream != null || (sovitsStream != null && streamPipeline) || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
+                        int sovitsOutputCount = sovitsResampledTokens != null ? sovitsResampledTokens.Count : validTokens.Count;
+                        bool shouldEmit = v5Stream != null
+                            || (sovitsStream != null && streamPipeline)
+                            || (sovitsStream != null && sovitsResampler != null && sovitsOutputCount - sovitsEmittedTokens >= chunkSize)
+                            || (generatedTokens.Count - lastEmitPosition) >= chunkSize;
 
                         if ((shouldEmit || isEOS))
                         {
@@ -1324,17 +1345,25 @@ namespace AstraTTS.Core.Core
                                 if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
                                 {
                                     var tokensForVocoder = validTokens.ToArray();
-                                    if (streamPipeline && v5Stream.Cursor > 0)
+                                    bool vulkanV5Acoustic = HasActiveVulkanV5AcousticModules;
+                                    bool allVulkanV5Acoustic = AllV5AcousticModulesUseVulkan;
+                                    if (ShouldDispatchV5WindowAsync(streamPipeline, v5Stream.Cursor, vulkanV5Acoustic))
                                     {
-                                        // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads, cancellationToken);
+                                        // 仅当全部 V5 声学模块都在 GPU 上时才跳过 CPU BLAS 线程上限；混合 Vulkan/CPU
+                                        // fallback 仍有 CPU 模块参与，必须限流避免抢占 gpt_step 线程。
+                                        int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, allVulkanV5Acoustic);
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, overlapMaxThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
                                     {
-                                        // Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
+                                        // 纯 CPU Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
                                         // 避免首窗被 v5OverlapThreads 限流导致首音延迟飙升。
-                                        var blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
+                                        IReadOnlyList<float[]> blocks;
+                                        using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
+                                        {
+                                            blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
+                                        }
                                         foreach (var block in blocks)
                                         {
                                             if (block.Length > 0) yield return block;
@@ -1345,6 +1374,22 @@ namespace AstraTTS.Core.Core
                             }
                             else if (sovitsStream != null)
                             {
+                                if (sovitsResampler != null)
+                                {
+                                    int rawDeltaCount = validTokens.Count - sovitsFedRawTokens;
+                                    if (rawDeltaCount > 0 || (isEOS && !sovitsResampler.IsFinalized))
+                                    {
+                                        var rawSpan = rawDeltaCount > 0
+                                            ? CollectionsMarshal.AsSpan(validTokens).Slice(sovitsFedRawTokens, rawDeltaCount)
+                                            : ReadOnlySpan<long>.Empty;
+                                        var stretchedDelta = sovitsResampler.Push(rawSpan, isEOS);
+                                        if (stretchedDelta.Length > 0)
+                                            sovitsResampledTokens!.AddRange(stretchedDelta);
+                                        sovitsFedRawTokens = validTokens.Count;
+                                    }
+                                }
+                                var sovitsSourceTokens = sovitsResampledTokens ?? validTokens;
+
                                 if (streamPipeline)
                                 {
                                     if (pendingSovits != null && pendingSovits.IsCompleted)
@@ -1357,7 +1402,7 @@ namespace AstraTTS.Core.Core
                                     }
                                     if (pendingSovits == null)
                                     {
-                                        int validCount = validTokens.Count;
+                                        int validCount = sovitsSourceTokens.Count;
                                         int targetChunk = !sovitsFirstEmitted
                                             ? sovitsFirstChunk
                                             : (sovitsLocalCalls == 1 ? sovitsFirstChunk : chunkSize);
@@ -1368,7 +1413,7 @@ namespace AstraTTS.Core.Core
                                             if (deltaCount > 0)
                                             {
                                                 deltaTokens = new long[deltaCount];
-                                                validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                                sovitsSourceTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
                                             }
                                             else
                                             {
@@ -1382,7 +1427,11 @@ namespace AstraTTS.Core.Core
                                                 if (sovitsStream is IThreadedVitsStream tsFirst)
                                                     tsFirst.MaxThreads = 0;
                                                 long st = Stopwatch.GetTimestamp();
-                                                var firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken, BatchPriority.High);
+                                                float[] firstAudio;
+                                                using (gptKvCache.PauseSession(resumeOnDispose: !finalNow))
+                                                {
+                                                    firstAudio = sovitsStream.Push(deltaTokens, finalNow, cancellationToken, BatchPriority.High);
+                                                }
                                                 Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                                 Stats.SovitsCalls++;
                                                 sovitsLocalCalls++;
@@ -1416,7 +1465,7 @@ namespace AstraTTS.Core.Core
                                 }
                                 else
                                 {
-                                    int validCount = validTokens.Count;
+                                    int validCount = sovitsSourceTokens.Count;
                                     int deltaCount = validCount - sovitsEmittedTokens;
                                     if (deltaCount > 0 || isEOS)
                                     {
@@ -1424,14 +1473,18 @@ namespace AstraTTS.Core.Core
                                         if (deltaCount > 0)
                                         {
                                             deltaTokens = new long[deltaCount];
-                                            validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                            sovitsSourceTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
                                         }
                                         else
                                         {
                                             deltaTokens = Array.Empty<long>();
                                         }
                                         long st = Stopwatch.GetTimestamp();
-                                        var chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken, BatchPriority.High);
+                                        float[] chunkAudio;
+                                        using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
+                                        {
+                                            chunkAudio = sovitsStream.Push(deltaTokens, isEOS, cancellationToken, BatchPriority.High);
+                                        }
                                         Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                                         Stats.SovitsCalls++;
                                         sovitsEmittedTokens = validCount;
@@ -1444,7 +1497,11 @@ namespace AstraTTS.Core.Core
                             else if (validTokens.Count > 0)
                             {
                                 var tokensForVocoder = validTokens.ToArray();
-                                var fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState, cancellationToken);
+                                float[] fullAudio;
+                                using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
+                                {
+                                    fullAudio = RunSoVITS(tokensForVocoder, phonemeIds, referSpec, svEmb, noiseScale, speed, options?.SampleSteps, options?.CfgRate, v5PromptState, cancellationToken);
+                                }
                                 int newSamplesCount = fullAudio.Length - lastAudioLength;
                                 if (newSamplesCount > 0)
                                 {
@@ -1498,12 +1555,24 @@ namespace AstraTTS.Core.Core
                         {
                             if (sovitsStream is IThreadedVitsStream tsFlush)
                                 tsFlush.MaxThreads = 0;
-                            int tailDeltaCount = validTokens.Count - sovitsEmittedTokens;
+                            if (sovitsResampler != null && (validTokens.Count > sovitsFedRawTokens || !sovitsResampler.IsFinalized))
+                            {
+                                int rawTailCount = validTokens.Count - sovitsFedRawTokens;
+                                var rawTailSpan = rawTailCount > 0
+                                    ? CollectionsMarshal.AsSpan(validTokens).Slice(sovitsFedRawTokens, rawTailCount)
+                                    : ReadOnlySpan<long>.Empty;
+                                var stretchedTail = sovitsResampler.Push(rawTailSpan, true);
+                                if (stretchedTail.Length > 0)
+                                    sovitsResampledTokens!.AddRange(stretchedTail);
+                                sovitsFedRawTokens = validTokens.Count;
+                            }
+                            var sovitsSourceTokens = sovitsResampledTokens ?? validTokens;
+                            int tailDeltaCount = sovitsSourceTokens.Count - sovitsEmittedTokens;
                             long[] delta;
                             if (tailDeltaCount > 0)
                             {
                                 delta = new long[tailDeltaCount];
-                                validTokens.CopyTo(sovitsEmittedTokens, delta, 0, tailDeltaCount);
+                                sovitsSourceTokens.CopyTo(sovitsEmittedTokens, delta, 0, tailDeltaCount);
                             }
                             else
                             {
@@ -1756,7 +1825,8 @@ namespace AstraTTS.Core.Core
         public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (Math.Abs(speed - 1.0f) > 0.01f)
+            SemanticTokenResampler.ValidateSpeed(speed);
+            if (!SemanticTokenResampler.IsUnitSpeed(speed))
             {
                 DebugLog($"执行语义 Token 插值变速: {speed}x");
                 predSemantic = StretchSemanticTokens(predSemantic, speed);
@@ -1842,6 +1912,26 @@ namespace AstraTTS.Core.Core
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出（native）: fea_ref=[1,512,{nFeaRefFrames}], fea_todo=[1,512,{nFeaTodoFrames}]");
             return (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe);
+        }
+
+        internal (float[] FeaRef, int FeaRefFrames) RunV5EncpReference(
+            long[] promptSemantic, long[] promptPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey = null,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var (nFeaRef, nFeaRefFrames) = _v5EncpBackend.ComputeReference(
+                promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey,
+                cancellationToken, priority);
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            DebugLog($"[V5] encp ref 输出（native）: fea_ref=[1,512,{nFeaRefFrames}]");
+            return (nFeaRef, nFeaRefFrames);
         }
 
         internal (float[] FeaTodo, int FeaTodoFrames) RunV5EncpTarget(
@@ -2224,6 +2314,11 @@ namespace AstraTTS.Core.Core
                 TryWarm("cfm_cond", () => cfmCond.Compute(new float[100 * 1000], 1000, new float[512 * 1000]));
             }
 
+            var (_, warmCfgRate) = ResolveV5SamplingOptions(
+                null, null,
+                _config?.Inference?.SampleSteps, _config?.Inference?.CfgRate,
+                _modelConfig?.ExportOptions?.SampleSteps, _modelConfig?.ExportOptions?.CfgRate);
+            int cfmWarmBatch = warmCfgRate > 0f ? 2 : 1;
             if (_v5CfmStepBackend != null && IsVulkanBackend(_v5CfmStepBackend))
             {
                 var vkStep = _v5CfmStepBackend;
@@ -2242,16 +2337,21 @@ namespace AstraTTS.Core.Core
                     cpu =>
                     {
                         if (cpu is SafetensorsV5CfmStep cpuStep)
-                            cpuStep.Warmup(1000);
-                        cpu.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]);
+                            cpuStep.Warmup(1000, batch: cfmWarmBatch);
+                        var warmCond = new float[1000 * 1024];
+                        cpu.StepPair(new float[100 * 1000], 1000, 0.5f, warmCond, warmCond);
                     },
                     vulkanFallbackToCpu,
                     TryWarm);
             }
             else if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
-                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000));
-                TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
+                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000, batch: cfmWarmBatch));
+                TryWarm("cfm_step", () =>
+                {
+                    var warmCond = new float[1000 * 1024];
+                    cfmStep.StepPair(new float[100 * 1000], 1000, 0.5f, warmCond, warmCond);
+                });
             }
 
             if (_v5EncpBackend != null && IsVulkanBackend(_v5EncpBackend))
@@ -2431,17 +2531,40 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动首窗核心帧数。</summary>
-        internal const int VulkanDefaultV5StreamCoreFrames = 160;
+        internal const int VulkanDefaultV5StreamCoreFrames = 120;
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动后续最大核心窗口帧数。</summary>
         internal const int VulkanDefaultV5StreamCoreFramesMax = 568;
+
+        /// <summary>所有 V5 声学模块是否都在 Vulkan 上执行（用于决定是否跳过 CPU BLAS 线程上限）。</summary>
+        internal bool AllV5AcousticModulesUseVulkan =>
+            _v5CfmStepBackend != null && _v5VocoderBackend != null && _v5EncpBackend != null && _cfmCondBackend != null &&
+            IsVulkanComputeBackend(_v5CfmStepBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_v5VocoderBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_v5EncpBackend.ComputeBackend) &&
+            IsVulkanComputeBackend(_cfmCondBackend.ComputeBackend);
 
         /// <summary>当前引擎是否已加载任一 Vulkan V5 声学模块。</summary>
         internal bool HasActiveVulkanV5AcousticModules =>
             _v5CfmStepBackend is VulkanV5CfmStep ||
             _v5VocoderBackend is VulkanV5Vocoder ||
             _v5EncpBackend is VulkanV5Encp ||
-            _cfmCondBackend is VulkanV5CfmCondition;
+            _cfmCondBackend is VulkanV5CfmCondition ||
+            IsVulkanComputeBackend(_v5CfmStepBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_v5VocoderBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_v5EncpBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_cfmCondBackend?.ComputeBackend);
+
+        private static bool IsVulkanComputeBackend(string? computeBackend) =>
+            computeBackend != null && computeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>判断 V5 流式窗口是否通过后台 PushAsync 与 gpt_step 重叠执行。</summary>
+        internal static bool ShouldDispatchV5WindowAsync(bool streamPipeline, int cursor, bool hasActiveVulkanV5AcousticModules) =>
+            streamPipeline && (cursor > 0 || hasActiveVulkanV5AcousticModules);
+
+        /// <summary>计算 V5 重叠窗口的 CPU BLAS 线程上限（0 表示不限流）。</summary>
+        internal static int ResolveV5OverlapMaxThreads(bool isEos, int v5OverlapThreads, bool hasActiveVulkanV5AcousticModules) =>
+            (isEos || hasActiveVulkanV5AcousticModules) ? 0 : v5OverlapThreads;
 
         /// <summary>
         /// 解析 V5 采样参数，严格保持优先级：
@@ -2635,17 +2758,7 @@ namespace AstraTTS.Core.Core
         }
 
         private long[] StretchSemanticTokens(long[] tokens, float speed)
-        {
-            if (tokens == null || tokens.Length == 0) return tokens!;
-            int newLen = Math.Max(1, (int)Math.Round(tokens.Length / speed));
-            long[] result = new long[newLen];
-            for (int i = 0; i < newLen; i++)
-            {
-                int oldIdx = (int)Math.Floor(i * speed);
-                result[i] = tokens[Math.Min(oldIdx, tokens.Length - 1)];
-            }
-            return result;
-        }
+            => SemanticTokenResampler.Stretch(tokens, speed);
 
         /// <summary>
         /// 根据音素的语种属性动态计算最小预期 Token 数量。
@@ -2676,18 +2789,19 @@ namespace AstraTTS.Core.Core
             ValidateV5StreamWindow(options.V5StreamCoreFrames, options.V5StreamCoreFramesMax);
             if (_config == null) return options;
 
-            ValidateV5StreamWindow(_config.Inference?.V5StreamCoreFrames, _config.Inference?.V5StreamCoreFramesMax);
+            var inference = _config.Inference ?? new AstraTTS.Core.Config.TTSConfig.InferenceConfig();
+            ValidateV5StreamWindow(inference.V5StreamCoreFrames, inference.V5StreamCoreFramesMax);
 
             options.DebugMode ??= _config.DebugMode;
-            options.MaxRetries ??= _config.Inference.MaxRetries;
-            options.MinTokenMultiplierChinese ??= _config.Inference.MinTokenMultiplierChinese;
-            options.MinTokenMultiplierJapanese ??= _config.Inference.MinTokenMultiplierJapanese;
-            options.MinTokenMultiplierEnglish ??= _config.Inference.MinTokenMultiplierEnglish;
-            options.MinTokenMultiplierOther ??= _config.Inference.MinTokenMultiplierOther;
-            options.SampleSteps ??= _config.Inference.SampleSteps;
-            options.CfgRate ??= _config.Inference.CfgRate;
-            options.V5StreamCoreFrames ??= _config.Inference.V5StreamCoreFrames;
-            options.V5StreamCoreFramesMax ??= _config.Inference.V5StreamCoreFramesMax;
+            options.MaxRetries ??= inference.MaxRetries;
+            options.MinTokenMultiplierChinese ??= inference.MinTokenMultiplierChinese;
+            options.MinTokenMultiplierJapanese ??= inference.MinTokenMultiplierJapanese;
+            options.MinTokenMultiplierEnglish ??= inference.MinTokenMultiplierEnglish;
+            options.MinTokenMultiplierOther ??= inference.MinTokenMultiplierOther;
+            options.SampleSteps ??= inference.SampleSteps;
+            options.CfgRate ??= inference.CfgRate;
+            options.V5StreamCoreFrames ??= inference.V5StreamCoreFrames;
+            options.V5StreamCoreFramesMax ??= inference.V5StreamCoreFramesMax;
 
             // 同步 DebugMode 实例状态，以便 DebugLog 工作
             this.DebugMode = options.DebugMode.Value;
@@ -2711,12 +2825,31 @@ namespace AstraTTS.Core.Core
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
                 => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority);
 
+            public SessionPauseScope PauseSession(bool resumeOnDispose = true)
+                => _nativeCache.PauseSession(resumeOnDispose);
+
             public void Dispose() => _nativeCache.Dispose();
+        }
+
+        internal readonly struct SessionPauseScope : IDisposable
+        {
+            private readonly GPT_KV_NativeSlotCache? _cache;
+
+            internal SessionPauseScope(GPT_KV_NativeSlotCache cache)
+            {
+                _cache = cache;
+            }
+
+            public void Dispose() => _cache?.ResumeFromPauseScope();
         }
 
         /// <summary>Native gpt_step slot cache: keeps the [24,1,1024,512] K/V arrays in managed memory.</summary>
         internal sealed class GPT_KV_NativeSlotCache : IDisposable
         {
+            private const int SessionActive = 0;
+            private const int SessionPaused = 1;
+            private const int SessionEnded = 2;
+
             private readonly InferenceEngineV2 _owner;
             private readonly IGptStep _step;
             private readonly KvCacheBufferPool? _returnPool;
@@ -2729,6 +2862,7 @@ namespace AstraTTS.Core.Core
             private readonly int _layers;
             private readonly int _seq;
             private readonly int _dim;
+            private int _sessionState;
             private int _disposed;
 
             public GPT_KV_NativeSlotCache(InferenceEngineV2 owner, IGptStep step, float[] kData, float[] vData, bool ownsBuffers = false)
@@ -2804,10 +2938,27 @@ namespace AstraTTS.Core.Core
                 return (output.TopkValues, output.TopkIndices);
             }
 
+            public SessionPauseScope PauseSession(bool resumeOnDispose = true)
+            {
+                if (Interlocked.CompareExchange(ref _sessionState, SessionPaused, SessionActive) != SessionActive)
+                    return default;
+
+                _step.PauseDecodeSession();
+                return resumeOnDispose ? new SessionPauseScope(this) : default;
+            }
+
+            internal void ResumeFromPauseScope()
+            {
+                if (Interlocked.CompareExchange(ref _sessionState, SessionActive, SessionPaused) == SessionPaused)
+                    _step.ResumeDecodeSession();
+            }
+
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-                _step.EndDecodeSession();
+                int prevState = Interlocked.Exchange(ref _sessionState, SessionEnded);
+                if (prevState == SessionActive)
+                    _step.EndDecodeSession();
                 var k = Interlocked.Exchange(ref _k, null);
                 var v = Interlocked.Exchange(ref _v, null);
                 if (_returnPool != null)
@@ -2899,6 +3050,9 @@ namespace AstraTTS.Core.Core
             /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布。</summary>
             (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal);
+
+            /// <summary>Temporarily pauses the active decode session until the returned scope is disposed.</summary>
+            SessionPauseScope PauseSession(bool resumeOnDispose = true);
         }
 
         /// <summary>

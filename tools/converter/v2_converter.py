@@ -186,7 +186,10 @@ def _to_numpy(tensor: Any) -> np.ndarray:
     if isinstance(tensor, np.ndarray):
         return tensor
     if hasattr(tensor, "detach"):
-        return tensor.detach().cpu().numpy()
+        t = tensor.detach().cpu()
+        if str(getattr(t, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(t, "float"):
+            t = t.float()
+        return t.numpy()
     return np.asarray(tensor)
 
 
@@ -247,15 +250,9 @@ def validate_v2_checkpoints(gpt_sd: dict[str, Any], sovits_sd: dict[str, Any]) -
 
 def _symmetric_per_channel_quantize_int8(weight_in_out: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Symmetric per-output-channel int8 quantization for ONNX MatMulInteger ``[in, out]`` weights."""
-    if weight_in_out.ndim != 2:
-        raise ValueError(f"expected 2D weight for int8 quantization, got shape {weight_in_out.shape}")
-    w = np.asarray(weight_in_out, dtype=np.float32)
-    if not np.isfinite(w).all():
-        raise ValueError("non-finite values in weight before int8 quantization")
-    max_abs = np.max(np.abs(w), axis=0)
-    scale = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
-    q = np.clip(np.rint(w / scale[None, :]), -127.0, 127.0).astype(np.int8)
-    return np.ascontiguousarray(q), np.ascontiguousarray(scale)
+    from gpt_step_safetensors import symmetric_per_channel_quantize_int8
+
+    return symmetric_per_channel_quantize_int8(weight_in_out)
 
 
 def _adapt_and_validate_array(
@@ -1184,7 +1181,11 @@ def main(argv: list[str] | None = None):
                         help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
     parser.add_argument("--allow-unsafe-pickle", action="store_true",
                         help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
-    parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
+    parser.add_argument(
+        "--no_verify",
+        action="store_true",
+        help="跳过 ONNX Runtime / PyTorch 数值对齐检查（除非同时指定 --skip-verify，否则仍会执行模型目录结构与张量校验）",
+    )
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
     parser.add_argument("--no_native", action="store_true",
@@ -1270,6 +1271,10 @@ def main(argv: list[str] | None = None):
                 vocoder=Path(args.vocoder),
                 verify=not args.skip_verify,
                 allow_unsafe_pickle=args.allow_unsafe_pickle,
+                allow_unverified_export=args.no_verify,
+                # V5 verification defaults to strict; --no_verify must opt out explicitly
+                # so allow_unverified_export can accept an intentionally unverified export.
+                strict=(False if args.no_verify else None),
             )
         return
 
