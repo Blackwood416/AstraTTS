@@ -671,13 +671,26 @@ jobs:
             echo "[${name}] POST /api/tts/config -> HTTP ${http_code}: ${body}"
 
             # Config changes are applied before they are persisted (PR #66). In the model-less slim
-            # CI container, ApplyConfigAsync fails with a missing-model error and the on-disk config
-            # must remain unchanged. When models are mounted, HTTP 200 must persist the new speed.
+            # CI container (Production), ApplyConfigAsync fails with a missing-model error logged to
+            # the server console while the HTTP 500 body is redacted to avoid leaking host paths, and
+            # the on-disk config must remain unchanged. When models are mounted, HTTP 200 must persist
+            # the new speed.
             if [ "${http_code}" -eq 200 ]; then
               docker exec "${name}" grep -Eq "^[[:space:]]*Speed:[[:space:]]*${speed//./\\.}([[:space:]]|$)" /app/config.yaml
             else
-              if [ "${http_code}" -ne 500 ] || ! grep -Fq "模型目录不存在" "${resp_file}"; then
+              if [ "${http_code}" -ne 500 ] || ! grep -Fq "An internal server error occurred." "${resp_file}"; then
                 echo "[${name}] Unexpected POST /api/tts/config failure (HTTP ${http_code})"
+                exit 1
+              fi
+              if grep -Fq "/app/resources" "${resp_file}"; then
+                echo "[${name}] Production POST /api/tts/config response leaked host filesystem path"
+                exit 1
+              fi
+              local container_logs
+              container_logs="$(docker logs "${name}" 2>&1)"
+              if ! grep -Fq "UpdateConfig failed" <<< "${container_logs}" || ! grep -Fq "模型目录不存在" <<< "${container_logs}"; then
+                echo "[${name}] Expected missing-model UpdateConfig failure in container logs"
+                printf '%s\n' "${container_logs}"
                 exit 1
               fi
               # Failed apply must not truncate or persist the rejected config.
