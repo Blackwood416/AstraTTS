@@ -1380,6 +1380,9 @@ namespace AstraTTS.Web.Controllers
                 {
                     updatedConfig.Avatars.Remove(existing);
                 }
+                avatar.ModelId = string.IsNullOrWhiteSpace(avatar.ModelId)
+                    ? null
+                    : avatar.ModelId.Trim();
                 avatar.References ??= new List<ReferenceAudio>();
                 updatedConfig.Avatars.Add(avatar);
 
