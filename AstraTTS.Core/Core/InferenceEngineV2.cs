@@ -2228,16 +2228,21 @@ namespace AstraTTS.Core.Core
                     cpu =>
                     {
                         if (cpu is SafetensorsV5CfmStep cpuStep)
-                            cpuStep.Warmup(1000);
-                        cpu.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]);
+                            cpuStep.Warmup(1000, batch: 2);
+                        var warmCond = new float[1000 * 1024];
+                        cpu.StepPair(new float[100 * 1000], 1000, 0.5f, warmCond, warmCond);
                     },
                     vulkanFallbackToCpu,
                     TryWarm);
             }
             else if (_v5CfmStepBackend is SafetensorsV5CfmStep cfmStep)
             {
-                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000));
-                TryWarm("cfm_step", () => cfmStep.Step(new float[100 * 1000], 1000, 0.5f, new float[1000 * 1024]));
+                TryWarm("cfm_step_prepare", () => cfmStep.Warmup(1000, batch: 2));
+                TryWarm("cfm_step", () =>
+                {
+                    var warmCond = new float[1000 * 1024];
+                    cfmStep.StepPair(new float[100 * 1000], 1000, 0.5f, warmCond, warmCond);
+                });
             }
 
             if (_v5EncpBackend != null && IsVulkanBackend(_v5EncpBackend))
