@@ -322,13 +322,22 @@ namespace AstraTTS.Tests
 
                     var result = await tts.PredictAsync(tenSentences, options);
 
+                    int expectedPauseSamples = AudioBoundaryStitcher.MsToSamples(
+                        tts.SamplingRate, AudioBoundaryStitcher.DefaultSentencePauseMs);
+                    int expectedTotalSamples = 10 * 12 * 4 + 9 * expectedPauseSamples;
+
                     Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
                     Assert.Equal(10, sovits.CallCount);
                     Assert.Equal(10 * 12, result.TokenCount);
-                    Assert.Equal(10 * 12 * 4, result.Audio.Length);
-                    // 验证音频严格按句子顺序拼接（第 1 句填充 1.0f，第 10 句填充 10.0f）
-                    Assert.Equal(1f, result.Audio[0]);
-                    Assert.Equal(10f, result.Audio[^1]);
+                    Assert.Equal(expectedTotalSamples, result.Audio.Length);
+
+                    // 验证第 1 句到第 2 句之间存在准确长度的静音停顿，且末句后无尾随静音
+                    int firstPauseStart = 12 * 4;
+                    Assert.Equal(0f, result.Audio[firstPauseStart - 1], precision: 5);
+                    for (int i = firstPauseStart; i < firstPauseStart + expectedPauseSamples; i++)
+                        Assert.Equal(0f, result.Audio[i]);
+                    Assert.True(result.Audio[0] > 0f && result.Audio[0] <= 1f);
+                    Assert.True(result.Audio[^1] > 0f && result.Audio[^1] <= 10f);
 
                     Assert.NotNull(result.Stats);
                     Assert.Equal(result.Audio.Length, result.Stats!.AudioSamples);
@@ -361,11 +370,16 @@ namespace AstraTTS.Tests
                         received.Add(chunk);
                     }
 
+                    int expectedPauseSamples = AudioBoundaryStitcher.MsToSamples(
+                        tts.SamplingRate, AudioBoundaryStitcher.DefaultSentencePauseMs);
+                    int expectedTotalSamples = 10 * 12 * 4 + 9 * expectedPauseSamples;
+
                     Assert.Equal(10, gptEnc.RecordedTextLengths.Count);
                     Assert.Equal(10, sovits.CallCount);
-                    Assert.Equal(10 * 12 * 4, received.Sum(c => c.Length));
-                    Assert.Equal(1f, received.First()[0]);
-                    Assert.Equal(10f, received.Last()[^1]);
+                    Assert.Equal(expectedTotalSamples, received.Sum(c => c.Length));
+                    float[] flattened = received.SelectMany(c => c).ToArray();
+                    Assert.True(flattened[0] > 0f && flattened[0] <= 1f);
+                    Assert.True(flattened[^1] > 0f && flattened[^1] <= 10f);
 
                     // 验证 CancellationToken 生效（收到第一句后取消，不应继续合成后续句子）
                     using var cts = new CancellationTokenSource();
@@ -390,6 +404,45 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task PredictAsyncAndStream_ZeroPauseAndFade_ReproducesExactRawConcatenation()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_raw_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, _, _) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    string tenSentences = string.Join("", Enumerable.Range(1, 10).Select(i => "你好世界。"));
+                    var options = new TtsOptions
+                    {
+                        Speed = 1.0f,
+                        StreamingChunkSize = 24,
+                        SentencePauseMs = 0,
+                        BoundaryFadeMs = 0
+                    };
+
+                    var batch = await tts.PredictAsync(tenSentences, options);
+                    Assert.Equal(10 * 12 * 4, batch.Audio.Length);
+                    Assert.Equal(1f, batch.Audio[0]);
+                    Assert.Equal(10f, batch.Audio[^1]);
+
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(tenSentences, options))
+                        streamChunks.Add(c);
+
+                    float[] streamed = streamChunks.SelectMany(c => c).ToArray();
+                    Assert.Equal(batch.Audio.Length, streamed.Length);
+                    Assert.Equal(11f, streamed[0]);
+                    Assert.Equal(20f, streamed[^1]);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
         public async Task PredictAsync_SingleOversizedSentence_TriggersSecondaryChunkingAndCompletes()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_long_{Guid.NewGuid():N}");
@@ -401,25 +454,69 @@ namespace AstraTTS.Tests
                 {
                     // 单句无句号，仅含逗号，音素总数远超 maxTargetPhones (31)
                     string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
-                    var options = new TtsOptions { Speed = 1.0f };
+                    // 显式指定较大的句间停顿 (500ms = 16000 样本) 与短交叉淡入淡出 (1ms = 32 样本)，
+                    // 验证超长单句次级切分仅做短交叉淡入淡出，绝不插入整句静音停顿。
+                    var options = new TtsOptions { Speed = 1.0f, SentencePauseMs = 500, BoundaryFadeMs = 1 };
 
                     var result = await tts.PredictAsync(longSentence, options);
 
-                    Assert.True(gptEnc.RecordedTextLengths.Count > 1, "单句超长时应触发次级切分");
+                    int subChunks = gptEnc.RecordedTextLengths.Count;
+                    Assert.True(subChunks > 1, "单句超长时应触发次级切分");
                     Assert.All(gptEnc.RecordedTextLengths, totalTextLen =>
                     {
                         // totalTextLen = refPhoneLen (10) + chunkPhoneLen
                         int chunkPhoneLen = totalTextLen - 10;
                         Assert.True(chunkPhoneLen <= 31, $"切分后的块音素数 {chunkPhoneLen} 超过预算 31");
                     });
-                    Assert.Equal(gptEnc.RecordedTextLengths.Count * 10, result.TokenCount);
+                    Assert.Equal(subChunks * 10, result.TokenCount);
                     Assert.NotEmpty(result.Audio);
 
-                    // 同样验证 PredictStreamAsync
+                    int fadeSamples = AudioBoundaryStitcher.MsToSamples(tts.SamplingRate, 1); // 32
+                    int expectedCrossfadedLen = subChunks * (10 * 4) - (subChunks - 1) * fadeSamples;
+                    Assert.Equal(expectedCrossfadedLen, result.Audio.Length);
+
+                    // 同样验证 PredictStreamAsync 与批处理长度完全一致
                     var streamChunks = new List<float[]>();
                     await foreach (var c in tts.PredictStreamAsync(longSentence, options))
                         streamChunks.Add(c);
                     Assert.Equal(result.Audio.Length, streamChunks.Sum(c => c.Length));
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictAsyncAndStream_48kHzSamplingRate_ScalesPauseSamplesCorrectly()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_v2_48k_{Guid.NewGuid():N}");
+            try
+            {
+                var (tts, _, _) = CreateFakePipelineEngine(tempDir, refPhoneLen: 10, promptCodeLen: 20, tokensPerChunk: 12);
+                using (tts)
+                {
+                    var inner = GetPrivateField<InferenceEngineV2>(tts, "_engine");
+                    SetPrivateField(inner, "_modelConfig", new V2ModelConfig
+                    {
+                        Data = new DataConfig { SamplingRate = 48000 }
+                    });
+
+                    string twoSentences = "你好世界。你好世界。";
+                    var options = new TtsOptions { Speed = 1.0f, SentencePauseMs = 100, BoundaryFadeMs = 0 };
+
+                    Assert.Equal(48000, tts.SamplingRate);
+                    var batch = await tts.PredictAsync(twoSentences, options);
+                    var streamChunks = new List<float[]>();
+                    await foreach (var c in tts.PredictStreamAsync(twoSentences, options))
+                        streamChunks.Add(c);
+
+                    // 100ms @ 48 kHz = 4800 silence samples
+                    int expectedLen = 2 * (12 * 4) + 4800;
+                    Assert.Equal(48000, batch.SampleRate);
+                    Assert.Equal(expectedLen, batch.Audio.Length);
+                    Assert.Equal(expectedLen, streamChunks.Sum(c => c.Length));
                 }
             }
             finally
@@ -1112,7 +1209,7 @@ namespace AstraTTS.Tests
                     using (tts)
                     {
                         string longSentence = string.Join("，", Enumerable.Repeat("你好世界测试中文", 8));
-                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+                        var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24, SentencePauseMs = 0, BoundaryFadeMs = 0 };
 
                         var streamChunks = new List<float[]>();
                         await foreach (var c in tts.PredictStreamAsync(longSentence, options))
@@ -1180,7 +1277,7 @@ namespace AstraTTS.Tests
                 using (tts)
                 {
                     string text = "你好世界。测试中文。你好世界。";
-                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24 };
+                    var options = new TtsOptions { Speed = 1.0f, StreamingChunkSize = 24, SentencePauseMs = 0, BoundaryFadeMs = 0 };
 
                     var chunks = new List<float[]>();
                     await foreach (var c in tts.PredictStreamAsync(text, options))

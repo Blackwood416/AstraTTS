@@ -192,7 +192,9 @@ namespace AstraTTS.Web.Controllers
                 G2PPriorityMode = request.G2PPriorityMode,
                 Languages = request.Languages,
                 SampleSteps = request.SampleSteps,
-                CfgRate = request.CfgRate
+                CfgRate = request.CfgRate,
+                SentencePauseMs = request.SentencePauseMs,
+                BoundaryFadeMs = request.BoundaryFadeMs
             };
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
@@ -296,7 +298,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
                     SampleSteps = item.SampleSteps,
-                    CfgRate = item.CfgRate
+                    CfgRate = item.CfgRate,
+                    SentencePauseMs = item.SentencePauseMs,
+                    BoundaryFadeMs = item.BoundaryFadeMs
                 };
                 validIndices.Add(i);
                 validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
@@ -585,7 +589,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = item.G2PPriorityMode,
                     Languages = item.Languages,
                     SampleSteps = item.SampleSteps,
-                    CfgRate = item.CfgRate
+                    CfgRate = item.CfgRate,
+                    SentencePauseMs = item.SentencePauseMs,
+                    BoundaryFadeMs = item.BoundaryFadeMs
                 };
                 validIndices.Add(i);
                 validItems.Add(new TtsBatchRequestItem(item.Text, options, item.AvatarId, item.ReferenceId));
@@ -673,7 +679,9 @@ namespace AstraTTS.Web.Controllers
             [FromQuery] int? sampleSteps = null,
             [FromQuery] float? cfgRate = null,
             [FromQuery] List<string>? languages = null,
-            [FromQuery] int? g2pPriorityMode = null)
+            [FromQuery] int? g2pPriorityMode = null,
+            [FromQuery] int? sentencePauseMs = null,
+            [FromQuery] int? boundaryFadeMs = null)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -690,7 +698,8 @@ namespace AstraTTS.Web.Controllers
             }
 
             var validationError = ValidateOptionValues(
-                speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode);
+                speed, noiseScale, temperature, topK, chunkSize, sampleSteps, cfgRate, g2pPriorityMode,
+                sentencePauseMs, boundaryFadeMs);
             if (validationError != null)
             {
                 Response.StatusCode = 400;
@@ -708,7 +717,9 @@ namespace AstraTTS.Web.Controllers
                 G2PPriorityMode = g2pPriorityMode,
                 Languages = (languages != null && languages.Count > 0) ? languages : null,
                 SampleSteps = sampleSteps,
-                CfgRate = cfgRate
+                CfgRate = cfgRate,
+                SentencePauseMs = sentencePauseMs,
+                BoundaryFadeMs = boundaryFadeMs
             };
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
@@ -833,7 +844,9 @@ namespace AstraTTS.Web.Controllers
                     request.Languages,
                     out var created,
                     request.SampleSteps,
-                    request.CfgRate))
+                    request.CfgRate,
+                    request.SentencePauseMs,
+                    request.BoundaryFadeMs))
             {
                 Response.Headers.RetryAfter = StreamRetryAfterSeconds;
                 if (IsShuttingDown)
@@ -932,7 +945,9 @@ namespace AstraTTS.Web.Controllers
                     G2PPriorityMode = session.G2PPriorityMode,
                     Languages = session.Languages,
                     SampleSteps = session.SampleSteps,
-                    CfgRate = session.CfgRate
+                    CfgRate = session.CfgRate,
+                    SentencePauseMs = session.SentencePauseMs,
+                    BoundaryFadeMs = session.BoundaryFadeMs
                 };
 
                 bool headersWritten = false;
@@ -1256,6 +1271,9 @@ namespace AstraTTS.Web.Controllers
 
                 if (newConfig == null)
                     return BadRequest(new { success = false, error = "Configuration payload is empty.", message = "Configuration payload is empty." });
+
+                if (AudioBoundaryStitcher.ValidateSettings(newConfig.SentencePauseMs, newConfig.BoundaryFadeMs) is { } boundaryError)
+                    return BadRequest(new { success = false, error = boundaryError, message = boundaryError });
 
                 PreserveFrozenConfigFields(newConfig, current);
                 newConfig.ApplyEnvironmentOverrides();
@@ -1921,12 +1939,14 @@ namespace AstraTTS.Web.Controllers
         {
             return ValidateOptionValues(
                 request.Speed, request.NoiseScale, request.Temperature, request.TopK,
-                request.StreamingChunkSize, request.SampleSteps, request.CfgRate, request.G2PPriorityMode);
+                request.StreamingChunkSize, request.SampleSteps, request.CfgRate, request.G2PPriorityMode,
+                request.SentencePauseMs, request.BoundaryFadeMs);
         }
 
         private static string? ValidateOptionValues(
             float? speed, float? noiseScale, float? temperature, int? topK,
-            int? chunkSize, int? sampleSteps, float? cfgRate, int? priorityMode)
+            int? chunkSize, int? sampleSteps, float? cfgRate, int? priorityMode,
+            int? sentencePauseMs = null, int? boundaryFadeMs = null)
         {
             if (speed is float sp && (!float.IsFinite(sp) || sp < 0.5f || sp > 2.0f))
                 return "speed must be a finite value between 0.5 and 2.0";
@@ -1944,6 +1964,8 @@ namespace AstraTTS.Web.Controllers
                 return "cfgRate must be a finite value between 0 and 2";
             if (priorityMode is int pm && (pm < 0 || pm > 2))
                 return "g2pPriorityMode must be 0, 1 or 2";
+            if (AudioBoundaryStitcher.ValidateSettings(sentencePauseMs, boundaryFadeMs) is { } boundaryError)
+                return boundaryError;
             return null;
         }
 

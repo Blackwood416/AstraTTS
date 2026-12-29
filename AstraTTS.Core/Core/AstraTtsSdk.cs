@@ -782,6 +782,8 @@ namespace AstraTTS.Core.Core
                 CfgRate = source.CfgRate,
                 V5StreamCoreFrames = source.V5StreamCoreFrames,
                 V5StreamCoreFramesMax = source.V5StreamCoreFramesMax,
+                SentencePauseMs = source.SentencePauseMs,
+                BoundaryFadeMs = source.BoundaryFadeMs,
             };
         }
 
