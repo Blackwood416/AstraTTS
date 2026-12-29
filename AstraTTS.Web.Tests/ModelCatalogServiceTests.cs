@@ -826,11 +826,11 @@ namespace AstraTTS.Web.Tests
             var timeoutService = new ModelCatalogService(
                 temp.Config,
                 verifyTimeout: TimeSpan.FromMilliseconds(50),
-                deepVerifyTimeout: TimeSpan.FromSeconds(5),
+                deepVerifyTimeout: TimeSpan.FromSeconds(10),
                 cache: new ModelCatalogCache(),
                 optionsVerifier: async (_, options, ct) =>
                 {
-                    await Task.Delay(150, ct);
+                    await Task.Delay(options.CheckValues ? 250 : 5000, ct);
                     return ValidV2Result();
                 });
 

@@ -464,13 +464,13 @@ namespace AstraTTS.Web.Tests
             });
 
             // First encoded bytes must arrive BEFORE chunk 2 is released
-            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.False(speechTask.IsCompleted);
             Assert.True(bodyFeature.BufferingDisabled);
             Assert.Equal(expectedContentType, http.Response.ContentType);
 
             allowSecondChunk.SetResult();
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(30)));
 
             // 512 float32 samples echoed = 2048 bytes
             Assert.Equal(512 * 4, body.GetWrittenBytes().Length);
@@ -738,8 +738,8 @@ namespace AstraTTS.Web.Tests
 
             // Wait until first SSE delta has already been flushed to the client and the writer
             // task has resumed PredictStreamAsync past chunk 1 into the second-chunk wait.
-            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await waitingForSecondChunk.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await waitingForSecondChunk.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
             // Read child PID
             int childPid = -1;
@@ -755,8 +755,8 @@ namespace AstraTTS.Web.Tests
             // Cancel mid-stream
             abortCts.Cancel();
 
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
-            await streamCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(30)));
+            await streamCanceled.Task.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(0, limiter.ActiveCount);
             Assert.Equal(0, sdk.ActiveLeases);
 

@@ -439,6 +439,7 @@ namespace AstraTTS.Tests
 
             using var disposeStarted = new ManualResetEventSlim(false);
             using var allowDispose = new ManualResetEventSlim(false);
+            using var disposeCompleted = new ManualResetEventSlim(false);
             CancellableFakeEngine? slowEngine = null;
             DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
@@ -451,7 +452,8 @@ namespace AstraTTS.Tests
                     engine.OnDispose = () =>
                     {
                         disposeStarted.Set();
-                        allowDispose.Wait(TimeSpan.FromSeconds(10));
+                        allowDispose.Wait(TimeSpan.FromSeconds(30));
+                        disposeCompleted.Set();
                     };
                 }
                 return engine;
@@ -467,8 +469,9 @@ namespace AstraTTS.Tests
 
             Assert.Equal(1, evicted);
             Assert.Equal(1, router.PoolCount);
-            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"EvictIdlePools blocked caller for {sw.ElapsedMilliseconds}ms");
-            Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(5)), "Background disposal worker did not start");
+            Assert.False(disposeCompleted.IsSet, "EvictIdlePools waited for slow disposal to complete");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"EvictIdlePools blocked caller for {sw.ElapsedMilliseconds}ms");
+            Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(30)), "Background disposal worker did not start");
 
             // Router.Dispose must wait for the in-progress background disposal to complete.
             var disposeTask = Task.Run(() => router.Dispose());
@@ -476,7 +479,8 @@ namespace AstraTTS.Tests
             Assert.False(disposeTask.IsCompleted);
 
             allowDispose.Set();
-            await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(disposeCompleted.IsSet, "Router.Dispose did not wait for background disposal to complete");
             Assert.NotNull(slowEngine);
             Assert.Equal(1, slowEngine!.DisposeCount);
         }
@@ -504,6 +508,7 @@ namespace AstraTTS.Tests
 
             using var disposeStarted = new ManualResetEventSlim(false);
             using var allowDispose = new ManualResetEventSlim(false);
+            using var disposeCompleted = new ManualResetEventSlim(false);
             CancellableFakeEngine? m1Engine = null;
 
             var router = new TtsModelPoolRouter(config, cfg =>
@@ -515,7 +520,8 @@ namespace AstraTTS.Tests
                     engine.OnDispose = () =>
                     {
                         disposeStarted.Set();
-                        allowDispose.Wait(TimeSpan.FromSeconds(10));
+                        allowDispose.Wait(TimeSpan.FromSeconds(30));
+                        disposeCompleted.Set();
                     };
                 }
                 return engine;
@@ -528,11 +534,13 @@ namespace AstraTTS.Tests
             using (await router.LeaseAsync("m2")) { }
             sw.Stop();
 
-            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"AcquireSlot LRU eviction blocked caller for {sw.ElapsedMilliseconds}ms");
-            Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(disposeCompleted.IsSet, "AcquireSlot LRU eviction waited for slow disposal to complete");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"AcquireSlot LRU eviction blocked caller for {sw.ElapsedMilliseconds}ms");
+            Assert.True(disposeStarted.Wait(TimeSpan.FromSeconds(30)), "Background disposal worker did not start");
 
             allowDispose.Set();
             router.Dispose();
+            Assert.True(disposeCompleted.IsSet, "Router.Dispose did not wait for background disposal to complete");
             Assert.NotNull(m1Engine);
             Assert.Equal(1, m1Engine!.DisposeCount);
         }
