@@ -331,7 +331,7 @@ namespace AstraTTS.Core.Core
             return (ge, geAdvanced);
         }
 
-        public long[] RunT2S(long[] textSeq, float[,] textBert, long[] refSeq, float[,] refBert, float[] sslContent, PhoneLanguage[]? languageTags = null, TtsOptions? options = null)
+        public virtual long[] RunT2S(long[] textSeq, float[,] textBert, long[] refSeq, float[,] refBert, float[] sslContent, PhoneLanguage[]? languageTags = null, TtsOptions? options = null)
         {
             options = ApplyConfig(options);
             if (_t2sEncoder == null || _firstStageDecoder == null || _stageDecoder == null)
@@ -707,7 +707,7 @@ namespace AstraTTS.Core.Core
         /// <summary>
         /// 异步流式 T2S：输出 token chunks 而不是 audio，vocoder 由调用方在独立线程处理
         /// </summary>
-        public void RunT2SStreamingTokens(
+        public virtual void RunT2SStreamingTokens(
             long[] textSeq, float[,] textBert,
             long[] refSeq, float[,] refBert, float[] sslContent,
             int chunkSize,
@@ -890,7 +890,7 @@ namespace AstraTTS.Core.Core
         }
 
 
-        public float[] RunVocoder(long[] textSeq, long[] predSemantic, float[] refAudio32k, out int audioLength, float[]? ge = null, float[]? geAdvanced = null, float speed = 1.0f)
+        public virtual float[] RunVocoder(long[] textSeq, long[] predSemantic, float[] refAudio32k, out int audioLength, float[]? ge = null, float[]? geAdvanced = null, float speed = 1.0f)
         {
             if (_vocoder == null) throw new InvalidOperationException("Vocoder not loaded.");
             audioLength = 0;
@@ -974,7 +974,7 @@ namespace AstraTTS.Core.Core
             return result;
         }
 
-        public void ReturnAudioBuffer(float[] buffer)
+        public virtual void ReturnAudioBuffer(float[] buffer)
         {
             if (buffer != null) ArrayPool<float>.Shared.Return(buffer);
         }

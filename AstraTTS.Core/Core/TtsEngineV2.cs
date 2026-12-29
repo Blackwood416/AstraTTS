@@ -804,6 +804,7 @@ namespace AstraTTS.Core.Core
         public async Task<TtsResult> PredictAsync(string text, TtsOptions options, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var (sentencePauseMs, boundaryFadeMs) = AudioBoundaryStitcher.ResolveSettings(options, _config);
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
             // 1. 标点归一化并切分句子（与 V1 保持一致，语言路由交由分段 G2P 处理）
@@ -833,18 +834,26 @@ namespace AstraTTS.Core.Core
                     _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
                 float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-                var audioChunks = new List<float[]>();
-                int totalSamples = 0;
+                var audioUnits = new List<(float[] Audio, AudioBoundaryKind BoundaryBefore)>();
                 int totalTokens = 0;
+                AudioBoundaryKind pendingBoundary = AudioBoundaryKind.None;
 
-                foreach (var sentence in sentences)
+                for (int sentenceIdx = 0; sentenceIdx < sentences.Count; sentenceIdx++)
                 {
+                    var sentence = sentences[sentenceIdx];
+                    if (audioUnits.Count > 0)
+                        pendingBoundary = AudioBoundaryStitcher.CombineBoundary(pendingBoundary, AudioBoundaryKind.Sentence);
+
                     long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     var preparedChunks = PrepareBudgetedChunks(sentence, options, explicitLanguage: null, maxTargetPhones, cancellationToken);
                     _engine.Stats.FrontendMs += System.Diagnostics.Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
 
-                    foreach (var (res, phoneIds, bertFeat) in preparedChunks)
+                    for (int subIdx = 0; subIdx < preparedChunks.Count; subIdx++)
                     {
+                        var (res, phoneIds, bertFeat) = preparedChunks[subIdx];
+                        if (subIdx > 0 && audioUnits.Count > 0)
+                            pendingBoundary = AudioBoundaryStitcher.CombineBoundary(pendingBoundary, AudioBoundaryKind.SubChunk);
+
                         cancellationToken.ThrowIfCancellationRequested();
                         var semanticTokens = _engine.InferTokens(
                             reference.RefPhoneIds, refBert2D,
@@ -872,32 +881,18 @@ namespace AstraTTS.Core.Core
 
                         if (chunkAudio.Length > 0)
                         {
-                            audioChunks.Add(chunkAudio);
-                            totalSamples += chunkAudio.Length;
+                            AudioBoundaryKind boundaryBefore = audioUnits.Count == 0
+                                ? AudioBoundaryKind.None
+                                : pendingBoundary;
+                            audioUnits.Add((chunkAudio, boundaryBefore));
+                            pendingBoundary = AudioBoundaryKind.None;
                         }
                         totalTokens += semanticTokens.Length;
                     }
                 }
 
-                float[] audio;
-                if (audioChunks.Count == 0)
-                {
-                    audio = Array.Empty<float>();
-                }
-                else if (audioChunks.Count == 1)
-                {
-                    audio = audioChunks[0];
-                }
-                else
-                {
-                    audio = new float[totalSamples];
-                    int offset = 0;
-                    foreach (var chunk in audioChunks)
-                    {
-                        Array.Copy(chunk, 0, audio, offset, chunk.Length);
-                        offset += chunk.Length;
-                    }
-                }
+                float[] audio = AudioBoundaryStitcher.StitchBatch(
+                    audioUnits, _engine.SamplingRate, sentencePauseMs, boundaryFadeMs);
 
                 _engine.Stats.AudioSamples = audio.Length;
                 _engine.Stats.SampleRate = _engine.SamplingRate;
@@ -916,6 +911,7 @@ namespace AstraTTS.Core.Core
         public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var (sentencePauseMs, boundaryFadeMs) = AudioBoundaryStitcher.ResolveSettings(options, _config);
             var reference = EnsureReference(options.AvatarId, options.ReferenceId);
 
             _engine.Stats.Reset();
@@ -929,9 +925,13 @@ namespace AstraTTS.Core.Core
                 _engine.MaxKvLen, reference.RefPhoneIds.Length, reference.PromptCodes.Length);
             float[,] refBert2D = ConvertTo2D(reference.RefBert);
 
-            var pendingTexts = new Stack<string>(sentences.Count);
+            var pendingTexts = new Stack<PendingTextSegment>(sentences.Count);
             for (int i = sentences.Count - 1; i >= 0; i--)
-                pendingTexts.Push(sentences[i]);
+                pendingTexts.Push(new PendingTextSegment(
+                    sentences[i],
+                    i == 0 ? AudioBoundaryKind.None : AudioBoundaryKind.Sentence));
+
+            var stitcher = new AudioBoundaryStitcher(_engine.SamplingRate, sentencePauseMs, boundaryFadeMs);
 
             using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             CancellationToken streamToken = streamCts.Token;
@@ -950,14 +950,18 @@ namespace AstraTTS.Core.Core
 
                     _engine.Stats.FrontendMs += current.FrontendMs;
 
+                    bool mayHaveNext = pendingTexts.Count > 0;
+
                     // 在 InferStream 产出当前块音频的同时，后台至多预取下一块（子块或下一句）
-                    if (pendingTexts.Count > 0)
+                    if (mayHaveNext)
                     {
                         lookaheadTask = Task.Run(
                             () => TryPrepareNextStreamChunk(
                                 pendingTexts, options, explicitLanguage: null, maxTargetPhones, streamToken),
                             streamToken);
                     }
+
+                    bool currentProducedAudio = false;
 
                     // V5 的真正流式（上游 stream_v5_windows 的移植）已经在 InferStream 的 v5 分支里，
                     // 这里不再单独退化为整句合成。
@@ -976,20 +980,40 @@ namespace AstraTTS.Core.Core
                     {
                         if (chunk.Length > 0)
                         {
-                            yield return chunk;
+                            currentProducedAudio = true;
+                            float[] ready = stitcher.WriteChunk(chunk, holdBackTail: mayHaveNext);
+                            if (ready.Length > 0)
+                            {
+                                yield return ready;
+                            }
                         }
                     }
 
+                    PreparedStreamChunk? next;
                     if (lookaheadTask == null)
                     {
-                        current = null;
+                        next = null;
                     }
                     else
                     {
                         var pendingTask = lookaheadTask;
                         lookaheadTask = null;
-                        current = await pendingTask.ConfigureAwait(false);
+                        next = await pendingTask.ConfigureAwait(false);
                     }
+
+                    if (currentProducedAudio || next == null)
+                    {
+                        AudioBoundaryKind outgoing = (currentProducedAudio && next != null)
+                            ? next.BoundaryBefore
+                            : AudioBoundaryKind.None;
+                        float[] boundaryChunk = stitcher.CompleteUnit(outgoing);
+                        if (boundaryChunk.Length > 0)
+                        {
+                            yield return boundaryChunk;
+                        }
+                    }
+
+                    current = next;
                 }
             }
             finally
@@ -1022,10 +1046,12 @@ namespace AstraTTS.Core.Core
 
         private sealed record PreparedBertSegment(int StartPhoneIndex, int PhoneCount, int TextLength, RobertaFeatureExtractor.BertInput Input);
 
-        private sealed record PreparedStreamChunk(G2PResult Res, long[] PhoneIds, float[,] Bert, double FrontendMs);
+        private readonly record struct PendingTextSegment(string Text, AudioBoundaryKind BoundaryBefore);
+
+        private sealed record PreparedStreamChunk(G2PResult Res, long[] PhoneIds, float[,] Bert, double FrontendMs, AudioBoundaryKind BoundaryBefore);
 
         private PreparedStreamChunk? TryPrepareNextStreamChunk(
-            Stack<string> pendingTexts,
+            Stack<PendingTextSegment> pendingTexts,
             TtsOptions options,
             string? explicitLanguage,
             int maxTargetPhones,
@@ -1038,27 +1064,33 @@ namespace AstraTTS.Core.Core
             _bertBatcher?.EnterFrontendScope();
             try
             {
+                AudioBoundaryKind accumulatedBoundary = AudioBoundaryKind.None;
                 while (pendingTexts.Count > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    string current = pendingTexts.Pop();
+                    PendingTextSegment segment = pendingTexts.Pop();
+                    AudioBoundaryKind effectiveBoundary = AudioBoundaryStitcher.CombineBoundary(
+                        accumulatedBoundary, segment.BoundaryBefore);
+
                     var (res, phoneIds, prepared, lockElapsedMs, timing) =
-                        PrepareFrontendUnencoded(current, options, explicitLanguage, cancellationToken);
+                        PrepareFrontendUnencoded(segment.Text, options, explicitLanguage, cancellationToken);
                     if (!HasSpeechPhonemes(res))
                     {
+                        accumulatedBoundary = effectiveBoundary;
                         continue;
                     }
 
-                    if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(current, out string left, out string right))
+                    if (phoneIds.Length > maxTargetPhones && TrySplitOversizedChunk(segment.Text, out string left, out string right))
                     {
-                        pendingTexts.Push(right);
-                        pendingTexts.Push(left);
+                        pendingTexts.Push(new PendingTextSegment(right, AudioBoundaryKind.SubChunk));
+                        pendingTexts.Push(new PendingTextSegment(left, effectiveBoundary));
+                        accumulatedBoundary = AudioBoundaryKind.None;
                         continue;
                     }
 
                     float[,] bertFeat = EncodeFrontend(res, prepared, lockElapsedMs, timing, cancellationToken);
                     double frontendMs = Stopwatch.GetElapsedTime(ft0).TotalMilliseconds;
-                    return new PreparedStreamChunk(res, phoneIds, bertFeat, frontendMs);
+                    return new PreparedStreamChunk(res, phoneIds, bertFeat, frontendMs, effectiveBoundary);
                 }
 
                 return null;
