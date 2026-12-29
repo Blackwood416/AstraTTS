@@ -431,6 +431,7 @@ namespace AstraTTS.Tests
             Directory.CreateDirectory(tempDir);
             try
             {
+
                 string vocabPath = Path.Combine(tempDir, "vocab.txt");
                 File.WriteAllText(vocabPath, "ni\tn i\nhao\th ao\n");
                 string pinyinPath = Path.Combine(tempDir, "pinyin.dict");

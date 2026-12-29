@@ -317,12 +317,13 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope = 1f,
         VulkanActivation activation = VulkanActivation.None, float param = 0f)
     {
-        if (activation == VulkanActivation.None && conv.InC % 16 == 0 && conv.OutC % 4 == 0)
+        if ((activation == VulkanActivation.None || activation == VulkanActivation.LeakyRelu) &&
+            conv.InC % 4 == 0 && conv.OutC % 4 == 0)
         {
             float slope = conv.Kernel == 1 ? 1f : leakySlope;
             VulkanVocoderOps.ConvGemm(rec, input, conv.Weight, conv.Bias, conv.Bias, output,
                 frames, (uint)conv.InC, (uint)conv.OutC, (uint)conv.Kernel, (uint)conv.Dilation,
-                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope);
+                (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, slope, activation, param);
             return;
         }
         if (conv.Kernel == 1)
