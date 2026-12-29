@@ -608,6 +608,507 @@ namespace AstraTTS.Web.Tests
             await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var result = await batchTask.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.IsType<EmptyResult>(result);
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, http.Response.StatusCode);
+            Assert.Equal(0, http.Response.Body.Length);
+        }
+
+        [Fact]
+        public async Task PredictBatchStream_ClientAbortBeforeStreamStarts_Returns499()
+        {
+            using var res = new TempModelResources();
+            var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictAsync: async (_, _, ct) =>
+                {
+                    predictEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                    }
+                    finally
+                    {
+                        if (ct.IsCancellationRequested)
+                            observedCancellation.TrySetResult();
+                    }
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            using var abortCts = new CancellationTokenSource();
+            var http = new DefaultHttpContext { RequestAborted = abortCts.Token };
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var req = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest> { new() { Text = "hello" } }
+            };
+
+            var batchTask = controller.PredictBatchStream(req);
+            await predictEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            abortCts.Cancel();
+            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = await batchTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal(499, http.Response.StatusCode);
+            Assert.Equal(0, http.Response.Body.Length);
+        }
+
+        [Fact]
+        public async Task PredictBatchStream_CancelledMidStreamAfterFirstItem_Preserves200AndWrittenEvents()
+        {
+            using var res = new TempModelResources();
+            var secondItemEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(poolCapacity: 1), _ => new FakeShutdownEngine(
+                predictAsync: async (text, _, ct) =>
+                {
+                    if (text == "first")
+                    {
+                        return new TtsResult
+                        {
+                            Audio = new float[] { 0.1f, -0.1f },
+                            TokenCount = 2,
+                            SampleRate = 32000
+                        };
+                    }
+
+                    secondItemEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                    }
+                    finally
+                    {
+                        if (ct.IsCancellationRequested)
+                            observedCancellation.TrySetResult();
+                    }
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            var firstItemWritten = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var body = new TrackingMemoryStream(written =>
+            {
+                if (written.Contains("\"type\":\"item\"", StringComparison.Ordinal))
+                    firstItemWritten.TrySetResult();
+            });
+            var http = new DefaultHttpContext();
+            http.Response.Body = body;
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var req = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest>
+                {
+                    new() { Text = "first" },
+                    new() { Text = "second" }
+                }
+            };
+
+            var batchTask = controller.PredictBatchStream(req);
+            await secondItemEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstItemWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            lifetime.TriggerStopping();
+            timeProvider.Advance(TimeSpan.FromSeconds(10));
+            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = await batchTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal(StatusCodes.Status200OK, http.Response.StatusCode);
+            string ndjson = body.GetWrittenText();
+            Assert.Contains("\"type\":\"start\"", ndjson, StringComparison.Ordinal);
+            Assert.Contains("\"type\":\"item\"", ndjson, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"type\":\"done\"", ndjson, StringComparison.Ordinal);
+        }
+
+        private sealed class TrackingMemoryStream : Stream
+        {
+            private readonly object _lock = new();
+            private readonly MemoryStream _inner = new();
+            private readonly Action<string> _onWrite;
+
+            public TrackingMemoryStream(Action<string> onWrite)
+            {
+                _onWrite = onWrite;
+            }
+
+            public string GetWrittenText()
+            {
+                lock (_lock)
+                {
+                    return Encoding.UTF8.GetString(_inner.ToArray());
+                }
+            }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length { get { lock (_lock) return _inner.Length; } }
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                string chunk;
+                lock (_lock)
+                {
+                    _inner.Write(buffer, offset, count);
+                    chunk = Encoding.UTF8.GetString(buffer, offset, count);
+                }
+                _onWrite(chunk);
+            }
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string chunk;
+                lock (_lock)
+                {
+                    _inner.Write(buffer.Span);
+                    chunk = Encoding.UTF8.GetString(buffer.Span);
+                }
+                _onWrite(chunk);
+                return ValueTask.CompletedTask;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    lock (_lock) _inner.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        [Fact]
+        public async Task Predict_StaysAliveDuringGracePeriodAndCancelsWhenDrainExpires_Returns503()
+        {
+            using var res = new TempModelResources();
+            var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictAsync: async (_, _, ct) =>
+                {
+                    predictEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                    }
+                    finally
+                    {
+                        if (ct.IsCancellationRequested)
+                            observedCancellation.TrySetResult();
+                    }
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            var http = new DefaultHttpContext();
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var predictTask = controller.Predict(new TtsRequest { Text = "hello" });
+            await predictEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            lifetime.TriggerStopping();
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            Assert.False(predictTask.IsCompleted);
+            Assert.False(observedCancellation.Task.IsCompleted);
+
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = Assert.IsType<ObjectResult>(await predictTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+        }
+
+        [Fact]
+        public async Task Predict_ClientAbortAndDrainExpired_Prefers499()
+        {
+            using var res = new TempModelResources();
+            var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictAsync: async (_, _, ct) =>
+                {
+                    predictEntered.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            using var abortCts = new CancellationTokenSource();
+            var http = new DefaultHttpContext { RequestAborted = abortCts.Token };
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var predictTask = controller.Predict(new TtsRequest { Text = "hello" });
+            await predictEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            abortCts.Cancel();
+            lifetime.TriggerStopping();
+            timeProvider.Advance(TimeSpan.FromSeconds(10));
+
+            var result = await predictTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal(499, http.Response.StatusCode);
+        }
+
+        [Fact]
+        public async Task PredictBatch_StaysAliveDuringGracePeriodAndCancelsWhenDrainExpires_Returns503()
+        {
+            using var res = new TempModelResources();
+            var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictAsync: async (_, _, ct) =>
+                {
+                    predictEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                    }
+                    finally
+                    {
+                        if (ct.IsCancellationRequested)
+                            observedCancellation.TrySetResult();
+                    }
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            var http = new DefaultHttpContext();
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var req = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest> { new() { Text = "hello" } }
+            };
+
+            var batchTask = controller.PredictBatch(req);
+            await predictEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            lifetime.TriggerStopping();
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            Assert.False(batchTask.IsCompleted);
+            Assert.False(observedCancellation.Task.IsCompleted);
+
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = Assert.IsType<ObjectResult>(await batchTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+        }
+
+        [Fact]
+        public async Task PredictBatch_ClientAbort_Returns499()
+        {
+            using var res = new TempModelResources();
+            var predictEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                predictAsync: async (_, _, ct) =>
+                {
+                    predictEntered.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return new TtsResult { Audio = Array.Empty<float>(), SampleRate = 32000 };
+                }));
+            await sdk.InitializeAsync();
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            using var abortCts = new CancellationTokenSource();
+            var http = new DefaultHttpContext { RequestAborted = abortCts.Token };
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var req = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest> { new() { Text = "hello" } }
+            };
+
+            var batchTask = controller.PredictBatch(req);
+            await predictEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            abortCts.Cancel();
+            var result = await batchTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal(499, http.Response.StatusCode);
+        }
+
+        [Fact]
+        public async Task CreateStreamSession_ColdModelLoad_CancelsWhenDrainExpires_Returns503WithRetryAfter()
+        {
+            using var res = new TempModelResources();
+            var loadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Do NOT pre-initialize SDK so GetSamplingRateAsync triggers a cold model load.
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                loadAsync: async (_, ct) =>
+                {
+                    loadEntered.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    finally
+                    {
+                        if (ct.IsCancellationRequested)
+                            observedCancellation.TrySetResult();
+                    }
+                }));
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            var http = new DefaultHttpContext();
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var createTask = controller.CreateStreamSession(new TtsRequest { Text = "hello" });
+            await loadEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Shutdown begins after initial IsShuttingDown check passed.
+            lifetime.TriggerStopping();
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            Assert.False(createTask.IsCompleted);
+            Assert.False(observedCancellation.Task.IsCompleted);
+
+            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = Assert.IsType<ObjectResult>(await createTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+            Assert.Equal("5", http.Response.Headers.RetryAfter.ToString());
+        }
+
+        [Fact]
+        public async Task CreateStreamSession_ColdModelLoad_ClientAbort_Returns499()
+        {
+            using var res = new TempModelResources();
+            var loadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var sdk = new AstraTtsSdk(res.CreateConfig(), _ => new FakeShutdownEngine(
+                loadAsync: async (_, ct) =>
+                {
+                    loadEntered.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                }));
+
+            using var lifetime = new FakeHostApplicationLifetime();
+            var timeProvider = new ManualTimerTimeProvider();
+            using var coordinator = new ShutdownCoordinator(
+                lifetime,
+                new ShutdownOptions { DrainGracePeriodSeconds = 10, HostShutdownTimeoutSeconds = 30 },
+                NullLogger<ShutdownCoordinator>.Instance,
+                timeProvider);
+            using var sessionManager = new StreamSessionManager(coordinator);
+
+            using var abortCts = new CancellationTokenSource();
+            var http = new DefaultHttpContext { RequestAborted = abortCts.Token };
+            http.Response.Body = new MemoryStream();
+            var controller = new TtsController(sdk, sessionManager, null, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var createTask = controller.CreateStreamSession(new TtsRequest { Text = "hello" });
+            await loadEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            abortCts.Cancel();
+            var result = await createTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal(499, http.Response.StatusCode);
         }
 
         [Fact]
