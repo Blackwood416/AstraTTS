@@ -568,16 +568,13 @@ namespace AstraTTS.Tests
         [Fact]
         public async Task InferStream_V5Window1RunsSynchronouslyAtFullThreads_SubsequentWindowsOverlapCapped_AudioIdentical()
         {
-            string? prevOverlapEnv = Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS");
-            try
-            {
-                // Initialize NativeBlas with at least 4 threads so we can clearly observe uncapped vs capped (=1).
-                NativeBlas.Initialize(4);
-                int fullThreads = NativeBlas.Threads;
-                Assert.True(fullThreads >= 2, $"Expected at least 2 NativeBlas threads, got {fullThreads}");
-                Environment.SetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS", "1");
+            // Initialize NativeBlas with at least 4 threads so we can clearly observe uncapped vs capped (=1).
+            using var blasScope = GlobalTestStateScope.SetNativeBlasThreads(4);
+            int fullThreads = NativeBlas.Threads;
+            Assert.True(fullThreads >= 2, $"Expected at least 2 NativeBlas threads, got {fullThreads}");
+            using var envScope = GlobalTestStateScope.SetEnv("ASTRATTS_V5_OVERLAP_THREADS", "1");
 
-                const int totalTokens = 12; // 48 frames -> Window 1 (cursor 0->8), Window 2+ (cursor > 0), EOS
+            const int totalTokens = 12; // 48 frames -> Window 1 (cursor 0->8), Window 2+ (cursor > 0), EOS
                 var refPhones = new long[] { 1, 2 };
                 var targetPhones = new long[] { 3, 4, 5 };
                 var bert = new float[1024, targetPhones.Length];
@@ -637,11 +634,6 @@ namespace AstraTTS.Tests
                 float[] syncAudio = syncChunks.SelectMany(c => c).ToArray();
                 Assert.Equal(syncAudio.Length, pipeAudio.Length);
                 Assert.Equal(syncAudio, pipeAudio);
-            }
-            finally
-            {
-                Environment.SetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS", prevOverlapEnv);
-            }
         }
     }
 }

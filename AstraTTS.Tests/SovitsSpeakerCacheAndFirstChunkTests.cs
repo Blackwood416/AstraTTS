@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Collection("SyntheticSafetensors")]
     public class SovitsSpeakerCacheAndFirstChunkTests : IDisposable
     {
         private readonly string _tempDir;
@@ -370,11 +371,8 @@ namespace AstraTTS.Tests
         [Fact]
         public async Task InferStream_DefaultFirstChunkIsFullChunk_AndChunk1RunsSynchronouslyWithFullThreads()
         {
-            string? prevFirstChunk = Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK");
-            Environment.SetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK", null);
-            try
-            {
-                using var engine = new InferenceEngineV2();
+            using var envScope = GlobalTestStateScope.SetEnv("ASTRATTS_V2_FIRST_CHUNK", null);
+            using var engine = new InferenceEngineV2();
                 var encoder = new FakeGptEncoder();
                 var step = new FakeGptStep(totalTokensBeforeEos: 55);
                 var sovits = new RecordingThreadedSovits();
@@ -419,11 +417,6 @@ namespace AstraTTS.Tests
                 Assert.Equal(8, sovits.PushRecords[2].CodeCount);
                 Assert.Equal(56, sovits.PushRecords.Sum(r => r.CodeCount));
                 Assert.NotEmpty(emitted);
-            }
-            finally
-            {
-                Environment.SetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK", prevFirstChunk);
-            }
         }
 
         private static void SetPrivateField(object target, string fieldName, object? value)

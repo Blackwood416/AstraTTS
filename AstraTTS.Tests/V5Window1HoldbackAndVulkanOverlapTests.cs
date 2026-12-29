@@ -411,15 +411,12 @@ namespace AstraTTS.Tests
         [Fact]
         public async Task InferStream_VulkanActive_Window1OverlapsGptStepWithoutThreadCap_AndMatchesSyncAudio()
         {
-            string? prevOverlapEnv = Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS");
-            try
-            {
-                NativeBlas.Initialize(4);
-                int fullThreads = NativeBlas.Threads;
-                Assert.True(fullThreads >= 2);
-                Environment.SetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS", "1");
+            using var blasScope = GlobalTestStateScope.SetNativeBlasThreads(4);
+            int fullThreads = NativeBlas.Threads;
+            Assert.True(fullThreads >= 2);
+            using var envScope = GlobalTestStateScope.SetEnv("ASTRATTS_V5_OVERLAP_THREADS", "1");
 
-                // 20 tokens = 80 frames; core=8, maxCore=8, lookahead=4, holdback=8 -> multiple windows.
+            // 20 tokens = 80 frames; core=8, maxCore=8, lookahead=4, holdback=8 -> multiple windows.
                 const int totalTokens = 20;
                 using var window1Started = new ManualResetEventSlim(false);
                 using var allowWindow1Finish = new ManualResetEventSlim(false);
@@ -515,17 +512,12 @@ namespace AstraTTS.Tests
                 float[] syncAudio = syncChunks.SelectMany(c => c).ToArray();
                 Assert.Equal(totalTokens * 4 * 480, vkAudio.Length);
                 Assert.Equal(syncAudio, vkAudio);
-            }
-            finally
-            {
-                Environment.SetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS", prevOverlapEnv);
-            }
         }
 
         [Fact]
         public async Task PushAsync_SkipsNativeBlasThreadCap_WhenVulkanAcousticModulesAreActive()
         {
-            NativeBlas.Initialize(4);
+            using var blasScope = GlobalTestStateScope.SetNativeBlasThreads(4);
             int fullThreads = NativeBlas.Threads;
             Assert.True(fullThreads >= 2);
 

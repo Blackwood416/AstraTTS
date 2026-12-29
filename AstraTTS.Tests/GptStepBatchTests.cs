@@ -15,6 +15,7 @@ namespace AstraTTS.Tests
     /// <summary>
     /// V5 quantized gpt_step batch parity tests (real weights; requires ASTRATTS_V5_MODELS or repo v5opt).
     /// </summary>
+    [Collection("SyntheticSafetensors")]
     public class GptStepBatchTests
     {
         private static readonly string ProjectDir =

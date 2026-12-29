@@ -7,6 +7,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Collection("SyntheticSafetensors")]
     [Trait("Category", "PortableCpu")]
     public class NativeInferenceKernelTests
     {

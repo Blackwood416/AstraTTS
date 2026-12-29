@@ -96,10 +96,9 @@ namespace AstraTTS.Tests
         public void SafetensorsGptStep_StepBatch_LowThreadCount_MatchesSingleStepBitForBit(int stepThreads)
         {
             string path = SyntheticSafetensorsBuilder.WriteGptStep(_tempDir, seed: 200 + stepThreads);
-            string? prevThreads = Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS");
             try
             {
-                Environment.SetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS", stepThreads.ToString());
+                using var envScope = GlobalTestStateScope.SetEnv("ASTRATTS_GPT_STEP_THREADS", stepThreads.ToString());
                 using var single = SafetensorsGptStep.Load(path, 1);
                 using var batched = SafetensorsGptStep.Load(path, 4);
 
@@ -157,7 +156,6 @@ namespace AstraTTS.Tests
             }
             finally
             {
-                Environment.SetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS", prevThreads);
                 try { File.Delete(path); } catch { }
             }
         }
@@ -170,10 +168,9 @@ namespace AstraTTS.Tests
         public void SafetensorsGptStepF32_StepAndBatch_MatchesSingleStep()
         {
             string path = SyntheticSafetensorsBuilder.WriteGptStepF32(_tempDir, seed: 210);
-            string? prevThreads = Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS");
             try
             {
-                Environment.SetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS", "3");
+                using var envScope = GlobalTestStateScope.SetEnv("ASTRATTS_GPT_STEP_THREADS", "3");
                 using var single = SafetensorsGptStepF32.Load(path, 1);
                 using var batched = SafetensorsGptStepF32.Load(path, 4);
 
@@ -207,7 +204,6 @@ namespace AstraTTS.Tests
             }
             finally
             {
-                Environment.SetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS", prevThreads);
                 try { File.Delete(path); } catch { }
             }
         }

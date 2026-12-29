@@ -11,6 +11,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Collection("SyntheticSafetensors")]
     public class KvCachePoolAndStepReuseTests
     {
         private const int Layers = 24;
