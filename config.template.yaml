@@ -128,6 +128,7 @@ PoolCapacity: 4
 # MaxConsecutiveHighPriorityLeases: 4   # 防饥饿：Normal 非空时最多连续放行 High 的次数
 # MaxBatchConcurrency: 0                # 单次 batch 最大并发租约数（<=0 自动取 PoolCapacity）
 # MaxConcurrentFfmpeg: 2                # OpenAI 端点并发 ffmpeg 子进程上限
+# MaxFfmpegQueueDepth: 16               # OpenAI 端点等待 ffmpeg 编码槽位的最大队列深度（0=全忙立即429；<0=不限）
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
 # 多模型空闲池回收超时（秒）；0 = 不回收。启用后将定期回收空闲非默认模型以释放内存（默认模型始终保留）

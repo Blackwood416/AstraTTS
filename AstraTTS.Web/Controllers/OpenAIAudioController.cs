@@ -162,6 +162,21 @@ namespace AstraTTS.Web.Controllers
             if (avatarId == null)
                 return OpenAIError(400, $"unknown voice '{request.Voice}'", "invalid_request_error", "voice");
 
+            bool requiresFfmpeg = format is "mp3" or "opus" or "aac" or "flac";
+            if (requiresFfmpeg)
+            {
+                try
+                {
+                    _ffmpegLimiter.ThrowIfQueueFull();
+                }
+                catch (TtsQueueFullException ex)
+                {
+                    if (Response.HasStarted) return new EmptyResult();
+                    Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                    return OpenAIError(429, ex.Message, "rate_limit_error", null);
+                }
+            }
+
             var options = new TtsOptions
             {
                 Speed = speed,
@@ -232,8 +247,12 @@ namespace AstraTTS.Web.Controllers
             int sourceRate = result.SampleRate > 0 ? result.SampleRate : _sdk.SamplingRate;
             // OpenAI Audio 的 wav/pcm 约定为 24 kHz mono 16-bit；统一重采样到 24 kHz。
             float[] audio24k = ResampleTo24k(result.Audio, sourceRate);
-            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            Response.Headers.Append("X-Audio-Duration", (audio24k.Length / 24000.0).ToString("F3"));
+            double audioDurationSeconds = audio24k.Length / 24000.0;
+            if (!ReferenceEquals(audio24k, result.Audio))
+            {
+                result.Audio = Array.Empty<float>();
+            }
+            result = null!;
 
             byte[] payload;
             string contentType;
@@ -309,6 +328,13 @@ namespace AstraTTS.Web.Controllers
                     : OpenAIErrorResponses.GenericServerErrorMessage;
                 return OpenAIError(500, message, OpenAIErrorResponses.ServerError, "response_format");
             }
+
+            Response.Headers.Append(
+                "X-Synthesis-Time",
+                sw.Elapsed.TotalMilliseconds.ToString("F2", CultureInfo.InvariantCulture));
+            Response.Headers.Append(
+                "X-Audio-Duration",
+                audioDurationSeconds.ToString("F3", CultureInfo.InvariantCulture));
 
             return File(payload, contentType, $"speech.{extension}");
         }

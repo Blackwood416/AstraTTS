@@ -500,6 +500,12 @@ namespace AstraTTS.Core.Config
         public int MaxConcurrentFfmpeg { get; set; } = 2;
 
         /// <summary>
+        /// OpenAI Audio 端点（/v1/audio/speech）等待 ffmpeg 编码槽位的最大队列深度。默认 16。
+        /// 设为 0 表示 ffmpeg 槽位全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int MaxFfmpegQueueDepth { get; set; } = 16;
+
+        /// <summary>
         /// 是否复用内存（共享模型 Session）。默认为 true。
         /// </summary>
         public bool ReuseMemory { get; set; } = true;
@@ -1137,6 +1143,7 @@ namespace AstraTTS.Core.Config
                 MaxConsecutiveHighPriorityLeases = MaxConsecutiveHighPriorityLeases,
                 MaxBatchConcurrency = MaxBatchConcurrency,
                 MaxConcurrentFfmpeg = MaxConcurrentFfmpeg,
+                MaxFfmpegQueueDepth = MaxFfmpegQueueDepth,
                 ReuseMemory = ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = MaxLoadedModels,

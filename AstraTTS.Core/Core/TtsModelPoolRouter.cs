@@ -684,6 +684,7 @@ namespace AstraTTS.Core.Core
                 MaxConsecutiveHighPriorityLeases = source.MaxConsecutiveHighPriorityLeases,
                 MaxBatchConcurrency = source.MaxBatchConcurrency,
                 MaxConcurrentFfmpeg = source.MaxConcurrentFfmpeg,
+                MaxFfmpegQueueDepth = source.MaxFfmpegQueueDepth,
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = source.MaxLoadedModels,
