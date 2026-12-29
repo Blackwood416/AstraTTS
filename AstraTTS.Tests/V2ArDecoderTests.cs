@@ -400,7 +400,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task InferStream_NonNativeRetry_Step0Eos_SkipsStep_AndReturnsBuffersOnce()
+        public async Task InferStream_NonUnitSpeed_Step0Eos_UsesNativeStream_SkipsStep_AndReturnsBuffersOnce()
         {
             using var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 8, arrayLength: KvCacheLen);
             using var engine = new InferenceEngineV2();
@@ -422,18 +422,21 @@ namespace AstraTTS.Tests
             var prompts = new long[] { 5, 6 };
             var referSpec = new float[1025, 4];
 
-            // speed != 1.0f disables native stream and exercises retry loop.
-            await Assert.ThrowsAsync<Exception>(async () =>
+            // speed != 1.0f keeps native SoVITS stream active (maxRetries=1, no KV cache cloning).
+            var chunks = new List<float[]>();
+            await foreach (var chunk in engine.InferStream(
+                refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
+                options: new TtsOptions { MaxRetries = 3, Speed = 1.2f }, topK: 1, temperature: 1.0f, speed: 1.2f))
             {
-                await foreach (var _ in engine.InferStream(
-                    refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
-                    options: new TtsOptions { MaxRetries = 3, Speed = 1.2f }, topK: 1, temperature: 1.0f, speed: 1.2f))
-                {
-                }
-            });
+                chunks.Add(chunk);
+            }
 
             Assert.Empty(step.ReceivedTokens);
             Assert.Empty(sovits.SynthesizeCalls);
+            Assert.Single(sovits.StreamPushes);
+            Assert.Empty(sovits.StreamPushes[0].Codes);
+            Assert.True(sovits.StreamPushes[0].IsFinal);
+            Assert.Empty(chunks);
             Assert.Equal(2, pool.Count);
         }
 

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
@@ -1136,6 +1137,7 @@ namespace AstraTTS.Core.Core
             V5PromptState? v5Prompt = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            SemanticTokenResampler.ValidateSpeed(speed);
             options = ApplyConfig(options);
             var v5PromptState = v5Prompt ?? _v5PromptState;
             if (_gptEncoderBackend == null || _gptStepBackend == null || (!_isV5 && _sovitsBackend == null))
@@ -1196,8 +1198,9 @@ namespace AstraTTS.Core.Core
                 int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
                 // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
                 // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
-                bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null && Math.Abs(speed - 1f) <= 0.01f;
-                bool useV5NativeStream = _isV5 && Math.Abs(speed - 1f) <= 0.01f;
+                // 变速通过增量语义 token 重采样在原生流式路径内完成，不再退化到旧的非 native 整前缀重算路径。
+                bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null;
+                bool useV5NativeStream = _isV5;
                 int maxRetries = (useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
                 int retryCount = 0;
                 bool emittedAnyAudio = false;
@@ -1226,7 +1229,8 @@ namespace AstraTTS.Core.Core
                         CoreFrames = options.V5StreamCoreFrames,
                         MaxCoreFrames = options.V5StreamCoreFramesMax,
                         SampleSteps = options.SampleSteps,
-                        CfgRate = options.CfgRate
+                        CfgRate = options.CfgRate,
+                        Speed = speed
                     }, v5PromptState);
                     DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                              $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
@@ -1250,6 +1254,11 @@ namespace AstraTTS.Core.Core
                         {
                             sovitsStream = _sovitsBackend!.CreateStream(phonemeIds, flatReferSpec!, referSpec.GetLength(1), svEmb, noiseScale);
                         }
+                        SemanticTokenResampler? sovitsResampler = useNativeSovitsStream && !SemanticTokenResampler.IsUnitSpeed(speed)
+                            ? new SemanticTokenResampler(speed)
+                            : null;
+                        List<long>? sovitsResampledTokens = sovitsResampler != null ? new List<long>() : null;
+                        int sovitsFedRawTokens = 0;
                         int sovitsEmittedTokens = 0;
                         bool sovitsFinalized = false;
                         int sovitsOverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_SOVITS_THREADS"), out int svt) && svt >= 0
@@ -1351,6 +1360,22 @@ namespace AstraTTS.Core.Core
                             }
                             else if (sovitsStream != null)
                             {
+                                if (sovitsResampler != null)
+                                {
+                                    int rawDeltaCount = validTokens.Count - sovitsFedRawTokens;
+                                    if (rawDeltaCount > 0 || (isEOS && !sovitsResampler.IsFinalized))
+                                    {
+                                        var rawSpan = rawDeltaCount > 0
+                                            ? CollectionsMarshal.AsSpan(validTokens).Slice(sovitsFedRawTokens, rawDeltaCount)
+                                            : ReadOnlySpan<long>.Empty;
+                                        var stretchedDelta = sovitsResampler.Push(rawSpan, isEOS);
+                                        if (stretchedDelta.Length > 0)
+                                            sovitsResampledTokens!.AddRange(stretchedDelta);
+                                        sovitsFedRawTokens = validTokens.Count;
+                                    }
+                                }
+                                var sovitsSourceTokens = sovitsResampledTokens ?? validTokens;
+
                                 if (streamPipeline)
                                 {
                                     if (pendingSovits != null && pendingSovits.IsCompleted)
@@ -1363,7 +1388,7 @@ namespace AstraTTS.Core.Core
                                     }
                                     if (pendingSovits == null)
                                     {
-                                        int validCount = validTokens.Count;
+                                        int validCount = sovitsSourceTokens.Count;
                                         int targetChunk = !sovitsFirstEmitted
                                             ? sovitsFirstChunk
                                             : (sovitsLocalCalls == 1 ? sovitsFirstChunk : chunkSize);
@@ -1374,7 +1399,7 @@ namespace AstraTTS.Core.Core
                                             if (deltaCount > 0)
                                             {
                                                 deltaTokens = new long[deltaCount];
-                                                validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                                sovitsSourceTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
                                             }
                                             else
                                             {
@@ -1426,7 +1451,7 @@ namespace AstraTTS.Core.Core
                                 }
                                 else
                                 {
-                                    int validCount = validTokens.Count;
+                                    int validCount = sovitsSourceTokens.Count;
                                     int deltaCount = validCount - sovitsEmittedTokens;
                                     if (deltaCount > 0 || isEOS)
                                     {
@@ -1434,7 +1459,7 @@ namespace AstraTTS.Core.Core
                                         if (deltaCount > 0)
                                         {
                                             deltaTokens = new long[deltaCount];
-                                            validTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
+                                            sovitsSourceTokens.CopyTo(sovitsEmittedTokens, deltaTokens, 0, deltaCount);
                                         }
                                         else
                                         {
@@ -1516,12 +1541,24 @@ namespace AstraTTS.Core.Core
                         {
                             if (sovitsStream is IThreadedVitsStream tsFlush)
                                 tsFlush.MaxThreads = 0;
-                            int tailDeltaCount = validTokens.Count - sovitsEmittedTokens;
+                            if (sovitsResampler != null && (validTokens.Count > sovitsFedRawTokens || !sovitsResampler.IsFinalized))
+                            {
+                                int rawTailCount = validTokens.Count - sovitsFedRawTokens;
+                                var rawTailSpan = rawTailCount > 0
+                                    ? CollectionsMarshal.AsSpan(validTokens).Slice(sovitsFedRawTokens, rawTailCount)
+                                    : ReadOnlySpan<long>.Empty;
+                                var stretchedTail = sovitsResampler.Push(rawTailSpan, true);
+                                if (stretchedTail.Length > 0)
+                                    sovitsResampledTokens!.AddRange(stretchedTail);
+                                sovitsFedRawTokens = validTokens.Count;
+                            }
+                            var sovitsSourceTokens = sovitsResampledTokens ?? validTokens;
+                            int tailDeltaCount = sovitsSourceTokens.Count - sovitsEmittedTokens;
                             long[] delta;
                             if (tailDeltaCount > 0)
                             {
                                 delta = new long[tailDeltaCount];
-                                validTokens.CopyTo(sovitsEmittedTokens, delta, 0, tailDeltaCount);
+                                sovitsSourceTokens.CopyTo(sovitsEmittedTokens, delta, 0, tailDeltaCount);
                             }
                             else
                             {
@@ -1773,7 +1810,8 @@ namespace AstraTTS.Core.Core
         public float[] RunSoVITS(long[] predSemantic, long[] textSeq, float[,] referSpec, float[]? svEmb, float noiseScale = 0.35f, float speed = 1.0f, int? sampleSteps = null, float? cfgRate = null, V5PromptState? v5Prompt = null, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (Math.Abs(speed - 1.0f) > 0.01f)
+            SemanticTokenResampler.ValidateSpeed(speed);
+            if (!SemanticTokenResampler.IsUnitSpeed(speed))
             {
                 DebugLog($"执行语义 Token 插值变速: {speed}x");
                 predSemantic = StretchSemanticTokens(predSemantic, speed);
@@ -2642,17 +2680,7 @@ namespace AstraTTS.Core.Core
         }
 
         private long[] StretchSemanticTokens(long[] tokens, float speed)
-        {
-            if (tokens == null || tokens.Length == 0) return tokens!;
-            int newLen = Math.Max(1, (int)Math.Round(tokens.Length / speed));
-            long[] result = new long[newLen];
-            for (int i = 0; i < newLen; i++)
-            {
-                int oldIdx = (int)Math.Floor(i * speed);
-                result[i] = tokens[Math.Min(oldIdx, tokens.Length - 1)];
-            }
-            return result;
-        }
+            => SemanticTokenResampler.Stretch(tokens, speed);
 
         /// <summary>
         /// 根据音素的语种属性动态计算最小预期 Token 数量。
