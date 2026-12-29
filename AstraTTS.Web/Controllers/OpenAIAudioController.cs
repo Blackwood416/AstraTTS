@@ -1,16 +1,17 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json.Serialization;
 using AstraTTS.Core.Core;
 using AstraTTS.Core.Utils;
 using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Services;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
-using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
 
 namespace AstraTTS.Web.Controllers
 {
@@ -135,6 +136,8 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
+        private static readonly byte[] SseDoneEventBytes = Encoding.UTF8.GetBytes("data: {\"type\":\"speech.audio.done\"}\n\n");
+
         [HttpPost("audio/speech")]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Speech([FromBody] OpenAISpeechRequest? request)
@@ -151,6 +154,14 @@ namespace AstraTTS.Web.Controllers
                 return OpenAIError(400, "response_format must be one of mp3, opus, aac, flac, wav, pcm",
                     "invalid_request_error", "response_format");
 
+            string streamFormat = string.IsNullOrWhiteSpace(request.StreamFormat)
+                ? "audio"
+                : request.StreamFormat.Trim().ToLowerInvariant();
+            if (streamFormat is not ("audio" or "sse"))
+                return OpenAIError(400, "stream_format must be one of audio, sse",
+                    "invalid_request_error", "stream_format");
+            bool isSse = streamFormat == "sse";
+
             float speed = request.Speed ?? 1.0f;
             if (!float.IsFinite(speed) || speed < 0.25f || speed > 4.0f)
                 return OpenAIError(400, "speed must be between 0.25 and 4.0", "invalid_request_error", "speed");
@@ -161,6 +172,34 @@ namespace AstraTTS.Web.Controllers
             string? avatarId = ResolveVoice(request.Voice, cfg);
             if (avatarId == null)
                 return OpenAIError(400, $"unknown voice '{request.Voice}'", "invalid_request_error", "voice");
+
+            bool isNativeFormat = format is "wav" or "pcm";
+            string contentType = format switch
+            {
+                "wav" => "audio/wav",
+                "pcm" => "audio/pcm",
+                "mp3" => "audio/mpeg",
+                "opus" => "audio/ogg",
+                "aac" => "audio/aac",
+                "flac" => "audio/flac",
+                _ => "application/octet-stream"
+            };
+
+            ProcessStartInfo? ffmpegPsi = null;
+            if (!isNativeFormat)
+            {
+                try
+                {
+                    ffmpegPsi = _ffmpegProcessStartInfoFactory != null
+                        ? _ffmpegProcessStartInfoFactory(StreamingResampler24k.TargetSampleRate, format)
+                        : BuildFfmpegStartInfo(StreamingResampler24k.TargetSampleRate, format, FfmpegLocator);
+                }
+                catch (FfmpegUnavailableException ex)
+                {
+                    _logger.LogError(ex, "[OpenAI Audio] ffmpeg unavailable for format {Format}", format);
+                    return OpenAIError(500, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
+                }
+            }
 
             var options = new TtsOptions
             {
@@ -175,16 +214,153 @@ namespace AstraTTS.Web.Controllers
             var drainExpired = _shutdownCoordinator?.DrainExpiredToken ?? CancellationToken.None;
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, drainExpired);
             var ct = linkedCts.Token;
+            using var synthesisCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
             var sw = Stopwatch.StartNew();
-            TtsResult result;
+            bool headersWritten = false;
+            bool ResponseStarted() => headersWritten || Response.HasStarted;
+
+            void EnsureStreamingHeaders()
+            {
+                if (headersWritten) return;
+                headersWritten = true;
+                Response.Headers["X-Synthesis-Time"] = sw.Elapsed.TotalMilliseconds.ToString("F2", CultureInfo.InvariantCulture);
+                Response.Headers["Cache-Control"] = "no-cache, no-transform";
+                Response.Headers["X-Accel-Buffering"] = "no";
+                if (isSse)
+                {
+                    Response.ContentType = "text/event-stream";
+                }
+                else
+                {
+                    Response.ContentType = contentType;
+                    Response.Headers["Content-Disposition"] = $"inline; filename=\"speech.{format}\"";
+                }
+                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            }
+
+            async Task WriteOutputChunkAsync(ReadOnlyMemory<byte> chunk, CancellationToken token)
+            {
+                if (chunk.IsEmpty) return;
+                EnsureStreamingHeaders();
+                if (isSse)
+                {
+                    await WriteSseAudioDeltaAsync(Response.Body, chunk, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Response.Body.WriteAsync(chunk, token).ConfigureAwait(false);
+                    await Response.Body.FlushAsync(token).ConfigureAwait(false);
+                }
+            }
+
             try
             {
-                result = await _sdk.PredictAsync(request.Input, options, avatarId, null, ct);
+                int sourceRate = await _sdk.GetSamplingRateAsync(avatarId, ct).ConfigureAwait(false);
+                if (sourceRate <= 0)
+                    sourceRate = _sdk.SamplingRate;
+                if (sourceRate <= 0)
+                    sourceRate = StreamingResampler24k.TargetSampleRate;
+
+                var resampler = new StreamingResampler24k(sourceRate);
+                var stream = _sdk.PredictStreamAsync(request.Input, options, avatarId, null, synthesisCts.Token);
+                await using var enumerator = stream.GetAsyncEnumerator(synthesisCts.Token);
+
+                // Advance until the first non-empty resampled chunk (or end-of-stream) before
+                // committing HTTP 200 streaming headers, so pre-stream errors return JSON envelopes.
+                float[]? firstChunk24k = null;
+                bool streamHasMore = false;
+                while (await enumerator.MoveNextAsync().ConfigureAwait(false))
+                {
+                    var current = enumerator.Current;
+                    if (current == null || current.Length == 0)
+                        continue;
+
+                    var resampled = resampler.Process(current);
+                    if (resampled.Length > 0)
+                    {
+                        firstChunk24k = resampled;
+                        streamHasMore = true;
+                        break;
+                    }
+                }
+
+                if (firstChunk24k == null)
+                {
+                    var flushed = resampler.Flush();
+                    if (flushed.Length > 0)
+                        firstChunk24k = flushed;
+                }
+
+                if (isNativeFormat)
+                {
+                    EnsureStreamingHeaders();
+
+                    if (format == "wav")
+                    {
+                        var wavHeader = BuildStreamingWavHeader(StreamingResampler24k.TargetSampleRate);
+                        await WriteOutputChunkAsync(wavHeader, ct).ConfigureAwait(false);
+                    }
+
+                    if (firstChunk24k != null && firstChunk24k.Length > 0)
+                    {
+                        await WriteOutputChunkAsync(FloatToPcm16(firstChunk24k), ct).ConfigureAwait(false);
+                    }
+
+                    if (streamHasMore)
+                    {
+                        while (await enumerator.MoveNextAsync().ConfigureAwait(false))
+                        {
+                            var current = enumerator.Current;
+                            if (current == null || current.Length == 0)
+                                continue;
+
+                            var resampled = resampler.Process(current);
+                            if (resampled.Length > 0)
+                            {
+                                await WriteOutputChunkAsync(FloatToPcm16(resampled), ct).ConfigureAwait(false);
+                            }
+                        }
+
+                        var tail = resampler.Flush();
+                        if (tail.Length > 0)
+                        {
+                            await WriteOutputChunkAsync(FloatToPcm16(tail), ct).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (isSse)
+                    {
+                        await WriteSseDoneAsync(Response.Body, ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    using var slot = await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+
+                    await StreamFfmpegProcessAsync(
+                        ffmpegPsi!,
+                        firstChunk24k,
+                        streamHasMore ? enumerator : null,
+                        resampler,
+                        synthesisCts,
+                        WriteOutputChunkAsync,
+                        ct,
+                        FfmpegTimeout).ConfigureAwait(false);
+
+                    if (isSse)
+                    {
+                        EnsureStreamingHeaders();
+                        await WriteSseDoneAsync(Response.Body, ct).ConfigureAwait(false);
+                    }
+                }
+
+                return new EmptyResult();
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                if (!Response.HasStarted)
+                if (!ResponseStarted())
                 {
                     if (HttpContext.RequestAborted.IsCancellationRequested)
                         Response.StatusCode = 499;
@@ -195,122 +371,61 @@ namespace AstraTTS.Web.Controllers
             }
             catch (TtsQueueFullException ex)
             {
-                if (Response.HasStarted) return new EmptyResult();
+                if (ResponseStarted()) return new EmptyResult();
                 Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
                 return OpenAIError(429, ex.Message, "rate_limit_error", null);
             }
             catch (TtsQueueTimeoutException ex)
             {
-                if (Response.HasStarted) return new EmptyResult();
+                if (ResponseStarted()) return new EmptyResult();
                 return OpenAIError(503, ex.Message, "server_error", null);
             }
             catch (TtsValidationException ex)
             {
+                if (ResponseStarted()) return new EmptyResult();
                 return OpenAIError(400, ex.Message, "invalid_request_error", null);
             }
             catch (ArgumentException ex)
             {
+                if (ResponseStarted()) return new EmptyResult();
                 return OpenAIError(400, ex.Message, "invalid_request_error", null);
+            }
+            catch (FfmpegUnavailableException ex)
+            {
+                _logger.LogError(ex, "[OpenAI Audio] ffmpeg unavailable for format {Format}", format);
+                if (ResponseStarted()) return new EmptyResult();
+                return OpenAIError(500, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
+            }
+            catch (FfmpegEncodingException ex)
+            {
+                _logger.LogError(ex, "[OpenAI Audio] encoding failed for format {Format}", format);
+                if (ResponseStarted()) return new EmptyResult();
+                string message = IsDevelopmentEnvironment()
+                    ? ex.Message
+                    : OpenAIErrorResponses.GenericServerErrorMessage;
+                return OpenAIError(500, message, OpenAIErrorResponses.ServerError, "response_format");
+            }
+            catch (TimeoutException ex)
+            {
+                _logger.LogError(ex, "[OpenAI Audio] encoding timed out for format {Format}", format);
+                if (ResponseStarted()) return new EmptyResult();
+                return OpenAIError(504, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
             }
             catch (InvalidOperationException ex)
             {
-                if (Response.HasStarted) return new EmptyResult();
+                if (ResponseStarted()) return new EmptyResult();
                 _logger.LogWarning(ex, "[OpenAI Audio] engine or model pool capacity/state error");
                 return OpenAIError(503, ex.Message, OpenAIErrorResponses.ServerError, null);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[OpenAI Audio] speech synthesis failed");
-                if (Response.HasStarted) return new EmptyResult();
+                if (ResponseStarted()) return new EmptyResult();
                 string message = IsDevelopmentEnvironment()
                     ? "speech synthesis failed: " + ex.Message
                     : OpenAIErrorResponses.GenericServerErrorMessage;
                 return OpenAIError(500, message, OpenAIErrorResponses.ServerError, null);
             }
-            sw.Stop();
-
-            int sourceRate = result.SampleRate > 0 ? result.SampleRate : _sdk.SamplingRate;
-            // OpenAI Audio 的 wav/pcm 约定为 24 kHz mono 16-bit；统一重采样到 24 kHz。
-            float[] audio24k = ResampleTo24k(result.Audio, sourceRate);
-            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            Response.Headers.Append("X-Audio-Duration", (audio24k.Length / 24000.0).ToString("F3"));
-
-            byte[] payload;
-            string contentType;
-            string extension;
-            try
-            {
-                switch (format)
-                {
-                    case "wav":
-                        payload = BuildWav16(audio24k, 24000);
-                        contentType = "audio/wav";
-                        extension = "wav";
-                        break;
-                    case "pcm":
-                        payload = FloatToPcm16(audio24k);
-                        contentType = "audio/pcm";
-                        extension = "pcm";
-                        break;
-                    default:
-                        payload = await EncodeWithFfmpegLimitedAsync(audio24k, 24000, format, ct);
-                        contentType = format switch
-                        {
-                            "mp3" => "audio/mpeg",
-                            "opus" => "audio/ogg",
-                            "aac" => "audio/aac",
-                            "flac" => "audio/flac",
-                            _ => "application/octet-stream"
-                        };
-                        extension = format;
-                        break;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                if (!Response.HasStarted)
-                {
-                    if (HttpContext.RequestAborted.IsCancellationRequested)
-                        Response.StatusCode = 499;
-                    else
-                        return OpenAIError(StatusCodes.Status503ServiceUnavailable, "server is shutting down", "server_error", null);
-                }
-                return new EmptyResult();
-            }
-            catch (TtsQueueFullException ex)
-            {
-                if (Response.HasStarted) return new EmptyResult();
-                Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
-                return OpenAIError(429, ex.Message, "rate_limit_error", null);
-            }
-            catch (TtsQueueTimeoutException ex)
-            {
-                if (Response.HasStarted) return new EmptyResult();
-                return OpenAIError(503, ex.Message, "server_error", null);
-            }
-            catch (FfmpegUnavailableException ex)
-            {
-                _logger.LogError(ex, "[OpenAI Audio] ffmpeg unavailable for format {Format}", format);
-                if (Response.HasStarted) return new EmptyResult();
-                return OpenAIError(500, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
-            }
-            catch (TimeoutException ex)
-            {
-                _logger.LogError(ex, "[OpenAI Audio] encoding timed out for format {Format}", format);
-                if (Response.HasStarted) return new EmptyResult();
-                return OpenAIError(504, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "[OpenAI Audio] encoding failed for format {Format}", format);
-                if (Response.HasStarted) return new EmptyResult();
-                string message = IsDevelopmentEnvironment()
-                    ? ex.Message
-                    : OpenAIErrorResponses.GenericServerErrorMessage;
-                return OpenAIError(500, message, OpenAIErrorResponses.ServerError, "response_format");
-            }
-
-            return File(payload, contentType, $"speech.{extension}");
         }
 
         internal static string? ResolveVoice(string? voice, AstraTTS.Core.Config.TTSConfig cfg)
@@ -327,22 +442,6 @@ namespace AstraTTS.Web.Controllers
             return null;
         }
 
-        private static float[] ResampleTo24k(float[] samples, int sourceRate)
-        {
-            if (samples.Length == 0) return Array.Empty<float>();
-            if (sourceRate == 24000) return samples;
-            var src = new ArraySampleProvider(samples, sourceRate);
-            var resampler = new WdlResamplingSampleProvider(src, 24000);
-            var output = new List<float>((int)(samples.Length * 24000L / sourceRate) + 16);
-            var buffer = new float[4096];
-            int read;
-            while ((read = resampler.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                for (int i = 0; i < read; i++) output.Add(buffer[i]);
-            }
-            return output.ToArray();
-        }
-
         private static byte[] FloatToPcm16(float[] samples)
         {
             var bytes = new byte[samples.Length * 2];
@@ -356,46 +455,47 @@ namespace AstraTTS.Web.Controllers
             return bytes;
         }
 
-        private static byte[] BuildWav16(float[] samples, int sampleRate)
+        /// <summary>
+        /// Builds a 44-byte streaming RIFF/WAVE header for 16-bit mono PCM with unknown
+        /// streaming chunk sizes (0xFFFFFFFF).
+        /// </summary>
+        internal static byte[] BuildStreamingWavHeader(int sampleRate)
         {
-            var pcm = FloatToPcm16(samples);
-            using var ms = new MemoryStream(44 + pcm.Length);
+            var header = new byte[44];
+            using var ms = new MemoryStream(header, writable: true);
             using var bw = new BinaryWriter(ms);
             bw.Write("RIFF"u8);
-            bw.Write(36 + pcm.Length);
+            bw.Write(unchecked((int)0xFFFFFFFF)); // unknown RIFF size for streaming WAV
             bw.Write("WAVE"u8);
             bw.Write("fmt "u8);
             bw.Write(16);
-            bw.Write((short)1);              // PCM
-            bw.Write((short)1);              // mono
+            bw.Write((short)1);                   // PCM
+            bw.Write((short)1);                   // mono
             bw.Write(sampleRate);
-            bw.Write(sampleRate * 2);        // byte rate
-            bw.Write((short)2);              // block align
-            bw.Write((short)16);             // bits per sample
+            bw.Write(sampleRate * 2);             // byte rate
+            bw.Write((short)2);                   // block align
+            bw.Write((short)16);                  // bits per sample
             bw.Write("data"u8);
-            bw.Write(pcm.Length);
-            bw.Write(pcm);
+            bw.Write(unchecked((int)0xFFFFFFFF)); // unknown data size for streaming WAV
             bw.Flush();
-            return ms.ToArray();
+            return header;
         }
 
-        private async Task<byte[]> EncodeWithFfmpegLimitedAsync(
-            float[] samples,
-            int sampleRate,
-            string format,
-            CancellationToken cancellationToken)
+        private static async Task WriteSseAudioDeltaAsync(Stream destination, ReadOnlyMemory<byte> audioChunk, CancellationToken cancellationToken)
         {
-            ProcessStartInfo psi = _ffmpegProcessStartInfoFactory != null
-                ? _ffmpegProcessStartInfoFactory(sampleRate, format)
-                : BuildFfmpegStartInfo(sampleRate, format, FfmpegLocator);
-
-            using var slot = await _ffmpegLimiter.AcquireAsync(_sdk.Config.QueueTimeoutMs, cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            return await RunFfmpegProcessAsync(psi, samples, cancellationToken, FfmpegTimeout).ConfigureAwait(false);
+            string base64 = Convert.ToBase64String(audioChunk.Span);
+            byte[] payload = Encoding.UTF8.GetBytes($"data: {{\"type\":\"speech.audio.delta\",\"audio\":\"{base64}\"}}\n\n");
+            await destination.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        internal static Task<byte[]> EncodeWithFfmpegAsync(
+        private static async Task WriteSseDoneAsync(Stream destination, CancellationToken cancellationToken)
+        {
+            await destination.WriteAsync(SseDoneEventBytes, cancellationToken).ConfigureAwait(false);
+            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        internal static async Task<byte[]> EncodeWithFfmpegAsync(
             float[] samples,
             int sampleRate,
             string format,
@@ -405,7 +505,24 @@ namespace AstraTTS.Web.Controllers
         {
             cancellationToken.ThrowIfCancellationRequested();
             var psi = BuildFfmpegStartInfo(sampleRate, format, ffmpegLocator);
-            return RunFfmpegProcessAsync(psi, samples, cancellationToken, timeout);
+            using var ms = new MemoryStream();
+            try
+            {
+                await StreamFfmpegProcessAsync(
+                    psi,
+                    firstChunk24k: samples,
+                    remainingChunks: null,
+                    resampler: null,
+                    synthesisCts: null,
+                    onOutputChunk: async (chunk, ct) => await ms.WriteAsync(chunk, ct).ConfigureAwait(false),
+                    cancellationToken: cancellationToken,
+                    timeout: timeout).ConfigureAwait(false);
+            }
+            catch (FfmpegEncodingException ex)
+            {
+                throw new InvalidOperationException(ex.Message, ex);
+            }
+            return ms.ToArray();
         }
 
         private static ProcessStartInfo BuildFfmpegStartInfo(
@@ -420,7 +537,7 @@ namespace AstraTTS.Web.Controllers
             var args = new List<string>
             {
                 "-hide_banner", "-loglevel", "error",
-                "-f", "f32le", "-ar", sampleRate.ToString(), "-ac", "1", "-i", "pipe:0"
+                "-f", "f32le", "-ar", sampleRate.ToString(CultureInfo.InvariantCulture), "-ac", "1", "-i", "pipe:0"
             };
             switch (format)
             {
@@ -439,7 +556,7 @@ namespace AstraTTS.Web.Controllers
                 default:
                     throw new ArgumentException($"unsupported format: {format}");
             }
-            args.Add("pipe:1");
+            args.AddRange(new[] { "-flush_packets", "1", "pipe:1" });
 
             var psi = new ProcessStartInfo
             {
@@ -454,37 +571,69 @@ namespace AstraTTS.Web.Controllers
             return psi;
         }
 
-        private static async Task<byte[]> RunFfmpegProcessAsync(
+        private static async Task StreamFfmpegProcessAsync(
             ProcessStartInfo psi,
-            float[] samples,
+            float[]? firstChunk24k,
+            IAsyncEnumerator<float[]>? remainingChunks,
+            StreamingResampler24k? resampler,
+            CancellationTokenSource? synthesisCts,
+            Func<ReadOnlyMemory<byte>, CancellationToken, Task> onOutputChunk,
             CancellationToken cancellationToken,
             TimeSpan? timeout)
         {
             var effectiveTimeout = timeout ?? DefaultFfmpegTimeout;
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("failed to start ffmpeg");
+            using var proc = Process.Start(psi) ?? throw new FfmpegEncodingException("failed to start ffmpeg");
             using var timeoutCts = new CancellationTokenSource(effectiveTimeout);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
             var linkedToken = linkedCts.Token;
-            using var killReg = linkedToken.Register(() => TryKillProcessTree(proc));
-
-            // 输入 f32le：不能直接写 16-bit PCM，按 float32 LE 写入。
-            var f32 = new byte[samples.Length * 4];
-            Buffer.BlockCopy(samples, 0, f32, 0, f32.Length);
-
-            var stdoutTask = Task.Run(async () =>
+            using var killReg = linkedToken.Register(() =>
             {
-                using var ms = new MemoryStream();
-                await proc.StandardOutput.BaseStream.CopyToAsync(ms, linkedToken).ConfigureAwait(false);
-                return ms.ToArray();
-            }, CancellationToken.None);
+                TryCancel(synthesisCts);
+                TryKillProcessTree(proc);
+            });
+
             var stderrTask = proc.StandardError.ReadToEndAsync(linkedToken);
-
-            try
+            var writerTask = Task.Run(async () =>
             {
+                byte[]? f32Buf = null;
                 try
                 {
-                    await proc.StandardInput.BaseStream.WriteAsync(f32, linkedToken).ConfigureAwait(false);
-                    await proc.StandardInput.BaseStream.FlushAsync(linkedToken).ConfigureAwait(false);
+                    async Task WriteFloatsAsync(float[]? samples)
+                    {
+                        if (samples == null || samples.Length == 0)
+                            return;
+                        int byteCount = samples.Length * 4;
+                        if (f32Buf == null || f32Buf.Length < byteCount)
+                        {
+                            if (f32Buf != null)
+                                ArrayPool<byte>.Shared.Return(f32Buf);
+                            f32Buf = ArrayPool<byte>.Shared.Rent(byteCount);
+                        }
+                        Buffer.BlockCopy(samples, 0, f32Buf, 0, byteCount);
+                        await proc.StandardInput.BaseStream.WriteAsync(f32Buf.AsMemory(0, byteCount), linkedToken).ConfigureAwait(false);
+                        await proc.StandardInput.BaseStream.FlushAsync(linkedToken).ConfigureAwait(false);
+                    }
+
+                    await WriteFloatsAsync(firstChunk24k).ConfigureAwait(false);
+
+                    if (remainingChunks != null)
+                    {
+                        while (await remainingChunks.MoveNextAsync().ConfigureAwait(false))
+                        {
+                            linkedToken.ThrowIfCancellationRequested();
+                            var current = remainingChunks.Current;
+                            if (current == null || current.Length == 0)
+                                continue;
+                            var resampled = resampler != null ? resampler.Process(current) : current;
+                            await WriteFloatsAsync(resampled).ConfigureAwait(false);
+                        }
+
+                        if (resampler != null)
+                        {
+                            await WriteFloatsAsync(resampler.Flush()).ConfigureAwait(false);
+                        }
+                    }
+
                     proc.StandardInput.Close();
                 }
                 catch (OperationCanceledException) when (linkedToken.IsCancellationRequested)
@@ -494,48 +643,85 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (IOException)
                 {
-                    // ffmpeg may close stdin early on error or broken pipe; ensure process tree is terminated if still running.
-                    TryKillProcessTree(proc);
+                    // ffmpeg may close stdin early on error or broken pipe; let stdout/WaitForExit report stderr.
                     if (linkedToken.IsCancellationRequested)
+                    {
+                        TryKillProcessTree(proc);
                         throw new OperationCanceledException(linkedToken);
+                    }
                 }
                 catch
                 {
                     TryKillProcessTree(proc);
                     throw;
                 }
+                finally
+                {
+                    if (f32Buf != null)
+                        ArrayPool<byte>.Shared.Return(f32Buf);
+                    try { proc.StandardInput.Close(); } catch { /* best effort */ }
+                }
+            }, CancellationToken.None);
 
+            byte[] outBuf = ArrayPool<byte>.Shared.Rent(8192);
+            long totalBytes = 0;
+            try
+            {
+                int bytesRead;
+                while ((bytesRead = await proc.StandardOutput.BaseStream.ReadAsync(outBuf.AsMemory(0, outBuf.Length), linkedToken).ConfigureAwait(false)) > 0)
+                {
+                    totalBytes += bytesRead;
+                    await onOutputChunk(outBuf.AsMemory(0, bytesRead), linkedToken).ConfigureAwait(false);
+                }
+
+                await writerTask.ConfigureAwait(false);
                 await proc.WaitForExitAsync(linkedToken).ConfigureAwait(false);
                 linkedToken.ThrowIfCancellationRequested();
 
                 var stderr = await stderrTask.ConfigureAwait(false);
-                var output = await stdoutTask.ConfigureAwait(false);
-                if (proc.ExitCode != 0 || output.Length == 0)
-                    throw new InvalidOperationException(
+                if (proc.ExitCode != 0 || totalBytes == 0)
+                    throw new FfmpegEncodingException(
                         $"ffmpeg failed ({proc.ExitCode}): {(stderr.Length > 300 ? stderr[..300] : stderr)}");
-                return output;
             }
             catch (Exception) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
+                TryCancel(synthesisCts);
                 TryKillProcessTree(proc);
                 try { proc.WaitForExit(1000); } catch { /* best effort */ }
                 throw new TimeoutException($"ffmpeg encoding timed out after {effectiveTimeout.TotalSeconds:F0}s");
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
+                TryCancel(synthesisCts);
                 TryKillProcessTree(proc);
                 try { proc.WaitForExit(1000); } catch { /* best effort */ }
                 throw new OperationCanceledException(cancellationToken);
             }
             catch
             {
+                TryCancel(synthesisCts);
                 TryKillProcessTree(proc);
                 throw;
             }
             finally
             {
-                ObserveIfFaulted(stdoutTask);
+                ArrayPool<byte>.Shared.Return(outBuf);
+                ObserveIfFaulted(writerTask);
                 ObserveIfFaulted(stderrTask);
+            }
+        }
+
+        private static void TryCancel(CancellationTokenSource? cts)
+        {
+            if (cts == null) return;
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
             }
         }
 
@@ -618,25 +804,11 @@ namespace AstraTTS.Web.Controllers
             }
         }
 
-        private sealed class ArraySampleProvider : ISampleProvider
+        private sealed class FfmpegEncodingException : InvalidOperationException
         {
-            private readonly float[] _samples;
-            private int _position;
-            public WaveFormat WaveFormat { get; }
-
-            public ArraySampleProvider(float[] samples, int sampleRate)
+            public FfmpegEncodingException(string message)
+                : base(message)
             {
-                _samples = samples;
-                WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 1);
-            }
-
-            public int Read(float[] buffer, int offset, int count)
-            {
-                int available = Math.Min(count, _samples.Length - _position);
-                if (available <= 0) return 0;
-                Array.Copy(_samples, _position, buffer, offset, available);
-                _position += available;
-                return available;
             }
         }
     }

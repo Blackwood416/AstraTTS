@@ -23,10 +23,14 @@ namespace AstraTTS.Web.Tests
         private sealed class FakeEngine : ITtsEngine
         {
             private readonly Func<string, TtsOptions, Task<TtsResult>> _predict;
+            private readonly Func<string, TtsOptions, CancellationToken, IAsyncEnumerable<float[]>>? _predictStream;
             public int SamplingRate => 24000;
 
-            public FakeEngine(Func<string, TtsOptions, Task<TtsResult>>? predict = null)
+            public FakeEngine(
+                Func<string, TtsOptions, Task<TtsResult>>? predict = null,
+                Func<string, TtsOptions, CancellationToken, IAsyncEnumerable<float[]>>? predictStream = null)
             {
+                _predictStream = predictStream;
                 _predict = predict ?? ((_, _) => Task.FromResult(new TtsResult
                 {
                     Audio = new float[240],
@@ -43,8 +47,19 @@ namespace AstraTTS.Web.Tests
                 TtsOptions options,
                 [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
             {
-                await Task.Yield();
-                yield return Array.Empty<float>();
+                if (_predictStream != null)
+                {
+                    await foreach (var chunk in _predictStream(text, options, cancellationToken).WithCancellation(cancellationToken))
+                    {
+                        yield return chunk;
+                    }
+                    yield break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                var res = await _predict(text, options);
+                if (res.Audio.Length > 0)
+                    yield return res.Audio;
             }
 
             public void Dispose() { }
@@ -120,7 +135,8 @@ namespace AstraTTS.Web.Tests
                 bool initializeEngine = true,
                 Func<string, TtsOptions, Task<TtsResult>>? predict = null,
                 string? openAiApiKey = null,
-                Dictionary<string, string?>? configOverrides = null)
+                Dictionary<string, string?>? configOverrides = null,
+                Func<string, TtsOptions, CancellationToken, IAsyncEnumerable<float[]>>? predictStream = null)
             {
                 string? tempDir = null;
                 TTSConfig ttsConfig;
@@ -139,7 +155,7 @@ namespace AstraTTS.Web.Tests
                         OpenAIApiKey = openAiApiKey,
                         Avatars = new List<Avatar> { new() { Id = "default", Name = "Default" } }
                     };
-                    sdk = new AstraTtsSdk(ttsConfig, _ => new FakeEngine(predict));
+                    sdk = new AstraTtsSdk(ttsConfig, _ => new FakeEngine(predict, predictStream));
                     await sdk.InitializeAsync();
                 }
                 else
@@ -388,6 +404,98 @@ namespace AstraTTS.Web.Tests
             var root = await ReadJsonAsync(response);
             Assert.False(root.TryGetProperty("error", out _));
             Assert.True(root.TryGetProperty("errors", out _));
+        }
+
+        [Fact]
+        public async Task Speech_OverHttp_StreamsFirstPcmChunkBeforeSecondChunkCompletes()
+        {
+            var allowSecondChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            async IAsyncEnumerable<float[]> TwoChunkStream(
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+            {
+                yield return new float[] { 0.25f, -0.25f, 0.5f, -0.5f };
+                await allowSecondChunk.Task.WaitAsync(ct);
+                yield return new float[] { 1.0f, -1.0f };
+            }
+
+            await using var host = await TestOpenAIHost.StartAsync(
+                Environments.Production,
+                predictStream: (_, _, ct) => TwoChunkStream(ct));
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+            {
+                Content = new StringContent(
+                    "{\"input\":\"hello world\",\"voice\":\"alloy\",\"response_format\":\"pcm\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+
+            using var response = await host.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("audio/pcm", response.Content.Headers.ContentType?.MediaType);
+
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            var buf = new byte[64];
+            int firstRead = await stream.ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(8, firstRead);
+
+            allowSecondChunk.SetResult();
+            int total = firstRead;
+            int n;
+            while ((n = await stream.ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(5))) > 0)
+                total += n;
+
+            Assert.Equal(12, total);
+        }
+
+        [Fact]
+        public async Task Speech_OverHttp_Sse_StreamsDeltaBeforeCompletionAndEmitsDone()
+        {
+            var allowSecondChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            async IAsyncEnumerable<float[]> TwoChunkStream(
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+            {
+                yield return new float[] { 0.0f, 1.0f };
+                await allowSecondChunk.Task.WaitAsync(ct);
+                yield return new float[] { -1.0f, 0.0f };
+            }
+
+            await using var host = await TestOpenAIHost.StartAsync(
+                Environments.Production,
+                predictStream: (_, _, ct) => TwoChunkStream(ct));
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+            {
+                Content = new StringContent(
+                    "{\"input\":\"hello sse\",\"voice\":\"alloy\",\"response_format\":\"pcm\",\"stream_format\":\"sse\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+
+            using var response = await host.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
+
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            // First SSE event must arrive BEFORE second chunk is released
+            string? firstLine = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(firstLine);
+            Assert.StartsWith("data: ", firstLine);
+            using (var doc = JsonDocument.Parse(firstLine!["data: ".Length..]))
+            {
+                Assert.Equal("speech.audio.delta", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal(4, Convert.FromBase64String(doc.RootElement.GetProperty("audio").GetString()!).Length);
+            }
+
+            allowSecondChunk.SetResult();
+
+            string rest = await reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("speech.audio.delta", rest);
+            Assert.Contains("{\"type\":\"speech.audio.done\"}", rest);
         }
     }
 }
