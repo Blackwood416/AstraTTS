@@ -86,6 +86,15 @@ namespace AstraTTS.Web.Tests
             public string FakeFfmpegPath { get; }
             public string PidFile { get; }
 
+            public FakeFfmpegEnv(Func<string, SubprocessStubOptions> buildStubOptions)
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-ffmpeg-test-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v2", "default"));
+                PidFile = Path.Combine(Root, "ffmpeg.pid");
+                FakeFfmpegPath = SubprocessTestHarness.DeployStubExecutable(Root, buildStubOptions(PidFile));
+            }
+
             public FakeFfmpegEnv(string scriptBodyUnix, string scriptBodyWindows)
             {
                 Root = Path.Combine(Path.GetTempPath(), "astratts-ffmpeg-test-" + Guid.NewGuid().ToString("N"));
@@ -194,41 +203,6 @@ namespace AstraTTS.Web.Tests
             return JsonDocument.Parse(json).RootElement.Clone();
         }
 
-        private static async Task<int> WaitForPidFileAsync(string pidFile, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(pidFile))
-                {
-                    var text = (await File.ReadAllTextAsync(pidFile)).Trim();
-                    if (int.TryParse(text, out int pid) && pid > 0)
-                        return pid;
-                }
-                await Task.Delay(25);
-            }
-            throw new TimeoutException($"Timed out waiting for PID file: {pidFile}");
-        }
-
-        private static async Task<bool> WaitForProcessExitAsync(int pid, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                try
-                {
-                    using var p = Process.GetProcessById(pid);
-                    if (p.HasExited) return true;
-                }
-                catch (ArgumentException)
-                {
-                    return true;
-                }
-                await Task.Delay(25);
-            }
-            return false;
-        }
-
         [Fact]
         public async Task ListModels_ReturnsAstraTtsModelList()
         {
@@ -270,14 +244,18 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task Speech_WhenRequestAbortedDuringFfmpeg_KillsSubprocessAndReturns499()
         {
-            using var env = new FakeFfmpegEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new FakeFfmpegEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                DrainStdin = true,
+                SleepMs = 30_000
+            });
 
             using var cts = new CancellationTokenSource();
             var (controller, sdk, http) = await env.CreateControllerAsync(requestAborted: cts.Token);
             using var _ = sdk;
 
+            int pid = 0;
             var speechTask = controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello world",
@@ -285,45 +263,86 @@ namespace AstraTTS.Web.Tests
                 ResponseFormat = "mp3"
             });
 
-            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
-            cts.Cancel();
+            try
+            {
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(10));
+                cts.Cancel();
 
-            var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.IsType<EmptyResult>(result);
-            Assert.Equal(499, http.Response.StatusCode);
-            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(499, http.Response.StatusCode);
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
+            }
         }
 
         [Fact]
         public async Task Speech_WhenFfmpegTimesOut_KillsSubprocessAndReturns504()
         {
-            using var env = new FakeFfmpegEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new FakeFfmpegEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                DrainStdin = true,
+                SleepMs = 30_000
+            });
 
-            var (controller, sdk, _) = await env.CreateControllerAsync(timeout: TimeSpan.FromMilliseconds(300));
+            using var cts = new CancellationTokenSource();
+            var (controller, sdk, _) = await env.CreateControllerAsync(
+                requestAborted: cts.Token,
+                timeout: TimeSpan.FromMilliseconds(750));
             using var _ = sdk;
 
-            var result = await controller.Speech(new OpenAISpeechRequest
+            int pid = 0;
+            var speechTask = controller.Speech(new OpenAISpeechRequest
             {
                 Input = "hello world",
                 Voice = "default",
                 ResponseFormat = "mp3"
-            }).WaitAsync(TimeSpan.FromSeconds(5));
+            });
 
-            var objectResult = Assert.IsType<ObjectResult>(result);
-            Assert.Equal(504, objectResult.StatusCode);
-
-            var json = JsonSerializer.Serialize(objectResult.Value);
-            using var doc = JsonDocument.Parse(json);
-            var error = doc.RootElement.GetProperty("error");
-            Assert.Equal("server_error", error.GetProperty("type").GetString());
-            Assert.Equal("response_format", error.GetProperty("param").GetString());
-            Assert.Contains("timed out", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
-
-            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            try
             {
-                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                var objectResult = Assert.IsType<ObjectResult>(result);
+                Assert.Equal(504, objectResult.StatusCode);
+
+                var json = JsonSerializer.Serialize(objectResult.Value);
+                using var doc = JsonDocument.Parse(json);
+                var error = doc.RootElement.GetProperty("error");
+                Assert.Equal("server_error", error.GetProperty("type").GetString());
+                Assert.Equal("response_format", error.GetProperty("param").GetString());
+                Assert.Contains("timed out", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(2));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
             }
         }
 
