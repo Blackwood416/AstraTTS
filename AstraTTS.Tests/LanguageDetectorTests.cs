@@ -139,5 +139,100 @@ namespace AstraTTS.Tests
                 new[] { "She is smart.", "He said no.", "Call him." },
                 LanguageDetector.SplitSentences("She is smart. He said no. Call him."));
         }
+
+        [Fact]
+        public void SplitSentences_PreservesUrlsDomainsEmailsFilenamesAndDottedIdentifiers()
+        {
+            // URLs with multiple intra-token dots
+            Assert.Equal(
+                new[] { "Visit https://example.com/a.b.c for details.", "Next sentence." },
+                LanguageDetector.SplitSentences("Visit https://example.com/a.b.c for details. Next sentence."));
+
+            // Domains in mixed CJK/English text (raw and punctuation-normalized)
+            Assert.Equal(
+                new[] { "请访问 example.com 查看详情。", "下一句。" },
+                LanguageDetector.SplitSentences("请访问 example.com 查看详情。下一句。"));
+
+            Assert.Equal(
+                new[] { "请访问 example.com 查看详情.", "下一句." },
+                LanguageDetector.SplitSentences(LanguageDetector.NormalizePunctuation("请访问 example.com 查看详情。下一句。")));
+
+            // Dotted technical names / identifiers
+            Assert.Equal(
+                new[] { "We use Node.js and ASP.NET in production.", "It works well." },
+                LanguageDetector.SplitSentences("We use Node.js and ASP.NET in production. It works well."));
+
+            Assert.Equal(
+                new[] { "使用 AstraTTS.Core 进行合成。", "完成。" },
+                LanguageDetector.SplitSentences("使用 AstraTTS.Core 进行合成。完成。"));
+
+            // Email addresses
+            Assert.Equal(
+                new[] { "Contact support@example.com for help.", "Thank you." },
+                LanguageDetector.SplitSentences("Contact support@example.com for help. Thank you."));
+
+            // Filenames
+            Assert.Equal(
+                new[] { "Edit config.yaml and restart the service." },
+                LanguageDetector.SplitSentences("Edit config.yaml and restart the service."));
+
+            Assert.Equal(
+                new[] { "The file is test.wav, not test.mp3." },
+                LanguageDetector.SplitSentences("The file is test.wav, not test.mp3."));
+        }
+
+        [Fact]
+        public void SplitSentences_PreservesDottedInitialismsAndHandlesSentenceBoundaries()
+        {
+            // Mid-sentence multi-letter dotted initialisms do not split
+            Assert.Equal(
+                new[] { "He moved to the U.S.A. last year." },
+                LanguageDetector.SplitSentences("He moved to the U.S.A. last year."));
+
+            Assert.Equal(
+                new[] { "She earned a Ph.D. in linguistics." },
+                LanguageDetector.SplitSentences("She earned a Ph.D. in linguistics."));
+
+            Assert.Equal(
+                new[] { "She visited the U.K. last summer." },
+                LanguageDetector.SplitSentences("She visited the U.K. last summer."));
+
+            // Sentence-final dotted initialisms still split before a new capitalized sentence
+            Assert.Equal(
+                new[] { "He lives in the U.S.A.", "Next year he moves." },
+                LanguageDetector.SplitSentences("He lives in the U.S.A. Next year he moves."));
+
+            Assert.Equal(
+                new[] { "She earned a Ph.D.", "She teaches now." },
+                LanguageDetector.SplitSentences("She earned a Ph.D. She teaches now."));
+
+            Assert.Equal(
+                new[] { "She visited the U.K.", "It rained." },
+                LanguageDetector.SplitSentences("She visited the U.K. It rained."));
+
+            // e.g. and i.e. never split even before capitalized words
+            Assert.Equal(
+                new[] { "Examples, e.g. Apple and Google, i.e. Tech giants." },
+                LanguageDetector.SplitSentences("Examples, e.g. Apple and Google, i.e. Tech giants."));
+
+            // Normalized CJK-to-English and English-to-CJK boundaries still split
+            Assert.Equal(
+                new[] { "你好.", "Hello" },
+                LanguageDetector.SplitSentences(LanguageDetector.NormalizePunctuation("你好。Hello")));
+
+            Assert.Equal(
+                new[] { "Hello.", "你好" },
+                LanguageDetector.SplitSentences(LanguageDetector.NormalizePunctuation("Hello。你好")));
+
+            // Sentence-final domains still split before the next sentence
+            Assert.Equal(
+                new[] { "Visit example.com.", "Next sentence." },
+                LanguageDetector.SplitSentences("Visit example.com. Next sentence."));
+
+            // Ellipsis before an ASCII letter still splits
+            Assert.Equal(
+                new[] { "Wait...", "Next" },
+                LanguageDetector.SplitSentences("Wait...Next"));
+        }
     }
 }
