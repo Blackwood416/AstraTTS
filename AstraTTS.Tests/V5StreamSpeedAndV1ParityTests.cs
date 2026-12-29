@@ -431,15 +431,7 @@ namespace AstraTTS.Tests
             Directory.CreateDirectory(tempDir);
             try
             {
-                string jiebaDir = Path.Combine(tempDir, "jieba");
-                Directory.CreateDirectory(jiebaDir);
-                File.WriteAllText(Path.Combine(jiebaDir, "dict.txt"), "你 100 r\n好 100 a\n");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_emit.json"), "{\"S-n\": {}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "char_state_tab.json"), "{}");
-                File.WriteAllText(Path.Combine(jiebaDir, "prob_trans.json"), "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
-                File.WriteAllText(Path.Combine(jiebaDir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
+                string jiebaDir = TestJiebaResources.ResolveJiebaDir();
 
                 string vocabPath = Path.Combine(tempDir, "vocab.txt");
                 File.WriteAllText(vocabPath, "ni\tn i\nhao\th ao\n");
