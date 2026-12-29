@@ -349,6 +349,7 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+
         public async Task GetModels_WithCollidingV1AndV2Ids_ReturnsBothEntries()
         {
             using var fixture = new ControllerFixture();
@@ -551,6 +552,80 @@ namespace AstraTTS.Web.Tests
                 Assert.Equal("alpha", doc.RootElement.GetProperty("modelId").GetString());
             }
             Assert.Equal(2, fixture.VerifierCalls);
+        }
+
+        [Fact]
+        public async Task VerifyEndpoints_ForwardStrictAndCheckValues_WithoutOverwritingDefaultCache()
+        {
+            using var fixture = new ControllerFixture();
+            var observed = new List<ModelVerificationOptions>();
+            var catalog = new ModelCatalogService(
+                fixture.Config,
+                cache: new ModelCatalogCache(),
+                optionsVerifier: (_, options, _) =>
+                {
+                    observed.Add(options);
+                    return Task.FromResult(new ModelVerificationResult
+                    {
+                        Valid = !options.Strict,
+                        Format = "v2",
+                        Errors = options.Strict ? new[] { "strict metadata error" } : Array.Empty<string>()
+                    });
+                });
+            var controller = new ModelsController(fixture.Sdk, catalog);
+
+            // Default verify updates default cache.
+            var defaultVerify = Assert.IsType<OkObjectResult>(await controller.VerifyModel("alpha", CancellationToken.None));
+            var defaultEntry = Assert.IsType<ModelCatalogEntry>(defaultVerify.Value);
+            Assert.True(defaultEntry.Valid);
+            Assert.Single(observed);
+            Assert.Equal(ModelVerificationOptions.Default, observed[0]);
+
+            // Deep + strict verify via route endpoint forwards both flags and does not overwrite default cache.
+            var deepRouteVerify = Assert.IsType<OkObjectResult>(
+                await controller.VerifyModel("alpha", CancellationToken.None, strict: true, checkValues: true));
+            var deepRouteEntry = Assert.IsType<ModelCatalogEntry>(deepRouteVerify.Value);
+            Assert.False(deepRouteEntry.Valid);
+            Assert.Equal(new ModelVerificationOptions(Strict: true, CheckValues: true), observed[1]);
+
+            // Deep + strict verify via query endpoint forwards both flags.
+            var deepQueryVerify = Assert.IsType<OkObjectResult>(
+                await controller.VerifyModelFromQuery("alpha", CancellationToken.None, strict: true, checkValues: true));
+            var deepQueryEntry = Assert.IsType<ModelCatalogEntry>(deepQueryVerify.Value);
+            Assert.False(deepQueryEntry.Valid);
+            Assert.Equal(new ModelVerificationOptions(Strict: true, CheckValues: true), observed[2]);
+
+            // Subsequent public GET still returns the valid default cached entry without re-invoking verifier.
+            var cachedGet = Assert.IsType<OkObjectResult>(await controller.GetModel("alpha", CancellationToken.None));
+            var cachedEntry = Assert.IsType<ModelCatalogEntry>(cachedGet.Value);
+            Assert.True(cachedEntry.Valid);
+            Assert.Equal(3, observed.Count);
+        }
+
+        [Fact]
+        public void VerifyEndpoints_ExposeOptionalStrictAndCheckValuesFlags_AndNoCheckSources()
+        {
+            var methods = new[]
+            {
+                typeof(ModelsController).GetMethod(nameof(ModelsController.VerifyModel)),
+                typeof(ModelsController).GetMethod(nameof(ModelsController.VerifyModelFromQuery))
+            };
+
+            Assert.All(methods, method =>
+            {
+                Assert.NotNull(method);
+                var parameters = method!.GetParameters();
+                var strictParam = parameters.SingleOrDefault(p => p.Name == "strict");
+                var checkValuesParam = parameters.SingleOrDefault(p => p.Name == "checkValues");
+                Assert.NotNull(strictParam);
+                Assert.NotNull(checkValuesParam);
+                Assert.Equal(typeof(bool), strictParam!.ParameterType);
+                Assert.Equal(typeof(bool), checkValuesParam!.ParameterType);
+                Assert.True(strictParam.HasDefaultValue && Equals(strictParam.DefaultValue, false));
+                Assert.True(checkValuesParam.HasDefaultValue && Equals(checkValuesParam.DefaultValue, false));
+                Assert.DoesNotContain(parameters, p => string.Equals(p.Name, "checkSources", StringComparison.OrdinalIgnoreCase));
+            });
+
         }
     }
 }

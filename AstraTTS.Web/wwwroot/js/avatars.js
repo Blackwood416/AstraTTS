@@ -315,6 +315,7 @@ const Avatars = {
         const engineFlag = App.getProp(App.state.currentEditingAvatar, 'useEngineV2');
         form.elements.UseEngineV2.value = engineFlag === true ? 'true' : (engineFlag === false ? 'false' : 'null');
 
+        this.deepVerificationResult = null;
         await this.loadIdOptions(App.getProp(App.state.currentEditingAvatar, 'id'), isNew);
 
         // Events for ID and Engine change
@@ -361,7 +362,7 @@ const Avatars = {
         try {
             const [resp] = await Promise.all([
                 fetch(`/api/tts/fs/avatars?useV2=${useV2}`, { cache: 'no-cache' }),
-                App.state.modelCatalog ? Promise.resolve(App.state.modelCatalog) : this.fetchModelCatalog()
+                this.fetchModelCatalog()
             ]);
             const entries = await resp.json();
             const registeredIds = new Set(App.state.avatars.map(a => App.getProp(a, 'id')));
@@ -414,7 +415,12 @@ const Avatars = {
         const hasModelDir = fsEntry ? !!fsEntry.hasModel : true;
         const avatarObj = (App.state.avatars || []).find(a => App.getProp(a, 'id') === modelId);
         const effectiveModelId = App.getProp(avatarObj, 'modelId') || modelId;
-        const modelEntry = this.getModelCatalogEntry(effectiveModelId, useV2);
+        const deepMatch = this.deepVerificationResult
+            && this.deepVerificationResult.modelId === effectiveModelId
+            && this.deepVerificationResult.useV2 === useV2
+            ? this.deepVerificationResult.entry
+            : null;
+        const modelEntry = deepMatch || this.getModelCatalogEntry(effectiveModelId, useV2);
         const info = this.classifyVerification(modelEntry, useV2, hasModelDir);
 
         banner.className = `verify-banner verify-${info.state}`;
@@ -429,7 +435,7 @@ const Avatars = {
         const iconSpan = document.createElement('span');
         iconSpan.textContent = iconText;
         const titleSpan = document.createElement('span');
-        titleSpan.textContent = info.title;
+        titleSpan.textContent = deepMatch ? `[深度校验] ${info.title}` : info.title;
         titleWrap.append(iconSpan, titleSpan);
 
         if (info.state !== 'missing' && info.state !== 'unavailable') {
@@ -439,14 +445,29 @@ const Avatars = {
             titleWrap.appendChild(metaSpan);
         }
 
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'verify-banner-actions';
+
         const reverifyBtn = document.createElement('button');
         reverifyBtn.type = 'button';
         reverifyBtn.id = 'avatar-reverify-btn';
         reverifyBtn.className = 'verify-reverify-btn';
         reverifyBtn.textContent = '↻ 重新校验';
-        reverifyBtn.addEventListener('click', () => this.reverifyModel(modelId, reverifyBtn));
+        reverifyBtn.addEventListener('click', () => this.reverifyModel(effectiveModelId, reverifyBtn));
+        actionsWrap.appendChild(reverifyBtn);
 
-        header.append(titleWrap, reverifyBtn);
+        if (useV2) {
+            const deepBtn = document.createElement('button');
+            deepBtn.type = 'button';
+            deepBtn.id = 'avatar-deep-verify-btn';
+            deepBtn.className = 'verify-reverify-btn verify-deep-btn';
+            deepBtn.textContent = '🔍 深度校验';
+            deepBtn.title = '启用 --strict 与 --check-values 深度校验（检查权重 NaN/Inf 与严格元数据）';
+            deepBtn.addEventListener('click', () => this.reverifyModel(effectiveModelId, deepBtn, { strict: true, checkValues: true }));
+            actionsWrap.appendChild(deepBtn);
+        }
+
+        header.append(titleWrap, actionsWrap);
 
         const fragment = document.createDocumentFragment();
         fragment.appendChild(header);
@@ -497,15 +518,22 @@ const Avatars = {
         banner.replaceChildren(fragment);
     },
 
-    async reverifyModel(modelId, btn) {
+    async reverifyModel(modelId, btn, options = {}) {
         if (!modelId) return;
+        const strict = !!(options && options.strict);
+        const checkValues = !!(options && options.checkValues);
+        const isDeep = strict || checkValues;
         const origText = btn ? btn.textContent : '';
         if (btn) {
             btn.disabled = true;
-            btn.textContent = '校验中...';
+            btn.textContent = isDeep ? '深度校验中...' : '校验中...';
         }
         try {
-            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify`, {
+            const params = new URLSearchParams();
+            if (strict) params.set('strict', 'true');
+            if (checkValues) params.set('checkValues', 'true');
+            const qs = params.toString();
+            const resp = await fetch(`/api/tts/models/${encodeURIComponent(modelId)}/verify${qs ? '?' + qs : ''}`, {
                 method: 'POST',
                 cache: 'no-cache'
             });
@@ -519,17 +547,21 @@ const Avatars = {
             }
 
             const entry = await resp.json();
-            this.upsertModelCatalogEntry(entry);
-            this.renderList();
+            const useV2 = this.getEditorUseV2();
+            if (isDeep) {
+                this.deepVerificationResult = { modelId, useV2, entry };
+            } else {
+                this.deepVerificationResult = null;
+                this.upsertModelCatalogEntry(entry);
+                this.renderList();
 
-            const idSelect = document.getElementById('edit-avatar-id');
-            const isNew = document.getElementById('edit-avatar-is-new')?.value === 'true';
-            if (idSelect && Array.isArray(this.lastFsAvatarEntries)) {
-                const useV2 = this.getEditorUseV2();
-                const fsEntry = this.lastFsAvatarEntries.find(e => e.id === modelId);
-                if (fsEntry) {
-                    const opt = Array.from(idSelect.options).find(o => o.value === modelId);
-                    if (opt) opt.textContent = this.formatIdOptionLabel(fsEntry, useV2);
+                const idSelect = document.getElementById('edit-avatar-id');
+                if (idSelect && Array.isArray(this.lastFsAvatarEntries)) {
+                    const fsEntry = this.lastFsAvatarEntries.find(e => e.id === modelId);
+                    if (fsEntry) {
+                        const opt = Array.from(idSelect.options).find(o => o.value === modelId);
+                        if (opt) opt.textContent = this.formatIdOptionLabel(fsEntry, useV2);
+                    }
                 }
             }
             this.renderEditorVerification();
@@ -537,21 +569,22 @@ const Avatars = {
             const valid = !!App.getProp(entry, 'valid');
             const validationAvailable = App.getProp(entry, 'validationAvailable') !== false;
             const errorCount = App.getProp(entry, 'errorCount') ?? (App.getProp(entry, 'errors') || []).length;
+            const label = isDeep ? '深度校验' : '校验';
             if (!validationAvailable) {
                 App.showToast('校验器不可用，无法完成模型校验', 'info');
             } else if (valid) {
-                App.showToast(`模型 [${modelId}] 校验通过`);
+                App.showToast(`模型 [${modelId}] ${label}通过`);
             } else {
-                App.showToast(`模型 [${modelId}] 校验未通过（${errorCount} 个错误）`, 'error');
+                App.showToast(`模型 [${modelId}] ${label}未通过（${errorCount} 个错误）`, 'error');
             }
         } catch (err) {
             if (!err || !err.isAdminAuthError) {
-                App.showToast('重新校验失败: ' + (err && err.message ? err.message : String(err)), 'error');
+                App.showToast((isDeep ? '深度校验失败: ' : '重新校验失败: ') + (err && err.message ? err.message : String(err)), 'error');
             }
         } finally {
             if (btn && btn.isConnected) {
                 btn.disabled = false;
-                btn.textContent = origText || '↻ 重新校验';
+                btn.textContent = origText || (isDeep ? '🔍 深度校验' : '↻ 重新校验');
             }
         }
     },

@@ -107,8 +107,10 @@ namespace AstraTTS.Web.Controllers
         public Task<IActionResult> VerifyModelFromQuery(
             [FromQuery] string? modelId,
             CancellationToken cancellationToken = default,
-            [FromQuery] string? source = null)
-            => VerifyModelCore(modelId, source, cancellationToken);
+            [FromQuery] string? source = null,
+            [FromQuery] bool strict = false,
+            [FromQuery] bool checkValues = false)
+            => VerifyModelCore(modelId, source, new ModelVerificationOptions(strict, checkValues), cancellationToken);
 
         /// <summary>管理员强制重新校验指定模型：POST /api/tts/models/{modelId}/verify</summary>
         [AdminEndpoint]
@@ -117,8 +119,10 @@ namespace AstraTTS.Web.Controllers
         public Task<IActionResult> VerifyModel(
             string modelId,
             CancellationToken cancellationToken = default,
-            [FromQuery] string? source = null)
-            => VerifyModelCore(modelId, source, cancellationToken);
+            [FromQuery] string? source = null,
+            [FromQuery] bool strict = false,
+            [FromQuery] bool checkValues = false)
+            => VerifyModelCore(modelId, source, new ModelVerificationOptions(strict, checkValues), cancellationToken);
 
         /// <summary>
         /// 当前配置的默认音色/模型目录校验摘要，便于服务端就绪检查。
@@ -181,14 +185,18 @@ namespace AstraTTS.Web.Controllers
             return config.DefaultAvatarId;
         }
 
-        private async Task<IActionResult> VerifyModelCore(string? modelId, string? source, CancellationToken cancellationToken)
+        private async Task<IActionResult> VerifyModelCore(
+            string? modelId,
+            string? source,
+            ModelVerificationOptions options,
+            CancellationToken cancellationToken)
         {
             if (!ModelCatalogService.ValidateModelId(modelId))
                 return BadRequest(new { error = InvalidModelIdMessage, message = InvalidModelIdMessage });
             if (source is not null && !ModelCatalogService.ValidateSource(source))
                 return BadRequest(new { error = InvalidSourceMessage, message = InvalidSourceMessage });
 
-            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, cancellationToken, source: source);
+            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, options, cancellationToken, preferredSource: source);
             if (entry == null)
             {
                 var message = source is null
