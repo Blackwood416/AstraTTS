@@ -410,6 +410,7 @@ def validate_config(
     report: dict[str, Any],
     *,
     strict: bool = False,
+    allow_unverified_export: bool = False,
 ) -> None:
     entry = report["files"]["config.json"]
     if not path.is_file():
@@ -485,7 +486,14 @@ def validate_config(
                 else:
                     entry["precision"] = precision
 
-            _validate_numeric_check(export_options, fmt, report, entry, strict=strict)
+            _validate_numeric_check(
+                export_options,
+                fmt,
+                report,
+                entry,
+                strict=strict,
+                allow_unverified_export=allow_unverified_export,
+            )
     elif fmt == "v5":
         if strict:
             _err(report, "config.json", "export_options missing (required in strict mode for V5)")
@@ -584,7 +592,14 @@ def _validate_numeric_check(
     entry: dict[str, Any],
     *,
     strict: bool = False,
+    allow_unverified_export: bool = False,
 ) -> None:
+    unverified_allowed = (
+        allow_unverified_export
+        and not strict
+        and export_options.get("verified") is False
+    )
+
     if "verified" in export_options:
         verified = export_options["verified"]
         if not isinstance(verified, bool):
@@ -596,11 +611,11 @@ def _validate_numeric_check(
         else:
             entry["verified"] = verified
             if not verified:
-                _err(
-                    report,
-                    "config.json",
-                    "export_options.verified is false (model was exported without numeric verification)",
-                )
+                msg = "export_options.verified is false (model was exported without numeric verification)"
+                if unverified_allowed:
+                    _warn(report, "config.json", msg)
+                else:
+                    _err(report, "config.json", msg)
 
     if "numeric_check" not in export_options or export_options["numeric_check"] is None:
         if fmt == "v5":
@@ -616,7 +631,11 @@ def _validate_numeric_check(
         _err(report, "config.json", f"export_options.numeric_check must be an object, got {type(numeric_check).__name__}")
         return
     if not numeric_check:
-        _err(report, "config.json", "export_options.numeric_check is empty (model was exported without numeric verification)")
+        msg = "export_options.numeric_check is empty (model was exported without numeric verification)"
+        if unverified_allowed:
+            _warn(report, "config.json", msg)
+        else:
+            _err(report, "config.json", msg)
         return
 
     max_err = 0.0
@@ -1377,6 +1396,7 @@ def verify_model_dir(
     check_values: bool = False,
     strict: bool = False,
     source_overrides: dict[str, Path] | None = None,
+    allow_unverified_export: bool = False,
 ) -> dict[str, Any]:
     """Verify ``model_dir`` and return a structured report (never raises for invalid dirs)."""
     model_path = Path(model_dir).expanduser()
@@ -1425,7 +1445,15 @@ def verify_model_dir(
     report["format_source"] = format_source
 
     _new_entry(report, "config.json", "config")
-    validate_config(config_path, config_data, config_load_error, resolved_format, report, strict=strict)
+    validate_config(
+        config_path,
+        config_data,
+        config_load_error,
+        resolved_format,
+        report,
+        strict=strict,
+        allow_unverified_export=allow_unverified_export,
+    )
 
     components = V2_COMPONENTS if resolved_format == "v2" else V5_COMPONENTS
     for component in components:

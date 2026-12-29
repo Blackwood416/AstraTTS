@@ -898,6 +898,88 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public async Task ConverterRun_V2CorruptedOutputs_WithRealVerifierScript_StreamsStructuredVerificationErrors()
+        {
+            var script = """
+                import json, os, sys
+                out_dir = sys.argv[sys.argv.index('--out') + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, 'config.json'), 'w', encoding='utf-8') as fh:
+                    json.dump({'data': {'sampling_rate': 32000}, 'model': {'version': 'v2ProPlus'}}, fh)
+                for f in ['ssl.safetensors','bert.safetensors','gpt_encoder.safetensors','gpt_step.safetensors','vq_encoder.safetensors','sovits.safetensors']:
+                    with open(os.path.join(out_dir, f), 'wb') as fh:
+                        fh.write(b'corrupted-safetensors')
+                with open(os.path.join(out_dir, 'sv_emb.npy'), 'wb') as fh:
+                    fh.write(b'not-a-numpy-file')
+                """;
+
+            using var fixture = new ConverterTestFixture(script);
+
+            // Copy the real repository tools/converter/verify_model_dir.py script (standard library only).
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            string? repoRoot = null;
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "AstraTTS.sln")))
+                {
+                    repoRoot = dir.FullName;
+                    break;
+                }
+                dir = dir.Parent;
+            }
+            Assert.NotNull(repoRoot);
+            File.Copy(
+                Path.Combine(repoRoot!, "tools", "converter", "verify_model_dir.py"),
+                Path.Combine(fixture.ConverterDir, "verify_model_dir.py"),
+                overwrite: true);
+
+            using var sdk = new AstraTtsSdk(fixture.Config);
+            var (controller, body) = CreateController(sdk);
+
+            await controller.ConverterRun(
+                ckpt: fixture.CkptPath,
+                pth: fixture.PthPath,
+                avatarId: "real_corrupted_v2",
+                format: "v2",
+                allowTemplateSvEmb: true);
+
+            var rawSse = body.ReadAllUtf8();
+            var events = ParseSseEvents(rawSse);
+
+            Assert.Contains(events, e => e.Type == "verification");
+            Assert.Contains(events, e => e.Type == "error" && e.Data.Contains("sovits.safetensors", StringComparison.Ordinal));
+            Assert.DoesNotContain(events, e => e.Type == "success");
+            Assert.DoesNotContain(events, e => e.Type == "refs_dir");
+            Assert.Equal("done", events[^1].Type);
+            Assert.Equal("error", events[^1].Status);
+
+            var verificationFrame = rawSse.Replace("\r\n", "\n")
+                .Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .Select(b => b.Split('\n').FirstOrDefault(l => l.StartsWith("data:", StringComparison.Ordinal)))
+                .FirstOrDefault(l => l != null && l.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+
+            using var doc = JsonDocument.Parse(verificationFrame!.Substring(5).TrimStart());
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal("real_corrupted_v2", verification.GetProperty("id").GetString());
+            Assert.Equal("v2", verification.GetProperty("format").GetString());
+            Assert.Equal("models_v2", verification.GetProperty("source").GetString());
+            Assert.False(verification.GetProperty("valid").GetBoolean());
+            Assert.True(verification.GetProperty("validationAvailable").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, verification.GetProperty("validationError").ValueKind);
+            Assert.True(verification.GetProperty("errorCount").GetInt32() >= 2);
+            Assert.True(verification.TryGetProperty("validatedAt", out _));
+
+            var errors = verification.GetProperty("errors").EnumerateArray().Select(x => x.GetString() ?? "").ToArray();
+            Assert.Contains(errors, e => e.Contains("sovits.safetensors", StringComparison.Ordinal));
+            Assert.Contains(errors, e => e.Contains("sv_emb.npy", StringComparison.Ordinal));
+            Assert.DoesNotContain(fixture.Root, string.Join("|", errors), StringComparison.OrdinalIgnoreCase);
+
+            var refsDir = Path.Combine(fixture.Config.AvatarsDir, "real_corrupted_v2", "references");
+            Assert.False(Directory.Exists(refsDir));
+        }
+
+        [Fact]
         public async Task ConverterRun_V5WithVerifierPassAndWarnings_StreamsVerificationBeforeSuccess()
         {
             var script = """

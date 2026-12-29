@@ -9,7 +9,15 @@
 #   默认从 VERSION 文件读取版本号并添加 v 前缀, OUTPUT_DIR=releases
 # ==========================================
 
-set -e
+set -euo pipefail
+
+ACTIVE_STAGE_DIR=""
+cleanup_stage_dir() {
+    if [ -n "${ACTIVE_STAGE_DIR:-}" ] && [ -d "$ACTIVE_STAGE_DIR" ]; then
+        rm -rf "$ACTIVE_STAGE_DIR"
+    fi
+}
+trap cleanup_stage_dir EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION_FILE="$SCRIPT_DIR/VERSION"
@@ -53,6 +61,7 @@ build_app_for_arch() {
 
     local stage_dir
     stage_dir=$(mktemp -d -t astratts_dmg_XXXXXX)
+    ACTIVE_STAGE_DIR="$stage_dir"
     local app_root="$stage_dir/$APP_NAME.app"
     local contents="$app_root/Contents"
     local macos_dir="$contents/MacOS"
@@ -255,11 +264,16 @@ PLIST_EOF
 
     # 清理临时目录
     rm -rf "$stage_dir"
+    ACTIVE_STAGE_DIR=""
 }
 
 BUILT_ANY=0
-if build_app_for_arch "arm64"; then BUILT_ANY=1; fi
-if build_app_for_arch "x64"; then BUILT_ANY=1; fi
+for arch in arm64 x64; do
+    if [ -d "publish-mac-$arch" ]; then
+        build_app_for_arch "$arch"
+        BUILT_ANY=1
+    fi
+done
 
 if [ $BUILT_ANY -eq 0 ]; then
     echo "❌ 未找到 publish-mac-arm64 或 publish-mac-x64 目录。请先运行 ./publish-mac.sh"

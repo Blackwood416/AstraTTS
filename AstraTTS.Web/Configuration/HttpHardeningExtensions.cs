@@ -4,6 +4,8 @@ using System.Threading.RateLimiting;
 using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.AspNetCore.RateLimiting;
 using Scalar.AspNetCore;
 
@@ -29,7 +31,61 @@ namespace AstraTTS.Web.Configuration
                 };
             });
 
+            mvcBuilder.AddMvcOptions(options =>
+            {
+                options.Filters.Add(new OpenAIClientErrorResultFilter());
+            });
+
             return mvcBuilder;
+        }
+
+        public static IApplicationBuilder UseAstraOpenAIStatusCodePages(this IApplicationBuilder app)
+        {
+            app.UseStatusCodePages(async statusCodeContext =>
+            {
+                var httpContext = statusCodeContext.HttpContext;
+                if (!OpenAIErrorResponses.IsOpenAIRoute(httpContext))
+                    return;
+
+                if (httpContext.Response.HasStarted || httpContext.RequestAborted.IsCancellationRequested)
+                    return;
+
+                int statusCode = httpContext.Response.StatusCode;
+                if (statusCode < 400 || statusCode >= 600 || statusCode == 499)
+                    return;
+
+                await OpenAIErrorResponses.WriteStatusCodeAsync(
+                    httpContext,
+                    statusCode,
+                    httpContext.RequestAborted);
+            });
+
+            return app;
+        }
+
+        private sealed class OpenAIClientErrorResultFilter : IAlwaysRunResultFilter, IOrderedFilter
+        {
+            // Run before ASP.NET Core's ClientErrorResultFilter (Order = -2000) so /v1/* client
+            // errors (such as 415 UnsupportedMediaTypeResult) emit OpenAI error JSON instead of ProblemDetails.
+            public int Order => -3000;
+
+            public void OnResultExecuting(ResultExecutingContext context)
+            {
+                if (!OpenAIErrorResponses.IsOpenAIRoute(context.HttpContext))
+                    return;
+
+                if (context.Result is IClientErrorActionResult clientError
+                    && clientError.StatusCode is int statusCode and >= 400 and < 500)
+                {
+                    context.Result = OpenAIErrorResponses.CreateStatusCodeResult(
+                        statusCode,
+                        context.HttpContext.Request);
+                }
+            }
+
+            public void OnResultExecuted(ResultExecutedContext context)
+            {
+            }
         }
 
         public static bool IsApiDocsEnabled(IHostEnvironment environment, IConfiguration configuration)
@@ -61,6 +117,13 @@ namespace AstraTTS.Web.Configuration
             var permitLimit = Math.Max(1, rateLimitConfig.PermitLimit);
             var windowSeconds = Math.Max(1, rateLimitConfig.WindowSeconds);
             var queueLimit = Math.Max(0, rateLimitConfig.QueueLimit);
+
+            var synthesisRateLimiter = new SynthesisRateLimiter(
+                rateLimitConfig.Enabled,
+                permitLimit,
+                windowSeconds,
+                queueLimit);
+            services.AddSingleton(synthesisRateLimiter);
 
             services.AddRateLimiter(options =>
             {
@@ -98,20 +161,13 @@ namespace AstraTTS.Web.Configuration
 
                 options.AddPolicy(RateLimitingPolicyNames.Synthesis, httpContext =>
                 {
-                    if (!rateLimitConfig.Enabled)
+                    if (!synthesisRateLimiter.IsEnabled)
                     {
                         return RateLimitPartition.GetNoLimiter("disabled");
                     }
 
-                    var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-                    return RateLimitPartition.GetFixedWindowLimiter(clientIp, _ => new FixedWindowRateLimiterOptions
-                    {
-                        PermitLimit = permitLimit,
-                        Window = TimeSpan.FromSeconds(windowSeconds),
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = queueLimit,
-                        AutoReplenishment = true
-                    });
+                    var clientIp = SynthesisRateLimiter.ResolvePartitionKey(httpContext);
+                    return RateLimitPartition.Get(clientIp, key => (RateLimiter)synthesisRateLimiter.GetOrCreateLimiter(key));
                 });
             });
 

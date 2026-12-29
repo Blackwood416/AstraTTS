@@ -3,7 +3,9 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
+using AstraTTS.Core.Core;
 using AstraTTS.Inference;
 using Xunit;
 
@@ -435,6 +437,135 @@ namespace AstraTTS.Tests
             Assert.Equal(new[] { 122L, 123L }, batches[2]);
             Assert.Equal(new[] { 110L, 111L }, batches[3]);
             Assert.Equal(new[] { 124L, 125L }, batches[4]);
+        }
+
+        [Fact]
+        public void Synthetic_PauseDecodeSession_WakesWaitingLeaderImmediately_AndResumeRestoresBatching()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var batched = new SafetensorsGptStepF32(tensors, 4);
+            batched.BatchWaitMs = 50.0;
+
+            var inputA = MakeInput(0, 17);
+            var inputB = MakeInput(1, 25);
+
+            batched.BeginDecodeSession();
+            batched.BeginDecodeSession();
+            Assert.Equal(2, batched.ActiveSessions);
+
+            var t1 = new Thread(() =>
+                batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx));
+            t1.Start();
+
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 5000));
+            batched.PauseDecodeSession();
+            Assert.True(t1.Join(5000));
+
+            Assert.Equal(1, batched.ActiveSessions);
+            Assert.Equal(1, batched.LastLeaderTarget);
+
+            batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx);
+            Assert.Equal(1, batched.LastLeaderTarget);
+            Assert.Equal(0, batched.LastLeaderWaitCount);
+
+            batched.ResumeDecodeSession();
+            Assert.Equal(2, batched.ActiveSessions);
+
+            var batchSizes = new ConcurrentQueue<int>();
+            batched.OnBatchExecutingForTest = inputs => batchSizes.Enqueue(inputs.Count);
+
+            var tFirst = new Thread(() =>
+                batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx));
+            tFirst.Start();
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 5000));
+
+            var tSecond = new Thread(() =>
+                batched.Step(inputB.Token, inputB.KCache, inputB.VCache, inputB.XLen, inputB.YLen, inputB.Idx));
+            tSecond.Start();
+
+            Assert.True(tFirst.Join(5000));
+            Assert.True(tSecond.Join(5000));
+
+            Assert.Equal(2, batched.LastLeaderTarget);
+            Assert.Contains(2, batchSizes);
+
+            batched.EndDecodeSession();
+            batched.EndDecodeSession();
+            Assert.Equal(0, batched.ActiveSessions);
+            batched.PauseDecodeSession();
+            Assert.Equal(0, batched.ActiveSessions);
+        }
+
+        [Fact]
+        public void Synthetic_GptStepCache_PauseSession_HandlesDisposeWhilePaused_Eos_Exceptions_AndPostDispose()
+        {
+            var tensors = BuildSyntheticF32Tensors();
+            using var batched = new SafetensorsGptStepF32(tensors, 4);
+
+            var shape = new[] { 2, 1, 8, 4 };
+            int bufLen = 2 * 1 * 8 * 4;
+            using var engine = new InferenceEngineV2();
+            typeof(InferenceEngineV2)
+                .GetField("_kvCacheShape", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(engine, shape);
+
+            batched.BeginDecodeSession();
+            Assert.Equal(1, batched.ActiveSessions);
+
+            using (var cache = new InferenceEngineV2.GPT_KV_NativeSlotCache(engine, batched, new float[bufLen], new float[bufLen]))
+            {
+                Assert.Equal(2, batched.ActiveSessions);
+                using (cache.PauseSession())
+                {
+                    Assert.Equal(1, batched.ActiveSessions);
+                    using (cache.PauseSession())
+                    {
+                        Assert.Equal(1, batched.ActiveSessions);
+                    }
+                    Assert.Equal(1, batched.ActiveSessions);
+                }
+                Assert.Equal(2, batched.ActiveSessions);
+
+                Assert.Throws<OperationCanceledException>((Action)(() =>
+                {
+                    using (cache.PauseSession())
+                    {
+                        Assert.Equal(1, batched.ActiveSessions);
+                        throw new OperationCanceledException();
+                    }
+                }));
+                Assert.Equal(2, batched.ActiveSessions);
+            }
+            Assert.Equal(1, batched.ActiveSessions);
+
+            using (var eosCache = new InferenceEngineV2.GPT_KV_NativeSlotCache(engine, batched, new float[bufLen], new float[bufLen]))
+            {
+                Assert.Equal(2, batched.ActiveSessions);
+                using (eosCache.PauseSession(resumeOnDispose: false))
+                {
+                    Assert.Equal(1, batched.ActiveSessions);
+                }
+                Assert.Equal(1, batched.ActiveSessions);
+            }
+            Assert.Equal(1, batched.ActiveSessions);
+
+            var pausedCache = new InferenceEngineV2.GPT_KV_NativeSlotCache(engine, batched, new float[bufLen], new float[bufLen]);
+            Assert.Equal(2, batched.ActiveSessions);
+            var scope = pausedCache.PauseSession();
+            Assert.Equal(1, batched.ActiveSessions);
+            pausedCache.Dispose();
+            Assert.Equal(1, batched.ActiveSessions);
+            scope.Dispose();
+            Assert.Equal(1, batched.ActiveSessions);
+
+            using (pausedCache.PauseSession())
+            {
+                Assert.Equal(1, batched.ActiveSessions);
+            }
+            Assert.Equal(1, batched.ActiveSessions);
+
+            batched.EndDecodeSession();
+            Assert.Equal(0, batched.ActiveSessions);
         }
     }
 }

@@ -32,6 +32,7 @@ except ImportError as exc:  # pragma: no cover - stdlib-only environment
 try:
     import onnxruntime as ort
     import torch
+    from safetensors import safe_open
 
     HAS_TORCH_ORT = True
     _TORCH_ORT_ERR: ImportError | None = None
@@ -39,13 +40,25 @@ except ImportError as exc:  # pragma: no cover - stdlib-only environment
     HAS_TORCH_ORT = False
     _TORCH_ORT_ERR = exc
 
+HAS_ML_DEPS = HAS_ONNX and HAS_TORCH_ORT
+
 if os.environ.get("ASTRATTS_REQUIRE_ML_DEPS") == "1":
     if not HAS_ONNX:
         raise RuntimeError(f"ASTRATTS_REQUIRE_ML_DEPS=1 set but onnx/numpy missing: {_ONNX_IMPORT_ERR}")
     if not HAS_TORCH_ORT:
-        raise RuntimeError(f"ASTRATTS_REQUIRE_ML_DEPS=1 set but torch/onnxruntime missing: {_TORCH_ORT_ERR}")
+        raise RuntimeError(f"ASTRATTS_REQUIRE_ML_DEPS=1 set but torch/onnxruntime/safetensors missing: {_TORCH_ORT_ERR}")
 
-import v5_export  # noqa: E402
+try:
+    import v5_export  # noqa: E402
+except ModuleNotFoundError:
+    _boot_np = types.ModuleType("numpy")
+    _boot_np.float32 = "float32"
+    _boot_np.float16 = "float16"
+    _boot_np.finfo = lambda dtype: types.SimpleNamespace(
+        max=65504.0 if dtype == "float16" else 3.4028235e38
+    )
+    with mock.patch.dict(sys.modules, {"numpy": _boot_np}):
+        import v5_export  # noqa: E402
 
 
 def _make_symbol_table(count: int = 732) -> dict[str, int]:
@@ -703,12 +716,56 @@ class V5CustomGptTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unmatched trainable"):
                     v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_dir))
 
-    def test_prepare_custom_gpt_rejects_quantized_gpt_step_template(self) -> None:
-        tmpl_dir = self.root / "templates_quant"
-        _build_template_dir(tmpl_dir, quantized_step=True)
+    def test_prepare_custom_gpt_rejects_unsupported_quantized_ops_and_quantized_encoder(self) -> None:
+        # 1. QLinearMatMul in gpt_step.onnx must be rejected
+        tmpl_qlinear = self.root / "templates_qlinear"
+        _build_template_dir(tmpl_qlinear)
+        qlinear_graph = helper.make_graph(
+            [helper.make_node("QLinearMatMul", ["x", "xs", "xz", "onnx::MatMul_pred_quantized"], ["y"], name="/ar_predict_layer/QLinearMatMul")],
+            "qlinear_step",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 512])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1025])],
+            initializer=[
+                numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name="t2s_model.model.ar_audio_position.alpha"),
+                numpy_helper.from_array(np.zeros((512, 1025), dtype=np.int8), name="onnx::MatMul_pred_quantized"),
+            ],
+        )
+        onnx.save(helper.make_model(qlinear_graph, opset_imports=[helper.make_opsetid("", 17)]), str(tmpl_qlinear / "gpt_step.onnx"))
+        with self.assertRaisesRegex(ValueError, "QLinearMatMul"):
+            v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_qlinear))
 
+        # 2. DynamicQuantizeLinear without MatMulInteger in gpt_step.onnx must be rejected
+        tmpl_dql = self.root / "templates_dql_only"
+        _build_template_dir(tmpl_dql)
+        dql_graph = helper.make_graph(
+            [helper.make_node("DynamicQuantizeLinear", ["x"], ["xq", "xs", "xz"], name="/DynamicQuantizeLinear_0")],
+            "dql_step",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 512])],
+            [helper.make_tensor_value_info("xq", TensorProto.UINT8, [1, 512])],
+            initializer=[
+                numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name="t2s_model.model.ar_audio_position.alpha"),
+            ],
+        )
+        onnx.save(helper.make_model(dql_graph, opset_imports=[helper.make_opsetid("", 17)]), str(tmpl_dql / "gpt_step.onnx"))
+        with self.assertRaisesRegex(ValueError, "MatMulInteger"):
+            v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_dql))
+
+        # 3. Quantized gpt_encoder.onnx must still be rejected
+        tmpl_qenc = self.root / "templates_qenc"
+        _build_template_dir(tmpl_qenc)
+        qenc_graph = helper.make_graph(
+            [helper.make_node("MatMulInteger", ["x", "onnx::MatMul_pred_quantized"], ["y"], name="/ar_predict_layer/MatMul_quant")],
+            "qenc",
+            [helper.make_tensor_value_info("x", TensorProto.INT8, [1, 512])],
+            [helper.make_tensor_value_info("y", TensorProto.INT32, [1, 1025])],
+            initializer=[
+                numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name="t2s_model.model.ar_text_position.alpha"),
+                numpy_helper.from_array(np.zeros((512, 1025), dtype=np.int8), name="onnx::MatMul_pred_quantized"),
+            ],
+        )
+        onnx.save(helper.make_model(qenc_graph, opset_imports=[helper.make_opsetid("", 17)]), str(tmpl_qenc / "gpt_encoder.onnx"))
         with self.assertRaisesRegex(ValueError, "INT8"):
-            v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_dir))
+            v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_qenc))
 
     def test_prepare_custom_gpt_rejects_mismatched_symbol_to_id(self) -> None:
         # 1. Wrong length (512 != 732)
@@ -881,6 +938,36 @@ class V5CustomGptTests(unittest.TestCase):
         self.assertFalse((out_custom / "gpt_encoder.onnx").exists())
         self.assertFalse((out_custom / "gpt_step.onnx").exists())
 
+    def test_copy_shared_models_overwrites_existing_gpt_when_include_gpt_true(self) -> None:
+        tmpl_dir = self.root / "templates_overwrite"
+        enc_tmpl, step_tmpl = _build_template_dir(tmpl_dir)
+        out_dir = self.root / "out_existing_gpt"
+        out_dir.mkdir()
+
+        # Pre-populate with stale custom GPT files and existing non-GPT shared models
+        (out_dir / "gpt_encoder.onnx").write_bytes(b"stale-custom-gpt-encoder")
+        (out_dir / "gpt_step.onnx").write_bytes(b"stale-custom-gpt-step")
+        (out_dir / "bert.onnx").write_bytes(b"existing-bert")
+        (out_dir / "ssl.onnx").write_bytes(b"existing-ssl")
+        (out_dir / "sv_emb.npy").write_bytes(b"existing-sv")
+
+        # include_gpt=False must leave pre-existing custom GPT files untouched
+        v5_export.copy_shared_models(tmpl_dir, out_dir, include_gpt=False)
+        self.assertEqual((out_dir / "gpt_encoder.onnx").read_bytes(), b"stale-custom-gpt-encoder")
+        self.assertEqual((out_dir / "gpt_step.onnx").read_bytes(), b"stale-custom-gpt-step")
+        self.assertEqual((out_dir / "bert.onnx").read_bytes(), b"existing-bert")
+        self.assertEqual((out_dir / "ssl.onnx").read_bytes(), b"existing-ssl")
+        self.assertEqual((out_dir / "sv_emb.npy").read_bytes(), b"existing-sv")
+
+        # include_gpt=True must overwrite pre-existing GPT files with template copies
+        # while keeping existing non-GPT shared files untouched
+        v5_export.copy_shared_models(tmpl_dir, out_dir, include_gpt=True)
+        self.assertEqual((out_dir / "gpt_encoder.onnx").read_bytes(), enc_tmpl.read_bytes())
+        self.assertEqual((out_dir / "gpt_step.onnx").read_bytes(), step_tmpl.read_bytes())
+        self.assertEqual((out_dir / "bert.onnx").read_bytes(), b"existing-bert")
+        self.assertEqual((out_dir / "ssl.onnx").read_bytes(), b"existing-ssl")
+        self.assertEqual((out_dir / "sv_emb.npy").read_bytes(), b"existing-sv")
+
     def test_v2_converter_cli_passes_gpt_to_export_v5_before_native(self) -> None:
         tmpl_dir = self.root / "templates_cli"
         _build_template_dir(tmpl_dir)
@@ -923,7 +1010,478 @@ class V5CustomGptTests(unittest.TestCase):
 
         self.assertEqual([c[0] for c in call_order], ["export_v5", "convert_native"])
         self.assertEqual(call_order[0][1]["gpt_path"], str(gpt))
+        self.assertTrue(call_order[0][1]["verify"])
         self.assertEqual(call_order[1][1]["fmt"], "v5")
+        self.assertTrue(call_order[1][1]["verify"])
+        self.assertFalse(call_order[1][1]["allow_unverified_export"])
+
+    def test_v2_converter_cli_no_verify_forwards_allow_unverified_export(self) -> None:
+        tmpl_dir = self.root / "templates_cli_no_verify"
+        _build_template_dir(tmpl_dir)
+        out_dir = self.root / "out_cli_no_verify"
+        sovits = self.root / "s2Gv5turbo.pth"
+        vocoder = self.root / "vocoder.pth"
+        for f in (sovits, vocoder):
+            f.write_bytes(b"stub")
+
+        call_order: list[tuple[str, dict]] = []
+
+        def fake_export_v5(**kwargs):
+            call_order.append(("export_v5", kwargs))
+            return {"version": "v5turbo", "out_dir": kwargs["out_dir"], "reports": {}}
+
+        def fake_convert_native(**kwargs):
+            call_order.append(("convert_native", kwargs))
+            return []
+
+        import v2_converter  # noqa: E402
+        import native_safetensors  # noqa: E402
+
+        argv = [
+            "v2_converter.py",
+            "--model_version", "v5turbo",
+            "--sovits", str(sovits),
+            "--vocoder", str(vocoder),
+            "--templates", str(tmpl_dir),
+            "--out", str(out_dir),
+            "--no_verify",
+        ]
+        with (
+            mock.patch.object(v5_export, "export_v5", side_effect=fake_export_v5),
+            mock.patch.object(v5_export, "load_checkpoint", return_value={"stub": True}),
+            mock.patch.object(native_safetensors, "convert_model", side_effect=fake_convert_native),
+            mock.patch.object(sys, "argv", argv),
+        ):
+            v2_converter.main()
+
+        self.assertEqual([c[0] for c in call_order], ["export_v5", "convert_native"])
+        self.assertFalse(call_order[0][1]["verify"])
+        self.assertEqual(call_order[1][1]["fmt"], "v5")
+        self.assertTrue(call_order[1][1]["verify"])
+        self.assertTrue(call_order[1][1]["allow_unverified_export"])
+
+    @unittest.skipUnless(HAS_TORCH_ORT, "requires torch")
+    def test_inject_gpt_onnx_casts_bfloat16_tensors_before_numpy(self) -> None:
+        bf16_sd = {
+            f"_orig_mod.module.{k}": (
+                v.to(dtype=torch.bfloat16) if isinstance(v, torch.Tensor) else torch.from_numpy(v).to(dtype=torch.bfloat16)
+            )
+            for k, v in self.base_sd.items()
+        }
+        bf16_gpt_file = self._save_gpt_ckpt(self.root / "bf16_gpt.ckpt", bf16_sd, _make_symbol_table(732))
+
+        prepared = v5_export.prepare_custom_gpt(
+            gpt_path=str(bf16_gpt_file),
+            templates_dir=str(self.base_fp32_tmpl_dir),
+            sovits_ckpt={"symbol_to_id": _make_symbol_table(732)},
+        )
+
+        self.assertEqual(prepared["encoder_stats"]["matched"], prepared["encoder_stats"]["total"])
+        self.assertEqual(prepared["step_stats"]["matched"], prepared["step_stats"]["total"])
+        enc_inits = {i.name: numpy_helper.to_array(i) for i in prepared["encoder_model"].graph.initializer}
+        self.assertEqual(enc_inits["t2s_model.model.ar_text_position.alpha"].dtype, np.float32)
+        expected_alpha = bf16_sd["_orig_mod.module.model.ar_text_position.alpha"].float().numpy()
+        np.testing.assert_allclose(enc_inits["t2s_model.model.ar_text_position.alpha"], expected_alpha, atol=1e-6)
+
+
+def _build_full_gpt_state_dict(seed: int = 19) -> dict[str, "torch.Tensor"]:
+    rng = np.random.default_rng(seed)
+
+    def t(shape: tuple[int, ...]) -> "torch.Tensor":
+        return torch.from_numpy((rng.standard_normal(shape).astype(np.float32) * 0.25))
+
+    sd: dict[str, torch.Tensor] = {
+        "model.ar_text_position.alpha": t((1,)),
+        "model.ar_audio_position.alpha": t((1,)),
+        "model.ar_text_embedding.word_embeddings.weight": t((732, 512)),
+        "model.ar_audio_embedding.word_embeddings.weight": t((1025, 512)),
+        "model.bert_proj.weight": t((512, 1024)),
+        "model.bert_proj.bias": t((512,)),
+        "model.ar_predict_layer.weight": t((1025, 512)),
+    }
+    # Force one all-zero output channel to verify scale=1.0 & quantized=0 edge case.
+    sd["model.ar_predict_layer.weight"][0, :] = 0.0
+    # Force a known exact-range channel [1, :] with max abs 1.27 -> scale == 0.01.
+    sd["model.ar_predict_layer.weight"][1, :] = 0.0
+    sd["model.ar_predict_layer.weight"][1, 0] = 1.27
+    sd["model.ar_predict_layer.weight"][1, 1] = -0.635
+
+    for n in range(24):
+        base = f"model.h.layers.{n}"
+        sd[f"{base}.self_attn.in_proj_weight"] = t((1536, 512))
+        sd[f"{base}.self_attn.in_proj_bias"] = t((1536,))
+        sd[f"{base}.self_attn.out_proj.weight"] = t((512, 512))
+        sd[f"{base}.self_attn.out_proj.bias"] = t((512,))
+        sd[f"{base}.linear1.weight"] = t((2048, 512))
+        sd[f"{base}.linear1.bias"] = t((2048,))
+        sd[f"{base}.linear2.weight"] = t((512, 2048))
+        sd[f"{base}.linear2.bias"] = t((512,))
+        sd[f"{base}.norm1.weight"] = t((512,))
+        sd[f"{base}.norm1.bias"] = t((512,))
+        sd[f"{base}.norm2.weight"] = t((512,))
+        sd[f"{base}.norm2.bias"] = t((512,))
+    return sd
+
+
+def _build_full_gpt_encoder_onnx(path: Path) -> None:
+    from gpt_encoder_safetensors import get_matmul_mappings
+
+    inits = []
+    nodes = []
+
+    def add_f32(name: str, shape: tuple[int, ...]) -> None:
+        inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=name))
+
+    pos_tensor = numpy_helper.from_array(np.zeros((1, 4000, 512), dtype=np.float32))
+    nodes.append(helper.make_node("Constant", [], ["pos_out"], name="/ar_text_position/Constant_2", value=pos_tensor))
+
+    add_f32("t2s_model.model.ar_text_position.alpha", (1,))
+    add_f32("t2s_model.model.ar_audio_position.alpha", (1,))
+    add_f32("t2s_model.model.ar_text_embedding.word_embeddings.weight", (732, 512))
+    add_f32("t2s_model.model.ar_audio_embedding.word_embeddings.weight", (1025, 512))
+    add_f32("t2s_model.model.bert_proj.bias", (512,))
+
+    for idx, (node_name, _out_name, _pt_key, shape) in enumerate(get_matmul_mappings()):
+        anon_name = f"onnx::MatMul_{1000 + idx}"
+        add_f32(anon_name, shape)
+        nodes.append(helper.make_node("MatMul", ["x", anon_name], [f"mm_out_{idx}"], name=node_name))
+
+    for n in range(24):
+        base = f"t2s_model.model.h.layers.{n}"
+        add_f32(f"{base}.self_attn.in_proj_bias", (1536,))
+        add_f32(f"{base}.self_attn.out_proj.bias", (512,))
+        add_f32(f"{base}.linear1.bias", (2048,))
+        add_f32(f"{base}.linear2.bias", (512,))
+        add_f32(f"{base}.norm1.weight", (512,))
+        add_f32(f"{base}.norm1.bias", (512,))
+        add_f32(f"{base}.norm2.weight", (512,))
+        add_f32(f"{base}.norm2.bias", (512,))
+
+    graph = helper.make_graph(
+        nodes,
+        "synthetic_v5_gpt_encoder",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 512])],
+        [helper.make_tensor_value_info("mm_out_0", TensorProto.FLOAT, [1, 512])],
+        initializer=inits,
+    )
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), str(path))
+
+
+def _build_full_gpt_step_onnx(path: Path, *, quantized: bool = True) -> None:
+    from gpt_step_safetensors import get_linear_mappings
+
+    inits = []
+    nodes = []
+
+    def add_f32(name: str, shape: tuple[int, ...]) -> None:
+        inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=name))
+
+    pos_values = np.sin(np.linspace(0.0, 2000.0 * np.pi, 4000 * 512, dtype=np.float32)).reshape(1, 4000, 512)
+    pos_tensor = numpy_helper.from_array(pos_values.astype(np.float32), name="pos_value")
+    nodes.append(helper.make_node("Constant", [], ["/Constant_52_output_0"], name="/Constant_52", value=pos_tensor))
+    nodes.append(helper.make_node("Identity", ["/Constant_52_output_0"], ["pos_used"], name="/PosUse"))
+
+    add_f32("t2s_model.model.ar_audio_position.alpha", (1,))
+    add_f32("t2s_model.model.ar_audio_embedding.word_embeddings.weight", (1025, 512))
+
+    for idx, (node_name, out_prefix, _pt_key, in_dim, out_dim) in enumerate(get_linear_mappings(quantized)):
+        if quantized:
+            base = f"onnx::MatMul_{2000 + idx}"
+            q_name = f"{base}_quantized"
+            s_name = f"{base}_scale"
+            zp_name = f"{base}_zero_point"
+            inits.append(numpy_helper.from_array(np.zeros((in_dim, out_dim), dtype=np.int8), name=q_name))
+            inits.append(numpy_helper.from_array(np.ones((out_dim,), dtype=np.float32), name=s_name))
+            inits.append(numpy_helper.from_array(np.zeros((out_dim,), dtype=np.int8), name=zp_name))
+            xq_name = f"x_q_{idx}"
+            xs_name = f"x_s_{idx}"
+            xzp_name = f"x_zp_{idx}"
+            nodes.append(
+                helper.make_node(
+                    "DynamicQuantizeLinear",
+                    ["x"],
+                    [xq_name, xs_name, xzp_name],
+                    name=f"/DynamicQuantizeLinear_{idx}",
+                )
+            )
+            out_name = f"qmm_out_{idx}"
+            nodes.append(
+                helper.make_node("MatMulInteger", [xq_name, q_name, xzp_name, zp_name], [out_name], name=node_name)
+            )
+        else:
+            w_name = f"onnx::MatMul_{2000 + idx}"
+            add_f32(w_name, (in_dim, out_dim))
+            out_name = f"mm_out_{idx}"
+            nodes.append(helper.make_node("MatMul", ["x", w_name], [out_name], name=node_name))
+
+        parts = out_prefix.split(".")
+        bias_name = None
+        if len(parts) == 3 and parts[0] == "layers":
+            layer = parts[1]
+            suffix = {
+                "in_proj": "self_attn.in_proj_bias",
+                "out_proj": "self_attn.out_proj.bias",
+                "linear1": "linear1.bias",
+                "linear2": "linear2.bias",
+            }.get(parts[2])
+            if suffix is not None:
+                bias_name = f"t2s_model.model.h.layers.{layer}.{suffix}"
+        if bias_name is not None:
+            nodes.append(helper.make_node("Add", [out_name, bias_name], [f"add_out_{idx}"], name=f"/Add_{idx}"))
+        else:
+            nodes.append(helper.make_node("Identity", [out_name], [f"identity_out_{idx}"], name=f"/Identity_{idx}"))
+
+    for n in range(24):
+        base = f"t2s_model.model.h.layers.{n}"
+        add_f32(f"{base}.self_attn.in_proj_bias", (1536,))
+        add_f32(f"{base}.self_attn.out_proj.bias", (512,))
+        add_f32(f"{base}.linear1.bias", (2048,))
+        add_f32(f"{base}.linear2.bias", (512,))
+        add_f32(f"{base}.norm1.weight", (512,))
+        add_f32(f"{base}.norm1.bias", (512,))
+        add_f32(f"{base}.norm2.weight", (512,))
+        add_f32(f"{base}.norm2.bias", (512,))
+
+    out_name = "qmm_out_0" if quantized else "mm_out_0"
+    graph = helper.make_graph(
+        nodes,
+        "synthetic_v5_gpt_step",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 512])],
+        [helper.make_tensor_value_info(out_name, TensorProto.FLOAT, [1, 512])],
+        initializer=inits,
+    )
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), str(path))
+
+
+@unittest.skipUnless(HAS_ML_DEPS, "requires numpy, onnx, torch, and safetensors")
+class V5CustomGptInt8Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._class_tmp = tempfile.TemporaryDirectory()
+        cls.class_root = Path(cls._class_tmp.name)
+        cls.gpt_sd = _build_full_gpt_state_dict(seed=19)
+        cls.gpt_ckpt = cls.class_root / "custom_v5_gpt.ckpt"
+        torch.save({"weight": cls.gpt_sd, "symbol_to_id": _make_symbol_table(732)}, str(cls.gpt_ckpt))
+
+        cls.tmpl_int8 = cls.class_root / "tmpl_int8"
+        cls.tmpl_int8.mkdir(parents=True, exist_ok=True)
+        (cls.tmpl_int8 / "config.json").write_text(
+            json.dumps({"symbol_to_id": _make_symbol_table(732)}),
+            encoding="utf-8",
+        )
+        _build_full_gpt_encoder_onnx(cls.tmpl_int8 / "gpt_encoder.onnx")
+        _build_full_gpt_step_onnx(cls.tmpl_int8 / "gpt_step.onnx", quantized=True)
+
+        cls.tmpl_fp32 = cls.class_root / "tmpl_fp32"
+        cls.tmpl_fp32.mkdir(parents=True, exist_ok=True)
+        (cls.tmpl_fp32 / "config.json").write_text(
+            json.dumps({"symbol_to_id": _make_symbol_table(732)}),
+            encoding="utf-8",
+        )
+        (cls.tmpl_fp32 / "gpt_encoder.onnx").write_bytes((cls.tmpl_int8 / "gpt_encoder.onnx").read_bytes())
+        _build_full_gpt_step_onnx(cls.tmpl_fp32 / "gpt_step.onnx", quantized=False)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._class_tmp.cleanup()
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _clone_int8_templates(self, name: str) -> Path:
+        tmpl_dir = self.root / name
+        tmpl_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("config.json", "gpt_encoder.onnx", "gpt_step.onnx"):
+            (tmpl_dir / fname).write_bytes((self.tmpl_int8 / fname).read_bytes())
+        return tmpl_dir
+
+    def test_prepare_custom_gpt_requantizes_int8_gpt_step_and_extracts_native_safetensors(self) -> None:
+        import native_safetensors
+        from gpt_step_safetensors import get_linear_mappings, symmetric_per_channel_quantize_int8
+
+        tmpl_dir = self.tmpl_int8
+        orig_step_sha = hashlib.sha256((tmpl_dir / "gpt_step.onnx").read_bytes()).hexdigest()
+
+        prepared = v5_export.prepare_custom_gpt(
+            gpt_path=str(self.gpt_ckpt),
+            templates_dir=str(tmpl_dir),
+            sovits_ckpt={"symbol_to_id": _make_symbol_table(732)},
+        )
+
+        # Shared template file must never be mutated in place
+        self.assertEqual(hashlib.sha256((tmpl_dir / "gpt_step.onnx").read_bytes()).hexdigest(), orig_step_sha)
+
+        step_stats = prepared["step_stats"]
+        self.assertEqual(step_stats["quantized_matched"], 97)
+        self.assertEqual(step_stats["total"], 194 + 97 * 3)
+        self.assertEqual(step_stats["matched"], step_stats["total"])
+        self.assertEqual(step_stats["ratio"], 1.0)
+
+        step_model = prepared["step_model"]
+        inits = {i.name: numpy_helper.to_array(i) for i in step_model.graph.initializer}
+        nodes = {(n.op_type, n.name): n for n in step_model.graph.node}
+
+        # Verify all 97 MatMulInteger triplets (int8 weights, fp32 scales, zero zero-points)
+        for node_name, _out_prefix, pt_key, expected_in, expected_out in get_linear_mappings(quantized=True):
+            q_name = nodes[("MatMulInteger", node_name)].input[1]
+            base = q_name[: -len("_quantized")]
+            q = inits[q_name]
+            scale = inits[base + "_scale"]
+            zp = inits[base + "_zero_point"]
+
+            self.assertEqual(q.dtype, np.int8)
+            self.assertEqual(q.shape, (expected_in, expected_out))
+            self.assertEqual(scale.dtype, np.float32)
+            self.assertEqual(scale.shape, (expected_out,))
+            self.assertEqual(zp.size, expected_out)
+            self.assertTrue(np.all(zp == 0))
+
+            expected_w = self.gpt_sd[f"model.{pt_key}"].numpy().T
+            ref_q, ref_scale = symmetric_per_channel_quantize_int8(expected_w)
+            np.testing.assert_array_equal(q, ref_q)
+            np.testing.assert_allclose(scale, ref_scale, rtol=0.0, atol=0.0)
+
+            reconstructed = q.astype(np.float32) * scale[None, :]
+            max_err = float(np.max(np.abs(reconstructed - expected_w)))
+            self.assertLessEqual(max_err, float(np.max(scale)) * 0.5001 + 1e-6)
+
+        # Verify edge-case channels on ar_predict_layer.weight
+        pred_q_name = nodes[("MatMulInteger", "/ar_predict_layer/MatMul_quant")].input[1]
+        pred_base = pred_q_name[: -len("_quantized")]
+        self.assertAlmostEqual(float(inits[pred_base + "_scale"][0]), 1.0, places=6)
+        self.assertTrue(np.all(inits[pred_q_name][:, 0] == 0))
+        self.assertAlmostEqual(float(inits[pred_base + "_scale"][1]), 0.01, places=6)
+        self.assertEqual(int(inits[pred_q_name][0, 1]), 127)
+        self.assertEqual(int(inits[pred_q_name][1, 1]), -64)
+
+        # Verify remaining FP32 initializers were injected
+        np.testing.assert_allclose(
+            inits["t2s_model.model.ar_audio_position.alpha"],
+            self.gpt_sd["model.ar_audio_position.alpha"].numpy(),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            inits["t2s_model.model.ar_audio_embedding.word_embeddings.weight"],
+            self.gpt_sd["model.ar_audio_embedding.word_embeddings.weight"].numpy(),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            inits["t2s_model.model.h.layers.23.norm2.weight"],
+            self.gpt_sd["model.h.layers.23.norm2.weight"].numpy(),
+            atol=1e-6,
+        )
+
+        # Save to a V5 output dir and extract via native_safetensors.convert_part("gpt_step", ...)
+        out_dir = self.root / "v5_out_int8"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        step_onnx = out_dir / "gpt_step.onnx"
+        step_st = out_dir / "gpt_step.safetensors"
+        onnx.save(step_model, str(step_onnx))
+
+        native_safetensors.convert_part("gpt_step", step_onnx, step_st)
+        self.assertTrue(step_st.is_file())
+        with safe_open(str(step_st), framework="numpy") as fh:
+            meta = dict(fh.metadata() or {})
+            self.assertEqual(meta.get("schema"), "astratts-gpt-step-inference-v1")
+            self.assertEqual(meta.get("component"), "gpt_step")
+            pred_w = fh.get_tensor("predict.weight")
+            pred_s = fh.get_tensor("predict.scale")
+            self.assertEqual(pred_w.dtype, np.int8)
+            self.assertEqual(pred_w.shape, (1025, 512))
+            self.assertEqual(pred_s.dtype, np.float32)
+            self.assertEqual(pred_s.shape, (1025,))
+            np.testing.assert_array_equal(pred_w, inits[pred_q_name].T)
+            np.testing.assert_allclose(pred_s, inits[pred_base + "_scale"], rtol=0.0, atol=0.0)
+
+    def test_prepare_custom_gpt_fp32_gpt_step_template_still_works(self) -> None:
+        import native_safetensors
+
+        tmpl_dir = self.tmpl_fp32
+        prepared = v5_export.prepare_custom_gpt(
+            gpt_path=str(self.gpt_ckpt),
+            templates_dir=str(tmpl_dir),
+            sovits_ckpt={"symbol_to_id": _make_symbol_table(732)},
+        )
+
+        step_stats = prepared["step_stats"]
+        self.assertEqual(step_stats["quantized_matched"], 0)
+        self.assertEqual(step_stats["total"], 194 + 97)
+        self.assertEqual(step_stats["matched"], step_stats["total"])
+
+        out_dir = self.root / "v5_out_fp32"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        step_onnx = out_dir / "gpt_step.onnx"
+        step_st = out_dir / "gpt_step.safetensors"
+        onnx.save(prepared["step_model"], str(step_onnx))
+
+        native_safetensors.convert_part("gpt_step", step_onnx, step_st)
+        with safe_open(str(step_st), framework="numpy") as fh:
+            meta = dict(fh.metadata() or {})
+            self.assertEqual(meta.get("schema"), "astratts-gpt-step-f32-inference-v1")
+
+    def test_prepare_custom_gpt_int8_rejects_missing_scale_or_zero_point(self) -> None:
+        for suffix in ("_scale", "_zero_point"):
+            tmpl_dir = self._clone_int8_templates(f"tmpl_missing{suffix}")
+            step_path = tmpl_dir / "gpt_step.onnx"
+            model = onnx.load(str(step_path))
+            target = f"onnx::MatMul_2000{suffix}"
+            kept = [i for i in model.graph.initializer if i.name != target]
+            del model.graph.initializer[:]
+            model.graph.initializer.extend(kept)
+            onnx.save(model, str(step_path))
+
+            with self.assertRaisesRegex(ValueError, target):
+                v5_export.prepare_custom_gpt(str(self.gpt_ckpt), str(tmpl_dir))
+
+    def test_prepare_custom_gpt_int8_rejects_nonsymmetric_zero_point(self) -> None:
+        tmpl_dir = self._clone_int8_templates("tmpl_nonsym_zp")
+        step_path = tmpl_dir / "gpt_step.onnx"
+        model = onnx.load(str(step_path))
+        for init in model.graph.initializer:
+            if init.name == "onnx::MatMul_2000_zero_point":
+                bad_zp = np.zeros(tuple(init.dims), dtype=np.int8)
+                bad_zp[0] = 3
+                init.CopyFrom(numpy_helper.from_array(bad_zp, name=init.name))
+                break
+        onnx.save(model, str(step_path))
+
+        with self.assertRaisesRegex(ValueError, "zero_point"):
+            v5_export.prepare_custom_gpt(str(self.gpt_ckpt), str(tmpl_dir))
+
+    def test_prepare_custom_gpt_int8_rejects_bad_shape_and_nan(self) -> None:
+        tmpl_dir = self.tmpl_int8
+
+        bad_shape_sd = dict(self.gpt_sd)
+        bad_shape_sd["model.h.layers.0.linear1.weight"] = torch.zeros((1024, 512), dtype=torch.float32)
+        bad_shape_ckpt = self.root / "bad_shape.ckpt"
+        torch.save({"weight": bad_shape_sd}, str(bad_shape_ckpt))
+        with self.assertRaisesRegex(ValueError, "Shape mismatch|形状不匹配"):
+            v5_export.prepare_custom_gpt(str(bad_shape_ckpt), str(tmpl_dir))
+
+        nan_sd = dict(self.gpt_sd)
+        nan_w = nan_sd["model.ar_predict_layer.weight"].clone()
+        nan_w[0, 0] = float("nan")
+        nan_sd["model.ar_predict_layer.weight"] = nan_w
+        nan_ckpt = self.root / "nan_weight.ckpt"
+        torch.save({"weight": nan_sd}, str(nan_ckpt))
+        with self.assertRaisesRegex(ValueError, "Non-finite|NaN/Inf"):
+            v5_export.prepare_custom_gpt(str(nan_ckpt), str(tmpl_dir))
+
+    def test_shared_quantize_helper_matches_v2_converter(self) -> None:
+        import v2_converter
+        from gpt_step_safetensors import symmetric_per_channel_quantize_int8
+
+        rng = np.random.default_rng(7)
+        w = rng.standard_normal((16, 8)).astype(np.float32)
+        w[:, 3] = 0.0
+        q_shared, s_shared = symmetric_per_channel_quantize_int8(w)
+        q_v2, s_v2 = v2_converter._symmetric_per_channel_quantize_int8(w)
+        np.testing.assert_array_equal(q_shared, q_v2)
+        np.testing.assert_array_equal(s_shared, s_v2)
 
 
 if __name__ == "__main__":

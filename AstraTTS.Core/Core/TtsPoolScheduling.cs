@@ -15,7 +15,7 @@ namespace AstraTTS.Core.Core
     }
 
     /// <summary>
-    /// 引擎池等待队列已满，触发快速拒绝（应映射为 HTTP 429 Too Many Requests）。
+    /// 引擎池或编码等待队列已满，触发快速拒绝（应映射为 HTTP 429 Too Many Requests）。
     /// </summary>
     public sealed class TtsQueueFullException : InvalidOperationException
     {
@@ -23,10 +23,14 @@ namespace AstraTTS.Core.Core
         public int RetryAfterSeconds { get; }
         public EngineLeasePriority? Priority { get; }
 
-        public TtsQueueFullException(int maxQueueDepth, int retryAfterSeconds = 1, EngineLeasePriority? priority = null)
-            : base(priority.HasValue
+        public TtsQueueFullException(
+            int maxQueueDepth,
+            int retryAfterSeconds = 1,
+            EngineLeasePriority? priority = null,
+            string? message = null)
+            : base(message ?? (priority.HasValue
                 ? $"Engine pool {priority.Value} wait queue is full (max queue depth: {maxQueueDepth})."
-                : $"Engine pool wait queue is full (max queue depth: {maxQueueDepth}).")
+                : $"Engine pool wait queue is full (max queue depth: {maxQueueDepth})."))
         {
             MaxQueueDepth = maxQueueDepth;
             RetryAfterSeconds = Math.Max(1, retryAfterSeconds);

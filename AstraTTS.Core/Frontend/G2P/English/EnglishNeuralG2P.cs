@@ -275,11 +275,11 @@ namespace AstraTTS.Core.Frontend.G2P.English
         /// </summary>
         private NDArray Encode(string word)
         {
-            var chars = word.ToLower().ToCharArray().ToList();
-            var indices = new List<int>();
+            var indices = new List<int>(word.Length + 1);
 
-            foreach (var c in chars)
+            foreach (char c in word.ToLowerInvariant())
             {
+                if (c == '\'' || c == '‘' || c == '’') continue;
                 indices.Add(_g2idx.GetValueOrDefault(c, _unkIdx));
             }
             indices.Add(_eosIdx);  // 添加 </s>

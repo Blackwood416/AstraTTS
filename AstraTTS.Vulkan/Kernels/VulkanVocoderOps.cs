@@ -51,14 +51,17 @@ public static class VulkanVocoderOps
 
     public static void ConvGemm(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice weight, VulkanBufferSlice bias,
         VulkanBufferSlice residual, VulkanBufferSlice y, uint frames, uint inC, uint outC, uint kernel, uint dilation, uint pad,
-        uint tapStrideFloats, bool addResidual, float slope)
+        uint tapStrideFloats, bool addResidual, float slope,
+        VulkanActivation outActivation = VulkanActivation.None, float outActParam = 0f)
     {
-        if ((inC & 15u) != 0u || (outC & 3u) != 0u || (tapStrideFloats & 3u) != 0u)
-            throw new ArgumentException($"conv1d_gemm_f32 requires inC%16==0, outC%4==0, tapStrideFloats%4==0, got inC={inC}, outC={outC}, tapStrideFloats={tapStrideFloats}");
+        if ((inC & 3u) != 0u || (outC & 3u) != 0u || (tapStrideFloats & 3u) != 0u)
+            throw new ArgumentException($"conv1d_gemm_f32 requires inC%4==0, outC%4==0, tapStrideFloats%4==0, got inC={inC}, outC={outC}, tapStrideFloats={tapStrideFloats}");
+        if (outActivation != VulkanActivation.None && outActivation != VulkanActivation.LeakyRelu)
+            throw new ArgumentException($"conv1d_gemm_f32 only supports None or LeakyRelu output activation, got {outActivation}", nameof(outActivation));
         uint k = checked(kernel * inC);
-        r.Dispatch("conv1d_gemm_f32", 40, 5, [x, weight, bias, residual, y],
+        r.Dispatch("conv1d_gemm_f32", 48, 5, [x, weight, bias, residual, y],
             VulkanCfmOps.AsPushBytes(stackalloc uint[] { frames, outC, k, inC, kernel, dilation, pad, tapStrideFloats,
-                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope) }),
+                addResidual ? 1u : 0u, VulkanCfmOps.F32Bits(slope), (uint)outActivation, VulkanCfmOps.F32Bits(outActParam) }),
             (outC + 63) / 64, (frames + 63) / 64, 1);
     }
 

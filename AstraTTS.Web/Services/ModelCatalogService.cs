@@ -63,6 +63,13 @@ namespace AstraTTS.Web.Services
         string? VerifierError,
         DateTimeOffset GeneratedAt);
 
+    /// <summary>模型校验深度选项。</summary>
+    public sealed record ModelVerificationOptions(bool Strict = false, bool CheckValues = false)
+    {
+        public static ModelVerificationOptions Default { get; } = new();
+        public bool IsDefault => !Strict && !CheckValues;
+    }
+
     /// <summary>验证脚本/Python 解释器是否可用于校验模型目录。</summary>
     public sealed record ModelVerifierStatus(bool Available, string? Error);
 
@@ -75,6 +82,7 @@ namespace AstraTTS.Web.Services
         internal ConcurrentDictionary<string, CacheEntry> Entries { get; }
         internal ConcurrentDictionary<string, SemaphoreSlim> ModelLocks { get; }
         internal SemaphoreSlim ConcurrencyGate { get; }
+        internal SemaphoreSlim DeepConcurrencyGate { get; }
 
         public ModelCatalogCache(int maxConcurrency = 4)
         {
@@ -83,11 +91,35 @@ namespace AstraTTS.Web.Services
                 : StringComparer.Ordinal;
             Entries = new ConcurrentDictionary<string, CacheEntry>(comparer);
             ModelLocks = new ConcurrentDictionary<string, SemaphoreSlim>(comparer);
-            ConcurrencyGate = new SemaphoreSlim(Math.Max(1, maxConcurrency), Math.Max(1, maxConcurrency));
+            int gateSize = Math.Max(1, maxConcurrency);
+            ConcurrencyGate = new SemaphoreSlim(gateSize, gateSize);
+            // Deep (strict/check-values) verification is long-running (up to 120s) and bypasses the
+            // default cache; keep it to a small dedicated lane so it cannot starve regular catalog
+            // and post-conversion verification.
+            int deepGateSize = Math.Min(2, gateSize);
+            DeepConcurrencyGate = new SemaphoreSlim(deepGateSize, deepGateSize);
         }
 
         /// <summary>清空模型目录校验缓存条目。</summary>
         public void Clear() => Entries.Clear();
+
+        /// <summary>清除指定模型的缓存条目；modelId 为空时清空全部。</summary>
+        public void Invalidate(string? modelId)
+        {
+            if (string.IsNullOrWhiteSpace(modelId))
+            {
+                Entries.Clear();
+                return;
+            }
+
+            foreach (var pair in Entries)
+            {
+                if (string.Equals(pair.Value.Entry.Id, modelId, StringComparison.Ordinal))
+                {
+                    Entries.TryRemove(pair.Key, out _);
+                }
+            }
+        }
 
         internal sealed record CacheEntry(ModelCatalogEntry Entry, DateTimeOffset ExpiresAt);
     }
@@ -106,6 +138,7 @@ namespace AstraTTS.Web.Services
 
         private static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan DefaultVerifyTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan DefaultDeepVerifyTimeout = TimeSpan.FromSeconds(120);
         private static readonly string[] V5Markers =
         {
             "cfm_step.safetensors",
@@ -125,11 +158,14 @@ namespace AstraTTS.Web.Services
 
         private readonly TTSConfig _config;
         private readonly ILogger? _logger;
-        private readonly Func<string, CancellationToken, Task<ModelVerificationResult>> _verifier;
+        private readonly Func<string, ModelVerificationOptions, CancellationToken, Task<ModelVerificationResult>> _verifier;
         private readonly TimeSpan _cacheTtl;
         private readonly TimeSpan _verifyTimeout;
+        private readonly TimeSpan _deepVerifyTimeout;
         private readonly ModelCatalogCache _cache;
         private readonly TimeProvider _timeProvider;
+
+        internal string? ConverterBaseDirectory { get; set; }
 
         /// <summary>
         /// <paramref name="verifier"/> 接收模型目录的绝对路径与取消令牌；默认调用 verify_model_dir.py。
@@ -141,25 +177,39 @@ namespace AstraTTS.Web.Services
             TimeSpan? cacheTtl = null,
             TimeSpan? verifyTimeout = null,
             ModelCatalogCache? cache = null,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            Func<string, ModelVerificationOptions, CancellationToken, Task<ModelVerificationResult>>? optionsVerifier = null,
+            TimeSpan? deepVerifyTimeout = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _logger = logger;
-            _verifier = verifier ?? RunVerifierProcessAsync;
+            _verifier = optionsVerifier
+                ?? (verifier != null
+                    ? (dir, _, ct) => verifier(dir, ct)
+                    : RunVerifierProcessAsync);
             _cacheTtl = cacheTtl ?? DefaultCacheTtl;
             _verifyTimeout = verifyTimeout ?? DefaultVerifyTimeout;
+            _deepVerifyTimeout = deepVerifyTimeout ?? DefaultDeepVerifyTimeout;
             _cache = cache ?? new ModelCatalogCache();
             _timeProvider = timeProvider ?? TimeProvider.System;
         }
 
+        public const string SourceModelsV2 = "models_v2";
+        public const string SourceModelsV1 = "models_v1";
+
         /// <summary>模型 ID 白名单：仅允许 [A-Za-z0-9_.-]+，拒绝路径分隔符与 ".."。</summary>
         public static bool ValidateModelId(string? modelId) => WebInputValidation.IsValidResourceId(modelId);
+
+        /// <summary>模型来源白名单：仅允许 models_v2 或 models_v1。</summary>
+        public static bool ValidateSource(string? source) =>
+            string.Equals(source, SourceModelsV2, StringComparison.Ordinal)
+            || string.Equals(source, SourceModelsV1, StringComparison.Ordinal);
 
         /// <summary>检查 verify_model_dir.py 与可用 Python 解释器是否就绪。</summary>
         public ModelVerifierStatus GetVerifierStatus()
         {
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
-            var converterDir = Path.GetFullPath(Path.Combine(resourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, ConverterBaseDirectory);
             var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
             if (!File.Exists(scriptPath))
                 return new ModelVerifierStatus(false, "Model verifier script not found: tools/converter/verify_model_dir.py");
@@ -184,34 +234,29 @@ namespace AstraTTS.Web.Services
             pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
             error = null;
 
-            if (Path.IsPathRooted(pythonPath))
+            if (ConverterPythonPolicy.IsExecutableAvailable(pythonPath))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(configuredPython))
             {
-                if (File.Exists(pythonPath)) return true;
-
-                if (!string.IsNullOrWhiteSpace(configuredPython))
-                {
-                    error = "Configured Python interpreter for model verification was not found.";
-                    return false;
-                }
-
-                if (OperatingSystem.IsWindows())
-                {
-                    foreach (var candidate in new[] { "python", "py" })
-                    {
-                        if (!CommandExistsOnPath(candidate)) continue;
-                        pythonPath = candidate;
-                        return true;
-                    }
-                    error = "Python interpreter for model verification was not found. Install the bundled converter runtime or set ConverterPython.";
-                    return false;
-                }
-
-                error = "Python interpreter for model verification was not found.";
+                error = "Configured Python interpreter for model verification was not found or is not executable.";
                 return false;
             }
 
-            // 非 Windows 上 python3/python 依赖 PATH 解析，实际存在性在启动进程时验证。
-            return true;
+            if (OperatingSystem.IsWindows())
+            {
+                foreach (var candidate in new[] { "python", "py" })
+                {
+                    if (!ConverterPythonPolicy.IsExecutableAvailable(candidate)) continue;
+                    pythonPath = candidate;
+                    return true;
+                }
+                error = "Python interpreter for model verification was not found. Install the bundled converter runtime or set ConverterPython.";
+                return false;
+            }
+
+            error = "Python interpreter (python3) for model verification was not found or is not executable. Install Python 3, use the full Docker image, or set ConverterPython.";
+            return false;
         }
 
         /// <summary>列出所有模型目录的校验摘要；refresh=true 时跳过缓存重新校验。</summary>
@@ -219,7 +264,7 @@ namespace AstraTTS.Web.Services
         {
             var descriptors = EnumerateModelDirectories();
             var tasks = descriptors
-                .Select(d => GetOrValidateAsync(d.Id, d.Directory, d.Source, refresh, cancellationToken))
+                .Select(d => GetOrValidateAsync(d.Id, d.Directory, d.Source, refresh, ModelVerificationOptions.Default, cancellationToken))
                 .ToArray();
             var entries = await Task.WhenAll(tasks).ConfigureAwait(false);
 
@@ -237,38 +282,43 @@ namespace AstraTTS.Web.Services
                 _timeProvider.GetUtcNow());
         }
 
-        /// <summary>按 ID 获取单个模型；ID 非法或目录不存在时返回 null。</summary>
-        public async Task<ModelCatalogEntry?> GetModelAsync(string modelId, bool refresh, CancellationToken cancellationToken)
+        /// <summary>按 ID（及可选来源）获取单个模型；ID/来源非法或目录不存在时返回 null。</summary>
+        public Task<ModelCatalogEntry?> GetModelAsync(
+            string modelId,
+            bool refresh,
+            CancellationToken cancellationToken,
+            string? source = null)
+            => GetModelAsync(modelId, refresh, ModelVerificationOptions.Default, cancellationToken, source);
+
+        /// <summary>按 ID 获取单个模型，支持可选深度校验参数与来源目录限定；ID 非法或目录不存在时返回 null。</summary>
+        public async Task<ModelCatalogEntry?> GetModelAsync(
+            string modelId,
+            bool refresh,
+            ModelVerificationOptions? options,
+            CancellationToken cancellationToken,
+            string? preferredSource = null)
         {
             if (!ValidateModelId(modelId)) return null;
-            if (!TryResolveModelDirectory(modelId, out var modelDir, out var source)) return null;
-            return await GetOrValidateAsync(modelId, modelDir, source, refresh, cancellationToken).ConfigureAwait(false);
+            if (preferredSource is not null && !ValidateSource(preferredSource)) return null;
+            if (!TryResolveModelDirectory(modelId, preferredSource, out var modelDir, out var source)) return null;
+            return await GetOrValidateAsync(
+                modelId,
+                modelDir,
+                source,
+                refresh,
+                options ?? ModelVerificationOptions.Default,
+                cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>清除缓存；modelId 为空时清除全部，否则仅清除该模型。</summary>
-        public void Invalidate(string? modelId)
-        {
-            if (string.IsNullOrWhiteSpace(modelId))
-            {
-                _cache.Entries.Clear();
-                return;
-            }
-
-            foreach (var pair in _cache.Entries)
-            {
-                if (string.Equals(pair.Value.Entry.Id, modelId, StringComparison.Ordinal))
-                {
-                    _cache.Entries.TryRemove(pair.Key, out _);
-                }
-            }
-        }
+        public void Invalidate(string? modelId) => _cache.Invalidate(modelId);
 
         private List<ModelDirectoryDescriptor> EnumerateModelDirectories()
         {
             var result = new List<ModelDirectoryDescriptor>();
-            var seenIds = new HashSet<string>(StringComparer.Ordinal);
-            AddDirectories(_config.ModelsV2BaseDir, "models_v2", result, seenIds);
-            AddDirectories(_config.ModelsV1BaseDir, "models_v1", result, seenIds);
+            var seenKeys = new HashSet<(string Source, string Id)>();
+            AddDirectories(_config.ModelsV2BaseDir, SourceModelsV2, result, seenKeys);
+            AddDirectories(_config.ModelsV1BaseDir, SourceModelsV1, result, seenKeys);
             return result;
         }
 
@@ -276,7 +326,7 @@ namespace AstraTTS.Web.Services
             string baseDir,
             string source,
             List<ModelDirectoryDescriptor> result,
-            HashSet<string> seenIds)
+            HashSet<(string Source, string Id)> seenKeys)
         {
             try
             {
@@ -284,8 +334,11 @@ namespace AstraTTS.Web.Services
                 foreach (var dir in Directory.GetDirectories(baseDir))
                 {
                     var id = Path.GetFileName(dir);
-                    if (!ValidateModelId(id) || !seenIds.Add(id!)) continue;
-                    result.Add(new ModelDirectoryDescriptor(id!, Path.GetFullPath(dir), source));
+                    if (!ValidateModelId(id) || !seenKeys.Add((source, id!))) continue;
+                    var fullDir = Path.GetFullPath(dir);
+                    // Ignore symlinks/junctions that escape the configured model root.
+                    if (!WebInputValidation.IsPathWithinRoot(fullDir, baseDir)) continue;
+                    result.Add(new ModelDirectoryDescriptor(id!, fullDir, source));
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -294,27 +347,33 @@ namespace AstraTTS.Web.Services
             }
         }
 
-        private bool TryResolveModelDirectory(string modelId, out string modelDir, out string source)
+        private bool TryResolveModelDirectory(string modelId, string? preferredSource, out string modelDir, out string source)
         {
             modelDir = string.Empty;
             source = string.Empty;
 
-            var v2Root = Path.GetFullPath(_config.ModelsV2BaseDir);
-            var v2Dir = Path.GetFullPath(Path.Combine(v2Root, modelId));
-            if (WebInputValidation.IsPathWithinRoot(v2Dir, v2Root) && Directory.Exists(v2Dir))
+            if (preferredSource is null || string.Equals(preferredSource, SourceModelsV2, StringComparison.Ordinal))
             {
-                modelDir = v2Dir;
-                source = "models_v2";
-                return true;
+                var v2Root = Path.GetFullPath(_config.ModelsV2BaseDir);
+                var v2Dir = Path.GetFullPath(Path.Combine(v2Root, modelId));
+                if (WebInputValidation.IsPathWithinRoot(v2Dir, v2Root) && Directory.Exists(v2Dir))
+                {
+                    modelDir = v2Dir;
+                    source = SourceModelsV2;
+                    return true;
+                }
             }
 
-            var v1Root = Path.GetFullPath(_config.ModelsV1BaseDir);
-            var v1Dir = Path.GetFullPath(Path.Combine(v1Root, modelId));
-            if (WebInputValidation.IsPathWithinRoot(v1Dir, v1Root) && Directory.Exists(v1Dir))
+            if (preferredSource is null || string.Equals(preferredSource, SourceModelsV1, StringComparison.Ordinal))
             {
-                modelDir = v1Dir;
-                source = "models_v1";
-                return true;
+                var v1Root = Path.GetFullPath(_config.ModelsV1BaseDir);
+                var v1Dir = Path.GetFullPath(Path.Combine(v1Root, modelId));
+                if (WebInputValidation.IsPathWithinRoot(v1Dir, v1Root) && Directory.Exists(v1Dir))
+                {
+                    modelDir = v1Dir;
+                    source = SourceModelsV1;
+                    return true;
+                }
             }
 
             return false;
@@ -325,8 +384,15 @@ namespace AstraTTS.Web.Services
             string modelDir,
             string source,
             bool refresh,
+            ModelVerificationOptions options,
             CancellationToken cancellationToken)
         {
+            if (!options.IsDefault)
+            {
+                // 严格/深度校验与默认目录缓存隔离：不读取浅层缓存，也不覆盖默认缓存条目。
+                return await ValidateModelAsync(modelId, modelDir, source, options, cancellationToken).ConfigureAwait(false);
+            }
+
             var key = modelDir;
             if (!refresh
                 && _cache.Entries.TryGetValue(key, out var cached)
@@ -346,7 +412,7 @@ namespace AstraTTS.Web.Services
                     return cached.Entry;
                 }
 
-                var entry = await ValidateModelAsync(modelId, modelDir, source, cancellationToken).ConfigureAwait(false);
+                var entry = await ValidateModelAsync(modelId, modelDir, source, options, cancellationToken).ConfigureAwait(false);
                 _cache.Entries[key] = new ModelCatalogCache.CacheEntry(
                     entry,
                     _timeProvider.GetUtcNow() + _cacheTtl);
@@ -362,6 +428,7 @@ namespace AstraTTS.Web.Services
             string modelId,
             string modelDir,
             string source,
+            ModelVerificationOptions options,
             CancellationToken cancellationToken)
         {
             var validatedAt = _timeProvider.GetUtcNow();
@@ -370,28 +437,30 @@ namespace AstraTTS.Web.Services
             if (source == "models_v1")
                 return ValidateV1Model(modelId, modelDir, validatedAt);
 
+            var effectiveTimeout = options.CheckValues ? _deepVerifyTimeout : _verifyTimeout;
             ModelVerificationResult result;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(_verifyTimeout);
+            timeoutCts.CancelAfter(effectiveTimeout);
+            var gate = options.IsDefault ? _cache.ConcurrencyGate : _cache.DeepConcurrencyGate;
             try
             {
-                await _cache.ConcurrencyGate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await gate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
                 try
                 {
-                    var raw = await _verifier(modelDir, timeoutCts.Token)
+                    var raw = await _verifier(modelDir, options, timeoutCts.Token)
                         .WaitAsync(timeoutCts.Token)
                         .ConfigureAwait(false);
                     result = raw ?? ModelVerificationResult.Unavailable("Model verifier returned no result.");
                 }
                 finally
                 {
-                    _cache.ConcurrencyGate.Release();
+                    gate.Release();
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 result = ModelVerificationResult.Unavailable(
-                    $"Model verification timed out after {Math.Max(1, (int)_verifyTimeout.TotalSeconds)}s.");
+                    $"Model verification timed out after {Math.Max(1, (int)effectiveTimeout.TotalSeconds)}s.");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -402,10 +471,10 @@ namespace AstraTTS.Web.Services
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
             var format = result.Format is "v2" or "v5" ? result.Format : localFormat;
             var errors = result.Errors
-                .Select(e => SanitizeMessage(e, modelDir, source, modelId, resourcesDir))
+                .Select(e => SanitizeMessage(e, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory))
                 .ToList();
             var warnings = result.Warnings
-                .Select(w => SanitizeMessage(w, modelDir, source, modelId, resourcesDir))
+                .Select(w => SanitizeMessage(w, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory))
                 .ToList();
             var files = new Dictionary<string, ModelFileSummary>(StringComparer.Ordinal);
             foreach (var pair in result.Files)
@@ -413,7 +482,7 @@ namespace AstraTTS.Web.Services
 
             var validationError = result.ValidationError == null
                 ? null
-                : SanitizeMessage(result.ValidationError, modelDir, source, modelId, resourcesDir);
+                : SanitizeMessage(result.ValidationError, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory);
 
             return new ModelCatalogEntry(
                 modelId,
@@ -543,10 +612,13 @@ namespace AstraTTS.Web.Services
             return "v2";
         }
 
-        private async Task<ModelVerificationResult> RunVerifierProcessAsync(string modelDir, CancellationToken cancellationToken)
+        private async Task<ModelVerificationResult> RunVerifierProcessAsync(
+            string modelDir,
+            ModelVerificationOptions options,
+            CancellationToken cancellationToken)
         {
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
-            var converterDir = Path.GetFullPath(Path.Combine(resourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, ConverterBaseDirectory);
             var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
             if (!File.Exists(scriptPath))
                 return ModelVerificationResult.Unavailable(
@@ -575,6 +647,14 @@ namespace AstraTTS.Web.Services
             {
                 psi.ArgumentList.Add("--shared-bert");
                 psi.ArgumentList.Add(sharedBert);
+            }
+            if (options.Strict)
+            {
+                psi.ArgumentList.Add("--strict");
+            }
+            if (options.CheckValues)
+            {
+                psi.ArgumentList.Add("--check-values");
             }
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
 
@@ -724,13 +804,13 @@ namespace AstraTTS.Web.Services
             string modelDir,
             string source,
             string modelId,
-            string resourcesDir)
+            string resourcesDir,
+            string? converterBaseDirectory = null)
         {
             if (string.IsNullOrEmpty(message)) return message;
             var result = message;
             result = ReplacePath(result, modelDir, source + "/" + modelId);
-            var repoRoot = Path.GetFullPath(Path.Combine(resourcesDir, ".."));
-            var converterDir = Path.GetFullPath(Path.Combine(repoRoot, "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, converterBaseDirectory);
             result = ReplacePath(result, converterDir, "tools/converter");
             result = ReplacePath(result, resourcesDir, "resources");
             return result.Replace('\\', '/');
@@ -772,32 +852,6 @@ namespace AstraTTS.Web.Services
 
         private static string Truncate(string value, int maxLength) =>
             value.Length <= maxLength ? value : value[..maxLength] + "...";
-
-        private static bool CommandExistsOnPath(string command)
-        {
-            var pathVariable = Environment.GetEnvironmentVariable("PATH");
-            if (string.IsNullOrEmpty(pathVariable)) return false;
-
-            var extensions = OperatingSystem.IsWindows()
-                ? new[] { ".exe", ".cmd", ".bat", "" }
-                : new[] { "" };
-            foreach (var dir in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                foreach (var extension in extensions)
-                {
-                    try
-                    {
-                        var candidate = Path.Combine(dir.Trim(), command + extension);
-                        if (File.Exists(candidate)) return true;
-                    }
-                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-                    {
-                        // 忽略 PATH 中的非法条目
-                    }
-                }
-            }
-            return false;
-        }
 
         private sealed record ModelDirectoryDescriptor(string Id, string Directory, string Source);
     }

@@ -36,9 +36,15 @@ namespace AstraTTS.Core.Frontend.TextNorm
             { "kW", "千瓦" },
         };
 
-        // 常见量词：2 在这些词前读“两”而不是“二”。
+        // 常见量词：2 在这些词前读“两”而不是“二”（保持“月”在外，避免 2月 -> 两月）。
         private const string MeasureWords =
             "个|只|位|名|天|年|周|小时|分钟|秒|元|块|角|分|斤|公斤|克|米|公里|次|遍|本|张|台|辆|架|双|对|杯|瓶|碗|盘|件|套|条|根|支|把|间|家|所|座|层|楼|页|岁|点";
+        private static readonly HashSet<string> MeasureWordSet = new(MeasureWords.Split('|'), StringComparer.Ordinal);
+        // 中文单位/量词范围与负数豁免列表（多字单位置于单字前缀之前，含 月/日/号/万/亿/度 等）。
+        private const string ChineseRangeUnitsPattern =
+            "小时|分钟|公斤|公里|毫升|厘米|毫米|毫克|千克|千米|平方米|平方公里|兆赫兹|吉赫兹|赫兹|千瓦|" +
+            "个|只|位|名|天|年|周|秒|元|块|角|分|斤|克|米|次|遍|本|张|台|辆|架|双|对|杯|瓶|碗|盘|件|套|条|根|支|把|间|家|所|座|层|楼|页|岁|点|" +
+            "月|日|号|万|亿|度|升|吨|兆";
 
         // 支持千分位逗号或普通数字（含可选小数部分），避免匹配非千分位逗号如 1,2,3。
         private const string UnsignedNumberPattern = @"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?";
@@ -67,7 +73,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                     return ConvertDigits(m.Groups[4].Value) + " " + ConvertDigits(m.Groups[5].Value) + " " + ConvertDigits(m.Groups[6].Value);
                 });
             text = Regex.Replace(text,
-                $@"(?<!\d)(0\d{{2,3}})-(\d{{7,8}})(?!\d|\.\d)(?!\s*(?:[%％‰℃℉元块]|°[CcFf]|(?i:{UnitNamesPattern})(?![A-Za-z])|[Lm](?![A-Za-z])))",
+                $@"(?<!\d)(0\d{{2,3}})-(\d{{7,8}})(?!\d|\.\d)(?!\s*(?:[%％‰℃℉元块]|°[CcFf]|(?i:{UnitNamesPattern})(?![A-Za-z])|[LlMm](?![A-Za-z])))",
                 m => ConvertDigits(m.Groups[1].Value) + " " + ConvertDigits(m.Groups[2].Value));
 
             // 2. 日期（年份逐位读，月/日按基数词；校验月日范围避免误匹配）。
@@ -114,17 +120,30 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 },
                 RegexOptions.IgnoreCase);
             text = Regex.Replace(text,
-                $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?<leftUnit>L|m)(?![A-Za-z]))?{RangeSepAndRight}\s*(?<rightUnit>L|m)(?![A-Za-z])",
+                $@"(?<![\d.])({SignedNumberPattern})(?:\s*(?<leftUnit>[LlMm])(?![A-Za-z]))?{RangeSepAndRight}\s*(?<rightUnit>[LlMm])(?![A-Za-z])",
                 m =>
                 {
-                    string rightUnit = m.Groups["rightUnit"].Value;
-                    if (m.Groups["leftUnit"].Success && m.Groups["leftUnit"].Value != rightUnit)
+                    string rightUnit = MapSingleLetterUnit(m.Groups["rightUnit"].Value);
+                    if (m.Groups["leftUnit"].Success && MapSingleLetterUnit(m.Groups["leftUnit"].Value) != rightUnit)
                         return m.Value;
-                    return ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + (rightUnit == "L" ? "升" : "米");
+                    return ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + rightUnit;
                 });
             text = Regex.Replace(text,
-                $@"[¥￥]\s*({UnsignedNumberPattern})(?:\s*(?:~|～|—|–)\s*[¥￥]?\s*(?<rangeRightSigned>{SignedNumberPattern})|\s*-\s*[¥￥]?\s*(?<rangeRightUnsigned>{UnsignedNumberPattern}))",
+                $@"[¥￥]\s*({UnsignedNumberPattern})(?:\s*元)?(?:\s*(?:~|～|—|–)\s*[¥￥]?\s*(?<rangeRightSigned>{SignedNumberPattern})|\s*-\s*[¥￥]?\s*(?<rangeRightUnsigned>{UnsignedNumberPattern}))(?:\s*元)?",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + "元");
+            text = Regex.Replace(text,
+                $@"(?<![\d.])({SignedNumberPattern})\s*(?<leftUnit>{ChineseRangeUnitsPattern}){RangeSepAndRight}\s*(?<rightUnit>{ChineseRangeUnitsPattern})",
+                m =>
+                {
+                    string leftUnit = m.Groups["leftUnit"].Value;
+                    string rightUnit = m.Groups["rightUnit"].Value;
+                    if (leftUnit != rightUnit)
+                        return m.Value;
+                    bool precededByOrdinal = m.Index > 0 && text[m.Index - 1] == '第';
+                    return ConvertNumberWithChineseUnit(m.Groups[1].Value, leftUnit, precededByOrdinal)
+                        + "到"
+                        + ConvertNumberWithChineseUnit(GetRangeRight(m), rightUnit, false);
+                });
 
             // 5. 算术减法（先于普通连字符范围规则，避免将 "5 - 3 = 2" 误读为 "五到三"）。
             text = Regex.Replace(text, @"(?<=\d)\s+-\s+(?=\d)", " 减 ");
@@ -136,8 +155,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*‰",
                 m => ConvertPercent(m.Groups[1].Value, "千分之"));
 
-            // 7. 货币（￥/¥ 走中文读法，支持可选负号与千分位逗号；$ / £ / € 由英文 G2P 处理）。
-            text = Regex.Replace(text, $@"(?<![\d.])(-?)[¥￥]\s*(-?{UnsignedNumberPattern})",
+            // 7. 货币（￥/¥ 走中文读法，支持可选负号、千分位逗号与尾部可选“元”；$ / £ / € 由英文 G2P 处理）。
+            text = Regex.Replace(text, $@"(?<![\d.])(-?)[¥￥]\s*(-?{UnsignedNumberPattern})(?:\s*元)?",
                 m =>
                 {
                     bool neg = m.Groups[1].Value == "-" || m.Groups[2].Value.StartsWith("-");
@@ -155,11 +174,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*({UnitNamesPattern})(?![A-Za-z])",
                 m => ConvertNumber(m.Groups[1].Value) + ChineseUnitMap[m.Groups[2].Value],
                 RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*(L|m)(?![A-Za-z])",
-                m => ConvertNumber(m.Groups[1].Value) + (m.Groups[2].Value == "L" ? "升" : "米"));
+            text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*([LlMm])(?![A-Za-z])",
+                m => ConvertNumber(m.Groups[1].Value) + MapSingleLetterUnit(m.Groups[2].Value));
 
-            // 10. 分数（日期已在前面处理，避免 2024/10/01 被误判；支持可选负号）。
-            text = Regex.Replace(text, @"(?<![\d.])(-?)(\d+)\s*/\s*(\d+)(?!\d)",
+            // 10. 分数（日期已在前面处理，避免 2024/10/01、多段斜杠与小数分母被误判；支持可选负号并保留末尾句点）。
+            text = Regex.Replace(text, @"(?<![\d./])(-?)(\d+)\s*/\s*(\d+)(?![\d/]|\.\d)",
                 m =>
                 {
                     string denom = m.Groups[3].Value;
@@ -179,8 +198,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, @"(?<!\d)\d+(?:\.\d+){2,}(?!\d)",
                 m => string.Join("点", m.Value.Split('.').Select(ConvertCardinal)));
 
-            // 13. 负数（排除紧跟字母/数字及常见标签前缀的连字符，避免 "步骤-1" 变成 "步骤负一"，同时保留 "最低-5度" 的负号）。
-            text = Regex.Replace(text, $@"(?<![\dA-Za-z])(?<!(?:{LabelPrefixPattern}))-({UnsignedNumberPattern})",
+            // 13. 负数（排除紧跟字母/数字、数字+中文单位及常见标签前缀的连字符，避免 "步骤-1"、"10月-20日" 误读为负号，同时保留 "最低-5度"）。
+            text = Regex.Replace(text, $@"(?<![\dA-Za-z])(?<!(?:{LabelPrefixPattern}))(?<!\d(?:{ChineseRangeUnitsPattern}))-({UnsignedNumberPattern})",
                 m => "负" + ConvertNumber(m.Groups[1].Value));
 
             // 14. 数学符号。
@@ -217,6 +236,24 @@ namespace AstraTTS.Core.Frontend.TextNorm
             return m.Groups["rangeRightSigned"].Success
                 ? m.Groups["rangeRightSigned"].Value
                 : m.Groups["rangeRightUnsigned"].Value;
+        }
+
+        private static string MapSingleLetterUnit(string unit)
+        {
+            return unit switch
+            {
+                "L" or "l" => "升",
+                "m" => "米",
+                "M" => "兆",
+                _ => unit
+            };
+        }
+
+        private static string ConvertNumberWithChineseUnit(string numStr, string unit, bool precededByOrdinal)
+        {
+            if (!precededByOrdinal && numStr.Trim() == "2" && MeasureWordSet.Contains(unit))
+                return "两" + unit;
+            return ConvertNumber(numStr) + unit;
         }
 
         private static string ConvertPercent(string numStr, string prefix)

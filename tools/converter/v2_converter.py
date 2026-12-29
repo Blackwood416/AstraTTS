@@ -835,7 +835,11 @@ def main(argv: list[str] | None = None):
                         help="严格上游模式：禁用 TEMP/TMP/TMPDIR 与当前目录的自动探测")
     parser.add_argument("--allow-unsafe-pickle", action="store_true",
                         help="（仅限受信任的 CLI 离线场景）在 weights_only=True 失败时允许回退 weights_only=False")
-    parser.add_argument("--no_verify", action="store_true", help="跳过 ONNX Runtime / PyTorch 数值对齐检查")
+    parser.add_argument(
+        "--no_verify",
+        action="store_true",
+        help="跳过 ONNX Runtime / PyTorch 数值对齐检查（除非同时指定 --skip-verify，否则仍会执行模型目录结构与张量校验）",
+    )
     parser.add_argument("--precision", type=str, default=None, choices=["fp32", "fp16-weights"],
                         help="v5 导出精度（默认 fp16-weights：权重存 fp16、计算仍为 fp32，体积约减半）")
     parser.add_argument("--no_native", action="store_true",
@@ -921,6 +925,10 @@ def main(argv: list[str] | None = None):
                 vocoder=Path(args.vocoder),
                 verify=not args.skip_verify,
                 allow_unsafe_pickle=args.allow_unsafe_pickle,
+                allow_unverified_export=args.no_verify,
+                # V5 verification defaults to strict; --no_verify must opt out explicitly
+                # so allow_unverified_export can accept an intentionally unverified export.
+                strict=(False if args.no_verify else None),
             )
         return
 

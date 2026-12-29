@@ -86,6 +86,9 @@ builder.Services.AddSingleton<AstraTTS.Web.Middleware.AdminEndpointGuard>();
 // OpenAI 兼容端点访问策略（OpenAIApiKey）
 builder.Services.AddSingleton<AstraTTS.Web.Middleware.OpenAIApiKeyGuard>();
 
+// 原生 TTS 端点访问策略（TtsApiKey / OpenAIApiKey / AdminApiKey）
+builder.Services.AddSingleton<AstraTTS.Web.Middleware.TtsApiKeyGuard>();
+
 // Register AstraTTS.Core SDK as Singleton
 builder.Services.AddSingleton<AstraTtsSdk>(sp =>
 {
@@ -125,6 +128,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseAstraForwardedHeaders();
 app.UseRateLimiter();
+app.UseAstraOpenAIStatusCodePages();
 
 app.MapAstraApiDocs();
 app.MapControllers();

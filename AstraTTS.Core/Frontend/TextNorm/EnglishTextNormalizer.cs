@@ -304,8 +304,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandTimes(string text)
         {
-            // \b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?(?!\w)
-            text = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.?m\.?|p\.?m\.?))?(?!\w)", m =>
+            // \b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.m\.|p\.m\.|am|pm))?(?!\w)
+            text = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(\s*(?:a\.m\.?|p\.m\.?|am|pm))?(?!\w)", m =>
             {
                 int h = int.Parse(m.Groups[1].Value);
                 int min = int.Parse(m.Groups[2].Value);
@@ -323,9 +323,17 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 return result;
             }, RegexOptions.IgnoreCase);
 
-            // Standalone dotted time suffixes (e.g. "9 a.m." / "10 p.m." / "a.m." / "p.m.")
-            text = Regex.Replace(text, @"\ba\.m\.(?!\w)", "AM", RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, @"\bp\.m\.(?!\w)", "PM", RegexOptions.IgnoreCase);
+            // Compact and space-separated hour-only times (e.g. "9am", "10pm", "9 am", "10 pm", "9 a.m.")
+            text = Regex.Replace(text, @"(?<![\w.$£€])(1[0-2]|0?[1-9])[ \t]*(a\.m\.?|p\.m\.?|am|pm)(?!\w)", m =>
+            {
+                int h = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                string suffix = m.Groups[2].Value.IndexOf('p', StringComparison.OrdinalIgnoreCase) >= 0 ? "PM" : "AM";
+                return $"{ConvertNumber(h.ToString(CultureInfo.InvariantCulture))} {suffix}";
+            }, RegexOptions.IgnoreCase);
+
+            // Standalone dotted time suffixes (e.g. "a.m." / "p.m.")
+            text = Regex.Replace(text, @"\ba\.m\.?(?!\w)", "AM", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\bp\.m\.?(?!\w)", "PM", RegexOptions.IgnoreCase);
             return text;
         }
 
@@ -509,11 +517,26 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 return $"{ConvertDecimalOrInt(start)} to {ConvertDecimalOrInt(end)}";
             });
 
-            return Regex.Replace(text, @"(?<!\w)(-?)((?:\d{1,3}(?:,\d{3})+|\d+)\.\d+)", m =>
+            // Letter-prefixed versions (e.g. "v2.5", "v1.2.3", "GPT3.5") while preserving any trailing sentence period.
+            text = Regex.Replace(text, @"([A-Za-z]+)(\d+(?:\.\d+)+)", m =>
+            {
+                string prefix = m.Groups[1].Value;
+                string version = ConvertDecimalOrInt(m.Groups[2].Value);
+                bool precededByDigit = m.Index > 0 && char.IsAsciiDigit(text[m.Index - 1]);
+                int endIdx = m.Index + m.Length;
+                bool followedByLetter = endIdx < text.Length && char.IsAsciiLetter(text[endIdx]);
+                return (precededByDigit ? " " : "") + prefix + " " + version + (followedByLetter ? " " : "");
+            });
+
+            // Standard decimals and multi-dot numeric versions (e.g. "3.14", "1,234.56", "1.2.3")
+            return Regex.Replace(text, @"(?<!\w)(-?)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)+)", m =>
             {
                 bool isNeg = m.Groups[1].Value == "-";
                 string result = ConvertDecimalOrInt(m.Groups[2].Value);
-                return isNeg ? " minus " + result : result;
+                int endIdx = m.Index + m.Length;
+                bool followedByLetter = endIdx < text.Length && char.IsAsciiLetter(text[endIdx]);
+                string body = isNeg ? " minus " + result : result;
+                return followedByLetter ? body + " " : body;
             });
         }
 
@@ -526,10 +549,30 @@ namespace AstraTTS.Core.Frontend.TextNorm
             if (numStr.Contains('.'))
             {
                 var parts = numStr.Split('.');
-                string intPart = ConvertNumber(parts[0].Replace(",", ""));
-                StringBuilder decPart = new StringBuilder();
-                foreach (char c in parts[1]) decPart.Append(" " + (c == '0' ? "zero" : Ones[c - '0']));
-                result = $"{intPart} point{decPart}";
+                if (parts.Length == 2)
+                {
+                    string intPart = ConvertNumber(parts[0].Replace(",", ""));
+                    StringBuilder decPart = new StringBuilder();
+                    foreach (char c in parts[1]) decPart.Append(" " + (c == '0' ? "zero" : Ones[c - '0']));
+                    result = $"{intPart} point{decPart}";
+                }
+                else
+                {
+                    List<string> spokenParts = new List<string>(parts.Length);
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string part = i == 0 ? parts[i].Replace(",", "") : parts[i];
+                        if (i > 0 && part.Length > 1 && part[0] == '0')
+                        {
+                            spokenParts.Add(ConvertDigitsToWords(part));
+                        }
+                        else
+                        {
+                            spokenParts.Add(ConvertNumber(part));
+                        }
+                    }
+                    result = string.Join(" point ", spokenParts);
+                }
             }
             else
             {
@@ -565,8 +608,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ExpandAlphanumeric(string text)
         {
-            // \b([a-zA-Z]+[0-9]+|[0-9]+[a-zA-Z]+)\b
-            return Regex.Replace(text, @"\b([a-zA-Z]+[0-9]+|[0-9]+[a-zA-Z]+)\b", m =>
+            // Match tokens with two or more alternating ASCII letter and digit runs (e.g. GPT4, 3D, H2O, G2P, B2B, GPT4o, MP3s)
+            return Regex.Replace(text, @"\b(?:[a-zA-Z]+[0-9]+|[0-9]+[a-zA-Z]+)[a-zA-Z0-9]*\b", m =>
             {
                 var parts = Regex.Matches(m.Value, @"[a-zA-Z]+|[0-9]+");
                 List<string> expanded = new List<string>();

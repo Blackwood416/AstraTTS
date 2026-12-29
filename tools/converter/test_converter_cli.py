@@ -119,6 +119,40 @@ class NativeSafetensorsOrchestrationTests(unittest.TestCase):
         (d_v5 / "cfm_step.onnx").write_bytes(b"x")
         self.assertEqual(native_safetensors.detect_format(d_v5, None, "auto"), "v5")
 
+        d_nested_v2 = self.root / "d_nested_v2"
+        d_nested_v2.mkdir()
+        (d_nested_v2 / "config.json").write_text(
+            json.dumps({"model": {"version": "v2ProPlus"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v2, None, "auto"), "v2")
+
+        d_nested_v5turbo = self.root / "d_nested_v5turbo"
+        d_nested_v5turbo.mkdir()
+        (d_nested_v5turbo / "config.json").write_text(
+            json.dumps({"model": {"version": "v5turbo"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v5turbo, None, "auto"), "v5")
+
+        d_nested_v5dev = self.root / "d_nested_v5dev"
+        d_nested_v5dev.mkdir()
+        (d_nested_v5dev / "config.json").write_text(
+            json.dumps({"model": {"version": "v5dev"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v5dev, None, "auto"), "v5")
+
+        # Nested model.version takes precedence over flat fallbacks
+        d_nested_precedence = self.root / "d_nested_precedence"
+        d_nested_precedence.mkdir()
+        (d_nested_precedence / "config.json").write_text(
+            json.dumps({"model": {"version": "v2ProPlus"}, "version": "v5turbo"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_precedence, None, "auto"), "v2")
+
+        # Legacy flat fallback keys remain supported when model.version is absent
         d_cfg_v5 = self.root / "d_cfg_v5"
         d_cfg_v5.mkdir()
         (d_cfg_v5 / "config.json").write_text(json.dumps({"version": "v5turbo"}), encoding="utf-8")
@@ -200,6 +234,145 @@ class NativeSafetensorsOrchestrationTests(unittest.TestCase):
             rc = native_safetensors.main(["--model-dir", str(self.root / "does_not_exist"), "--format", "v2"])
         self.assertEqual(rc, 1)
         self.assertIn("ERROR", stderr.getvalue())
+
+
+    def test_detect_format_nested_model_version_and_malformed_config(self) -> None:
+        for name, version, expected in (
+            ("nested_v2", "v2ProPlus", "v2"),
+            ("nested_v5turbo", "v5turbo", "v5"),
+            ("nested_v5dev", "v5dev", "v5"),
+        ):
+            d = self.root / name
+            d.mkdir()
+            (d / "config.json").write_text(
+                json.dumps({"model": {"version": version}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(native_safetensors.detect_format(d, None, "auto"), expected)
+
+        # config["model"]["version"] takes precedence over legacy top-level keys
+        d_prec = self.root / "nested_precedence"
+        d_prec.mkdir()
+        (d_prec / "config.json").write_text(
+            json.dumps({"model": {"version": "v2ProPlus"}, "version": "v5turbo"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_prec, None, "auto"), "v2")
+
+        # Malformed JSON, non-dict roots, non-dict model/export_options, and unknown versions raise ValueError
+        bad_configs = {
+            "malformed_json": "{not valid json",
+            "list_root": json.dumps(["v5turbo"]),
+            "str_root": json.dumps("v5turbo"),
+            "non_dict_model": json.dumps({"model": "v5turbo"}),
+            "non_dict_export_opts": json.dumps({"export_options": "v5dev"}),
+            "unknown_nested_version": json.dumps({"model": {"version": "v9"}}),
+        }
+        for name, payload in bad_configs.items():
+            d = self.root / name
+            d.mkdir()
+            (d / "config.json").write_text(payload, encoding="utf-8")
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {name}"):
+                native_safetensors.detect_format(d, None, "auto")
+
+    def test_allow_unsafe_pickle_cli_and_part_forwarding(self) -> None:
+        model_dir = self.root / "v5_model"
+        model_dir.mkdir()
+
+        # Default CLI invocation keeps allow_unsafe_pickle=False
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v5"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(mock_conv.call_args.kwargs["allow_unsafe_pickle"])
+
+        # Explicit --allow-unsafe-pickle forwards allow_unsafe_pickle=True
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main([
+                "--model-dir", str(model_dir),
+                "--format", "v5",
+                "--allow-unsafe-pickle",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(mock_conv.call_args.kwargs["allow_unsafe_pickle"])
+
+        # convert_part forwards --allow-unsafe-pickle only to vocoder, never to other parts
+        def _fake_run(cmd, **_kwargs):
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_bytes(b"ok")
+            return mock.Mock(returncode=0)
+
+        voc_src = model_dir / "vocoder.pth"
+        voc_src.write_bytes(b"voc")
+        ssl_src = model_dir / "ssl.onnx"
+        ssl_src.write_bytes(b"ssl")
+        (model_dir / "config.json").write_text(
+            json.dumps({"model": {"version": "v5turbo"}}),
+            encoding="utf-8",
+        )
+
+        # Default convert_part on vocoder does NOT pass --allow-unsafe-pickle
+        with mock.patch.object(native_safetensors.subprocess, "run", side_effect=_fake_run) as mock_run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            native_safetensors.convert_part("vocoder", voc_src, model_dir / "vocoder.safetensors")
+        self.assertNotIn("--allow-unsafe-pickle", mock_run.call_args[0][0])
+
+        # convert_part with allow_unsafe_pickle=True passes flag to vocoder only
+        with mock.patch.object(native_safetensors.subprocess, "run", side_effect=_fake_run) as mock_run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            native_safetensors.convert_part(
+                "vocoder", voc_src, model_dir / "vocoder.safetensors", allow_unsafe_pickle=True
+            )
+            voc_cmd = mock_run.call_args[0][0]
+            native_safetensors.convert_part(
+                "ssl", ssl_src, model_dir / "ssl.safetensors", allow_unsafe_pickle=True
+            )
+            ssl_cmd = mock_run.call_args[0][0]
+        self.assertIn("--allow-unsafe-pickle", voc_cmd)
+        self.assertNotIn("--allow-unsafe-pickle", ssl_cmd)
+
+        # End-to-end main -> convert_model -> convert_part with nested config.json detection
+        with mock.patch.object(native_safetensors.subprocess, "run", side_effect=_fake_run) as mock_run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = native_safetensors.main([
+                "--model-dir", str(model_dir),
+                "--only", "ssl,vocoder",
+                "--skip-verify",
+                "--allow-unsafe-pickle",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_run.call_count, 2)
+        cmds_by_script = {Path(call[0][0][1]).name: call[0][0] for call in mock_run.call_args_list}
+        self.assertNotIn("--allow-unsafe-pickle", cmds_by_script["ssl_safetensors.py"])
+        self.assertIn("--allow-unsafe-pickle", cmds_by_script["v5_vocoder_safetensors.py"])
+
+    def test_main_cli_strict_flags(self) -> None:
+        model_dir = self.root / "strict_cli_model"
+        model_dir.mkdir()
+
+        # Default (neither --strict nor --no-strict) forwards strict=None.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v5"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(mock_conv.call_args.kwargs["strict"])
+
+        # --strict forwards strict=True.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v2", "--strict"])
+        self.assertEqual(rc, 0)
+        self.assertIs(mock_conv.call_args.kwargs["strict"], True)
+
+        # --no-strict forwards strict=False.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v5", "--no-strict"])
+        self.assertEqual(rc, 0)
+        self.assertIs(mock_conv.call_args.kwargs["strict"], False)
+
+        # Passing both --strict and --no-strict fails argument parsing.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                native_safetensors.main(["--model-dir", str(model_dir), "--strict", "--no-strict"])
+        self.assertEqual(ctx.exception.code, 2)
+
 
 
 class V5ConverterDeprecationTests(unittest.TestCase):

@@ -72,6 +72,7 @@ namespace AstraTTS.Web.Tests
                 builder.Services.AddSingleton<StreamSessionManager>();
                 builder.Services.AddSingleton<AdminEndpointGuard>();
                 builder.Services.AddSingleton<OpenAIApiKeyGuard>();
+                builder.Services.AddSingleton<TtsApiKeyGuard>();
 
                 builder.Services.AddControllers()
                     .ConfigureAstraOpenAIModelValidation()
@@ -487,6 +488,7 @@ namespace AstraTTS.Web.Tests
         public async Task ForwardedHeaders_RateLimiting_BucketsByClientIpBehindTrustedProxy_AndIgnoresUntrustedPeers()
         {
             // Trusted proxy: each forwarded client IP gets its own rate-limit bucket.
+            const string testTtsKey = "forwarded-rate-limit-test-key";
             await using (var trustedHost = await TestWebHost.StartAsync(
                 Environments.Production,
                 new Dictionary<string, string?>
@@ -497,7 +499,8 @@ namespace AstraTTS.Web.Tests
                     ["RateLimiting:QueueLimit"] = "0",
                     ["RateLimiting:TrustForwardedHeaders"] = "true",
                     ["RateLimiting:KnownProxies:0"] = "127.0.0.1"
-                }))
+                },
+                new TTSConfig { TtsApiKey = testTtsKey }))
             {
                 async Task<HttpResponseMessage> PostPredictWithForwardedForAsync(string clientIp)
                 {
@@ -506,6 +509,7 @@ namespace AstraTTS.Web.Tests
                         Content = new StringContent("{\"text\":\"\"}", Encoding.UTF8, "application/json")
                     };
                     request.Headers.Add("X-Forwarded-For", clientIp);
+                    request.Headers.Add("X-Api-Key", testTtsKey);
                     return await trustedHost.Client.SendAsync(request);
                 }
 
@@ -529,7 +533,8 @@ namespace AstraTTS.Web.Tests
                     ["RateLimiting:QueueLimit"] = "0",
                     ["RateLimiting:TrustForwardedHeaders"] = "true",
                     ["RateLimiting:KnownProxies:0"] = "198.51.100.10"
-                }))
+                },
+                new TTSConfig { TtsApiKey = testTtsKey }))
             {
                 async Task<HttpResponseMessage> PostPredictWithForwardedForAsync(string clientIp)
                 {
@@ -538,6 +543,7 @@ namespace AstraTTS.Web.Tests
                         Content = new StringContent("{\"text\":\"\"}", Encoding.UTF8, "application/json")
                     };
                     request.Headers.Add("X-Forwarded-For", clientIp);
+                    request.Headers.Add("X-Api-Key", testTtsKey);
                     return await untrustedHost.Client.SendAsync(request);
                 }
 

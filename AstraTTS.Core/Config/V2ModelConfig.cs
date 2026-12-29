@@ -171,7 +171,10 @@ namespace AstraTTS.Core.Config
         /// <summary>流式合成交叉淡化帧数（0.04 秒 = 1920 样本 @48kHz）。</summary>
         public int StreamOverlapFrames { get; set; } = 4;
 
-        /// <summary>等待语义 token 的提前量帧数（0.5 秒）。</summary>
+        /// <summary>首窗等待语义 token 的提前量帧数（默认 0，CFM/声码器仅消费 end + lookahead）。</summary>
+        public int StreamFirstWindowHoldbackFrames { get; set; } = 0;
+
+        /// <summary>等待语义 token 的提前量帧数（0.5 秒），用于后续稳态窗口。</summary>
         public int StreamHoldbackFrames { get; set; } = 50;
 
         /// <summary>声码器重算的历史帧数下限。</summary>

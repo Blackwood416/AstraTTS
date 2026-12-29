@@ -13,7 +13,14 @@ from typing import Any
 
 logger = logging.getLogger("onnx_weight_injector")
 
-_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear", "QLinearMatMul"})
+_UNSUPPORTED_QUANTIZED_ONNX_OPS = frozenset({
+    "QLinearMatMul",
+    "QLinearConv",
+    "QLinearAdd",
+    "QLinearGlobalAveragePool",
+    "ConvInteger",
+})
+_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear"}) | _UNSUPPORTED_QUANTIZED_ONNX_OPS
 
 
 def _trainable_dtypes(tensor_proto: Any) -> set[int]:
@@ -64,25 +71,22 @@ def _to_numpy(tensor: Any) -> Any:
     if isinstance(tensor, np.ndarray):
         return tensor
     if hasattr(tensor, "detach"):
-        return tensor.detach().cpu().numpy()
+        t = tensor.detach().cpu()
+        if str(getattr(t, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(t, "float"):
+            t = t.float()
+        return t.numpy()
     if hasattr(tensor, "numpy"):
+        if str(getattr(tensor, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(tensor, "float"):
+            tensor = tensor.float()
         return tensor.numpy()
     return np.asarray(tensor)
 
 
 def _symmetric_per_channel_quantize_int8(weight_in_out: Any) -> tuple[Any, Any]:
     """Symmetric per-output-channel int8 quantization for ONNX MatMulInteger ``[in, out]`` weights."""
-    import numpy as np
+    from gpt_step_safetensors import symmetric_per_channel_quantize_int8
 
-    if weight_in_out.ndim != 2:
-        raise ValueError(f"expected 2D weight for int8 quantization, got shape {weight_in_out.shape}")
-    w = np.asarray(weight_in_out, dtype=np.float32)
-    if not np.isfinite(w).all():
-        raise ValueError("non-finite values in weight before int8 quantization")
-    max_abs = np.max(np.abs(w), axis=0)
-    scale = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
-    q = np.clip(np.rint(w / scale[None, :]), -127.0, 127.0).astype(np.int8)
-    return np.ascontiguousarray(q), np.ascontiguousarray(scale)
+    return symmetric_per_channel_quantize_int8(weight_in_out)
 
 
 def _adapt_and_validate_array(
@@ -198,19 +202,32 @@ def _build_graph_node_specs(
         from gpt_step_safetensors import get_linear_mappings
 
         quantized = any(n.op_type == "MatMulInteger" for n in graph.node)
-        for node_name, _out_prefix, pt_key, expected_in, expected_out in get_linear_mappings(quantized):
+        mappings = get_linear_mappings(quantized)
+        if quantized:
+            expected_node_names = {node_name for node_name, *_ in mappings}
+            extra_mmi = sorted(
+                n.name for n in graph.node if n.op_type == "MatMulInteger" and n.name not in expected_node_names
+            )
+            if extra_mmi:
+                raise ValueError(f"gpt_step.onnx contains unmapped MatMulInteger node(s): {extra_mmi[:5]}")
+        for node_name, _out_prefix, pt_key, expected_in, expected_out in mappings:
             if quantized:
                 node = nodes_by_op_name.get(("MatMulInteger", node_name))
                 if node is None:
                     raise ValueError(f"gpt_step.onnx missing expected MatMulInteger node: {node_name}")
+                if len(node.input) < 2:
+                    raise ValueError(f"gpt_step.onnx node {node_name}: missing weight input")
                 q_name = node.input[1]
                 if not q_name.endswith("_quantized"):
                     raise ValueError(f"gpt_step.onnx node {node_name}: unexpected quantized weight name {q_name}")
                 base = q_name[: -len("_quantized")]
                 scale_name = base + "_scale"
                 zp_name = base + "_zero_point"
-                if q_name not in initializers or scale_name not in initializers or zp_name not in initializers:
-                    raise ValueError(f"gpt_step.onnx node {node_name}: missing quantized initializers for {base}")
+                missing_q = [n for n in (q_name, scale_name, zp_name) if n not in initializers]
+                if missing_q:
+                    raise ValueError(
+                        f"gpt_step.onnx node {node_name}: missing quantized initializers: {missing_q}"
+                    )
                 quant_specs[q_name] = (pt_key, (expected_in, expected_out), scale_name, zp_name)
             else:
                 node = nodes_by_op_name.get(("MatMul", node_name))
@@ -224,6 +241,12 @@ def _build_graph_node_specs(
                 if init_name is None:
                     raise ValueError(f"gpt_step.onnx node {node_name}: weight input is not an initializer")
                 anonymous_specs[init_name] = (pt_key, (expected_in, expected_out), True, None)
+        if quantized:
+            extra_q_inits = sorted(
+                name for name in initializers if name.endswith("_quantized") and name not in quant_specs
+            )
+            if extra_q_inits:
+                raise ValueError(f"gpt_step.onnx contains unmapped quantized initializer(s): {extra_q_inits[:5]}")
 
     elif graph_kind == "sovits":
         from sovits_safetensors import MATMUL_MAP, PRELU_NODE_NAME, PRELU_WEIGHT_KEY
@@ -303,11 +326,26 @@ def inject_weights_into_model(
 
     resolved_kind = graph_kind or _infer_graph_kind(template_path)
     model = onnx.load(str(template_path), load_external_data=False)
+    unsupported_ops = sorted({
+        node.op_type for node in model.graph.node if node.op_type in _UNSUPPORTED_QUANTIZED_ONNX_OPS
+    })
+    if unsupported_ops:
+        raise ValueError(
+            f"模板 {template_path.name} 包含不支持的量化算子 {unsupported_ops}；"
+            "仅支持未量化 FP32/FP16 模板或对称每通道 INT8 MatMulInteger gpt_step.onnx 模板。"
+        )
     if reject_quantized and _is_quantized_onnx_graph(model):
         raise ValueError(
             f"模板 {template_path.name} 已是 INT8 量化图，无法注入自定义 GPT 权重；"
             "请提供未量化的 FP32/FP16 模板（量化可通过 tools/v5_optimize_gpt.py 后处理完成）。"
         )
+    if resolved_kind == "gpt_step" and not reject_quantized:
+        has_matmul_integer = any(node.op_type == "MatMulInteger" for node in model.graph.node)
+        if not has_matmul_integer and _is_quantized_onnx_graph(model):
+            raise ValueError(
+                f"模板 {template_path.name} 包含量化节点或权重但缺少 MatMulInteger 节点，"
+                "无法重打包 INT8 权重；请提供标准 MatMulInteger INT8 或 FP32/FP16 模板。"
+            )
 
     graph = model.graph
     initializers = {init.name: init for init in graph.initializer}
@@ -334,6 +372,23 @@ def inject_weights_into_model(
         scale_init = initializers[scale_name]
         zp_init = initializers[zp_name]
 
+        if q_init.data_type != TensorProto.INT8:
+            raise ValueError(
+                f"{template_path.name}: unsupported quantized weight dtype for {q_name!r}: "
+                f"expected INT8, got data_type={q_init.data_type}"
+            )
+        if scale_init.data_type != TensorProto.FLOAT or tuple(scale_init.dims) != (expected_shape[1],):
+            raise ValueError(
+                f"{template_path.name}: invalid quantized scale {scale_name!r}: "
+                f"expected FP32 {(expected_shape[1],)}, got data_type={scale_init.data_type} shape={tuple(scale_init.dims)}"
+            )
+        existing_zp = numpy_helper.to_array(zp_init)
+        if existing_zp.size != expected_shape[1] or bool(np.any(existing_zp != 0)):
+            raise ValueError(
+                f"{template_path.name}: asymmetric zero_point is unsupported ({zp_name!r}): "
+                f"expected all-zero symmetric per-channel zero_point of size {expected_shape[1]}"
+            )
+
         arr = _to_numpy(matched_tensor).astype(np.float32, copy=False)
         w_in_out = _adapt_and_validate_array(
             arr,
@@ -348,7 +403,6 @@ def inject_weights_into_model(
             raise ValueError(
                 f"Shape mismatch for {scale_name!r}: ONNX expects {tuple(scale_init.dims)}, got {scale_arr.shape}"
             )
-        existing_zp = numpy_helper.to_array(zp_init)
         zp_arr = np.zeros(existing_zp.shape, dtype=existing_zp.dtype)
 
         q_init.CopyFrom(numpy_helper.from_array(q_arr, name=q_name))
@@ -439,6 +493,7 @@ def inject_weights_into_model(
         "non_trainable_skipped": non_trainable_skipped,
         "total": total_inits,
         "unmatched": 0,
+        "ratio": (matched / total_inits) if total_inits > 0 else 1.0,
     }
     return model, stats
 

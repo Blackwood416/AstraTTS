@@ -26,6 +26,23 @@
   <ItemGroup>
     <ProjectReference Include="..\AstraTTS.Web\AstraTTS.Web.csproj" />
     <ProjectReference Include="..\AstraTTS.Core\AstraTTS.Core.csproj" />
+    <ProjectReference Include="..\AstraTTS.Web.Tests.Stub\AstraTTS.Web.Tests.Stub.csproj"
+                      ReferenceOutputAssembly="false"
+                      SkipGetTargetFrameworkProperties="false" />
   </ItemGroup>
+
+  <Target Name="CopySubprocessStub" AfterTargets="Build">
+    <PropertyGroup>
+      <_StubOutputDir>..\AstraTTS.Web.Tests.Stub\bin\$(Configuration)\$(TargetFramework)\</_StubOutputDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_StubFiles Include="$(_StubOutputDir)AstraTTS.Web.Tests.Stub" Condition="Exists('$(_StubOutputDir)AstraTTS.Web.Tests.Stub')" />
+      <_StubFiles Include="$(_StubOutputDir)AstraTTS.Web.Tests.Stub.exe" Condition="Exists('$(_StubOutputDir)AstraTTS.Web.Tests.Stub.exe')" />
+      <_StubFiles Include="$(_StubOutputDir)AstraTTS.Web.Tests.Stub.dll" Condition="Exists('$(_StubOutputDir)AstraTTS.Web.Tests.Stub.dll')" />
+      <_StubFiles Include="$(_StubOutputDir)AstraTTS.Web.Tests.Stub.runtimeconfig.json" Condition="Exists('$(_StubOutputDir)AstraTTS.Web.Tests.Stub.runtimeconfig.json')" />
+      <_StubFiles Include="$(_StubOutputDir)AstraTTS.Web.Tests.Stub.deps.json" Condition="Exists('$(_StubOutputDir)AstraTTS.Web.Tests.Stub.deps.json')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_StubFiles)" DestinationFolder="$(TargetDir)TestStub" SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>

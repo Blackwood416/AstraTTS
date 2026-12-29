@@ -354,5 +354,267 @@ namespace AstraTTS.Tests
                 japanese?.Dispose();
             }
         }
+
+        private static Dictionary<string, SafeTensor> BuildSyntheticGptStepInt8Tensors()
+        {
+            const int layers = 24, hidden = 512, ffn = 2048;
+            static float[] RandScale(int n, int seed, float scale)
+            {
+                var rng = new Random(seed);
+                var a = new float[n];
+                for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * scale;
+                return a;
+            }
+            static sbyte[] RandI8(int n, int seed)
+            {
+                var rng = new Random(seed);
+                var a = new sbyte[n];
+                for (int i = 0; i < n; i++) a[i] = (sbyte)rng.Next(-64, 65);
+                return a;
+            }
+
+            var t = new Dictionary<string, SafeTensor>(389);
+            void AddF32(string name, int[] shape, float[] data) => t[name] = new SafeTensor(name, shape, data);
+            void AddQuant(string prefix, int outDim, int inDim, sbyte[] w, float[] scale)
+            {
+                t[prefix + ".weight"] = new SafeTensor(prefix + ".weight", new[] { outDim, inDim }, Array.Empty<float>(), w);
+                t[prefix + ".scale"] = new SafeTensor(prefix + ".scale", new[] { outDim }, scale);
+            }
+
+            AddF32("position_table", new[] { 4000, hidden }, RandScale(4000 * hidden, 21, 0.05f));
+            AddF32("audio_alpha", new[] { 1 }, new[] { 0.5f });
+            AddF32("audio_embedding", new[] { 1025, hidden }, RandScale(1025 * hidden, 22, 0.05f));
+            AddQuant("predict", 1025, hidden, RandI8(1025 * hidden, 23), RandScale(1025, 24, 0.01f));
+
+            var inProjW = RandI8(3 * hidden * hidden, 30);
+            var inProjS = RandScale(3 * hidden, 31, 0.01f);
+            var inProjB = RandScale(3 * hidden, 32, 0.05f);
+            var outProjW = RandI8(hidden * hidden, 33);
+            var outProjS = RandScale(hidden, 34, 0.01f);
+            var outProjB = RandScale(hidden, 35, 0.05f);
+            var lin1W = RandI8(ffn * hidden, 36);
+            var lin1S = RandScale(ffn, 37, 0.01f);
+            var lin1B = RandScale(ffn, 38, 0.05f);
+            var lin2W = RandI8(hidden * ffn, 39);
+            var lin2S = RandScale(hidden, 40, 0.01f);
+            var lin2B = RandScale(hidden, 41, 0.05f);
+            var normW = Enumerable.Repeat(1f, hidden).ToArray();
+            var normB = new float[hidden];
+
+            for (int n = 0; n < layers; n++)
+            {
+                string p = $"layers.{n}.";
+                AddQuant(p + "in_proj", 3 * hidden, hidden, inProjW, inProjS);
+                AddF32(p + "in_proj.bias", new[] { 3 * hidden }, inProjB);
+                AddQuant(p + "out_proj", hidden, hidden, outProjW, outProjS);
+                AddF32(p + "out_proj.bias", new[] { hidden }, outProjB);
+                AddQuant(p + "linear1", ffn, hidden, lin1W, lin1S);
+                AddF32(p + "linear1.bias", new[] { ffn }, lin1B);
+                AddQuant(p + "linear2", hidden, ffn, lin2W, lin2S);
+                AddF32(p + "linear2.bias", new[] { hidden }, lin2B);
+                AddF32(p + "norm1.weight", new[] { hidden }, normW);
+                AddF32(p + "norm1.bias", new[] { hidden }, normB);
+                AddF32(p + "norm2.weight", new[] { hidden }, normW);
+                AddF32(p + "norm2.bias", new[] { hidden }, normB);
+            }
+            return t;
+        }
+
+        private static Dictionary<string, SafeTensor> BuildSyntheticGptStepF32Tensors()
+        {
+            const int layers = 24, hidden = 512, ffn = 2048;
+            static float[] RandScale(int n, int seed, float scale)
+            {
+                var rng = new Random(seed);
+                var a = new float[n];
+                for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * scale;
+                return a;
+            }
+
+            var t = new Dictionary<string, SafeTensor>(292);
+            void Add(string name, int[] shape, float[] data) => t[name] = new SafeTensor(name, shape, data);
+
+            Add("position_table", new[] { 4000, hidden }, RandScale(4000 * hidden, 51, 0.05f));
+            Add("audio_alpha", new[] { 1 }, new[] { 0.5f });
+            Add("audio_embedding", new[] { 1025, hidden }, RandScale(1025 * hidden, 52, 0.05f));
+            Add("predict.weight", new[] { 1025, hidden }, RandScale(1025 * hidden, 53, 0.05f));
+
+            var inProjW = RandScale(3 * hidden * hidden, 60, 0.05f);
+            var inProjB = RandScale(3 * hidden, 61, 0.05f);
+            var outProjW = RandScale(hidden * hidden, 62, 0.05f);
+            var outProjB = RandScale(hidden, 63, 0.05f);
+            var lin1W = RandScale(ffn * hidden, 64, 0.05f);
+            var lin1B = RandScale(ffn, 65, 0.05f);
+            var lin2W = RandScale(hidden * ffn, 66, 0.05f);
+            var lin2B = RandScale(hidden, 67, 0.05f);
+            var normW = Enumerable.Repeat(1f, hidden).ToArray();
+            var normB = new float[hidden];
+
+            for (int n = 0; n < layers; n++)
+            {
+                string p = $"layers.{n}.";
+                Add(p + "in_proj.weight", new[] { 3 * hidden, hidden }, inProjW);
+                Add(p + "in_proj.bias", new[] { 3 * hidden }, inProjB);
+                Add(p + "out_proj.weight", new[] { hidden, hidden }, outProjW);
+                Add(p + "out_proj.bias", new[] { hidden }, outProjB);
+                Add(p + "linear1.weight", new[] { ffn, hidden }, lin1W);
+                Add(p + "linear1.bias", new[] { ffn }, lin1B);
+                Add(p + "linear2.weight", new[] { hidden, ffn }, lin2W);
+                Add(p + "linear2.bias", new[] { hidden }, lin2B);
+                Add(p + "norm1.weight", new[] { hidden }, normW);
+                Add(p + "norm1.bias", new[] { hidden }, normB);
+                Add(p + "norm2.weight", new[] { hidden }, normW);
+                Add(p + "norm2.bias", new[] { hidden }, normB);
+            }
+            return t;
+        }
+
+        private static (float[] KCache, float[] VCache) MakePopulatedKvCache(int validRows, int seed)
+        {
+            const int layers = 24, cacheSeq = 1024, hidden = 512;
+            var k = new float[layers * cacheSeq * hidden];
+            var v = new float[layers * cacheSeq * hidden];
+            var rng = new Random(seed);
+            for (int layer = 0; layer < layers; layer++)
+            {
+                int layerBase = layer * cacheSeq * hidden;
+                for (int r = 0; r < validRows; r++)
+                {
+                    int rowBase = layerBase + r * hidden;
+                    for (int c = 0; c < hidden; c++)
+                    {
+                        k[rowBase + c] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.1f;
+                        v[rowBase + c] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.1f;
+                    }
+                }
+            }
+            return (k, v);
+        }
+
+        [Fact]
+        public async Task SafetensorsGptStep_RespectsNativeBlasThreadCap_DuringConcurrentExecutionWithoutDrift()
+        {
+            NativeBlas.Initialize();
+            var tensors = BuildSyntheticGptStepInt8Tensors();
+            using var single = new SafetensorsGptStep(tensors, batchSize: 1);
+            using var batched = new SafetensorsGptStep(tensors, batchSize: 4);
+
+            var (k0, v0) = MakePopulatedKvCache(16, 301);
+            var (k1, v1) = MakePopulatedKvCache(24, 302);
+
+            var base0 = single.Step(12, k0, v0, 6, 10, 0);
+            var base1 = single.Step(27, k1, v1, 8, 16, 0);
+
+            // Verify single-slot respects thread caps of 1 and 2 and restores cleanly to full pool size.
+            using (NativeBlas.BeginThreadCap(1))
+            {
+                var out0 = single.Step(12, k0, v0, 6, 10, 0);
+                Assert.Equal(1, single.LastStepThreads);
+                Assert.Equal(base0.TopkIndices, out0.TopkIndices);
+                AssertClose(base0.TopkValues, out0.TopkValues, "gpt_step int8 cap=1 topk", 1e-6f);
+                AssertClose(base0.KNew, out0.KNew, "gpt_step int8 cap=1 kNew", 1e-6f);
+                AssertClose(base0.VNew, out0.VNew, "gpt_step int8 cap=1 vNew", 1e-6f);
+            }
+
+            using (NativeBlas.BeginThreadCap(2))
+            {
+                var out1 = single.Step(27, k1, v1, 8, 16, 0);
+                Assert.Equal(Math.Min(single.StepThreads, Math.Min(NativeBlas.ConfiguredThreads, 2)), single.LastStepThreads);
+                Assert.Equal(base1.TopkIndices, out1.TopkIndices);
+                AssertClose(base1.TopkValues, out1.TopkValues, "gpt_step int8 cap=2 topk", 1e-6f);
+            }
+
+            // Concurrent capped calls on both single and batched backends must not deadlock or drift.
+            // Use LongRunning threads so synchronous blocking batched.Step calls do not starve the
+            // shared .NET ThreadPool during parallel xUnit execution on 4-vCPU runners.
+            var caps = new[] { 1, 2, 1, 2 };
+            var tasks = Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(() =>
+            {
+                using var _ = NativeBlas.BeginThreadCap(caps[w]);
+                for (int iter = 0; iter < 3; iter++)
+                {
+                    bool first = (w + iter) % 2 == 0;
+                    var res = first
+                        ? batched.Step(12, k0, v0, 6, 10, 0)
+                        : batched.Step(27, k1, v1, 8, 16, 0);
+                    Assert.InRange(batched.LastStepThreads, 1, Math.Min(batched.StepThreads, 2));
+                    var expected = first ? base0 : base1;
+                    Assert.Equal(expected.TopkIndices, res.TopkIndices);
+                    AssertClose(expected.TopkValues, res.TopkValues, $"gpt_step int8 concurrent w={w} iter={iter}", 1e-6f);
+                    AssertClose(expected.KNew, res.KNew, $"gpt_step int8 concurrent kNew w={w} iter={iter}", 1e-6f);
+                    AssertClose(expected.VNew, res.VNew, $"gpt_step int8 concurrent vNew w={w} iter={iter}", 1e-6f);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // After caps exit, uncapped call uses full pool threads again.
+            var after = single.Step(12, k0, v0, 6, 10, 0);
+            Assert.Equal(Math.Min(single.StepThreads, NativeBlas.Threads), single.LastStepThreads);
+            Assert.Equal(base0.TopkIndices, after.TopkIndices);
+        }
+
+        [Fact]
+        public async Task SafetensorsGptStepF32_RespectsNativeBlasThreadCap_DuringConcurrentExecutionWithoutDrift()
+        {
+            NativeBlas.Initialize();
+            var tensors = BuildSyntheticGptStepF32Tensors();
+            using var single = new SafetensorsGptStepF32(tensors, gptStepBatchSize: 1);
+            using var batched = new SafetensorsGptStepF32(tensors, gptStepBatchSize: 4);
+
+            var (k0, v0) = MakePopulatedKvCache(16, 401);
+            var (k1, v1) = MakePopulatedKvCache(72, 402); // >= 64 exercises parallel QK/PV reduction paths
+
+            var base0 = single.Step(14, k0, v0, 6, 10, 0);
+            var base1 = single.Step(29, k1, v1, 32, 40, 0);
+
+            using (NativeBlas.BeginThreadCap(1))
+            {
+                var out0 = single.Step(14, k0, v0, 6, 10, 0);
+                Assert.Equal(1, single.LastStepThreads);
+                Assert.Equal(base0.TopkIndices, out0.TopkIndices);
+                AssertClose(base0.TopkValues, out0.TopkValues, "gpt_step f32 cap=1 short topk", 1e-5f);
+
+                var out1 = single.Step(29, k1, v1, 32, 40, 0);
+                Assert.Equal(1, single.LastStepThreads);
+                Assert.Equal(base1.TopkIndices, out1.TopkIndices);
+                AssertClose(base1.TopkValues, out1.TopkValues, "gpt_step f32 cap=1 long topk", 1e-5f);
+                AssertClose(base1.KNew, out1.KNew, "gpt_step f32 cap=1 long kNew", 1e-5f);
+                AssertClose(base1.VNew, out1.VNew, "gpt_step f32 cap=1 long vNew", 1e-5f);
+            }
+
+            using (NativeBlas.BeginThreadCap(2))
+            {
+                var out1 = single.Step(29, k1, v1, 32, 40, 0);
+                Assert.Equal(Math.Min(single.StepThreads, Math.Min(NativeBlas.ConfiguredThreads, 2)), single.LastStepThreads);
+                Assert.Equal(base1.TopkIndices, out1.TopkIndices);
+                AssertClose(base1.TopkValues, out1.TopkValues, "gpt_step f32 cap=2 long topk", 1e-5f);
+            }
+
+            var caps = new[] { 1, 2, 1, 2 };
+            var tasks = Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(() =>
+            {
+                using var _ = NativeBlas.BeginThreadCap(caps[w]);
+                for (int iter = 0; iter < 3; iter++)
+                {
+                    bool first = (w + iter) % 2 == 0;
+                    var res = first
+                        ? batched.Step(14, k0, v0, 6, 10, 0)
+                        : batched.Step(29, k1, v1, 32, 40, 0);
+                    Assert.InRange(batched.LastStepThreads, 1, Math.Min(batched.StepThreads, 2));
+                    var expected = first ? base0 : base1;
+                    Assert.Equal(expected.TopkIndices, res.TopkIndices);
+                    AssertClose(expected.TopkValues, res.TopkValues, $"gpt_step f32 concurrent w={w} iter={iter}", 1e-5f);
+                    AssertClose(expected.KNew, res.KNew, $"gpt_step f32 concurrent kNew w={w} iter={iter}", 1e-5f);
+                    AssertClose(expected.VNew, res.VNew, $"gpt_step f32 concurrent vNew w={w} iter={iter}", 1e-5f);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+
+            var after = single.Step(14, k0, v0, 6, 10, 0);
+            Assert.Equal(Math.Min(single.StepThreads, NativeBlas.Threads), single.LastStepThreads);
+            Assert.Equal(base0.TopkIndices, after.TopkIndices);
+        }
     }
 }

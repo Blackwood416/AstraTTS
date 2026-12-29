@@ -1,3 +1,5 @@
+using System.Security;
+
 namespace AstraTTS.Web.Services
 {
     /// <summary>
@@ -6,6 +8,37 @@ namespace AstraTTS.Web.Services
     /// </summary>
     public static class ConverterPythonPolicy
     {
+        private sealed record PathOverride(string? Value);
+
+        private static readonly AsyncLocal<PathOverride?> TestPathOverride = new();
+
+        internal static IDisposable OverridePathForTest(string? pathVariable)
+        {
+            var previous = TestPathOverride.Value;
+            TestPathOverride.Value = new PathOverride(pathVariable);
+            return new PathOverrideScope(previous);
+        }
+
+        private sealed class PathOverrideScope(PathOverride? previous) : IDisposable
+        {
+            private bool _disposed;
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                TestPathOverride.Value = previous;
+            }
+        }
+
+        private static string? GetEffectivePathVariable()
+        {
+            var overridden = TestPathOverride.Value;
+            return overridden is not null
+                ? overridden.Value
+                : Environment.GetEnvironmentVariable("PATH");
+        }
+
         /// <summary>按平台解析转换器默认使用的 Python：配置优先，其次内置 runtime/venv/python3。</summary>
         public static string ResolveDefaultPython(string converterDir, string? configuredPython)
         {
@@ -24,6 +57,116 @@ namespace AstraTTS.Web.Services
             if (File.Exists(localVenv)) return localVenv;
             if (File.Exists(dockerVenv)) return dockerVenv;
             return "python3";
+        }
+
+        /// <summary>
+        /// 检查指定的 Python 路径或命令名在当前环境下是否可用（存在且在非 Windows 平台上具备可执行权限）。
+        /// 不会启动外部进程，也不会因损坏符号链接、同名目录或不可读 PATH 条目抛出未处理异常。
+        /// </summary>
+        public static bool IsExecutableAvailable(string? pythonCommand) =>
+            TryResolveExecutable(pythonCommand, GetEffectivePathVariable(), out _);
+
+        /// <summary>
+        /// 使用显式提供的 PATH 值检查指定的 Python 路径或命令名是否可用。
+        /// </summary>
+        public static bool IsExecutableAvailable(string? pythonCommand, string? pathVariable) =>
+            TryResolveExecutable(pythonCommand, pathVariable, out _);
+
+        /// <summary>
+        /// 解析 Python 可执行文件路径（支持绝对路径、相对路径及未带目录分隔符的 PATH 命令名）。
+        /// </summary>
+        public static bool TryResolveExecutable(string? pythonCommand, out string? resolvedPath) =>
+            TryResolveExecutable(pythonCommand, GetEffectivePathVariable(), out resolvedPath);
+
+        /// <summary>
+        /// 使用显式提供的 PATH 值解析 Python 可执行文件路径。
+        /// </summary>
+        public static bool TryResolveExecutable(string? pythonCommand, string? pathVariable, out string? resolvedPath)
+        {
+            resolvedPath = null;
+            if (string.IsNullOrWhiteSpace(pythonCommand)) return false;
+
+            var trimmed = pythonCommand.Trim();
+            if (WebInputValidation.ContainsNullChar(trimmed)) return false;
+
+            bool hasDirectorySeparator = trimmed.IndexOf(Path.DirectorySeparatorChar) >= 0
+                || trimmed.IndexOf(Path.AltDirectorySeparatorChar) >= 0;
+
+            if (Path.IsPathRooted(trimmed) || hasDirectorySeparator)
+            {
+                if (!IsExecutableFile(trimmed)) return false;
+                resolvedPath = trimmed;
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(pathVariable)) return false;
+
+            var extensions = GetCommandExtensions(trimmed);
+            foreach (var rawDir in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var dir = rawDir.Trim().Trim('"');
+                if (string.IsNullOrEmpty(dir)) continue;
+
+                foreach (var extension in extensions)
+                {
+                    try
+                    {
+                        var candidate = Path.Combine(dir, trimmed + extension);
+                        if (IsExecutableFile(candidate))
+                        {
+                            resolvedPath = candidate;
+                            return true;
+                        }
+                    }
+                    catch (Exception ex) when (ex is ArgumentException
+                        or NotSupportedException
+                        or PathTooLongException
+                        or IOException
+                        or UnauthorizedAccessException
+                        or SecurityException)
+                    {
+                        // 忽略 PATH 中的非法或不可读条目
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static string[] GetCommandExtensions(string command)
+        {
+            if (!OperatingSystem.IsWindows())
+                return new[] { "" };
+
+            return Path.HasExtension(command)
+                ? new[] { "", ".exe", ".cmd", ".bat" }
+                : new[] { ".exe", ".cmd", ".bat", "" };
+        }
+
+        private static bool IsExecutableFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+
+                if (OperatingSystem.IsWindows())
+                    return true;
+
+                var mode = File.GetUnixFileMode(path);
+                const UnixFileMode executeBits =
+                    UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+                return (mode & executeBits) != 0;
+            }
+            catch (Exception ex) when (ex is ArgumentException
+                or NotSupportedException
+                or PathTooLongException
+                or IOException
+                or UnauthorizedAccessException
+                or SecurityException
+                or PlatformNotSupportedException)
+            {
+                return false;
+            }
         }
 
         /// <summary>返回允许的解释器候选列表（路径或可执行文件名）。</summary>

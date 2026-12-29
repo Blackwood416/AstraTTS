@@ -114,11 +114,13 @@ def write_sv_emb(path: Path, shape: tuple[int, ...] = (1, 20480), descr: str = "
     )
 
 
-def make_v5_config() -> dict:
+def make_v5_config(version: str = "v5turbo") -> dict:
+    sample_steps = 4 if version == "v5turbo" else 32
+    cfg_rate = 0.0 if version == "v5turbo" else 1.30
     return {
         "data": {"sampling_rate": 32000},
-        "model": {"version": "v5turbo"},
-        "export_options": {"sample_steps": 4, "cfg_rate": 0.0},
+        "model": {"version": version},
+        "export_options": {"sample_steps": sample_steps, "cfg_rate": cfg_rate},
         "v5": {
             "temperature": 0.875,
             "reference_frames": 500,
@@ -260,6 +262,58 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertEqual(report["tensor_counts"]["vocoder.safetensors"], 194)
         self.assertEqual(report["errors"], [])
         self.assertIn("OK", verifier.format_report(report))
+
+    def test_valid_v5dev_directory(self) -> None:
+        cfg = make_v5_config("v5dev")
+        cfg["export_options"]["precision"] = "fp16-weights"
+        cfg["export_options"]["verified"] = True
+        cfg["export_options"]["numeric_check"] = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+        }
+        model_dir = make_model_dir(self.root / "valid_v5dev", "v5", config=cfg)
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertTrue(report["valid"], report["errors"])
+            self.assertEqual(report["format"], "v5")
+            self.assertEqual(report["format_source"], "config.json model.version")
+            cfg_entry = report["files"]["config.json"]
+            self.assertEqual(cfg_entry["version"], "v5dev")
+            self.assertEqual(cfg_entry["sample_steps"], 32)
+            self.assertAlmostEqual(cfg_entry["cfg_rate"], 1.30)
+            self.assertEqual(report["errors"], [])
+
+    def test_invalid_v5dev_config_reports_errors(self) -> None:
+        cfg = make_v5_config("v5dev")
+        cfg["export_options"]["sample_steps"] = 128
+        cfg["export_options"]["cfg_rate"] = -0.5
+        cfg["v5"]["output_sampling_rate"] = 32000
+        cfg["v5"]["spec_min"] = 2.0
+        cfg["v5"]["spec_max"] = -1.0
+        bad_dir = make_model_dir(self.root / "invalid_v5dev_cfg", "v5", config=cfg)
+        report = self._verify(bad_dir)
+        self.assertFalse(report["valid"])
+        self.assertEqual(report["format"], "v5")
+        joined = "\n".join(report["errors"])
+        self.assertIn("export_options.sample_steps", joined)
+        self.assertIn("export_options.cfg_rate", joined)
+        self.assertIn("v5.output_sampling_rate", joined)
+        self.assertIn("v5.spec_min", joined)
+
+        cfg_no_export = make_v5_config("v5dev")
+        del cfg_no_export["export_options"]
+        no_export_dir = make_model_dir(self.root / "invalid_v5dev_no_export", "v5", config=cfg_no_export)
+        strict_report = self._verify(no_export_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("export_options missing" in err for err in strict_report["errors"]),
+            strict_report["errors"],
+        )
 
     def test_valid_v2_directory(self) -> None:
         model_dir = make_model_dir(self.root / "valid_v2", "v2")
@@ -747,6 +801,137 @@ class VerifyModelDirTests(unittest.TestCase):
             bad_tol_rep["errors"],
         )
 
+    def test_allow_unverified_export_and_native_forwarding(self) -> None:
+        import native_safetensors
+
+        # V5 --no_verify config: verified=False and numeric_check={}.
+        cfg_no_verify = make_v5_config()
+        cfg_no_verify["export_options"]["precision"] = "fp16-weights"
+        cfg_no_verify["export_options"]["verified"] = False
+        cfg_no_verify["export_options"]["numeric_check"] = {}
+        no_verify_dir = make_model_dir(self.root / "cfg_v5_no_verify", "v5", config=cfg_no_verify)
+
+        # Default (allow_unverified_export=False): must reject both fields.
+        default_report = self._verify(no_verify_dir)
+        self.assertFalse(default_report["valid"])
+        self.assertTrue(
+            any("export_options.verified is false" in e for e in default_report["errors"]),
+            default_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in default_report["errors"]),
+            default_report["errors"],
+        )
+
+        # allow_unverified_export=True with strict=False: passes with warnings.
+        allowed_report = self._verify(no_verify_dir, allow_unverified_export=True, strict=False)
+        self.assertTrue(allowed_report["valid"], allowed_report["errors"])
+        self.assertEqual(allowed_report["errors"], [])
+        self.assertTrue(
+            any("export_options.verified is false" in w for w in allowed_report["warnings"]),
+            allowed_report["warnings"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in w for w in allowed_report["warnings"]),
+            allowed_report["warnings"],
+        )
+
+        # strict=True overrides allow_unverified_export=True and rejects both.
+        strict_report = self._verify(no_verify_dir, allow_unverified_export=True, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("export_options.verified is false" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in strict_report["errors"]),
+            strict_report["errors"],
+        )
+
+        # Contradictory verified=True with empty numeric_check={} must still fail even when allow_unverified_export=True.
+        cfg_contradictory = make_v5_config()
+        cfg_contradictory["export_options"]["verified"] = True
+        cfg_contradictory["export_options"]["numeric_check"] = {}
+        contradictory_dir = make_model_dir(self.root / "cfg_v5_contradictory", "v5", config=cfg_contradictory)
+        contradictory_report = self._verify(contradictory_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(contradictory_report["valid"])
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in contradictory_report["errors"]),
+            contradictory_report["errors"],
+        )
+
+        # Missing verified with empty numeric_check={} must also fail even when allow_unverified_export=True.
+        cfg_empty_only = make_v5_config()
+        cfg_empty_only["export_options"]["numeric_check"] = {}
+        empty_only_dir = make_model_dir(self.root / "cfg_v5_empty_only", "v5", config=cfg_empty_only)
+        empty_only_report = self._verify(empty_only_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(empty_only_report["valid"])
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in empty_only_report["errors"]),
+            empty_only_report["errors"],
+        )
+
+        # Non-boolean verified with empty numeric_check={} must still fail even when allow_unverified_export=True.
+        cfg_bad_ver = make_v5_config()
+        cfg_bad_ver["export_options"]["verified"] = "false"
+        cfg_bad_ver["export_options"]["numeric_check"] = {}
+        bad_ver_dir = make_model_dir(self.root / "cfg_v5_bad_ver_allow", "v5", config=cfg_bad_ver)
+        bad_ver_report = self._verify(bad_ver_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(bad_ver_report["valid"])
+        self.assertTrue(
+            any("export_options.verified must be a boolean" in e for e in bad_ver_report["errors"]),
+            bad_ver_report["errors"],
+        )
+        self.assertTrue(
+            any("export_options.numeric_check is empty" in e for e in bad_ver_report["errors"]),
+            bad_ver_report["errors"],
+        )
+
+        # Out-of-tolerance numeric_check with verified=False must still fail when allow_unverified_export=True.
+        cfg_bad_tol = make_v5_config()
+        cfg_bad_tol["export_options"]["verified"] = False
+        cfg_bad_tol["export_options"]["numeric_check"] = {"cfm_step_80": 0.25}
+        bad_tol_dir = make_model_dir(self.root / "cfg_v5_bad_tol_allow", "v5", config=cfg_bad_tol)
+        bad_tol_report = self._verify(bad_tol_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(bad_tol_report["valid"])
+        self.assertTrue(
+            any("numeric_check.cfm_step_80" in e for e in bad_tol_report["errors"]),
+            bad_tol_report["errors"],
+        )
+
+        # Legacy wrapper-only numeric_check with verified=False must still fail when allow_unverified_export=True.
+        cfg_legacy_unver = make_v5_config()
+        cfg_legacy_unver["export_options"]["verified"] = False
+        cfg_legacy_unver["export_options"]["numeric_check"] = {"cfm_upstream_eq_80_pos": 1.0e-6}
+        legacy_unver_dir = make_model_dir(self.root / "cfg_v5_legacy_unver", "v5", config=cfg_legacy_unver)
+        legacy_unver_report = self._verify(legacy_unver_dir, allow_unverified_export=True, strict=False)
+        self.assertFalse(legacy_unver_report["valid"])
+        self.assertTrue(
+            any("contains no V5 ONNX Runtime parity keys" in e for e in legacy_unver_report["errors"]),
+            legacy_unver_report["errors"],
+        )
+
+        # native_safetensors.convert_model forwards allow_unverified_export to verify_model_dir (default False).
+        captured_kwargs: dict = {}
+
+        def spy_verify(path, **kwargs):
+            captured_kwargs.clear()
+            captured_kwargs.update(kwargs)
+            return {"valid": True, "errors": [], "warnings": [], "files": {}, "sources": {}}
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(no_verify_dir, fmt="v5", verify=True)
+            self.assertIs(captured_kwargs.get("allow_unverified_export"), False)
+
+            native_safetensors.convert_model(
+                no_verify_dir, fmt="v5", verify=True, allow_unverified_export=True
+            )
+            self.assertIs(captured_kwargs.get("allow_unverified_export"), True)
+
     def test_check_sources_and_native_converter_enables_provenance_and_values(self) -> None:
         import hashlib
         import native_safetensors
@@ -810,6 +995,73 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertTrue(captured_kwargs.get("check_sources"))
         self.assertTrue(captured_kwargs.get("check_values"))
         self.assertFalse(captured_kwargs.get("strict"))
+
+        # Explicit strict overrides work on both V2 (with and without provenance) and V5.
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(model_dir, fmt="v2", verify=True, strict=False)
+        self.assertFalse(captured_kwargs.get("strict"))
+
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(legacy_dir, fmt="v2", verify=True, strict=True)
+        self.assertTrue(captured_kwargs.get("strict"))
+
+        # V5 directory defaults to strict=True, and honors explicit strict=False / strict=True overrides.
+        v5_dir = make_model_dir(self.root / "src_hash_v5", "v5", include_bert=True)
+        for strict_arg, expected_strict in ((None, True), (False, False), (True, True)):
+            captured_kwargs.clear()
+            with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+                native_safetensors, "convert_part"
+            ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+                io.StringIO()
+            ):
+                if strict_arg is None:
+                    native_safetensors.convert_model(v5_dir, fmt="v5", verify=True)
+                else:
+                    native_safetensors.convert_model(v5_dir, fmt="v5", verify=True, strict=strict_arg)
+            self.assertTrue(captured_kwargs.get("check_sources"))
+            self.assertTrue(captured_kwargs.get("check_values"))
+            self.assertEqual(captured_kwargs.get("strict"), expected_strict)
+
+    def test_native_converter_v5_strict_gate_blocks_missing_parity_by_default(self) -> None:
+        import native_safetensors
+
+        # V5 directory missing export_options fails under default strict=True, passes under strict=False.
+        cfg_no_opts = make_v5_config()
+        cfg_no_opts.pop("export_options", None)
+        no_opts_dir = make_model_dir(self.root / "v5_gate_no_opts", "v5", include_bert=True, config=cfg_no_opts)
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
+                mock.patch.object(native_safetensors, "convert_part"), \
+                mock.patch.object(verifier, "find_shared_bert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "export_options missing"):
+                native_safetensors.convert_model(no_opts_dir, fmt="v5", verify=True)
+            outputs = native_safetensors.convert_model(no_opts_dir, fmt="v5", verify=True, strict=False)
+        self.assertEqual(len(outputs), len(native_safetensors.V5_PARTS))
+
+        # V5 directory with partial numeric_check subgraphs fails by default, passes under strict=False.
+        cfg_partial = make_v5_config()
+        cfg_partial["export_options"]["numeric_check"] = {"cfm_step_80": 0.001}
+        partial_dir = make_model_dir(self.root / "v5_gate_partial_nc", "v5", include_bert=True, config=cfg_partial)
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
+                mock.patch.object(native_safetensors, "convert_part"), \
+                mock.patch.object(verifier, "find_shared_bert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "missing V5 ONNX Runtime parity keys"):
+                native_safetensors.convert_model(partial_dir, fmt="v5", verify=True)
+            outputs = native_safetensors.convert_model(partial_dir, fmt="v5", verify=True, strict=False)
+        self.assertEqual(len(outputs), len(native_safetensors.V5_PARTS))
 
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib

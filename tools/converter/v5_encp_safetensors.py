@@ -96,6 +96,16 @@ def _resolve_initializer(name, initializers, cast_src):
     return None
 
 
+def _load_f32_initializer(tensor, label: str) -> np.ndarray:
+    arr = numpy_helper.to_array(tensor)
+    if arr.dtype not in (np.float16, np.float32):
+        raise ValueError(f"{label}: expected FP16/FP32, got {arr.dtype}")
+    arr = np.ascontiguousarray(arr.astype(np.float32, copy=False))
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{label}: non-finite values")
+    return arr
+
+
 def convert(source: Path, output: Path, force: bool = False) -> dict:
     if output.exists() and not force:
         raise SystemExit(f"refusing to overwrite {output} (use --force)")
@@ -116,9 +126,7 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
         if t.name.startswith("onnx::"):
             continue
         name = t.name[:-len("__fp16")] if t.name.endswith("__fp16") else t.name
-        arr = np.ascontiguousarray(numpy_helper.to_array(t).astype(np.float32, copy=False))
-        if not np.isfinite(arr).all():
-            raise ValueError(f"{name}: non-finite values")
+        arr = _load_f32_initializer(t, name)
         used.add(t.name)
         tensors[name] = arr
 
@@ -129,9 +137,7 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
             if src is None:
                 raise SystemExit(f"missing MatMul weight for {node.name}")
             dst = _REF_MATMUL_MAP[node.name]
-            arr = np.ascontiguousarray(numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False))
-            if not np.isfinite(arr).all():
-                raise ValueError(f"{dst}: non-finite values")
+            arr = _load_f32_initializer(initializers[src], dst)
             if dst in tensors:
                 raise SystemExit(f"duplicate weight {dst}")
             used.add(src)
@@ -141,18 +147,21 @@ def convert(source: Path, output: Path, force: bool = False) -> dict:
             if src is None:
                 raise SystemExit(f"missing Conv weight for {node.name}")
             # /enc/cond_layer/Conv, /enc/in_layers.N/Conv, /enc/res_skip_layers.N/Conv
-            # (the second inlined decode copy appends _1 to node names; skip aliases)
+            # (the second inlined decode copy appends _1 to node names; verify aliases match)
             parts = node.name.split("/")
             layer = parts[2]
             if layer.endswith("_1") and layer[:-2].startswith(("in_layers.", "res_skip_layers.")):
                 layer = layer[:-2]
             dst = f"wns1.enc.{layer}.weight"
+            arr = _load_f32_initializer(initializers[src], dst)
             used.add(src)
             if dst in tensors:
+                if arr.shape != tensors[dst].shape or not np.array_equal(arr, tensors[dst]):
+                    raise ValueError(
+                        f"{dst}: duplicate Conv alias {node.name} ({src}) mismatch "
+                        f"(expected shape {tensors[dst].shape}, got {arr.shape})"
+                    )
                 continue
-            arr = np.ascontiguousarray(numpy_helper.to_array(initializers[src]).astype(np.float32, copy=False))
-            if not np.isfinite(arr).all():
-                raise ValueError(f"{dst}: non-finite values")
             tensors[dst] = arr
 
     for name, shape in _EXPECTED.items():

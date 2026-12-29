@@ -22,12 +22,20 @@ namespace AstraTTS.Core.Core
     /// </summary>
     public class TtsEngineV1 : ITtsEngine
     {
-        private readonly InferenceEngineV1 _engine = new();
+        private readonly InferenceEngineV1 _engine;
+
+        public TtsEngineV1() : this(new InferenceEngineV1()) { }
+
+        internal TtsEngineV1(InferenceEngineV1 engine)
+        {
+            _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        }
         private RobertaFeatureExtractor? _bert;
         private ChineseG2P? _chineseG2p;
         private EnglishG2P? _englishG2p;
         private JapaneseG2P? _japaneseG2p;
         private MixedLanguageG2P? _mixedG2p;
+        private MixedLanguageG2P? _referenceG2p;
 
         private float[] _refAudio16k = Array.Empty<float>();
         private float[] _refAudio32k = Array.Empty<float>();
@@ -121,6 +129,8 @@ namespace AstraTTS.Core.Core
 
             _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
             _mixedG2p.DebugMode = config.DebugMode;
+            _referenceG2p = ReferenceG2PPreprocessor.CreateReferenceG2P(
+                _chineseG2p, _englishG2p, _japaneseG2p, config.DebugMode);
 
             // 预处理参考音频 (可能包含模型推理，保持在 Task.Run 里或之后执行)
             await Task.Run(() =>
@@ -141,6 +151,7 @@ namespace AstraTTS.Core.Core
             _englishG2p = other._englishG2p;
             _japaneseG2p = other._japaneseG2p;
             _mixedG2p = other._mixedG2p;
+            _referenceG2p = other._referenceG2p;
             _config = other._config;
         }
 
@@ -158,13 +169,17 @@ namespace AstraTTS.Core.Core
             string refPath;
             string refText;
             string? refLanguage;
+            string resolvedAvatarId;
+            string resolvedReferenceId;
 
             if (avatar != null)
             {
                 var reference = avatar.GetReference(referenceId);
                 if (reference != null)
                 {
-                    refPath = reference.GetFullAudioPath(_config.AvatarsDir, avatarId);
+                    resolvedAvatarId = avatar.Id;
+                    resolvedReferenceId = reference.Id;
+                    refPath = reference.GetFullAudioPath(_config.AvatarsDir, avatar.Id);
                     refText = reference.Text;
                     refLanguage = reference.Language;
                 }
@@ -180,12 +195,14 @@ namespace AstraTTS.Core.Core
                 return;
             }
 
-            // 自动补全语言标签
-            refLanguage = DetectReferenceLanguage(refText, refLanguage);
+            // 归一化参考文本并自动补全语言标签
+            var (normalizedRefText, normalizedRefLanguage) =
+                ReferenceG2PPreprocessor.NormalizeAndDetectLanguage(refText, refLanguage);
 
-            if (!File.Exists(refPath))
+            if (string.IsNullOrWhiteSpace(refPath) || !File.Exists(refPath))
             {
-                throw new FileNotFoundException($"参考音频文件不存在: {refPath}。请检查 config.json 中的 Avatars 配置。");
+                throw new FileNotFoundException(
+                    $"参考音频文件不存在（音色 '{resolvedAvatarId}'，参考音频 '{resolvedReferenceId}'）。请检查配置中的 Avatars。");
             }
 
             _refAudio16k = AudioHelper.ReadWav(refPath, 16000);
@@ -197,8 +214,8 @@ namespace AstraTTS.Core.Core
             _ge = ge;
             _geAdvanced = geAdvanced;
 
-            // 使用参考音频配置的语言进行 G2P 处理
-            var res = ProcessReferenceG2P(refText, refLanguage);
+            // 使用独立于 config.G2P.Languages 的专用参考音频 G2P 预处理器
+            var res = ProcessReferenceG2P(normalizedRefText, normalizedRefLanguage);
             _refPhoneIds = res.PhoneIds;
 
             if (_bert != null)
@@ -230,6 +247,8 @@ namespace AstraTTS.Core.Core
 
         public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
         {
+            var (sentencePauseMs, boundaryFadeMs) = AudioBoundaryStitcher.ResolveSettings(options, _config);
+
             // 检测音色切换
             EnsureReferenceLoaded(options.AvatarId, options.ReferenceId);
 
@@ -238,7 +257,7 @@ namespace AstraTTS.Core.Core
             var sentences = LanguageDetector.SplitSentences(normalized);
             if (sentences.Count == 0) return new TtsResult { Audio = Array.Empty<float>(), SampleRate = SamplingRate };
 
-            var allAudio = new List<float>();
+            var audioUnits = new List<(float[] Audio, AudioBoundaryKind BoundaryBefore)>();
             int totalTokens = 0;
 
             foreach (var s in sentences)
@@ -255,9 +274,15 @@ namespace AstraTTS.Core.Core
                     var audio = _engine.RunVocoder(res.PhoneIds, predSemantic, _refAudio32k, out int audioLen, _ge, _geAdvanced, options.Speed);
                     try
                     {
-                        float[] audioData = new float[audioLen];
-                        Array.Copy(audio, 0, audioData, 0, audioLen);
-                        allAudio.AddRange(audioData);
+                        if (audioLen > 0)
+                        {
+                            float[] audioData = new float[audioLen];
+                            Array.Copy(audio, 0, audioData, 0, audioLen);
+                            AudioBoundaryKind boundaryBefore = audioUnits.Count == 0
+                                ? AudioBoundaryKind.None
+                                : AudioBoundaryKind.Sentence;
+                            audioUnits.Add((audioData, boundaryBefore));
+                        }
                         totalTokens += predSemantic.Length;
                     }
                     finally
@@ -271,9 +296,12 @@ namespace AstraTTS.Core.Core
                 }
             }
 
+            float[] stitchedAudio = AudioBoundaryStitcher.StitchBatch(
+                audioUnits, SamplingRate, sentencePauseMs, boundaryFadeMs);
+
             return new TtsResult
             {
-                Audio = allAudio.ToArray(),
+                Audio = stitchedAudio,
                 TokenCount = totalTokens,
                 SampleRate = SamplingRate
             };
@@ -333,6 +361,8 @@ namespace AstraTTS.Core.Core
 
         public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            var (sentencePauseMs, boundaryFadeMs) = AudioBoundaryStitcher.ResolveSettings(options, _config);
+
             // 检测音色切换
             EnsureReferenceLoaded(options.AvatarId, options.ReferenceId);
 
@@ -340,6 +370,9 @@ namespace AstraTTS.Core.Core
 
             // 1. 句子切分
             var sentencesText = LanguageDetector.SplitSentences(normalized);
+            if (sentencesText.Count == 0)
+                yield break;
+
             var contexts = sentencesText.Select(s => new SentenceContext { Text = s }).ToList();
 
             // 2. 启动并行的前端预取 (BERT + G2P)
@@ -353,19 +386,24 @@ namespace AstraTTS.Core.Core
                 }, cancellationToken);
             }
 
-            // 3. 逐句驱动流水线：T2S -> Vocoder（指数间隔调用策略）
+            // 3. 逐句驱动流水线：T2S -> Vocoder（指数间隔调用策略）+ 共享边界拼接器
             var mainChannel = System.Threading.Channels.Channel.CreateUnbounded<float[]>();
+            var stitcher = new AudioBoundaryStitcher(SamplingRate, sentencePauseMs, boundaryFadeMs);
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    foreach (var ctx in contexts)
+                    for (int sentenceIdx = 0; sentenceIdx < contexts.Count; sentenceIdx++)
                     {
+                        var ctx = contexts[sentenceIdx];
                         cancellationToken.ThrowIfCancellationRequested();
 
                         if (ctx.PreprocessTask != null) await ctx.PreprocessTask;
                         if (ctx.G2p == null || ctx.BertFeat == null) continue;
+
+                        bool mayHaveNext = sentenceIdx < contexts.Count - 1;
+                        bool currentProducedAudio = false;
 
                         try
                         {
@@ -402,17 +440,16 @@ namespace AstraTTS.Core.Core
                                                 int newSamplesToPush = currentTotalLen - lastAudioLength;
                                                 if (newSamplesToPush > 0)
                                                 {
-                                                    // 句子结束时追加静音尾部避免截断（200ms 容错缓冲）
-                                                    int tailPadding = isFinal ? 6400 : 0;  // 200ms @ 32kHz
-                                                    float[] chunk = new float[newSamplesToPush + tailPadding];
-
-                                                    // 从 fullAudio 的末尾截取 newSamplesToPush 个点，
-                                                    // 相当于跳过了前面的音频，只取出水位线之后的新采样点。
-                                                    Array.Copy(fullAudio, currentTotalLen - newSamplesToPush, chunk, 0, newSamplesToPush);
+                                                    currentProducedAudio = true;
+                                                    ReadOnlySpan<float> newSlice = fullAudio.AsSpan(currentTotalLen - newSamplesToPush, newSamplesToPush);
+                                                    float[] ready = stitcher.WriteChunk(newSlice, holdBackTail: mayHaveNext);
 
                                                     // 更新水位线
                                                     lastAudioLength = currentTotalLen;
-                                                    await mainChannel.Writer.WriteAsync(chunk, cancellationToken);
+                                                    if (ready.Length > 0)
+                                                    {
+                                                        await mainChannel.Writer.WriteAsync(ready, cancellationToken);
+                                                    }
                                                 }
                                             }
                                             finally
@@ -461,6 +498,31 @@ namespace AstraTTS.Core.Core
 
                             t2sComplete = true;
                             await innerVocoderTask;
+
+                            // 判断后续是否仍有有效句子，末句后不追加静音停顿
+                            bool hasNextValidSentence = false;
+                            for (int nextIdx = sentenceIdx + 1; nextIdx < contexts.Count; nextIdx++)
+                            {
+                                var nextCtx = contexts[nextIdx];
+                                if (nextCtx.PreprocessTask != null) await nextCtx.PreprocessTask;
+                                if (nextCtx.G2p != null && nextCtx.BertFeat != null)
+                                {
+                                    hasNextValidSentence = true;
+                                    break;
+                                }
+                            }
+
+                            if (currentProducedAudio || !hasNextValidSentence)
+                            {
+                                AudioBoundaryKind outgoing = (currentProducedAudio && hasNextValidSentence)
+                                    ? AudioBoundaryKind.Sentence
+                                    : AudioBoundaryKind.None;
+                                float[] boundaryChunk = stitcher.CompleteUnit(outgoing);
+                                if (boundaryChunk.Length > 0)
+                                {
+                                    await mainChannel.Writer.WriteAsync(boundaryChunk, cancellationToken);
+                                }
+                            }
                         }
                         finally
                         {
@@ -516,60 +578,20 @@ namespace AstraTTS.Core.Core
 
         internal G2PResult ProcessReferenceG2P(string refText, string? explicitLanguage)
         {
-            string? refLanguage = DetectReferenceLanguage(refText, explicitLanguage);
+            if (_chineseG2p == null || _englishG2p == null)
+                throw new InvalidOperationException("G2P 核心未初始化，无法准备参考音频。");
 
-            // 如果参考音频的语种不在全局允许列表中，创建临时 G2P 以纳入该语种
-            MixedLanguageG2P refG2p = _mixedG2p!;
-            if (!string.IsNullOrEmpty(refLanguage))
-            {
-                var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
-                var lower = refLanguage.ToLowerInvariant();
-                if (!refLangs.Contains(lower) && (lower == "ja" || lower == "jp"))
-                {
-                    refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-                else if (!refLangs.Contains(lower) && lower == "en")
-                {
-                    refLangs.Add("en");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-            }
-            else
-            {
-                // 参考音频未设置语种 → 自动检测：如果文本包含假名，临时允许日语
-                bool hasKana = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF));
-                if (hasKana)
-                {
-                    refLanguage = "ja"; // 自动推断并赋值，用于后续 BERT 判断
-                    var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
-                    if (!refLangs.Contains("ja")) refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-            }
+            bool debugMode = _config?.DebugMode ?? false;
+            _referenceG2p ??= ReferenceG2PPreprocessor.CreateReferenceG2P(
+                _chineseG2p, _englishG2p, _japaneseG2p, debugMode);
 
-            return refG2p.Process(refText, refLanguage, priorityMode: null, padShortInput: false);
+            return ReferenceG2PPreprocessor.Process(
+                _chineseG2p, _englishG2p, _japaneseG2p, _referenceG2p,
+                refText, explicitLanguage, debugMode);
         }
 
         internal static string? DetectReferenceLanguage(string? refText, string? explicitLanguage)
-        {
-            if (!string.IsNullOrEmpty(explicitLanguage) || string.IsNullOrEmpty(refText))
-                return explicitLanguage;
-
-            bool hasJaHints = refText.Any(c =>
-                (c >= 0x3040 && c <= 0x309F) ||
-                (c >= 0x30A0 && c <= 0x30FF) ||
-                c == 0x30FC ||
-                c == 0x30FB ||
-                c == 0x3005);
-            if (hasJaHints || LanguageDetector.DetectMode(refText) == LanguageDetector.LanguageMode.Japanese)
-                return "ja";
-
-            return explicitLanguage;
-        }
+            => ReferenceG2PPreprocessor.DetectLanguage(refText, explicitLanguage);
 
         internal float[] ExtractMixedBertOptimal(G2PResult res)
         {

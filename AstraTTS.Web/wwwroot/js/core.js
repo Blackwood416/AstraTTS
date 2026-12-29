@@ -168,7 +168,7 @@ const App = {
 
     async classifyAdminAuthFailure(response) {
         if (response.status === 401) {
-            return '需要管理 API Key：请在右上角「API Key」中填写并保存 config.yaml 中的 AdminApiKey。';
+            return '需要有效 API Key：请在右上角「API Key」弹窗中填写并保存 config.yaml 中的 TtsApiKey、OpenAIApiKey 或 AdminApiKey。';
         }
         if (response.status !== 403) return null;
         try {
@@ -180,7 +180,7 @@ const App = {
                 return '管理端点已被禁用（EnableAdminEndpoints=false），无法从 WebUI 调用管理接口。';
             }
             if (/admin endpoints require adminapikey|require AdminApiKey|non-loopback or proxy-forwarded/i.test(text)) {
-                return '非本机或反向代理访问管理接口需在服务端配置 AdminApiKey（或环境变量 ASTRATTS_ADMIN_API_KEY），并在右上角「API Key」中填写后重试。';
+                return '非本机或反向代理访问需在服务端配置 API Key（AdminApiKey / TtsApiKey，或环境变量 ASTRATTS_ADMIN_API_KEY / ASTRATTS_TTS_API_KEY），并在右上角「API Key」弹窗中填写后重试。';
             }
         } catch { /* ignore body read errors */ }
         return null;
@@ -398,7 +398,7 @@ const App = {
 
     async pollStatus() {
         try {
-            const resp = await fetch('/api/tts/status', { cache: 'no-cache' });
+            const resp = await fetch('/api/tts/status', { cache: 'no-cache', silentAdminAuth: true });
             if (resp.ok) {
                 this.state.status = await resp.json();
             } else {
