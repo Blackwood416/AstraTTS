@@ -166,10 +166,13 @@ namespace AstraTTS.Web.Controllers
             TtsResult result;
             try
             {
+
                 result = await _sdk.PredictAsync(request.Text, options, request.AvatarId, request.ReferenceId, ct);
+
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
+
                 if (!Response.HasStarted)
                 {
                     if (HttpContext.RequestAborted.IsCancellationRequested)
@@ -184,6 +187,7 @@ namespace AstraTTS.Web.Controllers
                     });
                 }
                 return new EmptyResult();
+
             }
             sw.Stop();
 
@@ -265,10 +269,10 @@ namespace AstraTTS.Web.Controllers
             if (validItems.Count > 0)
             {
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
-                var ct = linkedCts.Token;
                 try
                 {
-                    var batchResults = await _sdk.PredictBatchAsync(validItems, ct);
+                    var batchResults = await _sdk.PredictBatchAsync(validItems, linkedCts.Token);
+
                     for (int j = 0; j < batchResults.Length; j++)
                     {
                         int originalIndex = validIndices[j];
@@ -276,8 +280,9 @@ namespace AstraTTS.Web.Controllers
                         results[originalIndex] = br with { Index = originalIndex, Text = validItems[j].Text };
                     }
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
+
                     if (!Response.HasStarted)
                     {
                         if (HttpContext.RequestAborted.IsCancellationRequested)
@@ -292,6 +297,7 @@ namespace AstraTTS.Web.Controllers
                         });
                     }
                     return new EmptyResult();
+
                 }
             }
 
@@ -337,7 +343,7 @@ namespace AstraTTS.Web.Controllers
                 writer.WriteEndObject();
                 await writer.FlushAsync(ct);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 if (!Response.HasStarted)
                     Response.StatusCode = 499;
@@ -442,7 +448,7 @@ namespace AstraTTS.Web.Controllers
                 });
                 return new EmptyResult();
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 if (!streamStarted && !Response.HasStarted)
                 {
@@ -748,14 +754,17 @@ namespace AstraTTS.Web.Controllers
                 return BadRequest(new { error = validationError });
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+
             var ct = linkedCts.Token;
             int sampleRate;
             try
             {
                 sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, ct);
+
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
+
                 if (!Response.HasStarted)
                 {
                     if (HttpContext.RequestAborted.IsCancellationRequested)
@@ -771,6 +780,7 @@ namespace AstraTTS.Web.Controllers
                     });
                 }
                 return new EmptyResult();
+
             }
 
             if (!_sessionManager.TryCreateSession(
@@ -861,9 +871,10 @@ namespace AstraTTS.Web.Controllers
                 return;
             }
 
+            CancellationToken sessionToken = CancellationToken.None;
             try
             {
-                if (!session.TryGetCancellationToken(out var sessionToken))
+                if (!session.TryGetCancellationToken(out sessionToken))
                 {
                     Response.StatusCode = StatusCodes.Status409Conflict;
                     await Response.WriteAsJsonAsync(new { error = "Stream session is no longer active." });
@@ -915,15 +926,20 @@ namespace AstraTTS.Web.Controllers
             {
                 if (!Response.HasStarted)
                 {
-                    if (DrainExpiredToken.IsCancellationRequested && !HttpContext.RequestAborted.IsCancellationRequested)
-                    {
-                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                        await Response.WriteAsync("Stream cancelled due to server shutdown");
-                    }
-                    else
+                    bool isClientOrSessionAbort = HttpContext.RequestAborted.IsCancellationRequested
+                        || (sessionToken.IsCancellationRequested && !DrainExpiredToken.IsCancellationRequested);
+                    if (isClientOrSessionAbort)
                     {
                         Response.StatusCode = 499;
                         await Response.WriteAsync("Stream cancelled by client");
+                    }
+                    else
+                    {
+                        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                        await Response.WriteAsync(
+                            DrainExpiredToken.IsCancellationRequested
+                                ? "Stream cancelled due to server shutdown"
+                                : "Stream cancelled by server");
                     }
                 }
             }
@@ -2218,7 +2234,7 @@ namespace AstraTTS.Web.Controllers
                     await Response.WriteAsync($"data: {payload}\n\n", ct);
                     await Response.Body.FlushAsync(ct);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     // Client disconnected mid-stream; stop writing SSE events.
                 }
