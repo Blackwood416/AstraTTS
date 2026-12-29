@@ -28,6 +28,7 @@ namespace AstraTTS.Core.Core
         private EnglishG2P? _englishG2p;
         private JapaneseG2P? _japaneseG2p;
         private MixedLanguageG2P? _mixedG2p;
+        private MixedLanguageG2P? _referenceG2p;
 
         private float[] _refAudio16k = Array.Empty<float>();
         private float[] _refAudio32k = Array.Empty<float>();
@@ -121,6 +122,8 @@ namespace AstraTTS.Core.Core
 
             _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
             _mixedG2p.DebugMode = config.DebugMode;
+            _referenceG2p = ReferenceG2PPreprocessor.CreateReferenceG2P(
+                _chineseG2p, _englishG2p, _japaneseG2p, config.DebugMode);
 
             // 预处理参考音频 (可能包含模型推理，保持在 Task.Run 里或之后执行)
             await Task.Run(() =>
@@ -141,6 +144,7 @@ namespace AstraTTS.Core.Core
             _englishG2p = other._englishG2p;
             _japaneseG2p = other._japaneseG2p;
             _mixedG2p = other._mixedG2p;
+            _referenceG2p = other._referenceG2p;
             _config = other._config;
         }
 
@@ -180,8 +184,9 @@ namespace AstraTTS.Core.Core
                 return;
             }
 
-            // 自动补全语言标签
-            refLanguage = DetectReferenceLanguage(refText, refLanguage);
+            // 归一化参考文本并自动补全语言标签
+            var (normalizedRefText, normalizedRefLanguage) =
+                ReferenceG2PPreprocessor.NormalizeAndDetectLanguage(refText, refLanguage);
 
             if (!File.Exists(refPath))
             {
@@ -197,8 +202,8 @@ namespace AstraTTS.Core.Core
             _ge = ge;
             _geAdvanced = geAdvanced;
 
-            // 使用参考音频配置的语言进行 G2P 处理
-            var res = ProcessReferenceG2P(refText, refLanguage);
+            // 使用独立于 config.G2P.Languages 的专用参考音频 G2P 预处理器
+            var res = ProcessReferenceG2P(normalizedRefText, normalizedRefLanguage);
             _refPhoneIds = res.PhoneIds;
 
             if (_bert != null)
@@ -516,60 +521,20 @@ namespace AstraTTS.Core.Core
 
         internal G2PResult ProcessReferenceG2P(string refText, string? explicitLanguage)
         {
-            string? refLanguage = DetectReferenceLanguage(refText, explicitLanguage);
+            if (_chineseG2p == null || _englishG2p == null)
+                throw new InvalidOperationException("G2P 核心未初始化，无法准备参考音频。");
 
-            // 如果参考音频的语种不在全局允许列表中，创建临时 G2P 以纳入该语种
-            MixedLanguageG2P refG2p = _mixedG2p!;
-            if (!string.IsNullOrEmpty(refLanguage))
-            {
-                var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
-                var lower = refLanguage.ToLowerInvariant();
-                if (!refLangs.Contains(lower) && (lower == "ja" || lower == "jp"))
-                {
-                    refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-                else if (!refLangs.Contains(lower) && lower == "en")
-                {
-                    refLangs.Add("en");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-            }
-            else
-            {
-                // 参考音频未设置语种 → 自动检测：如果文本包含假名，临时允许日语
-                bool hasKana = refText.Any(c => (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF));
-                if (hasKana)
-                {
-                    refLanguage = "ja"; // 自动推断并赋值，用于后续 BERT 判断
-                    var refLangs = new List<string>(_config?.G2P.Languages ?? new List<string> { "zh", "en" });
-                    if (!refLangs.Contains("ja")) refLangs.Add("ja");
-                    refG2p = new MixedLanguageG2P(_chineseG2p!, _englishG2p!, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = _config?.DebugMode ?? false;
-                }
-            }
+            bool debugMode = _config?.DebugMode ?? false;
+            _referenceG2p ??= ReferenceG2PPreprocessor.CreateReferenceG2P(
+                _chineseG2p, _englishG2p, _japaneseG2p, debugMode);
 
-            return refG2p.Process(refText, refLanguage, priorityMode: null, padShortInput: false);
+            return ReferenceG2PPreprocessor.Process(
+                _chineseG2p, _englishG2p, _japaneseG2p, _referenceG2p,
+                refText, explicitLanguage, debugMode);
         }
 
         internal static string? DetectReferenceLanguage(string? refText, string? explicitLanguage)
-        {
-            if (!string.IsNullOrEmpty(explicitLanguage) || string.IsNullOrEmpty(refText))
-                return explicitLanguage;
-
-            bool hasJaHints = refText.Any(c =>
-                (c >= 0x3040 && c <= 0x309F) ||
-                (c >= 0x30A0 && c <= 0x30FF) ||
-                c == 0x30FC ||
-                c == 0x30FB ||
-                c == 0x3005);
-            if (hasJaHints || LanguageDetector.DetectMode(refText) == LanguageDetector.LanguageMode.Japanese)
-                return "ja";
-
-            return explicitLanguage;
-        }
+            => ReferenceG2PPreprocessor.DetectLanguage(refText, explicitLanguage);
 
         internal float[] ExtractMixedBertOptimal(G2PResult res)
         {

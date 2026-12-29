@@ -31,6 +31,7 @@ namespace AstraTTS.Core.Core
         private EnglishG2P? _englishG2p;
         private JapaneseG2P? _japaneseG2p;
         private MixedLanguageG2P? _mixedG2p;
+        private MixedLanguageG2P? _referenceG2p;
 
         // 参考状态按请求准备成不可变快照并缓存；共享后端（SSL/VQ/Frontend）的准备过程
         // 由 _referenceLock 串行化，ShareResourcesFrom 时池内实例共享同一个锁对象。
@@ -209,6 +210,8 @@ namespace AstraTTS.Core.Core
 
                     _mixedG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, _config.G2P.Languages);
                     _mixedG2p.DebugMode = config.DebugMode;
+                    _referenceG2p = ReferenceG2PPreprocessor.CreateReferenceG2P(
+                        _chineseG2p, _englishG2p, _japaneseG2p, config.DebugMode);
                 }
                 else if (_bert != null)
                 {
@@ -282,6 +285,7 @@ namespace AstraTTS.Core.Core
             _chineseG2p = null;
             _englishG2p = null;
             _mixedG2p = null;
+            _referenceG2p = null;
 
             _engine.Dispose();
             if (bertLease == null && !engineOwnsBert)
@@ -307,6 +311,7 @@ namespace AstraTTS.Core.Core
             EnglishG2P? englishG2p;
             JapaneseG2P? japaneseG2p;
             MixedLanguageG2P? mixedG2p;
+            MixedLanguageG2P? referenceG2p;
             V2ModelConfig? modelConfig;
             TTSConfig? config;
             object referenceLock;
@@ -323,6 +328,7 @@ namespace AstraTTS.Core.Core
                 englishG2p = other._englishG2p;
                 japaneseG2p = other._japaneseG2p;
                 mixedG2p = other._mixedG2p;
+                referenceG2p = other._referenceG2p;
                 modelConfig = other._modelConfig;
                 config = other._config;
                 referenceLock = other._referenceLock;
@@ -345,6 +351,7 @@ namespace AstraTTS.Core.Core
             _englishG2p = englishG2p;
             _japaneseG2p = japaneseG2p;
             _mixedG2p = mixedG2p;
+            _referenceG2p = referenceG2p;
             _modelConfig = modelConfig;
             _config = config;
 
@@ -438,31 +445,7 @@ namespace AstraTTS.Core.Core
 
         internal static (string NormalizedText, string? ResolvedLanguage) NormalizeAndDetectReferenceLanguage(
             string? refText, string? explicitLanguage)
-        {
-            if (string.IsNullOrWhiteSpace(refText))
-                throw new TtsValidationException("参考文本不能为空或仅包含空白字符。");
-
-            string normalized = LanguageDetector.NormalizePunctuation(refText);
-            string? resolvedLanguage = string.IsNullOrWhiteSpace(explicitLanguage) ? null : explicitLanguage.Trim();
-
-            if (resolvedLanguage == null)
-            {
-                // 参考音频未设置语种 → 自动检测：仅依据日语假名/长音/叠字符与 LanguageDetector.DetectMode，
-                // 不再将中文也常用的直角引号「」(0x300C/0x300D) 强判为日语。
-                bool hasJaHints = normalized.Any(c =>
-                    (c >= 0x3040 && c <= 0x309F) ||
-                    (c >= 0x30A0 && c <= 0x30FF) ||
-                    c == 0x30FC ||
-                    c == 0x3005);
-
-                if (hasJaHints || LanguageDetector.DetectMode(normalized) == LanguageDetector.LanguageMode.Japanese)
-                {
-                    resolvedLanguage = "ja";
-                }
-            }
-
-            return (normalized, resolvedLanguage);
-        }
+            => ReferenceG2PPreprocessor.NormalizeAndDetectLanguage(refText, explicitLanguage);
 
         internal static bool HasSpeechPhonemes(G2PResult res)
         {
@@ -753,22 +736,9 @@ namespace AstraTTS.Core.Core
                     throw new InvalidDataException($"sv_emb.npy 格式无效（期望 20480 个 float32）: {npyPath}");
             }
 
-            // 为参考音频构建合适的 G2P（如果语种不在全局允许列表，临时扩展）
-            if (_mixedG2p == null || _chineseG2p == null || _englishG2p == null)
+            // 使用独立于 config.G2P.Languages 的专用参考音频 G2P 预处理器
+            if (_chineseG2p == null || _englishG2p == null)
                 throw new InvalidOperationException("G2P 核心未初始化，无法准备参考音频。");
-            MixedLanguageG2P refG2p = _mixedG2p;
-            if (!string.IsNullOrEmpty(refLanguage))
-            {
-                var refLangs = new List<string>(config.G2P.Languages ?? new List<string> { "zh", "en" });
-                var lower = refLanguage.ToLowerInvariant();
-                string normalizedLang = lower == "jp" ? "ja" : lower;
-                if (!refLangs.Any(l => l.Equals(normalizedLang, StringComparison.OrdinalIgnoreCase)))
-                {
-                    refLangs.Add(normalizedLang);
-                    refG2p = new MixedLanguageG2P(_chineseG2p, _englishG2p, _japaneseG2p, refLangs);
-                    refG2p.DebugMode = config.DebugMode;
-                }
-            }
 
             G2PResult res;
             long[] refPhoneIds;
@@ -776,7 +746,11 @@ namespace AstraTTS.Core.Core
             // G2P 与 BERT 提取器为共享前端组件，需与 ProcessFrontend 用同一把锁串行化。
             lock (_frontendProcessLock)
             {
-                res = refG2p.Process(normalizedRefText, refLanguage, priorityMode: null, padShortInput: false);
+                _referenceG2p ??= ReferenceG2PPreprocessor.CreateReferenceG2P(
+                    _chineseG2p, _englishG2p, _japaneseG2p, config.DebugMode);
+                res = ReferenceG2PPreprocessor.ProcessNormalized(
+                    _chineseG2p, _englishG2p, _japaneseG2p, _referenceG2p,
+                    normalizedRefText, refLanguage, config.DebugMode);
                 if (!HasSpeechPhonemes(res))
                 {
                     throw new TtsValidationException(
@@ -1403,6 +1377,7 @@ private int ResolveBertMaxThreads()
                 _chineseG2p = null;
                 _englishG2p = null;
                 _mixedG2p = null;
+                _referenceG2p = null;
             }
 
             if (frontend != null)
