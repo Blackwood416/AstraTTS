@@ -14,6 +14,10 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [CollectionDefinition("Vulkan", DisableParallelization = true)]
+    public sealed class VulkanCollectionDefinition { }
+
+    [Collection("Vulkan")]
     public class VulkanPushDescriptorAndFallbackTests
     {
         private static VulkanDeviceInfo MakeDevice(

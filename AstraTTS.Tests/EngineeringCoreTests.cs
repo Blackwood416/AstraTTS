@@ -269,6 +269,224 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Config_Save_IsAtomicAndCleansUpTempFileOnFailure()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_atomic_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string configPath = Path.Combine(tempDir, "config.yaml");
+            string dirAsTarget = Path.Combine(tempDir, "existing_dir.yaml");
+            Directory.CreateDirectory(dirAsTarget);
+
+            try
+            {
+                var cfg = new TTSConfig { DefaultAvatarId = "v1", Speed = 1.25f };
+                cfg.Save(configPath);
+
+                // No stray temp files after successful atomic save
+                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+                var reloaded = TTSConfig.DeserializeFile(configPath);
+                Assert.Equal("v1", reloaded.DefaultAvatarId);
+                Assert.Equal(1.25f, reloaded.Speed);
+
+                // Concurrent saves and loads should never see truncated/corrupt files
+                var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+                using var cts = new CancellationTokenSource();
+                var writerTask = Task.Run(() =>
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        var next = cfg.Clone();
+                        next.DefaultAvatarId = $"v{i}";
+                        next.Save(configPath);
+                    }
+                    cts.Cancel();
+                });
+
+                var readerTask = Task.Run(() =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            var loaded = TTSConfig.DeserializeFile(configPath);
+                            Assert.StartsWith("v", loaded.DefaultAvatarId);
+                        }
+                        catch (Exception ex)
+                        {
+                            exceptions.Add(ex);
+                        }
+                    }
+                });
+
+                await Task.WhenAll(writerTask, readerTask);
+                Assert.Empty(exceptions);
+                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+
+                // Saving over a directory should fail and clean up any temp file
+                var saveError = Assert.ThrowsAny<Exception>(() => cfg.Save(dirAsTarget));
+                Assert.True(saveError is IOException || saveError is UnauthorizedAccessException, $"Unexpected save exception: {saveError.GetType().Name}");
+                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Config_WindowsFileSharingRetry_RetriesTransientErrorsAndFailsFastOnPermanentErrors()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_retry_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            string fileTarget = Path.Combine(tempDir, "config.yaml");
+
+            try
+            {
+                // Transient IOException and UnauthorizedAccessException succeed with bounded backoff on Windows
+                var delays = new List<int>();
+                int attempts = 0;
+                var result = TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        if (attempts == 1) throw new IOException("sharing violation");
+                        if (attempts == 2) throw new UnauthorizedAccessException("access denied");
+                        return "ok";
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms));
+
+                Assert.Equal("ok", result);
+                Assert.Equal(3, attempts);
+                Assert.Equal(new[] { 5, 10 }, delays);
+
+                // Exhausting transient failures stops after 6 attempts with total backoff under 200ms
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        throw new IOException("persistent lock");
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(6, attempts);
+                Assert.Equal(5, delays.Count);
+                Assert.True(delays.Sum() < 200, $"Expected total retry backoff under 200ms, got {delays.Sum()}ms");
+
+                // Permanent errors fail fast without retrying even on Windows
+                foreach (var permanentEx in new Exception[]
+                {
+                    new FileNotFoundException("missing"),
+                    new DirectoryNotFoundException("missing dir"),
+                    new InvalidDataException("empty")
+                })
+                {
+                    delays.Clear();
+                    attempts = 0;
+                    var thrown = Assert.ThrowsAny<Exception>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                        fileTarget,
+                        () =>
+                        {
+                            attempts++;
+                            throw permanentEx;
+                        },
+                        isWindows: () => true,
+                        sleep: ms => delays.Add(ms)));
+                    Assert.Same(permanentEx, thrown);
+                    Assert.Equal(1, attempts);
+                    Assert.Empty(delays);
+                }
+
+                // Existing directory targets fail fast without retrying even on Windows
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<UnauthorizedAccessException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    tempDir,
+                    () =>
+                    {
+                        attempts++;
+                        throw new UnauthorizedAccessException("target is directory");
+                    },
+                    isWindows: () => true,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(1, attempts);
+                Assert.Empty(delays);
+
+                // Non-Windows platforms do not retry
+                delays.Clear();
+                attempts = 0;
+                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
+                    fileTarget,
+                    () =>
+                    {
+                        attempts++;
+                        throw new IOException("non-windows error");
+                    },
+                    isWindows: () => false,
+                    sleep: ms => delays.Add(ms)));
+                Assert.Equal(1, attempts);
+                Assert.Empty(delays);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Config_Clone_ProducesDeepIndependentCopy()
+        {
+            var original = new TTSConfig
+            {
+                ResourcesDir = "./resources",
+                DefaultAvatarId = "a1",
+                Avatars = new List<Avatar>
+                {
+                    new Avatar
+                    {
+                        Id = "a1",
+                        Name = "Avatar 1",
+                        References = new List<ReferenceAudio>
+                        {
+                            new ReferenceAudio { Id = "r1", AudioPath = "r1.wav", Text = "hello" }
+                        }
+                    }
+                },
+                AllowedBrowseRoots = new List<string> { "/tmp" },
+                G2P = new TTSConfig.G2PConfig { Languages = new List<string> { "zh", "en" } },
+                Inference = new TTSConfig.InferenceConfig { MaxRetries = 5, SampleSteps = 8 }
+            };
+
+            var clone = original.Clone();
+            clone.DefaultAvatarId = "a2";
+            clone.Avatars[0].Name = "Modified";
+            clone.Avatars[0].References.Add(new ReferenceAudio { Id = "r2", AudioPath = "r2.wav", Text = "world" });
+            clone.Avatars.Add(new Avatar { Id = "a2" });
+            clone.AllowedBrowseRoots!.Add("/var");
+            clone.G2P.Languages.Add("ja");
+            clone.Inference.MaxRetries = 9;
+
+            Assert.Equal("a1", original.DefaultAvatarId);
+            Assert.Single(original.Avatars);
+            Assert.Equal("Avatar 1", original.Avatars[0].Name);
+            Assert.Single(original.Avatars[0].References);
+            Assert.Single(original.AllowedBrowseRoots!);
+            Assert.Equal(2, original.G2P.Languages.Count);
+            Assert.Equal(5, original.Inference.MaxRetries);
+        }
+    }
+
+    [CollectionDefinition("ConfigGlobalState", DisableParallelization = true)]
+    public sealed class ConfigGlobalStateCollectionDefinition { }
+
+    [Collection("ConfigGlobalState")]
+    public class EngineeringCoreConfigGlobalStateTests
+    {
+        [Fact]
         public async Task Sdk_ConcurrentApplyAndReload_SerializesRouterInitialization()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_sdk_reload_{Guid.NewGuid():N}");
@@ -326,71 +544,6 @@ namespace AstraTTS.Tests
             finally
             {
                 sdk.Dispose();
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
-            }
-        }
-
-        [Fact]
-        public async Task Config_Save_IsAtomicAndCleansUpTempFileOnFailure()
-        {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_atomic_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            string configPath = Path.Combine(tempDir, "config.yaml");
-            string dirAsTarget = Path.Combine(tempDir, "existing_dir.yaml");
-            Directory.CreateDirectory(dirAsTarget);
-
-            try
-            {
-                var cfg = new TTSConfig { DefaultAvatarId = "v1", Speed = 1.25f };
-                cfg.Save(configPath);
-
-                // No stray temp files after successful atomic save
-                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
-                var reloaded = TTSConfig.Load(configPath);
-                Assert.Equal("v1", reloaded.DefaultAvatarId);
-                Assert.Equal(1.25f, reloaded.Speed);
-
-                // Concurrent saves and loads should never see truncated/corrupt files
-                var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
-                using var cts = new CancellationTokenSource();
-                var writerTask = Task.Run(() =>
-                {
-                    for (int i = 0; i < 40; i++)
-                    {
-                        var next = cfg.Clone();
-                        next.DefaultAvatarId = $"v{i}";
-                        next.Save(configPath);
-                    }
-                    cts.Cancel();
-                });
-
-                var readerTask = Task.Run(() =>
-                {
-                    while (!cts.IsCancellationRequested)
-                    {
-                        try
-                        {
-                            var loaded = TTSConfig.Load(configPath);
-                            Assert.StartsWith("v", loaded.DefaultAvatarId);
-                        }
-                        catch (Exception ex)
-                        {
-                            exceptions.Add(ex);
-                        }
-                    }
-                });
-
-                await Task.WhenAll(writerTask, readerTask);
-                Assert.Empty(exceptions);
-                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
-
-                // Saving over a directory should fail and clean up any temp file
-                var saveError = Assert.ThrowsAny<Exception>(() => cfg.Save(dirAsTarget));
-                Assert.True(saveError is IOException || saveError is UnauthorizedAccessException, $"Unexpected save exception: {saveError.GetType().Name}");
-                Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
-            }
-            finally
-            {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
@@ -506,110 +659,6 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void Config_WindowsFileSharingRetry_RetriesTransientErrorsAndFailsFastOnPermanentErrors()
-        {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_retry_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            string fileTarget = Path.Combine(tempDir, "config.yaml");
-
-            try
-            {
-                // Transient IOException and UnauthorizedAccessException succeed with bounded backoff on Windows
-                var delays = new List<int>();
-                int attempts = 0;
-                var result = TTSConfig.ExecuteWithWindowsFileSharingRetry(
-                    fileTarget,
-                    () =>
-                    {
-                        attempts++;
-                        if (attempts == 1) throw new IOException("sharing violation");
-                        if (attempts == 2) throw new UnauthorizedAccessException("access denied");
-                        return "ok";
-                    },
-                    isWindows: () => true,
-                    sleep: ms => delays.Add(ms));
-
-                Assert.Equal("ok", result);
-                Assert.Equal(3, attempts);
-                Assert.Equal(new[] { 5, 10 }, delays);
-
-                // Exhausting transient failures stops after 6 attempts with total backoff under 200ms
-                delays.Clear();
-                attempts = 0;
-                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
-                    fileTarget,
-                    () =>
-                    {
-                        attempts++;
-                        throw new IOException("persistent lock");
-                    },
-                    isWindows: () => true,
-                    sleep: ms => delays.Add(ms)));
-                Assert.Equal(6, attempts);
-                Assert.Equal(5, delays.Count);
-                Assert.True(delays.Sum() < 200, $"Expected total retry backoff under 200ms, got {delays.Sum()}ms");
-
-                // Permanent errors fail fast without retrying even on Windows
-                foreach (var permanentEx in new Exception[]
-                {
-                    new FileNotFoundException("missing"),
-                    new DirectoryNotFoundException("missing dir"),
-                    new InvalidDataException("empty")
-                })
-                {
-                    delays.Clear();
-                    attempts = 0;
-                    var thrown = Assert.ThrowsAny<Exception>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
-                        fileTarget,
-                        () =>
-                        {
-                            attempts++;
-                            throw permanentEx;
-                        },
-                        isWindows: () => true,
-                        sleep: ms => delays.Add(ms)));
-                    Assert.Same(permanentEx, thrown);
-                    Assert.Equal(1, attempts);
-                    Assert.Empty(delays);
-                }
-
-                // Existing directory targets fail fast without retrying even on Windows
-                delays.Clear();
-                attempts = 0;
-                Assert.Throws<UnauthorizedAccessException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
-                    tempDir,
-                    () =>
-                    {
-                        attempts++;
-                        throw new UnauthorizedAccessException("target is directory");
-                    },
-                    isWindows: () => true,
-                    sleep: ms => delays.Add(ms)));
-                Assert.Equal(1, attempts);
-                Assert.Empty(delays);
-
-                // Non-Windows platforms do not retry
-                delays.Clear();
-                attempts = 0;
-                Assert.Throws<IOException>(() => TTSConfig.ExecuteWithWindowsFileSharingRetry(
-                    fileTarget,
-                    () =>
-                    {
-                        attempts++;
-                        throw new IOException("non-windows error");
-                    },
-                    isWindows: () => false,
-                    sleep: ms => delays.Add(ms)));
-                Assert.Equal(1, attempts);
-                Assert.Empty(delays);
-            }
-            finally
-            {
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
-            }
-        }
-
-        [Fact]
         public void Config_Load_ThrowsOnCorruptOrEmptyExistingFile()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), $"astratts_cfg_strict_{Guid.NewGuid():N}");
@@ -639,48 +688,6 @@ namespace AstraTTS.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
-        }
-
-        [Fact]
-        public void Config_Clone_ProducesDeepIndependentCopy()
-        {
-            var original = new TTSConfig
-            {
-                ResourcesDir = "./resources",
-                DefaultAvatarId = "a1",
-                Avatars = new List<Avatar>
-                {
-                    new Avatar
-                    {
-                        Id = "a1",
-                        Name = "Avatar 1",
-                        References = new List<ReferenceAudio>
-                        {
-                            new ReferenceAudio { Id = "r1", AudioPath = "r1.wav", Text = "hello" }
-                        }
-                    }
-                },
-                AllowedBrowseRoots = new List<string> { "/tmp" },
-                G2P = new TTSConfig.G2PConfig { Languages = new List<string> { "zh", "en" } },
-                Inference = new TTSConfig.InferenceConfig { MaxRetries = 5, SampleSteps = 8 }
-            };
-
-            var clone = original.Clone();
-            clone.DefaultAvatarId = "a2";
-            clone.Avatars[0].Name = "Modified";
-            clone.Avatars[0].References.Add(new ReferenceAudio { Id = "r2", AudioPath = "r2.wav", Text = "world" });
-            clone.Avatars.Add(new Avatar { Id = "a2" });
-            clone.AllowedBrowseRoots!.Add("/var");
-            clone.G2P.Languages.Add("ja");
-            clone.Inference.MaxRetries = 9;
-
-            Assert.Equal("a1", original.DefaultAvatarId);
-            Assert.Single(original.Avatars);
-            Assert.Equal("Avatar 1", original.Avatars[0].Name);
-            Assert.Single(original.Avatars[0].References);
-            Assert.Single(original.AllowedBrowseRoots!);
-            Assert.Equal(2, original.G2P.Languages.Count);
-            Assert.Equal(5, original.Inference.MaxRetries);
         }
 
         private sealed class TrackingFakeEngine : ITtsEngine
