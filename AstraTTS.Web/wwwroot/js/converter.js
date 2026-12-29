@@ -94,7 +94,7 @@ const Converter = {
         const refreshBtn = document.getElementById('conv-env-refresh-btn');
         if (refreshBtn) {
             refreshBtn.addEventListener('click', () => {
-                if (this.status) this.probeDeps(true);
+                if (this.status && this.status.pythonAvailable !== false) this.probeDeps(true);
                 else this.checkEnv(true);
             });
         }
@@ -130,7 +130,9 @@ const Converter = {
             }
             this.status = await r.json();
             this.renderEnvStatus();
-            await this.probeDeps(refresh);
+            if (this.status.pythonAvailable !== false || document.getElementById('conv-python')?.value.trim()) {
+                await this.probeDeps(refresh);
+            }
         } catch (e) {
             const span = document.createElement('span');
             span.style.color = '#f59e0b';
@@ -145,6 +147,7 @@ const Converter = {
         if (!el || !s) return;
 
         const pythonPath = (this.deps && this.deps.pythonPath) ? this.deps.pythonPath : s.pythonPath;
+        const pythonAvailable = s.pythonAvailable !== false;
         const fragment = document.createDocumentFragment();
 
         const appendColoredLine = (text, color) => {
@@ -161,14 +164,25 @@ const Converter = {
         pyLine.appendChild(pyCode);
         fragment.appendChild(pyLine);
 
+        if (!pythonAvailable) {
+            appendColoredLine(
+                '⚠ 未检测到可用的 Python 解释器（未安装或无执行权限）。请使用 full 镜像、安装 Python 3，或在配置中设置 ConverterPython。',
+                '#ef4444'
+            );
+        }
+
         if (s.v1?.available) {
             appendColoredLine('✓ V1 转换可用', '#22c55e');
+        } else if (!pythonAvailable) {
+            appendColoredLine('⚠ V1 转换不可用（缺少可用的 Python 解释器）', '#ef4444');
         } else {
             appendColoredLine('⚠ V1 转换不可用（v1_converter.py 或 templates/ 缺失）', '#ef4444');
         }
 
         if (s.v2?.available) {
             appendColoredLine('✓ V2 / v5 转换脚本就绪（ONNX + native safetensors）', '#22c55e');
+        } else if (!pythonAvailable) {
+            appendColoredLine('⚠ V2 / v5 转换不可用（缺少可用的 Python 解释器）', '#ef4444');
         } else {
             appendColoredLine(
                 `⚠ V2 / v5 转换不可用（v2_converter.py / native_safetensors.py 或 ${s.v2?.templates ?? ''} 缺失）`,

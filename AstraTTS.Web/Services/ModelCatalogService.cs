@@ -227,34 +227,29 @@ namespace AstraTTS.Web.Services
             pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
             error = null;
 
-            if (Path.IsPathRooted(pythonPath))
+            if (ConverterPythonPolicy.IsExecutableAvailable(pythonPath))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(configuredPython))
             {
-                if (File.Exists(pythonPath)) return true;
-
-                if (!string.IsNullOrWhiteSpace(configuredPython))
-                {
-                    error = "Configured Python interpreter for model verification was not found.";
-                    return false;
-                }
-
-                if (OperatingSystem.IsWindows())
-                {
-                    foreach (var candidate in new[] { "python", "py" })
-                    {
-                        if (!CommandExistsOnPath(candidate)) continue;
-                        pythonPath = candidate;
-                        return true;
-                    }
-                    error = "Python interpreter for model verification was not found. Install the bundled converter runtime or set ConverterPython.";
-                    return false;
-                }
-
-                error = "Python interpreter for model verification was not found.";
+                error = "Configured Python interpreter for model verification was not found or is not executable.";
                 return false;
             }
 
-            // 非 Windows 上 python3/python 依赖 PATH 解析，实际存在性在启动进程时验证。
-            return true;
+            if (OperatingSystem.IsWindows())
+            {
+                foreach (var candidate in new[] { "python", "py" })
+                {
+                    if (!ConverterPythonPolicy.IsExecutableAvailable(candidate)) continue;
+                    pythonPath = candidate;
+                    return true;
+                }
+                error = "Python interpreter for model verification was not found. Install the bundled converter runtime or set ConverterPython.";
+                return false;
+            }
+
+            error = "Python interpreter (python3) for model verification was not found or is not executable. Install Python 3, use the full Docker image, or set ConverterPython.";
+            return false;
         }
 
         /// <summary>列出所有模型目录的校验摘要；refresh=true 时跳过缓存重新校验。</summary>
@@ -846,32 +841,6 @@ namespace AstraTTS.Web.Services
 
         private static string Truncate(string value, int maxLength) =>
             value.Length <= maxLength ? value : value[..maxLength] + "...";
-
-        private static bool CommandExistsOnPath(string command)
-        {
-            var pathVariable = Environment.GetEnvironmentVariable("PATH");
-            if (string.IsNullOrEmpty(pathVariable)) return false;
-
-            var extensions = OperatingSystem.IsWindows()
-                ? new[] { ".exe", ".cmd", ".bat", "" }
-                : new[] { "" };
-            foreach (var dir in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                foreach (var extension in extensions)
-                {
-                    try
-                    {
-                        var candidate = Path.Combine(dir.Trim(), command + extension);
-                        if (File.Exists(candidate)) return true;
-                    }
-                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-                    {
-                        // 忽略 PATH 中的非法条目
-                    }
-                }
-            }
-            return false;
-        }
 
         private sealed record ModelDirectoryDescriptor(string Id, string Directory, string Source);
     }
