@@ -1234,7 +1234,7 @@ namespace AstraTTS.Core.Core
                     }, v5PromptState);
                     DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                              $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
-                             $"holdback={_v5Config.StreamHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
+                             $"first_holdback={v5Stream.EffectiveFirstWindowHoldbackFrames} holdback={v5Stream.EffectiveHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
                 }
 
                 while (retryCount < maxRetries)
@@ -1335,15 +1335,18 @@ namespace AstraTTS.Core.Core
                                 if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
                                 {
                                     var tokensForVocoder = validTokens.ToArray();
-                                    if (streamPipeline && v5Stream.Cursor > 0)
+                                    bool vulkanV5Acoustic = HasActiveVulkanV5AcousticModules;
+                                    if (ShouldDispatchV5WindowAsync(streamPipeline, v5Stream.Cursor, vulkanV5Acoustic))
                                     {
-                                        // isEOS 后 gpt_step 已结束，放开满线程加速收尾声学解码；重叠期间按 v5OverlapThreads 限流避免抢占 CPU 核。
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, isEOS ? 0 : v5OverlapThreads, cancellationToken);
+                                        // Vulkan 声学在 GPU 上执行，不与 CPU gpt_step 竞争 BLAS 线程；
+                                        // 纯 CPU 重叠期间（非 EOS）按 v5OverlapThreads 限流避免抢占 CPU 核。
+                                        int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, vulkanV5Acoustic);
+                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, overlapMaxThreads, cancellationToken);
                                         Stats.StreamOverlapWindows++;
                                     }
                                     else
                                     {
-                                        // Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
+                                        // 纯 CPU Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
                                         // 避免首窗被 v5OverlapThreads 限流导致首音延迟飙升。
                                         IReadOnlyList<float[]> blocks;
                                         using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
@@ -1892,6 +1895,23 @@ namespace AstraTTS.Core.Core
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp 输出（native）: fea_ref=[1,512,{nFeaRefFrames}], fea_todo=[1,512,{nFeaTodoFrames}]");
             return (nFeaRef, nFeaRefFrames, nFeaTodo, nFeaTodoFrames, nGe);
+        }
+
+        internal (float[] FeaRef, int FeaRefFrames) RunV5EncpReference(
+            long[] promptSemantic, long[] promptPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey = null)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var (nFeaRef, nFeaRefFrames) = _v5EncpBackend.ComputeReference(
+                promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            DebugLog($"[V5] encp ref 输出（native）: fea_ref=[1,512,{nFeaRefFrames}]");
+            return (nFeaRef, nFeaRefFrames);
         }
 
         internal (float[] FeaTodo, int FeaTodoFrames) RunV5EncpTarget(
@@ -2476,7 +2496,7 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动首窗核心帧数。</summary>
-        internal const int VulkanDefaultV5StreamCoreFrames = 160;
+        internal const int VulkanDefaultV5StreamCoreFrames = 120;
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动后续最大核心窗口帧数。</summary>
         internal const int VulkanDefaultV5StreamCoreFramesMax = 568;
@@ -2486,7 +2506,22 @@ namespace AstraTTS.Core.Core
             _v5CfmStepBackend is VulkanV5CfmStep ||
             _v5VocoderBackend is VulkanV5Vocoder ||
             _v5EncpBackend is VulkanV5Encp ||
-            _cfmCondBackend is VulkanV5CfmCondition;
+            _cfmCondBackend is VulkanV5CfmCondition ||
+            IsVulkanComputeBackend(_v5CfmStepBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_v5VocoderBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_v5EncpBackend?.ComputeBackend) ||
+            IsVulkanComputeBackend(_cfmCondBackend?.ComputeBackend);
+
+        private static bool IsVulkanComputeBackend(string? computeBackend) =>
+            computeBackend != null && computeBackend.StartsWith("Vulkan", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>判断 V5 流式窗口是否通过后台 PushAsync 与 gpt_step 重叠执行。</summary>
+        internal static bool ShouldDispatchV5WindowAsync(bool streamPipeline, int cursor, bool hasActiveVulkanV5AcousticModules) =>
+            streamPipeline && (cursor > 0 || hasActiveVulkanV5AcousticModules);
+
+        /// <summary>计算 V5 重叠窗口的 CPU BLAS 线程上限（0 表示不限流）。</summary>
+        internal static int ResolveV5OverlapMaxThreads(bool isEos, int v5OverlapThreads, bool hasActiveVulkanV5AcousticModules) =>
+            (isEos || hasActiveVulkanV5AcousticModules) ? 0 : v5OverlapThreads;
 
         /// <summary>
         /// 解析 V5 采样参数，严格保持优先级：

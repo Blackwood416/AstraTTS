@@ -26,7 +26,10 @@ namespace AstraTTS.Core.Core
         /// <summary>交叉淡化帧数（4 帧 = 1920 样本 @48 kHz）。</summary>
         public int? OverlapFrames { get; set; }
 
-        /// <summary>等待语义 token 的提前量帧数。</summary>
+        /// <summary>首窗等待语义 token 的提前量帧数；缺省为 0（仅消费 core + lookahead）。</summary>
+        public int? FirstWindowHoldbackFrames { get; set; }
+
+        /// <summary>等待语义 token 的提前量帧数（用于后续稳态窗口；若显式指定且未单独指定首窗提前量，则同时作用于首窗）。</summary>
         public int? HoldbackFrames { get; set; }
 
         /// <summary>声码器重算的历史帧数下限。</summary>
@@ -70,6 +73,7 @@ namespace AstraTTS.Core.Core
         private readonly int _coreFrames;
         private readonly int _coreFramesMax;
         private readonly int _futureFrames;
+        private readonly int _firstWindowHoldbackFrames;
         private readonly int _holdbackFrames;
         private readonly int _historyLimit;
 
@@ -109,10 +113,11 @@ namespace AstraTTS.Core.Core
 
             _futureFrames = Math.Max(0, options.LookaheadFrames ?? v5.StreamLookaheadFrames);
             _holdbackFrames = Math.Max(0, options.HoldbackFrames ?? v5.StreamHoldbackFrames);
+            _firstWindowHoldbackFrames = Math.Max(0,
+                options.FirstWindowHoldbackFrames ?? options.HoldbackFrames ?? v5.StreamFirstWindowHoldbackFrames);
 
             // count = min(500, fea_ref, refer_mel)，取尾部帧
-            var (feaRef, feaRefFrames, _, _, _) = engine.RunV5Encp(
-                _prompt.PromptSemantic, _prompt.PromptPhones,
+            var (feaRef, feaRefFrames) = engine.RunV5EncpReference(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 _prompt.ReferSpec, _prompt.ReferSpecLen,
                 _prompt.EncpCacheKey);
@@ -177,6 +182,12 @@ namespace AstraTTS.Core.Core
         /// <summary>首窗之后实际使用的核心窗口上限（帧）。</summary>
         public int EffectiveMaxCoreFrames => _coreFramesMax;
 
+        /// <summary>首窗实际使用的提前量帧数。</summary>
+        public int EffectiveFirstWindowHoldbackFrames => _firstWindowHoldbackFrames;
+
+        /// <summary>后续窗口实际使用的提前量帧数。</summary>
+        public int EffectiveHoldbackFrames => _holdbackFrames;
+
         /// <summary>已输出的采样总数。</summary>
         public long EmittedSamples { get; private set; }
 
@@ -185,7 +196,7 @@ namespace AstraTTS.Core.Core
         {
             get
             {
-                int stretchedNeeded = (int)((_coreFrames + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+                int stretchedNeeded = (int)((_coreFrames + _futureFrames + _firstWindowHoldbackFrames + _framesPerToken - 1) / _framesPerToken);
                 return _resampler != null
                     ? SemanticTokenResampler.ComputeRequiredSourceTokens(stretchedNeeded, _speed)
                     : stretchedNeeded;
@@ -193,6 +204,8 @@ namespace AstraTTS.Core.Core
         }
 
         private int CoreFramesForNextWindow => _cursor == 0 ? _coreFrames : _coreFramesMax;
+
+        private int HoldbackFramesForNextWindow => _cursor == 0 ? _firstWindowHoldbackFrames : _holdbackFrames;
 
         /// <summary>
         /// 下一次 <see cref="Push"/> 至少需要的原始语义 token 数（不足时 Push 会立即返回、什么都不做）。
@@ -202,7 +215,7 @@ namespace AstraTTS.Core.Core
         {
             get
             {
-                int stretchedNeeded = (int)((_cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames + _framesPerToken - 1) / _framesPerToken);
+                int stretchedNeeded = (int)((_cursor + CoreFramesForNextWindow + _futureFrames + HoldbackFramesForNextWindow + _framesPerToken - 1) / _framesPerToken);
                 return _resampler != null
                     ? SemanticTokenResampler.ComputeRequiredSourceTokens(stretchedNeeded, _speed)
                     : stretchedNeeded;
@@ -224,7 +237,11 @@ namespace AstraTTS.Core.Core
             => Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
+                if (maxThreads > 0 && !_engine.HasActiveVulkanV5AcousticModules)
+                {
+                    using var _ = AstraTTS.Inference.NativeBlas.BeginThreadCap(maxThreads);
+                    return Push(tokensSoFar, finished, cancellationToken);
+                }
                 return Push(tokensSoFar, finished, cancellationToken);
             }, cancellationToken);
 
@@ -282,7 +299,7 @@ namespace AstraTTS.Core.Core
 
             // 声学帧网格基于变速后的语义 token 数（speed 已在 encp 图里折叠为 1）：
             // 每个变速后 token 对应 _framesPerToken 帧，不足一个核心窗口 + 前视 + 提前量时不触发 encp。
-            long neededFrames = _cursor + CoreFramesForNextWindow + _futureFrames + _holdbackFrames;
+            long neededFrames = _cursor + CoreFramesForNextWindow + _futureFrames + HoldbackFramesForNextWindow;
             long neededTokens = (neededFrames + _framesPerToken - 1) / _framesPerToken;
             if (!finished && stretchedCount < neededTokens)
                 return emitted;
@@ -318,9 +335,10 @@ namespace AstraTTS.Core.Core
                 _prompt.EncpCacheKey);
 
             int total = feaTodoFrames;
-            int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
+            int SafeEndForNextWindow() =>
+                finished ? total : Math.Max(0, total - _futureFrames - HoldbackFramesForNextWindow);
 
-            while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= safeEnd))
+            while (_cursor < total && (finished || _cursor + CoreFramesForNextWindow <= SafeEndForNextWindow()))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int core = CoreFramesForNextWindow;
@@ -522,6 +540,7 @@ namespace AstraTTS.Core.Core
                 MaxCoreFrames = resolvedMaxCore,
                 LookaheadFrames = opts.LookaheadFrames,
                 OverlapFrames = opts.OverlapFrames,
+                FirstWindowHoldbackFrames = opts.FirstWindowHoldbackFrames,
                 HoldbackFrames = opts.HoldbackFrames,
                 LeftContextFrames = opts.LeftContextFrames,
                 SampleSteps = steps,
