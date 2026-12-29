@@ -826,6 +826,94 @@ namespace AstraTTS.Tests
 
         }
 
+        [Fact]
+        public void Process_CompactAndSpacedTimesVersionsAndMultiPartAlphanumerics()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "i AY1",
+                "am AE1 M",
+                "one W AH1 N",
+                "two T UW1",
+                "three TH R IY1",
+                "four F AO1 R",
+                "five F AY1 V",
+                "nine N AY1 N",
+                "ten T EH1 N",
+                "twelve T W EH1 L V",
+                "point P OY1 N T",
+                "upgrade AH0 P G R EY1 D",
+                "from F R AH1 M",
+                "to T UW1",
+                "at AE1 T"
+            }));
+
+            var g2p = new EnglishG2P(cmuPath);
+
+            // Compact and spaced AM/PM emit EY1 EH1 M / P IY1 EH1 M
+            Assert.Equal(new[] { "N", "AY1", "N", "EY1", "EH1", "M" }, g2p.Process("9am").Phones);
+            Assert.Equal(new[] { "N", "AY1", "N", "EY1", "EH1", "M" }, g2p.Process("9 am").Phones);
+            Assert.Equal(new[] { "T", "EH1", "N", "P", "IY1", "EH1", "M" }, g2p.Process("10pm").Phones);
+            Assert.Equal(new[] { "T", "EH1", "N", "P", "IY1", "EH1", "M" }, g2p.Process("10 pm").Phones);
+
+            // Standalone lowercase "am" still resolves to verb AE1 M
+            Assert.Equal(new[] { "AY1", "AE1", "M" }, g2p.Process("I am").Phones);
+
+            // Versions emit no internal period tokens
+            var v25 = g2p.Process("v2.5");
+            Assert.DoesNotContain(".", v25.Phones);
+            Assert.Equal(new[] { "V", "IY1", "T", "UW1", "P", "OY1", "N", "T", "F", "AY1", "V" }, v25.Phones);
+
+            var semver = g2p.Process("1.2.3");
+            Assert.DoesNotContain(".", semver.Phones);
+            Assert.Equal(new[] { "W", "AH1", "N", "P", "OY1", "N", "T", "T", "UW1", "P", "OY1", "N", "T", "TH", "R", "IY1" }, semver.Phones);
+
+            // Trailing sentence period is preserved as a single final "." phoneme
+            var sentence = g2p.Process("Upgrade from v1.2.3 to GPT3.5 at 9am.");
+            Assert.Equal(1, sentence.Phones.Count(p => p == "."));
+            Assert.Equal(".", sentence.Phones.Last());
+
+            // Multi-part alphanumerics retain spoken digit phonemes
+            Assert.Equal(new[] { "EY1", "CH", "T", "UW1", "OW1" }, g2p.Process("H2O").Phones);
+            Assert.Equal(new[] { "JH", "IY1", "T", "UW1", "P", "IY1" }, g2p.Process("G2P").Phones);
+            Assert.Equal(new[] { "B", "IY1", "T", "UW1", "B", "IY1" }, g2p.Process("B2B").Phones);
+            Assert.Equal(new[] { "JH", "IY1", "P", "IY1", "T", "IY1", "F", "AO1", "R", "OW1" }, g2p.Process("GPT4o").Phones);
+            Assert.Equal(new[] { "EH1", "M", "P", "IY1", "TH", "R", "IY1", "EH1", "S" }, g2p.Process("MP3s").Phones);
+        }
+
+        [Fact]
+        public void SpellOut_DefensiveDigitFallback_EmitsDigitPhonemesInsteadOfDropping()
+        {
+            using var temp = new TempTestDir();
+            string npzPath = Path.Combine(temp.Root, "uw_model.npz");
+            // Even when a neural G2P model is loaded, tokens with unexpanded digits must fall back to spell-out.
+            CreateSyntheticNeuralModel(npzPath, firstStepIdx: 65, stopAfterFirstStep: true);
+
+            var g2p = new EnglishG2P(cmuDictPath: string.Empty, neuralG2PModelPath: npzPath);
+
+            int unkId = Symbols.GetId("UNK");
+            for (char d = '0'; d <= '9'; d++)
+            {
+                var res = g2p.ProcessSingleLetter(d);
+                Assert.NotEmpty(res.Phones);
+                Assert.DoesNotContain("SP", res.Phones);
+                Assert.All(res.Phones, ph => Assert.NotEqual(unkId, Symbols.GetId(ph)));
+            }
+
+            // Direct QueryWord call with unexpanded digits (default mode and model-first mode)
+            Assert.Equal(new[] { "EY1", "CH", "T", "UW1", "OW1" }, g2p.QueryWord("H2O", null, priorityMode: 0));
+            Assert.Equal(new[] { "JH", "IY1", "T", "UW1", "P", "IY1" }, g2p.QueryWord("G2P", null, priorityMode: 2));
+            Assert.Equal(
+                new[] { "EH1", "K", "S", "Z", "IH1", "R", "OW0", "N", "AY1", "N" },
+                g2p.QueryWord("x09", null, priorityMode: 0));
+
+            // End-to-end Process with an underscore-attached digit that bypasses normalizer word boundaries
+            var underscoreDigit = g2p.Process("x_2");
+            Assert.Equal(new[] { "EH1", "K", "S", "T", "UW1" }, underscoreDigit.Phones);
+            Assert.All(underscoreDigit.PhoneIds, id => Assert.NotEqual(unkId, (int)id));
+        }
+
         #endregion
 
         #region Test Helpers

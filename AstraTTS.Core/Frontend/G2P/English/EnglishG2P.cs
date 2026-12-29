@@ -127,7 +127,17 @@ namespace AstraTTS.Core.Frontend.G2P.English
             { "w", new[] { "D", "AH1", "B", "L", "Y", "UW1" } },
             { "x", new[] { "EH1", "K", "S" } },
             { "y", new[] { "W", "AY1" } },
-            { "z", new[] { "Z", "IY1" } }
+            { "z", new[] { "Z", "IY1" } },
+            { "0", new[] { "Z", "IH1", "R", "OW0" } },
+            { "1", new[] { "W", "AH1", "N" } },
+            { "2", new[] { "T", "UW1" } },
+            { "3", new[] { "TH", "R", "IY1" } },
+            { "4", new[] { "F", "AO1", "R" } },
+            { "5", new[] { "F", "AY1", "V" } },
+            { "6", new[] { "S", "IH1", "K", "S" } },
+            { "7", new[] { "S", "EH1", "V", "AH0", "N" } },
+            { "8", new[] { "EY1", "T" } },
+            { "9", new[] { "N", "AY1", "N" } }
         };
 
         public EnglishG2P(string cmuDictPath, string? neuralG2PModelPath = null, string? customDictPath = null,
@@ -516,12 +526,12 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     phones.AddRange(letterPhones);
             }
             return phones;
-
         }
 
-        private List<string> QueryWord(string word, string? tag, int priorityMode)
+        internal List<string> QueryWord(string word, string? tag, int priorityMode)
         {
             string lower = word.ToLowerInvariant();
+            bool hasAsciiDigit = ContainsAsciiDigit(lower);
 
             // 1. Lookup in Custom Dictionary
             if (_customDict.TryGetValue(lower, out var customPhones)) return customPhones.ToList();
@@ -529,8 +539,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             // 2. Lookup in Special Dictionary (Technical terms, abbreviations)
             if (_specialDict.TryGetValue(lower, out var specialPhones)) return specialPhones.ToList();
 
-            // 3. Model-First Mode optimization
-            if (priorityMode == 2 && _neuralG2P != null)
+            // 3. Model-First Mode optimization (skip when digits are present since NeuralG2P only encodes a-z)
+            if (priorityMode == 2 && _neuralG2P != null && !hasAsciiDigit)
             {
                 var modelPhones = _neuralG2P.Predict(lower);
                 if (modelPhones.Count > 0) return modelPhones;
@@ -724,9 +734,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            // 9. Neural G2P or Spell-out
+            // 9. Neural G2P or Spell-out (skip NeuralG2P when digits are present so spell-out emits digit phonemes)
             List<string> oovPhones = new List<string>();
-            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null)
+            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null && !hasAsciiDigit)
             {
                 oovPhones = _neuralG2P.Predict(lower);
             }
@@ -736,6 +746,15 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 oovPhones = SpellOutWord(lower);
             }
             return oovPhones.Count > 0 ? oovPhones : new List<string> { "SP" };
+        }
+
+        private static bool ContainsAsciiDigit(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (char.IsAsciiDigit(text[i])) return true;
+            }
+            return false;
         }
     }
 }
