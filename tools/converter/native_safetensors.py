@@ -218,6 +218,7 @@ def convert_model(
     verify: bool = True,
     allow_template_sv_emb: bool = False,
     allow_unsafe_pickle: bool = False,
+    allow_unverified_export: bool = False,
 ) -> list[Path]:
     model_dir = model_dir.resolve()
     templates = templates.resolve() if templates is not None else None
@@ -279,6 +280,7 @@ def convert_model(
             check_values=True,
             strict=provenance_json is not None,
             source_overrides=resolved_sources,
+            allow_unverified_export=allow_unverified_export,
         )
         print(format_report(report), flush=True)
         if not report["valid"]:

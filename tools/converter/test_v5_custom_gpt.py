@@ -491,7 +491,65 @@ class V5CustomGptTests(unittest.TestCase):
 
         self.assertEqual([c[0] for c in call_order], ["export_v5", "convert_native"])
         self.assertEqual(call_order[0][1]["gpt_path"], str(gpt))
+        self.assertTrue(call_order[0][1]["verify"])
         self.assertEqual(call_order[1][1]["fmt"], "v5")
+        self.assertTrue(call_order[1][1]["verify"])
+        self.assertFalse(call_order[1][1]["allow_unverified_export"])
+
+    def test_v2_converter_cli_no_verify_forwards_allow_unverified_export(self) -> None:
+        tmpl_dir = self.root / "templates_cli_no_verify"
+        _build_synthetic_templates(tmpl_dir)
+        out_dir = self.root / "out_cli_no_verify"
+        sovits = self.root / "s2Gv5turbo.pth"
+        vocoder = self.root / "vocoder.pth"
+        for f in (sovits, vocoder):
+            f.write_bytes(b"stub")
+
+        call_order: list[tuple[str, dict]] = []
+
+        def fake_export_v5(**kwargs):
+            call_order.append(("export_v5", kwargs))
+            return {"version": "v5turbo", "out_dir": kwargs["out_dir"], "reports": {}}
+
+        def fake_convert_native(**kwargs):
+            call_order.append(("convert_native", kwargs))
+            return []
+
+        fake_mods = _make_fake_modules({})
+        fake_v5_export = types.ModuleType("v5_export")
+
+        class _UnsupportedCheckpointVersionError(ValueError):
+            pass
+
+        fake_v5_export.UnsupportedCheckpointVersionError = _UnsupportedCheckpointVersionError
+        fake_v5_export.export_v5 = fake_export_v5
+        fake_v5_export.load_checkpoint = lambda p: {"stub": True}
+        fake_native = types.ModuleType("native_safetensors")
+        fake_native.convert_model = fake_convert_native
+        fake_mods["v5_export"] = fake_v5_export
+        fake_mods["native_safetensors"] = fake_native
+
+        with mock.patch.dict(sys.modules, fake_mods):
+            sys.modules.pop("v2_converter", None)
+            import v2_converter  # noqa: E402
+
+            argv = [
+                "v2_converter.py",
+                "--model_version", "v5turbo",
+                "--sovits", str(sovits),
+                "--vocoder", str(vocoder),
+                "--templates", str(tmpl_dir),
+                "--out", str(out_dir),
+                "--no_verify",
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                v2_converter.main()
+
+        self.assertEqual([c[0] for c in call_order], ["export_v5", "convert_native"])
+        self.assertFalse(call_order[0][1]["verify"])
+        self.assertEqual(call_order[1][1]["fmt"], "v5")
+        self.assertTrue(call_order[1][1]["verify"])
+        self.assertTrue(call_order[1][1]["allow_unverified_export"])
 
 
 if __name__ == "__main__":
