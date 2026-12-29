@@ -27,6 +27,8 @@ namespace AstraTTS.CLI
         public float? NoiseOverride { get; set; }
         public float? TemperatureOverride { get; set; }
         public int? TopKOverride { get; set; }
+        public float? RepetitionPenaltyOverride { get; set; }
+        public float? TopPOverride { get; set; }
         public int? ChunkSizeOverride { get; set; }
         public int? SampleStepsOverride { get; set; }
         public float? CfgOverride { get; set; }
@@ -40,6 +42,8 @@ namespace AstraTTS.CLI
             if (NoiseOverride.HasValue) options.NoiseScale = NoiseOverride.Value;
             if (TemperatureOverride.HasValue) options.Temperature = TemperatureOverride.Value;
             if (TopKOverride.HasValue) options.TopK = TopKOverride.Value;
+            if (RepetitionPenaltyOverride.HasValue) options.RepetitionPenalty = RepetitionPenaltyOverride.Value;
+            if (TopPOverride.HasValue) options.TopP = TopPOverride.Value;
             if (ChunkSizeOverride.HasValue) options.StreamingChunkSize = ChunkSizeOverride.Value;
             if (SampleStepsOverride.HasValue) options.SampleSteps = SampleStepsOverride.Value;
             if (CfgOverride.HasValue) options.CfgRate = CfgOverride.Value;
@@ -261,6 +265,22 @@ namespace AstraTTS.CLI
                             if (!TryParseIntRange(flag, topKValue!, 1, 50, out int topK, out var topKRangeError))
                                 return CliParseResult.Fail(topKRangeError!, showUsage: true);
                             options.TopKOverride = topK;
+                            break;
+
+                        case "--repetition-penalty":
+                            if (!TryReadOptionValue(flag, value, args, ref i, out var repValue, out var repError))
+                                return CliParseResult.Fail(repError!, showUsage: true);
+                            if (!TryParseFloatRange(flag, repValue!, 1.0f, 3.0f, false, out float repPenalty, out var repRangeError))
+                                return CliParseResult.Fail(repRangeError!, showUsage: true);
+                            options.RepetitionPenaltyOverride = repPenalty;
+                            break;
+
+                        case "--top-p":
+                            if (!TryReadOptionValue(flag, value, args, ref i, out var topPValue, out var topPError))
+                                return CliParseResult.Fail(topPError!, showUsage: true);
+                            if (!TryParseFloatRange(flag, topPValue!, 0.0f, 1.0f, true, out float topP, out var topPRangeError))
+                                return CliParseResult.Fail(topPRangeError!, showUsage: true);
+                            options.TopPOverride = topP;
                             break;
 
                         case "--chunk-size":

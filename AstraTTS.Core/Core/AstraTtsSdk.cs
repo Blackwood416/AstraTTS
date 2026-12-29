@@ -631,6 +631,8 @@ namespace AstraTTS.Core.Core
                 NoiseScale = source.NoiseScale,
                 Temperature = source.Temperature,
                 TopK = source.TopK,
+                RepetitionPenalty = source.RepetitionPenalty,
+                TopP = source.TopP,
                 StreamingChunkSize = source.StreamingChunkSize,
                 AvatarId = source.AvatarId,
                 ReferenceId = source.ReferenceId,
@@ -657,6 +659,8 @@ namespace AstraTTS.Core.Core
                 NoiseScale = config.NoiseScale,
                 Temperature = config.Temperature,
                 TopK = config.TopK,
+                RepetitionPenalty = config.RepetitionPenalty,
+                TopP = config.TopP,
                 StreamingChunkSize = config.StreamingChunkSize,
                 Languages = config.G2P.Languages != null ? new List<string>(config.G2P.Languages) : null
             };

@@ -694,6 +694,8 @@ namespace AstraTTS.Core.Core
                 NoiseScale = source.NoiseScale,
                 TopK = source.TopK,
                 Temperature = source.Temperature,
+                RepetitionPenalty = source.RepetitionPenalty,
+                TopP = source.TopP,
 
                 StreamingChunkSize = source.StreamingChunkSize,
                 StreamingPreBufferChunks = source.StreamingPreBufferChunks,

@@ -55,6 +55,18 @@ namespace AstraTTS.Web.Tests
         }
 
         [Fact]
+        public void CreateSession_StoresRepetitionPenaltyAndTopP()
+        {
+            var manager = new StreamSessionManager();
+            var created = manager.CreateSession("hello", null, null, 1.0f, 0.35f, 1.0f, 15, 22, null, null,
+                sampleSteps: null, cfgRate: null, repetitionPenalty: 1.5f, topP: 0.85f);
+
+            var session = manager.GetSession(created.SessionId)!;
+            Assert.Equal(1.5f, session.RepetitionPenalty);
+            Assert.Equal(0.85f, session.TopP);
+        }
+
+        [Fact]
         public async Task TryStartSession_ConcurrentCallers_OnlyOneWins()
         {
             var manager = new StreamSessionManager();

@@ -843,7 +843,7 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // BERT 特征提取
         // ============================================================
-        private (float[] TopkValues, long[] TopkIndices, float[] KCache, float[] VCache, long[] XLen, long[] YLen, bool Pooled)
+        private (float[] TopkValues, long[] TopkIndices, float[]? Logits, float[] KCache, float[] VCache, long[] XLen, long[] YLen, bool Pooled)
             RunGptEncoder(long[] phonemeIds, long[] promptCodes, float[,] bertFeature)
         {
             if (_gptEncoderBackend == null) throw new InvalidOperationException("GPT Encoder 模型未加载");
@@ -862,7 +862,7 @@ namespace AstraTTS.Core.Core
                         if (!ReferenceEquals(enc.KCache, kDest)) pool.Return(kDest);
                         if (!ReferenceEquals(enc.VCache, vDest)) pool.Return(vDest);
                     }
-                    return (enc.TopkValues, enc.TopkIndices, enc.KCache, enc.VCache, enc.XLen, enc.YLen, pooled);
+                    return (enc.TopkValues, enc.TopkIndices, enc.Logits, enc.KCache, enc.VCache, enc.XLen, enc.YLen, pooled);
                 }
                 catch
                 {
@@ -872,7 +872,7 @@ namespace AstraTTS.Core.Core
                 }
             }
             var unpooled = _gptEncoderBackend.Encode(phonemeIds, promptCodes, Flatten(bertFeature));
-            return (unpooled.TopkValues, unpooled.TopkIndices, unpooled.KCache, unpooled.VCache, unpooled.XLen, unpooled.YLen, false);
+            return (unpooled.TopkValues, unpooled.TopkIndices, unpooled.Logits, unpooled.KCache, unpooled.VCache, unpooled.XLen, unpooled.YLen, false);
         }
 
         public float[] ExtractBERT(long[] inputIds, long[] attentionMask, long[] tokenTypeIds)
@@ -1039,65 +1039,279 @@ namespace AstraTTS.Core.Core
         }
 
         // ============================================================
-        // Top-K 采样
+        // Top-K / Repetition Penalty / Top-P 采样
         // ============================================================
-        internal long SampleTopK(float[] topkValues, long[] topkIndices, float temperature = 1.0f, int topK = 15)
+        internal long SampleTopK(
+            float[] topkValues,
+            long[] topkIndices,
+            float temperature = 1.0f,
+            int topK = 15,
+            IReadOnlyList<long>? previousTokens = null,
+            float repetitionPenalty = 1.0f,
+            float[]? fullLogits = null,
+            float topP = 1.0f)
         {
-            int available = Math.Min(topkValues.Length, topkIndices.Length);
-            if (available == 0)
+            const int eosToken = 1024;
+            bool wantPenalty = float.IsFinite(repetitionPenalty) && repetitionPenalty > 1.0f
+                && previousTokens != null && previousTokens.Count > 0;
+            bool applyTopP = float.IsFinite(topP) && topP > 0f && topP < 1.0f;
+
+            Span<bool> penalized = stackalloc bool[eosToken];
+            bool hasPenalized = false;
+            if (wantPenalty)
             {
-                return 1024;
+                for (int i = 0; i < previousTokens!.Count; i++)
+                {
+                    long tok = previousTokens[i];
+                    // 仅惩罚语义 token [0, 1024)，绝不惩罚 EOS_TOKEN (1024)
+                    if ((ulong)tok < (ulong)eosToken)
+                    {
+                        penalized[(int)tok] = true;
+                        hasPenalized = true;
+                    }
+                }
             }
 
-            int k = topK > 0 ? Math.Clamp(topK, 1, available) : available;
-            if (k == 1 || temperature <= 0f)
+            // 快速无操作路径：未触发重复惩罚且未启用 Top-P 时，严格保持原有 Top-K 采样行为（同随机种子逐位一致）
+            if (!hasPenalized && !applyTopP)
             {
-                return topkIndices[0];
+                int available = Math.Min(topkValues.Length, topkIndices.Length);
+                if (available == 0)
+                {
+                    if (fullLogits == null || fullLogits.Length == 0)
+                        return eosToken;
+                }
+                else
+                {
+                    int k = topK > 0 ? Math.Clamp(topK, 1, available) : available;
+                    if (k == 1 || temperature <= 0f)
+                    {
+                        return topkIndices[0];
+                    }
+
+                    // 应用温度
+                    if (Math.Abs(temperature - 1.0f) > 0.001f)
+                    {
+                        for (int i = 0; i < k; i++)
+                        {
+                            topkValues[i] /= temperature;
+                        }
+                    }
+
+                    // Softmax (仅在 0..k-1 范围内求 maxVal，避免被截断的候选影响缩放)
+                    float maxVal = topkValues[0];
+                    for (int i = 1; i < k; i++)
+                    {
+                        if (topkValues[i] > maxVal)
+                        {
+                            maxVal = topkValues[i];
+                        }
+                    }
+
+                    float sum = 0;
+                    for (int i = 0; i < k; i++)
+                    {
+                        topkValues[i] = MathF.Exp(topkValues[i] - maxVal);
+                        sum += topkValues[i];
+                    }
+                    for (int i = 0; i < k; i++)
+                    {
+                        topkValues[i] /= sum;
+                    }
+
+                    // 采样
+                    float r = (float)_random.NextDouble();
+                    float cumulative = 0;
+                    for (int i = 0; i < k; i++)
+                    {
+                        cumulative += topkValues[i];
+                        if (r <= cumulative)
+                        {
+                            return topkIndices[i];
+                        }
+                    }
+
+                    return topkIndices[k - 1];
+                }
             }
 
-            // 应用温度
+            // 完整词表 logits 路径：在全词表（1025）上先应用符号感知重复惩罚，再选取 Top-K
+            if (fullLogits != null && fullLogits.Length > 0)
+            {
+                int vocab = fullLogits.Length;
+                Span<float> work = vocab <= 1025 ? stackalloc float[vocab] : new float[vocab];
+                fullLogits.AsSpan().CopyTo(work);
+
+                if (hasPenalized)
+                {
+                    int penLimit = Math.Min(eosToken, vocab);
+                    for (int id = 0; id < penLimit; id++)
+                    {
+                        if (penalized[id])
+                        {
+                            float v = work[id];
+                            work[id] = v < 0f ? v * repetitionPenalty : v / repetitionPenalty;
+                        }
+                    }
+                }
+
+                int k = topK > 0 ? Math.Clamp(topK, 1, vocab) : vocab;
+                if (k == 1 || temperature <= 0f)
+                {
+                    float best = float.NegativeInfinity;
+                    int bestIdx = -1;
+                    for (int j = 0; j < vocab; j++)
+                    {
+                        float v = work[j];
+                        if (bestIdx < 0 || v > best)
+                        {
+                            best = v;
+                            bestIdx = j;
+                        }
+                    }
+                    return bestIdx >= 0 ? bestIdx : eosToken;
+                }
+
+                Span<float> selVals = k <= 64 ? stackalloc float[k] : new float[k];
+                Span<long> selIdxs = k <= 64 ? stackalloc long[k] : new long[k];
+                Span<bool> used = vocab <= 1025 ? stackalloc bool[vocab] : new bool[vocab];
+                for (int i = 0; i < k; i++)
+                {
+                    float best = float.NegativeInfinity;
+                    int bestIdx = -1;
+                    for (int j = 0; j < vocab; j++)
+                    {
+                        if (used[j]) continue;
+                        float v = work[j];
+                        if (bestIdx < 0 || v > best)
+                        {
+                            best = v;
+                            bestIdx = j;
+                        }
+                    }
+                    if (bestIdx < 0)
+                    {
+                        k = i;
+                        break;
+                    }
+                    used[bestIdx] = true;
+                    selVals[i] = best;
+                    selIdxs[i] = bestIdx;
+                }
+
+                return k == 0 ? eosToken : SampleFromSortedTopK(selVals, selIdxs, k, temperature, topP);
+            }
+
+            // 回退路径（自定义/Mock 后端未返回 fullLogits）：对返回的 Top-50 切片做惩罚并重排
+            {
+                int available = Math.Min(topkValues.Length, topkIndices.Length);
+                if (available == 0)
+                    return eosToken;
+
+                Span<float> workVals = available <= 64 ? stackalloc float[available] : new float[available];
+                Span<long> workIdxs = available <= 64 ? stackalloc long[available] : new long[available];
+                topkValues.AsSpan(0, available).CopyTo(workVals);
+                topkIndices.AsSpan(0, available).CopyTo(workIdxs);
+
+                if (hasPenalized)
+                {
+                    for (int i = 0; i < available; i++)
+                    {
+                        long id = workIdxs[i];
+                        if ((ulong)id < (ulong)eosToken && penalized[(int)id])
+                        {
+                            float v = workVals[i];
+                            workVals[i] = v < 0f ? v * repetitionPenalty : v / repetitionPenalty;
+                        }
+                    }
+
+                    // 稳定插入排序（降序），保持同分时的原有顺序
+                    for (int i = 1; i < available; i++)
+                    {
+                        float keyVal = workVals[i];
+                        long keyIdx = workIdxs[i];
+                        int j = i - 1;
+                        while (j >= 0 && workVals[j] < keyVal)
+                        {
+                            workVals[j + 1] = workVals[j];
+                            workIdxs[j + 1] = workIdxs[j];
+                            j--;
+                        }
+                        workVals[j + 1] = keyVal;
+                        workIdxs[j + 1] = keyIdx;
+                    }
+                }
+
+                int k = topK > 0 ? Math.Clamp(topK, 1, available) : available;
+                if (k == 1 || temperature <= 0f)
+                {
+                    return workIdxs[0];
+                }
+
+                return SampleFromSortedTopK(workVals, workIdxs, k, temperature, topP);
+            }
+        }
+
+        private long SampleFromSortedTopK(Span<float> values, Span<long> indices, int k, float temperature, float topP)
+        {
             if (Math.Abs(temperature - 1.0f) > 0.001f)
             {
                 for (int i = 0; i < k; i++)
                 {
-                    topkValues[i] /= temperature;
+                    values[i] /= temperature;
                 }
             }
 
-            // Softmax (仅在 0..k-1 范围内求 maxVal，避免被截断的候选影响缩放)
-            float maxVal = topkValues[0];
+            float maxVal = values[0];
             for (int i = 1; i < k; i++)
             {
-                if (topkValues[i] > maxVal)
+                if (values[i] > maxVal)
                 {
-                    maxVal = topkValues[i];
+                    maxVal = values[i];
                 }
             }
 
-            float sum = 0;
+            float sum = 0f;
             for (int i = 0; i < k; i++)
             {
-                topkValues[i] = MathF.Exp(topkValues[i] - maxVal);
-                sum += topkValues[i];
+                values[i] = MathF.Exp(values[i] - maxVal);
+                sum += values[i];
             }
             for (int i = 0; i < k; i++)
             {
-                topkValues[i] /= sum;
+                values[i] /= sum;
             }
 
-            // 采样
-            float r = (float)_random.NextDouble();
-            float cumulative = 0;
-            for (int i = 0; i < k; i++)
+            int sampleCount = k;
+            float sampleScale = 1.0f;
+            if (float.IsFinite(topP) && topP > 0f && topP < 1.0f)
             {
-                cumulative += topkValues[i];
+                float cum = 0f;
+                sampleCount = 0;
+                for (int i = 0; i < k; i++)
+                {
+                    cum += values[i];
+                    sampleCount = i + 1;
+                    if (cum >= topP)
+                    {
+                        break;
+                    }
+                }
+                sampleScale = cum;
+            }
+
+            float r = (float)_random.NextDouble() * sampleScale;
+            float cumulative = 0f;
+            for (int i = 0; i < sampleCount; i++)
+            {
+                cumulative += values[i];
                 if (r <= cumulative)
                 {
-                    return topkIndices[i];
+                    return indices[i];
                 }
             }
 
-            return topkIndices[k - 1];
+            return indices[sampleCount - 1];
         }
 
         // ============================================================
@@ -1125,10 +1339,14 @@ namespace AstraTTS.Core.Core
             int topK = 15, float temperature = 1.0f, float noiseScale = 0.35f,
             float speed = 1.0f, int chunkSize = 24,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default,
-            V5PromptState? v5Prompt = null)
+            V5PromptState? v5Prompt = null,
+            float? repetitionPenalty = null,
+            float? topP = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
+            float effRepetitionPenalty = repetitionPenalty ?? options.RepetitionPenalty;
+            float effTopP = topP ?? options.TopP;
             var v5PromptState = v5Prompt ?? _v5PromptState;
             if (_gptEncoderBackend == null || _gptStepBackend == null || (!_isV5 && _sovitsBackend == null))
                 throw new InvalidOperationException("模型未加载");
@@ -1171,11 +1389,12 @@ namespace AstraTTS.Core.Core
             int promptLen = promptCodes.Length;
 
             float[] topkValues, kCache, vCache;
+            float[]? encoderLogits;
             long[] topkIndices, xLen, yLen;
             bool kvPooled;
 
             long encT0 = Stopwatch.GetTimestamp();
-            (topkValues, topkIndices, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
             Stats.GptEncoderMs += Stopwatch.GetElapsedTime(encT0).TotalMilliseconds;
 
             DebugLog($"GPT Encoder 完成，耗时: {sw.ElapsedMilliseconds}ms");
@@ -1263,7 +1482,7 @@ namespace AstraTTS.Core.Core
                         if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
                             threadedSovits.MaxThreads = sovitsOverlapThreads;
 
-                        long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature, topK);
+                        long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature, topK, validTokens, effRepetitionPenalty, encoderLogits, effTopP);
                         generatedTokens.Add(currentToken);
                         if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
@@ -1288,9 +1507,9 @@ namespace AstraTTS.Core.Core
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
                                 // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
-                                var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
+                                var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
 
-                                currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
+                                currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK, validTokens, effRepetitionPenalty, logitsNext, effTopP);
                         generatedTokens.Add(currentToken);
                         if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
@@ -1645,10 +1864,14 @@ namespace AstraTTS.Core.Core
             long[] promptCodes,
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
             int topK = 15, float temperature = 1.0f,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            float? repetitionPenalty = null,
+            float? topP = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
+            float effRepetitionPenalty = repetitionPenalty ?? options.RepetitionPenalty;
+            float effTopP = topP ?? options.TopP;
             if (_gptEncoderBackend == null || _gptStepBackend == null)
                 throw new InvalidOperationException("模型未加载");
 
@@ -1673,10 +1896,11 @@ namespace AstraTTS.Core.Core
             int promptLen = promptCodes.Length;
 
             float[] topkValues, kCache, vCache;
+            float[]? encoderLogits;
             long[] topkIndices, xLen, yLen;
             bool kvPooled;
 
-            (topkValues, topkIndices, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
+            (topkValues, topkIndices, encoderLogits, kCache, vCache, xLen, yLen, kvPooled) = RunGptEncoder(allPhonemeIds, promptCodes, allBertFeature);
 
             bool success = false;
             long[]? finalResult = null;
@@ -1691,7 +1915,7 @@ namespace AstraTTS.Core.Core
                     retryCount++;
                     const long EOS_TOKEN = 1024;
                     var generatedTokens = new List<long>();
-                    long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature, topK);
+                    long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature, topK, generatedTokens, effRepetitionPenalty, encoderLogits, effTopP);
 
                     int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
 
@@ -1704,9 +1928,9 @@ namespace AstraTTS.Core.Core
                         for (int step = 0; step < maxSteps; step++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
+                            var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
 
-                            currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
+                            currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK, generatedTokens, effRepetitionPenalty, logitsNext, effTopP);
                             if (currentToken >= EOS_TOKEN) break;
                             generatedTokens.Add(currentToken);
                         }
@@ -2692,7 +2916,7 @@ namespace AstraTTS.Core.Core
                 _nativeCache = new GPT_KV_NativeSlotCache(owner, owner._gptStepBackend, kData, vData, ownsBuffers);
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+            public (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
                 => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority);
 
@@ -2702,6 +2926,7 @@ namespace AstraTTS.Core.Core
         /// <summary>Native gpt_step slot cache: keeps the [24,1,1024,512] K/V arrays in managed memory.</summary>
         internal sealed class GPT_KV_NativeSlotCache : IDisposable
         {
+            private const int PredictVocab = 1025;
             private readonly InferenceEngineV2 _owner;
             private readonly IGptStep _step;
             private readonly KvCacheBufferPool? _returnPool;
@@ -2711,6 +2936,7 @@ namespace AstraTTS.Core.Core
             private float[]? _v;
             private readonly float[] _kNew;
             private readonly float[] _vNew;
+            private readonly float[] _logits;
             private readonly int _layers;
             private readonly int _seq;
             private readonly int _dim;
@@ -2733,6 +2959,7 @@ namespace AstraTTS.Core.Core
                 _ownsV = ownsBuffers && ReferenceEquals(v, vData);
                 _kNew = new float[_layers * _dim];
                 _vNew = new float[_layers * _dim];
+                _logits = new float[PredictVocab];
                 _step.BeginDecodeSession();
             }
 
@@ -2763,7 +2990,7 @@ namespace AstraTTS.Core.Core
                 return dst;
             }
 
-            public (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+            public (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
             {
                 var k = _k ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
@@ -2771,7 +2998,7 @@ namespace AstraTTS.Core.Core
                 long xl = xLen.Length > 0 ? xLen[0] : 0;
                 long yl = yLen.Length > 0 ? yLen[0] : 0;
                 long t0 = Stopwatch.GetTimestamp();
-                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, cancellationToken, priority);
+                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, _logits, cancellationToken, priority);
                 _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 _owner.Stats.GptSteps++;
 
@@ -2786,7 +3013,7 @@ namespace AstraTTS.Core.Core
                     Array.Copy(output.VNew, (long)l * _dim, v, dst, _dim);
                 }
                 _owner.Stats.KvHandoffs++;
-                return (output.TopkValues, output.TopkIndices);
+                return (output.TopkValues, output.TopkIndices, output.Logits);
             }
 
             public void Dispose()
@@ -2881,8 +3108,8 @@ namespace AstraTTS.Core.Core
 
         private interface IGptStepCache : IDisposable
         {
-            /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布。</summary>
-            (float[] Values, long[] Indices) Step(long token, long[] xLen, long[] yLen, int step,
+            /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布及可选全词表 logits。</summary>
+            (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
                 CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal);
         }
 

@@ -34,6 +34,8 @@ namespace AstraTTS.Web.Services
         public float NoiseScale { get; set; }
         public float Temperature { get; set; }
         public int TopK { get; set; }
+        public float RepetitionPenalty { get; set; } = 1.35f;
+        public float TopP { get; set; } = 1.0f;
         public int StreamingChunkSize { get; set; }
         public int? G2PPriorityMode { get; set; }
         public List<string>? Languages { get; set; }
@@ -159,7 +161,8 @@ namespace AstraTTS.Web.Services
         public CreatedStreamSession CreateSession(string text, string? avatarId, string? referenceId,
             float speed, float noiseScale, float temperature, int topK,
             int streamingChunkSize, int? priorityMode, List<string>? languages,
-            int? sampleSteps = null, float? cfgRate = null)
+            int? sampleSteps = null, float? cfgRate = null,
+            float repetitionPenalty = 1.35f, float topP = 1.0f)
         {
             if (IsShuttingDown)
             {
@@ -167,7 +170,8 @@ namespace AstraTTS.Web.Services
             }
 
             if (!TryCreateSession(text, avatarId, referenceId, speed, noiseScale, temperature, topK,
-                    streamingChunkSize, priorityMode, languages, out var created, sampleSteps, cfgRate))
+                    streamingChunkSize, priorityMode, languages, out var created, sampleSteps, cfgRate,
+                    repetitionPenalty, topP))
             {
                 if (IsShuttingDown)
                 {
@@ -183,7 +187,8 @@ namespace AstraTTS.Web.Services
             float speed, float noiseScale, float temperature, int topK,
             int streamingChunkSize, int? priorityMode, List<string>? languages,
             out CreatedStreamSession created,
-            int? sampleSteps = null, float? cfgRate = null)
+            int? sampleSteps = null, float? cfgRate = null,
+            float repetitionPenalty = 1.35f, float topP = 1.0f)
         {
             created = default;
             if (IsShuttingDown)
@@ -230,6 +235,8 @@ namespace AstraTTS.Web.Services
                         NoiseScale = noiseScale,
                         Temperature = temperature,
                         TopK = topK,
+                        RepetitionPenalty = repetitionPenalty,
+                        TopP = topP,
                         StreamingChunkSize = streamingChunkSize,
                         G2PPriorityMode = priorityMode,
                         Languages = languages,

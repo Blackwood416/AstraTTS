@@ -15,7 +15,8 @@ public sealed record GptStepInput(
     long YLen,
     int Idx,
     float[]? KNewDest = null,
-    float[]? VNewDest = null);
+    float[]? VNewDest = null,
+    float[]? LogitsDest = null);
 
 public sealed partial class SafetensorsGptStep
 {
@@ -63,6 +64,7 @@ public sealed partial class SafetensorsGptStep
         public float[][] VCaches = Array.Empty<float[]>();
         public float[][] KNews = Array.Empty<float[]>();
         public float[][] VNews = Array.Empty<float[]>();
+        public float[][] LogitsDests = Array.Empty<float[]>();
         public int[] WritePositions = Array.Empty<int>();
         public int[] ValidLens = Array.Empty<int>();
         public int[] Positions = Array.Empty<int>();
@@ -90,6 +92,7 @@ public sealed partial class SafetensorsGptStep
                 VCaches = new float[cap][];
                 KNews = new float[cap][];
                 VNews = new float[cap][];
+                LogitsDests = new float[cap][];
                 WritePositions = new int[cap];
                 ValidLens = new int[cap];
                 Positions = new int[cap];
@@ -234,29 +237,34 @@ public sealed partial class SafetensorsGptStep
     /// the leader and executes the batch directly (no dedicated coordinator thread).
     /// </summary>
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
-        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, default, BatchPriority.Normal);
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, default, BatchPriority.Normal);
 
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest)
-        => Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, default, BatchPriority.Normal);
+        => Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, null, default, BatchPriority.Normal);
 
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
-        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, cancellationToken, priority);
+        => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, cancellationToken, priority);
 
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest,
         CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+        => Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, null, cancellationToken, priority);
+
+    public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
+        float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
-        ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, out _, out _, out _);
+        ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest, out _, out _, out _);
         cancellationToken.ThrowIfCancellationRequested();
         if (!_batchEnabled)
-            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest);
+            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest);
 
         if (Volatile.Read(ref _batchDisposed) != 0)
             throw new ObjectDisposedException(nameof(SafetensorsGptStep));
 
-        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest), priority);
+        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest), priority);
         lock (_batchLock)
         {
             if (Volatile.Read(ref _batchDisposed) != 0)
@@ -436,7 +444,7 @@ public sealed partial class SafetensorsGptStep
                 var p = batch[0];
                 var input = p.Input;
                 var output = StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                    input.KNewDest, input.VNewDest);
+                    input.KNewDest, input.VNewDest, input.LogitsDest);
                 lock (_batchLock)
                 {
                     p.Result = output;
@@ -506,12 +514,12 @@ public sealed partial class SafetensorsGptStep
         {
             if (input == null) throw new ArgumentNullException(nameof(inputs), "batch item is null");
             ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                input.KNewDest, input.VNewDest, out _, out _, out _);
+                input.KNewDest, input.VNewDest, input.LogitsDest, out _, out _, out _);
         }
         if (inputs.Count == 1)
         {
             var x = inputs[0];
-            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx, x.KNewDest, x.VNewDest) };
+            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx, x.KNewDest, x.VNewDest, x.LogitsDest) };
         }
         if (inputs.Count > _maxBatchSize || inputs.Count > 4)
             throw new ArgumentOutOfRangeException(nameof(inputs), $"batch size {inputs.Count} exceeds supported maximum ({Math.Min(_maxBatchSize, 4)})");
@@ -519,7 +527,7 @@ public sealed partial class SafetensorsGptStep
     }
 
     private static void ValidateStepInput(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        float[]? kNewDest, float[]? vNewDest, out int writePos, out int validLen, out int pos)
+        float[]? kNewDest, float[]? vNewDest, float[]? logitsDest, out int writePos, out int validLen, out int pos)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -531,6 +539,8 @@ public sealed partial class SafetensorsGptStep
             throw new ArgumentException($"kNewDest must contain {expectedNew} floats, got {kNewDest.Length}", nameof(kNewDest));
         if (vNewDest != null && vNewDest.Length != expectedNew)
             throw new ArgumentException($"vNewDest must contain {expectedNew} floats, got {vNewDest.Length}", nameof(vNewDest));
+        if (logitsDest != null && logitsDest.Length != PredictVocab)
+            throw new ArgumentException($"logitsDest must contain {PredictVocab} floats, got {logitsDest.Length}", nameof(logitsDest));
         if (token < 0 || token >= AudioVocab)
             throw new ArgumentOutOfRangeException(nameof(token), $"token {token} out of range [0, {AudioVocab})");
         if (xLen < 0 || yLen < 0 || idx < 0)
@@ -561,11 +571,12 @@ public sealed partial class SafetensorsGptStep
             {
                 var input = inputs[b];
                 ValidateStepInput(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                    input.KNewDest, input.VNewDest, out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
+                    input.KNewDest, input.VNewDest, input.LogitsDest, out ws.WritePositions[b], out ws.ValidLens[b], out ws.Positions[b]);
                 ws.KCaches[b] = input.KCache;
                 ws.VCaches[b] = input.VCache;
                 ws.KNews[b] = input.KNewDest ?? new float[Layers * Hidden];
                 ws.VNews[b] = input.VNewDest ?? new float[Layers * Hidden];
+                ws.LogitsDests[b] = input.LogitsDest ?? new float[PredictVocab];
             }
 
             _pool.BeginSession();
@@ -653,6 +664,8 @@ public sealed partial class SafetensorsGptStep
                         var topkIndices = new long[TopK];
                         int usedBase = b * PredictVocab;
                         int logitBase = b * PredictVocab;
+                        var logitsOut = ws.LogitsDests[b];
+                        Array.Copy(ws.LogitsBuf, logitBase, logitsOut, 0, PredictVocab);
                         Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
                         for (int k = 0; k < TopK; k++)
                         {
@@ -679,6 +692,7 @@ public sealed partial class SafetensorsGptStep
                             KNew = ws.KNews[b],
                             VNew = ws.VNews[b],
                             WriteIdx = ws.WritePositions[b],
+                            Logits = logitsOut,
                         };
                     }
                 });
@@ -690,6 +704,7 @@ public sealed partial class SafetensorsGptStep
                 Array.Clear(ws.VCaches, 0, B);
                 Array.Clear(ws.KNews, 0, B);
                 Array.Clear(ws.VNews, 0, B);
+                Array.Clear(ws.LogitsDests, 0, B);
             }
         }
 
