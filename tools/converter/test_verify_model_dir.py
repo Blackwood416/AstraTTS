@@ -908,6 +908,71 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertTrue(captured_kwargs.get("check_values"))
         self.assertFalse(captured_kwargs.get("strict"))
 
+        # Explicit strict overrides work on both V2 (with and without provenance) and V5.
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(model_dir, fmt="v2", verify=True, strict=False)
+        self.assertFalse(captured_kwargs.get("strict"))
+
+        captured_kwargs.clear()
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+            native_safetensors, "convert_part"
+        ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            native_safetensors.convert_model(legacy_dir, fmt="v2", verify=True, strict=True)
+        self.assertTrue(captured_kwargs.get("strict"))
+
+        # V5 directory defaults to strict=True, and honors explicit strict=False / strict=True overrides.
+        v5_dir = make_model_dir(self.root / "src_hash_v5", "v5", include_bert=True)
+        for strict_arg, expected_strict in ((None, True), (False, False), (True, True)):
+            captured_kwargs.clear()
+            with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("dummy")), mock.patch.object(
+                native_safetensors, "convert_part"
+            ), mock.patch.object(verifier, "verify_model_dir", side_effect=spy_verify), contextlib.redirect_stdout(
+                io.StringIO()
+            ):
+                if strict_arg is None:
+                    native_safetensors.convert_model(v5_dir, fmt="v5", verify=True)
+                else:
+                    native_safetensors.convert_model(v5_dir, fmt="v5", verify=True, strict=strict_arg)
+            self.assertTrue(captured_kwargs.get("check_sources"))
+            self.assertTrue(captured_kwargs.get("check_values"))
+            self.assertEqual(captured_kwargs.get("strict"), expected_strict)
+
+    def test_native_converter_v5_strict_gate_blocks_missing_parity_by_default(self) -> None:
+        import native_safetensors
+
+        # V5 directory missing export_options fails under default strict=True, passes under strict=False.
+        cfg_no_opts = make_v5_config()
+        cfg_no_opts.pop("export_options", None)
+        no_opts_dir = make_model_dir(self.root / "v5_gate_no_opts", "v5", include_bert=True, config=cfg_no_opts)
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
+                mock.patch.object(native_safetensors, "convert_part"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "export_options missing"):
+                native_safetensors.convert_model(no_opts_dir, fmt="v5", verify=True)
+            outputs = native_safetensors.convert_model(no_opts_dir, fmt="v5", verify=True, strict=False)
+        self.assertEqual(len(outputs), len(native_safetensors.V5_PARTS))
+
+        # V5 directory with partial numeric_check subgraphs fails by default, passes under strict=False.
+        cfg_partial = make_v5_config()
+        cfg_partial["export_options"]["numeric_check"] = {"cfm_step_80": 0.001}
+        partial_dir = make_model_dir(self.root / "v5_gate_partial_nc", "v5", include_bert=True, config=cfg_partial)
+
+        with mock.patch.object(native_safetensors, "resolve_source", return_value=Path("nonexistent_src")), \
+                mock.patch.object(native_safetensors, "convert_part"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "missing V5 ONNX Runtime parity keys"):
+                native_safetensors.convert_model(partial_dir, fmt="v5", verify=True)
+            outputs = native_safetensors.convert_model(partial_dir, fmt="v5", verify=True, strict=False)
+        self.assertEqual(len(outputs), len(native_safetensors.V5_PARTS))
+
     def test_extractor_structural_and_finite_guards(self) -> None:
         import importlib
         import types

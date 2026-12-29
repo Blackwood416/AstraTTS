@@ -1278,6 +1278,9 @@ def main(argv: list[str] | None = None):
                 verify=not args.skip_verify,
                 allow_unsafe_pickle=args.allow_unsafe_pickle,
                 allow_unverified_export=args.no_verify,
+                # V5 verification defaults to strict; --no_verify must opt out explicitly
+                # so allow_unverified_export can accept an intentionally unverified export.
+                strict=(False if args.no_verify else None),
             )
         return
 

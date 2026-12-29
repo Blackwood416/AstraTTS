@@ -235,6 +235,7 @@ class NativeSafetensorsOrchestrationTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("ERROR", stderr.getvalue())
 
+
     def test_detect_format_nested_model_version_and_malformed_config(self) -> None:
         for name, version, expected in (
             ("nested_v2", "v2ProPlus", "v2"),
@@ -343,6 +344,35 @@ class NativeSafetensorsOrchestrationTests(unittest.TestCase):
         cmds_by_script = {Path(call[0][0][1]).name: call[0][0] for call in mock_run.call_args_list}
         self.assertNotIn("--allow-unsafe-pickle", cmds_by_script["ssl_safetensors.py"])
         self.assertIn("--allow-unsafe-pickle", cmds_by_script["v5_vocoder_safetensors.py"])
+
+    def test_main_cli_strict_flags(self) -> None:
+        model_dir = self.root / "strict_cli_model"
+        model_dir.mkdir()
+
+        # Default (neither --strict nor --no-strict) forwards strict=None.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v5"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(mock_conv.call_args.kwargs["strict"])
+
+        # --strict forwards strict=True.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v2", "--strict"])
+        self.assertEqual(rc, 0)
+        self.assertIs(mock_conv.call_args.kwargs["strict"], True)
+
+        # --no-strict forwards strict=False.
+        with mock.patch.object(native_safetensors, "convert_model", return_value=[]) as mock_conv:
+            rc = native_safetensors.main(["--model-dir", str(model_dir), "--format", "v5", "--no-strict"])
+        self.assertEqual(rc, 0)
+        self.assertIs(mock_conv.call_args.kwargs["strict"], False)
+
+        # Passing both --strict and --no-strict fails argument parsing.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                native_safetensors.main(["--model-dir", str(model_dir), "--strict", "--no-strict"])
+        self.assertEqual(ctx.exception.code, 2)
+
 
 
 class V5ConverterDeprecationTests(unittest.TestCase):
