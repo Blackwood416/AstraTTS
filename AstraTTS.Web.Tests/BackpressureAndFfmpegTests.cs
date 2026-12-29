@@ -383,30 +383,12 @@ namespace AstraTTS.Web.Tests
 
             ProcessStartInfo CreateFakeFfmpeg(int sampleRate, string format)
             {
-                if (OperatingSystem.IsWindows())
+                return SubprocessTestHarness.CreateDirectStartInfo(new SubprocessStubOptions
                 {
-                    return new ProcessStartInfo
-                    {
-                        FileName = "cmd.exe",
-                        Arguments = "/c \"ping -n 2 127.0.0.1 >nul & echo ID3FAKE\"",
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                }
-
-                return new ProcessStartInfo
-                {
-                    FileName = "/bin/sh",
-                    ArgumentList = { "-c", "cat >/dev/null; sleep 0.15; printf 'ID3FAKE'" },
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
+                    DrainStdin = true,
+                    SleepMs = 150,
+                    StdoutText = "ID3FAKE"
+                });
             }
 
             var tasks = Enumerable.Range(0, 6).Select(_ => Task.Run(async () =>
@@ -456,30 +438,12 @@ namespace AstraTTS.Web.Tests
             string pidFile = Path.Combine(res.Root, "child.pid");
             ProcessStartInfo CreateLongRunningFakeFfmpeg(int sampleRate, string format)
             {
-                if (OperatingSystem.IsWindows())
+                return SubprocessTestHarness.CreateDirectStartInfo(new SubprocessStubOptions
                 {
-                    return new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        ArgumentList = { "-NoProfile", "-Command", $"$PID | Set-Content -Path '{pidFile}'; Start-Sleep -Seconds 30" },
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                }
-
-                return new ProcessStartInfo
-                {
-                    FileName = "/bin/sh",
-                    ArgumentList = { "-c", $"echo $$ > '{pidFile}'; exec sleep 30" },
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
+                    PidFile = pidFile,
+                    DrainStdin = true,
+                    SleepMs = 30_000
+                });
             }
 
             using var abortCts = new CancellationTokenSource();
@@ -493,41 +457,38 @@ namespace AstraTTS.Web.Tests
                 ControllerContext = new ControllerContext { HttpContext = http }
             };
 
+            int childPid = 0;
             var speechTask = ctrl.Speech(new OpenAISpeechRequest { Input = "hello", ResponseFormat = "mp3" });
 
-            // Wait for the child process to write its PID file.
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            int childPid = -1;
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(pidFile))
-                {
-                    string text = File.ReadAllText(pidFile).Trim();
-                    if (int.TryParse(text, out childPid) && childPid > 0)
-                        break;
-                }
-                await Task.Delay(10);
-            }
-            Assert.True(childPid > 0, "Child process did not start within timeout.");
-
-            abortCts.Cancel();
-            var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.IsType<EmptyResult>(result);
-            Assert.Equal(499, http.Response.StatusCode);
-            Assert.Equal(0, limiter.ActiveCount);
-
-            // Verify child process is terminated.
-            bool stillRunning = false;
             try
             {
-                using var p = Process.GetProcessById(childPid);
-                stillRunning = !p.HasExited;
+                childPid = await SubprocessTestHarness.WaitForPidFileAsync(pidFile, TimeSpan.FromSeconds(10));
+                Assert.True(childPid > 0, "Child process did not start within timeout.");
+
+                abortCts.Cancel();
+                var result = await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(499, http.Response.StatusCode);
+                Assert.Equal(0, limiter.ActiveCount);
+
+                Assert.True(
+                    await SubprocessTestHarness.WaitForProcessExitAsync(childPid, TimeSpan.FromSeconds(5)),
+                    $"Child process {childPid} should have been terminated on cancellation.");
             }
-            catch (ArgumentException)
+            finally
             {
-                stillRunning = false;
+                if (!abortCts.IsCancellationRequested)
+                    abortCts.Cancel();
+                try
+                {
+                    await speechTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Best-effort drain on test failure.
+                }
+                SubprocessTestHarness.TryKillProcessTree(childPid);
             }
-            Assert.False(stillRunning, $"Child process {childPid} should have been terminated on cancellation.");
         }
 
         [Fact]
