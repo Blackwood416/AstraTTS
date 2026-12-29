@@ -44,5 +44,18 @@ const Dashboard = {
         document.getElementById('stat-default-id').textContent = defaultAvatarId;
         document.getElementById('stat-resources-dir').textContent = App.getProp(App.state.config, 'resourcesDir') || '--';
         document.getElementById('stat-v2-enabled').textContent = isV2 === null ? '--' : (isV2 ? '已开启' : '未开启 (V1)');
+        const accelEl = document.getElementById('stat-accelerator');
+        if (accelEl) {
+            if (isV2 === false) {
+                accelEl.textContent = '-- (V1 ONNX)';
+            } else {
+                const accelerator = App.getProp(App.state.info, 'accelerator') || '--';
+                const precision = App.getProp(App.state.info, 'vulkanPrecision');
+                const device = App.getProp(App.state.info, 'device');
+                accelEl.textContent = accelerator
+                    + (precision ? ` / ${precision}` : '')
+                    + (device ? ` · ${device}` : '');
+            }
+        }
     }
 };

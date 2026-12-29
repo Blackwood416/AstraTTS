@@ -144,7 +144,15 @@ namespace AstraTTS.Core.Frontend.G2P
 
                     if (lang == Language.Chinese)
                     {
-                        result = _chineseG2P.Process(segment, priorityMode);
+                        // 去掉跨语种边界处被归入中文段的纯空白，避免 ChineseG2P 在段首/段尾
+                        // 产出多余 SP（中英间有空格/无空格应得到一致的音素序列，且不出现 SP SP）。
+                        string chineseSegment = segment.Trim();
+                        if (chineseSegment.Length == 0)
+                        {
+                            prevLang = Language.Chinese;
+                            continue;
+                        }
+                        result = _chineseG2P.Process(chineseSegment, priorityMode);
                         phoneLang = PhoneLanguage.Chinese;
                         prevLang = Language.Chinese;
                     }
@@ -154,7 +162,7 @@ namespace AstraTTS.Core.Frontend.G2P
                         bool letterInCjkContext = IsSingleLetterInCjkContext(subSegments, si, prevLang);
                         if (prevLang == Language.Chinese || prevLang == Language.Japanese)
                         {
-                            if (!letterInCjkContext)
+                            if (!letterInCjkContext && ShouldInsertCrossLanguageSp(allPhones))
                             {
                                 allPhones.Add("SP");
                                 allWord2Ph.Add(1);
@@ -177,15 +185,21 @@ namespace AstraTTS.Core.Frontend.G2P
                         }
                         else
                         {
-                            if (prevLang.HasValue && prevLang != Language.Japanese)
+                            if (prevLang.HasValue && prevLang != Language.Japanese && ShouldInsertCrossLanguageSp(allPhones))
                             {
                                 allPhones.Add("SP");
                                 allWord2Ph.Add(1);
                                 languageTags.Add(PhoneLanguage.Other);
                             }
+                            string japaneseSegment = segment.Trim();
+                            if (japaneseSegment.Length == 0)
+                            {
+                                prevLang = Language.Japanese;
+                                continue;
+                            }
                             if (DebugMode)
-                                Console.WriteLine($"[MixedG2P] Using Japanese processor for: '{segment}'");
-                            result = _japaneseG2P.Process(segment, priorityMode);
+                                Console.WriteLine($"[MixedG2P] Using Japanese processor for: '{japaneseSegment}'");
+                            result = _japaneseG2P.Process(japaneseSegment, priorityMode);
                             phoneLang = PhoneLanguage.Japanese;
                         }
                         prevLang = Language.Japanese;
@@ -290,6 +304,13 @@ namespace AstraTTS.Core.Frontend.G2P
         }
 
         internal enum Language { Chinese, English, Japanese, Han, Numeric, Punctuation, Symbol, Other }
+
+        private static bool ShouldInsertCrossLanguageSp(List<string> allPhones)
+        {
+            if (allPhones.Count == 0) return false;
+            string last = allPhones[^1];
+            return last != "SP" && !Symbols.Punctuation.Contains(last);
+        }
 
         private static bool IsJapaneseLanguageCode(string? langCode)
         {

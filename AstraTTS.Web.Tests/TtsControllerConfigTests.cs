@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
@@ -497,6 +498,25 @@ namespace AstraTTS.Web.Tests
             }
 
             Assert.True(logger.Entries.Count(e => e.Level == LogLevel.Error && e.Exception?.Message.Contains("Simulated reload failure") == true) >= 3);
+        }
+
+        [Fact]
+        public void BuildRedactedConfigResponse_IncludesV2AcceleratorAndVulkanFieldsInCamelCase()
+        {
+            var config = new TTSConfig
+            {
+                V2Accelerator = "vulkan",
+                VulkanPrecision = "fp16",
+                VulkanFallbackToCpu = false,
+                VulkanDeviceIndex = 1
+            };
+
+            var json = TtsController.BuildRedactedConfigResponse(config);
+
+            Assert.Equal("vulkan", json["v2Accelerator"]?.GetValue<string>());
+            Assert.Equal("fp16", json["vulkanPrecision"]?.GetValue<string>());
+            Assert.False(json["vulkanFallbackToCpu"]?.GetValue<bool>());
+            Assert.Equal(1, json["vulkanDeviceIndex"]?.GetValue<int>());
         }
 
         [Fact]

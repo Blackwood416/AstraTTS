@@ -505,8 +505,9 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException(
                     $"KV Cache 容量 {kvCapacity} 不足以容纳参考音素 {refPhoneLen} + 参考语义 token {promptCodeLen}（剩余预算 {availableBudget} <= 16）");
             }
-            // 每个目标音素除自身占用 1 槽外，预留 ~4 倍自回归语义 token 空间，并始终保证至少 16 步自回归余量。
-            return Math.Max(1, Math.Min(availableBudget - 16, availableBudget / 5));
+            // 每个目标音素自身占用 1 槽，另预留约 4 倍自回归语义 token 空间；
+            // 使用 /6 而非 /5 留出约 17% 安全余量，避免正常长句生成到 KV Cache 上限附近才截断。
+            return Math.Max(1, Math.Min(availableBudget - 16, availableBudget / 6));
         }
 
         private static readonly char[] SecondarySplitPunctuation =
@@ -809,6 +810,99 @@ namespace AstraTTS.Core.Core
             return new ReferenceState(avatar.Id, reference.Id, refPhoneIds, refBert, promptCodes, referSpec, svEmb, v5Prompt);
         }
 
+        private static AudioQualityThresholds BuildQualityThresholds(TTSConfig.InferenceConfig quality)
+        {
+            int maxSilence = quality.QualityGuardMaxSilenceMs > 0 ? quality.QualityGuardMaxSilenceMs : int.MaxValue;
+            int noiseMs = quality.QualityGuardNoiseCollapseMs > 0 ? quality.QualityGuardNoiseCollapseMs : int.MaxValue;
+            int sibilanceMs = quality.QualityGuardSibilanceMs > 0 ? quality.QualityGuardSibilanceMs : int.MaxValue;
+            return new AudioQualityThresholds
+            {
+                MaxSilenceMs = maxSilence,
+                NoiseCollapseDurationMs = noiseMs,
+                SibilanceDurationMs = sibilanceMs
+            };
+        }
+
+        private (float[] Audio, int TokenCount) SynthesizeNonStreamingChunkWithQuality(
+            ReferenceState reference, float[,] refBert2D,
+            G2PResult res, long[] phoneIds, float[,] bertFeat,
+            TtsOptions options, TTSConfig.InferenceConfig quality,
+            bool qualityEnabled, int maxQualityRetries,
+            CancellationToken cancellationToken)
+        {
+            float attemptTemperature = options.Temperature;
+            int attemptTopK = options.TopK;
+            int attempts = qualityEnabled ? maxQualityRetries + 1 : 1;
+            float[] bestAudio = Array.Empty<float>();
+            int bestTokens = 0;
+
+            for (int attempt = 0; attempt < attempts; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var semanticTokens = _engine.InferTokensWithQuality(
+                    reference.RefPhoneIds, refBert2D,
+                    phoneIds, ConvertTo2D(bertFeat),
+                    reference.PromptCodes,
+                    res.LanguageTags,
+                    options,
+                    topK: attemptTopK,
+                    temperature: attemptTemperature,
+                    cancellationToken: cancellationToken,
+                    out string? tokenQualityStop,
+                    repetitionPenalty: options.RepetitionPenalty,
+                    topP: options.TopP);
+
+                var chunkAudio = _engine.RunSoVITS(
+                    semanticTokens,
+                    phoneIds,
+                    reference.ReferSpec,
+                    reference.SvEmb,
+                    options.NoiseScale,
+                    options.Speed,
+                    options.SampleSteps,
+                    options.CfgRate,
+                    v5Prompt: reference.V5Prompt,
+                    cancellationToken: cancellationToken);
+
+                bestAudio = chunkAudio;
+                bestTokens = semanticTokens.Length;
+                if (!qualityEnabled)
+                    break;
+
+                var thresholds = BuildQualityThresholds(quality);
+                var metrics = AudioQualityAnalyzer.Analyze(chunkAudio, _engine.SamplingRate, thresholds);
+                string? reason = tokenQualityStop;
+                if (reason == null && metrics.NoiseCollapseDetected) reason = "NoiseCollapse";
+                else if (reason == null && metrics.SibilanceDetected) reason = "Sibilance";
+                else if (reason == null && metrics.ExcessiveSilenceDetected) reason = "ExcessiveSilence";
+
+                if (reason == null)
+                    break;
+
+                Console.WriteLine($"[V2] ⚠️ 质量门禁: reason={reason}, attempt={attempt + 1}/{attempts}, tokens={semanticTokens.Length}, " +
+                                  $"dur={metrics.DurationMs:F0}ms, maxSil={metrics.MaxSilenceMs:F0}ms, hf={metrics.MaxHighFreqRatio:F2}, " +
+                                  $"zcr={metrics.MaxZcr:F2}, rms={metrics.OverallRms:F4}");
+                if (attempt + 1 >= attempts)
+                    break;
+
+                // 退火扰动：复读/静音偏多时略升温度并放宽 topK；噪声坍缩/擦音偏多时略降温度。
+                if (metrics.NoiseCollapseDetected || metrics.SibilanceDetected)
+                    attemptTemperature = Math.Max(0.1f, attemptTemperature - 0.1f);
+                else
+                {
+                    attemptTemperature = Math.Min(1.0f, attemptTemperature + 0.15f);
+                    attemptTopK = Math.Min(20, attemptTopK + 4);
+                }
+            }
+
+            if (qualityEnabled && bestAudio.Length > 0)
+            {
+                var gate = new AudioQualityGate(_engine.SamplingRate, BuildQualityThresholds(quality));
+                bestAudio = gate.Process(bestAudio);
+            }
+            return (bestAudio, bestTokens);
+        }
+
         public Task<TtsResult> PredictAsync(string text, TtsOptions options)
             => PredictAsync(text, options, CancellationToken.None);
 
@@ -848,6 +942,11 @@ namespace AstraTTS.Core.Core
                 var audioUnits = new List<(float[] Audio, AudioBoundaryKind BoundaryBefore)>();
                 int totalTokens = 0;
                 AudioBoundaryKind pendingBoundary = AudioBoundaryKind.None;
+                var quality = _config?.Inference ?? new TTSConfig.InferenceConfig();
+                bool qualityEnabled = quality.EnableQualityGuards;
+                int maxQualityRetries = qualityEnabled && quality.QualityGuardAutoRetry
+                    ? Math.Clamp(quality.QualityGuardMaxRetries, 0, 5)
+                    : 0;
 
                 for (int sentenceIdx = 0; sentenceIdx < sentences.Count; sentenceIdx++)
                 {
@@ -866,31 +965,9 @@ namespace AstraTTS.Core.Core
                             pendingBoundary = AudioBoundaryStitcher.CombineBoundary(pendingBoundary, AudioBoundaryKind.SubChunk);
 
                         cancellationToken.ThrowIfCancellationRequested();
-                        var semanticTokens = _engine.InferTokens(
-                            reference.RefPhoneIds, refBert2D,
-                            phoneIds, ConvertTo2D(bertFeat),
-                            reference.PromptCodes,
-                            res.LanguageTags,
-                            options,
-                            topK: options.TopK,
-                            temperature: options.Temperature,
-                            cancellationToken: cancellationToken,
-                            repetitionPenalty: options.RepetitionPenalty,
-                            topP: options.TopP
-                        );
-
-                        var chunkAudio = _engine.RunSoVITS(
-                            semanticTokens,
-                            phoneIds,
-                            reference.ReferSpec,
-                            reference.SvEmb,
-                            options.NoiseScale,
-                            options.Speed,
-                            options.SampleSteps,
-                            options.CfgRate,
-                            v5Prompt: reference.V5Prompt,
-                            cancellationToken: cancellationToken
-                        );
+                        var (chunkAudio, chunkTokens) = SynthesizeNonStreamingChunkWithQuality(
+                            reference, refBert2D, res, phoneIds, bertFeat,
+                            options, quality, qualityEnabled, maxQualityRetries, cancellationToken);
 
                         if (chunkAudio.Length > 0)
                         {
@@ -900,7 +977,7 @@ namespace AstraTTS.Core.Core
                             audioUnits.Add((chunkAudio, boundaryBefore));
                             pendingBoundary = AudioBoundaryKind.None;
                         }
-                        totalTokens += semanticTokens.Length;
+                        totalTokens += chunkTokens;
                     }
                 }
 
@@ -949,6 +1026,13 @@ namespace AstraTTS.Core.Core
             using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             CancellationToken streamToken = streamCts.Token;
 
+            var quality = _config?.Inference ?? new TTSConfig.InferenceConfig();
+            bool qualityEnabled = quality.EnableQualityGuards;
+            AudioQualityGate? audioGate = qualityEnabled
+                ? new AudioQualityGate(_engine.SamplingRate, BuildQualityThresholds(quality))
+                : null;
+            bool qualityStopped = false;
+
             Task<PreparedStreamChunk?>? lookaheadTask = null;
             try
             {
@@ -995,13 +1079,32 @@ namespace AstraTTS.Core.Core
                     {
                         if (chunk.Length > 0)
                         {
-                            currentProducedAudio = true;
-                            float[] ready = stitcher.WriteChunk(chunk, holdBackTail: mayHaveNext);
-                            if (ready.Length > 0)
+                            float[] gatedChunk = audioGate != null ? audioGate.Process(chunk) : chunk;
+                            if (audioGate != null && audioGate.ShouldStop)
                             {
-                                yield return ready;
+                                var metrics = audioGate.GetMetrics();
+                                string reason = metrics.NoiseCollapseDetected ? "NoiseCollapse" : "Sibilance";
+                                Console.WriteLine($"[V2] ⚠️ 流式质量门禁: reason={reason}, dur={metrics.DurationMs:F0}ms, " +
+                                                  $"hf={metrics.MaxHighFreqRatio:F2}, zcr={metrics.MaxZcr:F2}, rms={metrics.OverallRms:F4}");
+                                qualityStopped = true;
+                                break;
+                            }
+                            if (gatedChunk.Length > 0)
+                            {
+                                currentProducedAudio = true;
+                                float[] ready = stitcher.WriteChunk(gatedChunk, holdBackTail: mayHaveNext);
+                                if (ready.Length > 0)
+                                {
+                                    yield return ready;
+                                }
                             }
                         }
+                    }
+
+                    if (qualityStopped)
+                    {
+                        streamCts.Cancel();
+                        break;
                     }
 
                     PreparedStreamChunk? next;

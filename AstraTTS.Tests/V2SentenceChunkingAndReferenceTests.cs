@@ -215,12 +215,16 @@ namespace AstraTTS.Tests
             public string ComputeBackend => "fake";
             public int CallCount { get; private set; }
             public readonly List<int> TextLengths = new();
+            public Func<long[], float[]>? SynthesizeAudioFactory { get; set; }
+            public Func<long[], bool, float[]>? StreamAudioFactory { get; set; }
 
             public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
                 float[]? svEmb, float noiseScale)
             {
                 CallCount++;
                 TextLengths.Add(textSeq.Length);
+                if (SynthesizeAudioFactory != null)
+                    return SynthesizeAudioFactory(codes);
                 int tag = CallCount;
                 var pcm = new float[codes.Length * 4];
                 Array.Fill(pcm, tag);
@@ -232,15 +236,22 @@ namespace AstraTTS.Tests
             {
                 CallCount++;
                 TextLengths.Add(textSeq.Length);
-                return new RecordingVitsStream(CallCount);
+                return new RecordingVitsStream(CallCount, StreamAudioFactory);
             }
 
             private sealed class RecordingVitsStream : IVitsStream
             {
                 private readonly int _tag;
-                public RecordingVitsStream(int tag) => _tag = tag;
+                private readonly Func<long[], bool, float[]>? _factory;
+                public RecordingVitsStream(int tag, Func<long[], bool, float[]>? factory)
+                {
+                    _tag = tag;
+                    _factory = factory;
+                }
                 public float[] Push(long[] newCodes, bool isFinal)
                 {
+                    if (_factory != null)
+                        return _factory(newCodes, isFinal);
                     if (newCodes.Length == 0) return Array.Empty<float>();
                     var pcm = new float[newCodes.Length * 4];
                     Array.Fill(pcm, _tag);
@@ -711,11 +722,119 @@ namespace AstraTTS.Tests
         [Fact]
         public void ComputeMaxTargetPhones_LeavesSafeAutoregressiveHeadroom()
         {
-            // 1024 - 40 - 150 - 8 = 826 -> 826 / 5 = 165
-            Assert.Equal(165, TtsEngineV2.ComputeMaxTargetPhones(1024, 40, 150));
+            // 1024 - 40 - 150 - 8 = 826 -> 826 / 6 = 137（/6 预留约 17% 自回归余量，避免撞到 KV Cache 上限）
+            Assert.Equal(137, TtsEngineV2.ComputeMaxTargetPhones(1024, 40, 150));
 
             // 极限预算 1024 - 10 - 990 - 8 = 16 -> 不足以留出 16 步余量 + 至少 1 音素
             Assert.Throws<InvalidOperationException>(() => TtsEngineV2.ComputeMaxTargetPhones(1024, 10, 990));
+        }
+
+        private static float[] MakeSinePcm(int sampleRate, double seconds, double frequency = 440, double amplitude = 0.2)
+        {
+            int count = (int)(sampleRate * seconds);
+            var pcm = new float[count];
+            for (int i = 0; i < count; i++)
+                pcm[i] = (float)(amplitude * Math.Sin(2 * Math.PI * frequency * i / sampleRate));
+            return pcm;
+        }
+
+        private static float[] MakeNoiseCollapsePcm(int sampleRate, double seconds, int seed = 123)
+        {
+            int count = (int)(sampleRate * seconds);
+            var pcm = new float[count];
+            var rng = new Random(seed);
+            for (int i = 0; i < count; i++)
+                pcm[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * 0.03);
+            return pcm;
+        }
+
+        [Fact]
+        public async Task PredictAsync_ExcessiveSilenceInChunk_IsCappedByQualityGate()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts-v2-qg-silence-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var (tts, _, sovits) = CreateFakePipelineEngine(tempDir, tokensPerChunk: 12);
+                using (tts)
+                {
+                    var speech = MakeSinePcm(32000, 1.0);
+                    var silence = new float[32000 * 6];
+                    var raw = speech.Concat(silence).ToArray();
+                    sovits.SynthesizeAudioFactory = _ => raw;
+
+                    var result = await tts.PredictAsync("你好", new TtsOptions { Speed = 1.0f });
+
+                    // Default MaxSilenceMs=2000 -> 1s speech + 2s capped silence = ~3s, not 7s.
+                    Assert.InRange(result.Audio.Length, 32000 * 2 + 1000, 32000 * 3 + 2000);
+                    Assert.True(result.Audio.Length < raw.Length - 32000 * 2,
+                        $"Expected excessive silence to be trimmed, raw={raw.Length}, gated={result.Audio.Length}");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictAsync_NoiseCollapse_RetriesWithAdjustedParams_WhenAutoRetryEnabled()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts-v2-qg-retry-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var (tts, _, sovits) = CreateFakePipelineEngine(tempDir, tokensPerChunk: 12);
+                using (tts)
+                {
+                    var config = GetPrivateField<TTSConfig>(tts, "_config");
+                    config.Inference.EnableQualityGuards = true;
+                    config.Inference.QualityGuardAutoRetry = true;
+                    config.Inference.QualityGuardMaxRetries = 1;
+
+                    var noisy = MakeNoiseCollapsePcm(32000, 1.0);
+                    var clean = MakeSinePcm(32000, 1.0);
+                    int calls = 0;
+                    sovits.SynthesizeAudioFactory = _ => Interlocked.Increment(ref calls) == 1 ? noisy : clean;
+
+                    var result = await tts.PredictAsync("你好", new TtsOptions { Speed = 1.0f, Temperature = 0.5f, TopK = 6 });
+
+                    Assert.Equal(2, Volatile.Read(ref calls));
+                    Assert.Equal(clean.Length, result.Audio.Length);
+                    Assert.True(result.Audio.Length > 0);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        [Fact]
+        public async Task PredictStreamAsync_ExcessiveSilenceInStream_IsTrimmedByQualityGate()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts-v2-qg-stream-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var (tts, _, sovits) = CreateFakePipelineEngine(tempDir, tokensPerChunk: 12);
+                using (tts)
+                {
+                    var speech = MakeSinePcm(32000, 1.0);
+                    var silence = new float[32000 * 5];
+                    var raw = speech.Concat(silence).ToArray();
+                    int pushes = 0;
+                    sovits.StreamAudioFactory = (_, _) => Interlocked.Increment(ref pushes) == 1 ? raw : Array.Empty<float>();
+
+                    int total = 0;
+                    await foreach (var chunk in tts.PredictStreamAsync("你好", new TtsOptions { Speed = 1.0f }))
+                        total += chunk.Length;
+
+                    Assert.True(total > 32000, $"Expected speech to remain, total={total}");
+                    Assert.True(total < 32000 * 4, $"Expected excessive stream silence to be trimmed, total={total}");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
         }
 
         // ============================================================

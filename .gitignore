@@ -150,3 +150,7 @@ config.v5*.yaml
 
 test_outputs/
 tools/__pycache__/
+
+# Local Stitch Loop CLI workspace config/wiki
+.stitch/
+.stitch.json

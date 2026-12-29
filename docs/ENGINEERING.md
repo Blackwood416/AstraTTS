@@ -358,3 +358,15 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    GitHub Actions 三平台标准 CI 与手动 macOS ARM64 真实模型 CI（V5/V2/流式 CLI + 真实权重单测）；
    真实模型 job 为按需手动（约 4.9GB 下载、约 11 分钟），MoltenVK GPU 数值验收与 Intel Mac V1 ORT
    原生库仍未覆盖，详见 `docs/MACOS_CI.md`。
+
+## 6. Issue #162 修复记录
+
+- **G2P 混排/缩写**：`MixedLanguageG2P` 在中文/日文段边界裁剪纯空白并阻止重复跨语种 `SP`（中英间有/无空格
+  音素序列一致，无 `SP SP`）；`EnglishG2P` 仅对相邻已拼读/已知技术缩写插入单个 `SP`，普通英文词间保持无 SP。
+- **V2 合成质量守护**：新增 `SemanticTokenGuard` + `AudioQualityAnalyzer` / `AudioQualityGate`，提供重复/EOS
+  早停、长静音裁剪、高频噪声坍缩与超长擦音检测，以及可选自动重试；`ComputeMaxTargetPhones` 预算由 `/5`
+  收紧为 `/6`；详见 `docs/PERFORMANCE_V2.md` §44。
+- **发布打包与 WebUI**：`publish.ps1` 仅复制 `tools/converter`（排除 `tools/seed_eval` 等评测/构建产物）；
+  控制中心新增 `V2Accelerator` / `VulkanPrecision` / `VulkanFallbackToCpu` 配置，旧标题改为
+  “V1 兼容与线程优化（ONNX）”；默认 `V2Accelerator` 保持 `cpu` 并在启动日志/模板/UI 中提示 `auto`/`vulkan`。
+- **日志与 CLI**：`custom_dict` 跳过日志按语言+路径只打印一次；`--help` 明确 `--g2p-dump <text>` 位置参数语义。

@@ -76,6 +76,48 @@ namespace AstraTTS.Web.Services
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(config.V2Accelerator))
+            {
+                var accel = config.V2Accelerator.Trim().ToLowerInvariant();
+                if (accel != "cpu" && accel != "auto" && accel != "vulkan")
+                {
+                    error = "V2Accelerator must be one of: cpu, auto, vulkan.";
+                    return false;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(config.VulkanPrecision))
+            {
+                var precision = config.VulkanPrecision.Trim().ToLowerInvariant();
+                if (precision != "f32" && precision != "fp16" && precision != "auto")
+                {
+                    error = "VulkanPrecision must be one of: f32, fp16, auto.";
+                    return false;
+                }
+            }
+
+            var inference = config.Inference ?? new TTSConfig.InferenceConfig();
+            if (inference.QualityGuardMaxSilenceMs < 0 || inference.QualityGuardMaxSilenceMs > 30000)
+            {
+                error = "Inference.QualityGuardMaxSilenceMs must be between 0 and 30000.";
+                return false;
+            }
+            if (inference.QualityGuardMaxIdenticalTokens < 0 || inference.QualityGuardMaxIdenticalTokens > 512)
+            {
+                error = "Inference.QualityGuardMaxIdenticalTokens must be between 0 and 512.";
+                return false;
+            }
+            if (inference.QualityGuardNoiseCollapseMs < 0 || inference.QualityGuardNoiseCollapseMs > 10000
+                || inference.QualityGuardSibilanceMs < 0 || inference.QualityGuardSibilanceMs > 10000)
+            {
+                error = "Inference quality guard anomaly durations must be between 0 and 10000 ms.";
+                return false;
+            }
+            if (inference.QualityGuardMaxRetries < 0 || inference.QualityGuardMaxRetries > 5)
+            {
+                error = "Inference.QualityGuardMaxRetries must be between 0 and 5.";
+                return false;
+            }
+
             if (config.Avatars != null)
             {
                 foreach (var avatar in config.Avatars)
