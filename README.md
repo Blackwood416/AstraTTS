@@ -113,7 +113,7 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 - **获取链接**: [https://pan.quark.cn/s/416fa9f65f3b](https://pan.quark.cn/s/416fa9f65f3b)
 - **提取码**: `y8Wx`
 
-#### 对于 Windows 用户 (`-win64.zip`)：
+#### 对于 Windows 用户 (`-win-x64.zip`)：
 1. **下载并解压** 整合包。
 2. **启动 Web 控制面板**: 运行 `astra-server.exe`。
 3. **访问界面**: 浏览器打开 `http://localhost:5000`。
@@ -121,8 +121,8 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
    - 在“音色库管理”页可上传参考音频并调整参数。
 4. **命令行单次播音**: 运行 `astra-cli.exe` 进行本地低延迟朗读。
 
-#### 对于 Linux 用户 (`-linux64.tar.gz`)：
-1. **下载并直接解压**: `tar -xzvf AstraTTS-v*-linux64.tar.gz`
+#### 对于 Linux 用户 (`-linux-x64.tar.gz`)：
+1. **下载并直接解压**: `tar -xzvf AstraTTS-v*-linux-x64.tar.gz`
 2. **初始化模型转换环境**: 
    - Linux 环境由于未内嵌数百 MB 的 Python 构建环境，需要手动初始化依赖。
    - 在解压后的根目录运行：`./init-env.sh` (此脚本将在 `tools/converter/.venv` 下自动搭建所需的轻量级虚拟环境)。

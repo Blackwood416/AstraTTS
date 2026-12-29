@@ -111,7 +111,7 @@ For users in mainland China, it is highly recommended to download the fully inte
 - **Download Link**: [https://pan.quark.cn/s/416fa9f65f3b](https://pan.quark.cn/s/416fa9f65f3b)
 - **Access Code**: `y8Wx`
 
-#### For Windows Users (`-win64.zip`):
+#### For Windows Users (`-win-x64.zip`):
 1. **Download and Extract** the integration package.
 2. **Start Web Dashboard**: Run `astra-server.exe`.
 3. **Access Interface**: Open `http://localhost:5000` in your browser.
@@ -119,8 +119,8 @@ For users in mainland China, it is highly recommended to download the fully inte
    - Use the "Avatars" tab to upload reference audios and tune parameters.
 4. **CLI Single Playback**: Run `astra-cli.exe` for local low-latency reading.
 
-#### For Linux Users (`-linux64.tar.gz`):
-1. **Download and Directly Extract**: `tar -xzvf AstraTTS-v*-linux64.tar.gz`
+#### For Linux Users (`-linux-x64.tar.gz`):
+1. **Download and Directly Extract**: `tar -xzvf AstraTTS-v*-linux-x64.tar.gz`
 2. **Initialize Converter Environment**: 
    - Because the Linux environment does not embed the hundreds of MBs required for the Python build environment, you need to manually initialize the dependencies.
    - Run in the extracted root directory: `./init-env.sh` (this script will automatically set up the required lightweight virtual environment under `tools/converter/.venv`).
