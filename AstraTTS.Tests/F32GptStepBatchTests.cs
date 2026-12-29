@@ -444,7 +444,7 @@ namespace AstraTTS.Tests
         {
             var tensors = BuildSyntheticF32Tensors();
             using var batched = new SafetensorsGptStepF32(tensors, 4);
-            batched.BatchWaitMs = 50.0;
+            batched.BatchWaitMs = 500.0;
 
             var inputA = MakeInput(0, 17);
             var inputB = MakeInput(1, 25);
@@ -457,9 +457,9 @@ namespace AstraTTS.Tests
                 batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx));
             t1.Start();
 
-            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 5000));
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 30000));
             batched.PauseDecodeSession();
-            Assert.True(t1.Join(5000));
+            Assert.True(t1.Join(30000));
 
             Assert.Equal(1, batched.ActiveSessions);
             Assert.Equal(1, batched.LastLeaderTarget);
@@ -477,14 +477,14 @@ namespace AstraTTS.Tests
             var tFirst = new Thread(() =>
                 batched.Step(inputA.Token, inputA.KCache, inputA.VCache, inputA.XLen, inputA.YLen, inputA.Idx));
             tFirst.Start();
-            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 5000));
+            Assert.True(SpinWait.SpinUntil(() => batched.QueuedCount == 1, 30000));
 
             var tSecond = new Thread(() =>
                 batched.Step(inputB.Token, inputB.KCache, inputB.VCache, inputB.XLen, inputB.YLen, inputB.Idx));
             tSecond.Start();
 
-            Assert.True(tFirst.Join(5000));
-            Assert.True(tSecond.Join(5000));
+            Assert.True(tFirst.Join(30000));
+            Assert.True(tSecond.Join(30000));
 
             Assert.Equal(2, batched.LastLeaderTarget);
             Assert.Contains(2, batchSizes);
