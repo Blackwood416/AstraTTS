@@ -192,7 +192,13 @@ namespace AstraTTS.Tests
         private sealed class ContinuousRampV5Vocoder : IV5Vocoder
         {
             private readonly int _upsample;
-            public ContinuousRampV5Vocoder(int upsample) => _upsample = upsample;
+            private readonly ManualResetEventSlim? _firstSynthesizeDone;
+            private int _calls;
+            public ContinuousRampV5Vocoder(int upsample, ManualResetEventSlim? firstSynthesizeDone = null)
+            {
+                _upsample = upsample;
+                _firstSynthesizeDone = firstSynthesizeDone;
+            }
             public string ComputeBackend { get; init; } = "Fake";
 
             public float[] Synthesize(float[] deNormalizedMel, int frames)
@@ -201,6 +207,8 @@ namespace AstraTTS.Tests
                 var audio = new float[frames * _upsample];
                 for (int i = 0; i < audio.Length; i++)
                     audio[i] = 0.25f * MathF.Sin(i * 0.01f);
+                if (Interlocked.Increment(ref _calls) == 1)
+                    _firstSynthesizeDone?.Set();
                 return audio;
             }
         }
@@ -215,7 +223,8 @@ namespace AstraTTS.Tests
             int lookaheadFrames = 12,
             int overlapFrames = 4,
             int leftContextFrames = 24,
-            Action<int>? onGptStep = null)
+            Action<int>? onGptStep = null,
+            ManualResetEventSlim? firstVocoderSynthesizeDone = null)
         {
             var engine = new InferenceEngineV2();
             string backendTag = vulkanAcoustic ? "Vulkan (Fake)" : "Fake";
@@ -234,7 +243,8 @@ namespace AstraTTS.Tests
             SetPrivateField(engine, "_v5EncpBackend", encp);
             SetPrivateField(engine, "_cfmCondBackend", new FakeV5CfmCondition { ComputeBackend = backendTag });
             SetPrivateField(engine, "_v5CfmStepBackend", new FakeV5CfmStep { ComputeBackend = backendTag });
-            SetPrivateField(engine, "_v5VocoderBackend", new ContinuousRampV5Vocoder(engine.V5Config.VocoderUpsample)
+            SetPrivateField(engine, "_v5VocoderBackend", new ContinuousRampV5Vocoder(
+                engine.V5Config.VocoderUpsample, firstVocoderSynthesizeDone)
             {
                 ComputeBackend = backendTag
             });
@@ -413,6 +423,7 @@ namespace AstraTTS.Tests
                 const int totalTokens = 20;
                 using var window1Started = new ManualResetEventSlim(false);
                 using var allowWindow1Finish = new ManualResetEventSlim(false);
+                using var window1VocoderDone = new ManualResetEventSlim(false);
                 int stepsWhileWindow1InFlight = 0;
 
                 var (vkEngine, vkEncp, vkPrompt) = CreateEngine(
@@ -436,8 +447,14 @@ namespace AstraTTS.Tests
                                 "Timed out waiting for Vulkan Window 1 PushAsync to start");
                             stepsWhileWindow1InFlight++;
                             allowWindow1Finish.Set();
+                            // Wait until Window 1 has finished its vocoder work before continuing; otherwise on slow
+                            // 2-core runners the synthetic AR loop can finish before Window 1 drains, leaving no
+                            // second window to overlap.
+                            Assert.True(window1VocoderDone.Wait(TimeSpan.FromSeconds(5)),
+                                "Timed out waiting for Vulkan Window 1 vocoder to finish");
                         }
-                    });
+                    },
+                    firstVocoderSynthesizeDone: window1VocoderDone);
                 vkEncp.Window1Started = window1Started;
                 vkEncp.AllowWindow1Finish = allowWindow1Finish;
 
