@@ -1,3 +1,4 @@
+using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Services;
@@ -18,6 +19,8 @@ namespace AstraTTS.Web.Controllers
         private const int MaxListWarnings = 5;
         private const string InvalidModelIdMessage =
             "Model ID is required and may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+        private const string InvalidSourceMessage =
+            "Model source must be 'models_v2' or 'models_v1'.";
 
         private readonly AstraTtsSdk _sdk;
         private readonly ModelCatalogService _catalog;
@@ -75,15 +78,20 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("{modelId}")]
         public async Task<IActionResult> GetModel(
             string modelId,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            [FromQuery] string? source = null)
         {
             if (!ModelCatalogService.ValidateModelId(modelId))
                 return BadRequest(new { error = InvalidModelIdMessage, message = InvalidModelIdMessage });
+            if (source is not null && !ModelCatalogService.ValidateSource(source))
+                return BadRequest(new { error = InvalidSourceMessage, message = InvalidSourceMessage });
 
-            var entry = await _catalog.GetModelAsync(modelId, refresh: false, cancellationToken);
+            var entry = await _catalog.GetModelAsync(modelId, refresh: false, cancellationToken, source: source);
             if (entry == null)
             {
-                var message = $"Model '{modelId}' not found.";
+                var message = source is null
+                    ? $"Model '{modelId}' not found."
+                    : $"Model '{modelId}' not found in '{source}'.";
                 return NotFound(new { error = message, message });
             }
 
@@ -96,8 +104,9 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("verify")]
         public Task<IActionResult> VerifyModelFromQuery(
             [FromQuery] string? modelId,
-            CancellationToken cancellationToken = default)
-            => VerifyModelCore(modelId, cancellationToken);
+            CancellationToken cancellationToken = default,
+            [FromQuery] string? source = null)
+            => VerifyModelCore(modelId, source, cancellationToken);
 
         /// <summary>管理员强制重新校验指定模型：POST /api/tts/models/{modelId}/verify</summary>
         [AdminEndpoint]
@@ -105,8 +114,9 @@ namespace AstraTTS.Web.Controllers
         [HttpPost("{modelId}/verify")]
         public Task<IActionResult> VerifyModel(
             string modelId,
-            CancellationToken cancellationToken = default)
-            => VerifyModelCore(modelId, cancellationToken);
+            CancellationToken cancellationToken = default,
+            [FromQuery] string? source = null)
+            => VerifyModelCore(modelId, source, cancellationToken);
 
         /// <summary>
         /// 当前配置的默认音色/模型目录校验摘要，便于服务端就绪检查。
@@ -116,23 +126,28 @@ namespace AstraTTS.Web.Controllers
         {
             var config = _sdk.Config;
             var defaultAvatarId = config.DefaultAvatarId;
-            var expectedSource = config.UseEngineV2 ? "models_v2" : "models_v1";
+            var defaultAvatar = config.Avatars != null ? config.GetDefaultAvatar() : null;
+            var useEngineV2 = defaultAvatar?.UseEngineV2 ?? config.UseEngineV2;
+            var expectedSource = useEngineV2 ? ModelCatalogService.SourceModelsV2 : ModelCatalogService.SourceModelsV1;
+            var resolvedModelId = ResolveDefaultModelId(config, defaultAvatar, useEngineV2);
 
             ModelCatalogEntry? entry = null;
-            if (ModelCatalogService.ValidateModelId(defaultAvatarId))
+            if (ModelCatalogService.ValidateModelId(resolvedModelId))
             {
-                var catalog = await _catalog.GetCatalogAsync(refresh: false, cancellationToken);
-                entry = catalog.Models.FirstOrDefault(m => m.Id == defaultAvatarId && m.Source == expectedSource)
-                    ?? catalog.Models.FirstOrDefault(m => m.Id == defaultAvatarId);
+                entry = await _catalog.GetModelAsync(
+                    resolvedModelId,
+                    refresh: false,
+                    cancellationToken,
+                    source: expectedSource);
             }
 
             return Ok(new
             {
                 DefaultAvatarId = defaultAvatarId,
-                Engine = config.UseEngineV2 ? "v2" : "v1",
+                Engine = useEngineV2 ? "v2" : "v1",
                 ExpectedSource = expectedSource,
                 Found = entry != null,
-                ModelId = entry?.Id ?? defaultAvatarId,
+                ModelId = entry?.Id ?? resolvedModelId,
                 entry?.Format,
                 entry?.Source,
                 entry?.Valid,
@@ -144,15 +159,38 @@ namespace AstraTTS.Web.Controllers
             });
         }
 
-        private async Task<IActionResult> VerifyModelCore(string? modelId, CancellationToken cancellationToken)
+        private static string ResolveDefaultModelId(TTSConfig config, Avatar? defaultAvatar, bool useEngineV2)
+        {
+            if (defaultAvatar == null)
+                return config.DefaultAvatarId;
+
+            if (!string.IsNullOrWhiteSpace(defaultAvatar.ModelId))
+                return defaultAvatar.ModelId.Trim();
+
+            if (ModelCatalogService.ValidateModelId(defaultAvatar.Id))
+            {
+                var baseRoot = Path.GetFullPath(useEngineV2 ? config.ModelsV2BaseDir : config.ModelsV1BaseDir);
+                var avatarModelDir = Path.GetFullPath(Path.Combine(baseRoot, defaultAvatar.Id));
+                if (WebInputValidation.IsPathWithinRoot(avatarModelDir, baseRoot) && Directory.Exists(avatarModelDir))
+                    return defaultAvatar.Id;
+            }
+
+            return config.DefaultAvatarId;
+        }
+
+        private async Task<IActionResult> VerifyModelCore(string? modelId, string? source, CancellationToken cancellationToken)
         {
             if (!ModelCatalogService.ValidateModelId(modelId))
                 return BadRequest(new { error = InvalidModelIdMessage, message = InvalidModelIdMessage });
+            if (source is not null && !ModelCatalogService.ValidateSource(source))
+                return BadRequest(new { error = InvalidSourceMessage, message = InvalidSourceMessage });
 
-            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, cancellationToken);
+            var entry = await _catalog.GetModelAsync(modelId!, refresh: true, cancellationToken, source: source);
             if (entry == null)
             {
-                var message = $"Model '{modelId}' not found.";
+                var message = source is null
+                    ? $"Model '{modelId}' not found."
+                    : $"Model '{modelId}' not found in '{source}'.";
                 return NotFound(new { error = message, message });
             }
 
