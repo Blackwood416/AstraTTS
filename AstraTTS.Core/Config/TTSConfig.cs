@@ -690,6 +690,14 @@ namespace AstraTTS.Core.Config
         public string? OpenAIApiKey { get; set; }
 
         /// <summary>
+        /// 原生 TTS 合成与发现端点 (/api/tts/*) API Key。非空时要求请求头
+        /// Authorization: Bearer &lt;key&gt;、X-Api-Key: &lt;key&gt; 或 X-Admin-Key: &lt;key&gt;；
+        /// 留空时回退使用 OpenAIApiKey，同时当 EnableAdminEndpoints=true 时始终接受有效的 AdminApiKey。
+        /// 未配置任何密钥时仅放行本机直连回环请求，非回环或反代转发请求返回 403。
+        /// </summary>
+        public string? TtsApiKey { get; set; }
+
+        /// <summary>
         /// /api/tts/fs/browse 允许浏览的根目录白名单。留空/未配置 = 不限制（仅拒绝非法路径）。
         /// </summary>
         public List<string>? AllowedBrowseRoots { get; set; }
@@ -712,11 +720,14 @@ namespace AstraTTS.Core.Config
 
         public const string AdminApiKeyEnvVar = "ASTRATTS_ADMIN_API_KEY";
         public const string OpenAIApiKeyEnvVar = "ASTRATTS_OPENAI_API_KEY";
+        public const string TtsApiKeyEnvVar = "ASTRATTS_TTS_API_KEY";
 
         private bool _adminApiKeyFromEnv;
         private string? _persistedAdminApiKey;
         private bool _openAIApiKeyFromEnv;
         private string? _persistedOpenAIApiKey;
+        private bool _ttsApiKeyFromEnv;
+        private string? _persistedTtsApiKey;
 
         [JsonIgnore]
         [YamlIgnore]
@@ -728,14 +739,22 @@ namespace AstraTTS.Core.Config
 
         [JsonIgnore]
         [YamlIgnore]
+        public bool IsTtsApiKeyFromEnvironment => _ttsApiKeyFromEnv;
+
+        [JsonIgnore]
+        [YamlIgnore]
         public string? PersistedAdminApiKey => _adminApiKeyFromEnv ? _persistedAdminApiKey : AdminApiKey;
 
         [JsonIgnore]
         [YamlIgnore]
         public string? PersistedOpenAIApiKey => _openAIApiKeyFromEnv ? _persistedOpenAIApiKey : OpenAIApiKey;
 
+        [JsonIgnore]
+        [YamlIgnore]
+        public string? PersistedTtsApiKey => _ttsApiKeyFromEnv ? _persistedTtsApiKey : TtsApiKey;
+
         /// <summary>
-        /// 应用环境变量密钥覆盖（ASTRATTS_ADMIN_API_KEY / ASTRATTS_OPENAI_API_KEY）。
+        /// 应用环境变量密钥覆盖（ASTRATTS_ADMIN_API_KEY / ASTRATTS_OPENAI_API_KEY / ASTRATTS_TTS_API_KEY）。
         /// 环境变量非空时优先于配置文件，同时保留原始磁盘值以便保存时不将环境变量密钥写回磁盘。
         /// </summary>
         public void ApplyEnvironmentOverrides(Func<string, string?>? getEnvironmentVariable = null)
@@ -762,6 +781,17 @@ namespace AstraTTS.Core.Config
                     _openAIApiKeyFromEnv = true;
                 }
                 OpenAIApiKey = envOpenAIKey;
+            }
+
+            var envTtsKey = getter(TtsApiKeyEnvVar)?.Trim();
+            if (!string.IsNullOrEmpty(envTtsKey))
+            {
+                if (!_ttsApiKeyFromEnv)
+                {
+                    _persistedTtsApiKey = TtsApiKey;
+                    _ttsApiKeyFromEnv = true;
+                }
+                TtsApiKey = envTtsKey;
             }
         }
 
@@ -902,11 +932,12 @@ namespace AstraTTS.Core.Config
             }
 
             var toSerialize = this;
-            if (_adminApiKeyFromEnv || _openAIApiKeyFromEnv)
+            if (_adminApiKeyFromEnv || _openAIApiKeyFromEnv || _ttsApiKeyFromEnv)
             {
                 toSerialize = (TTSConfig)MemberwiseClone();
                 if (_adminApiKeyFromEnv) toSerialize.AdminApiKey = _persistedAdminApiKey;
                 if (_openAIApiKeyFromEnv) toSerialize.OpenAIApiKey = _persistedOpenAIApiKey;
+                if (_ttsApiKeyFromEnv) toSerialize.TtsApiKey = _persistedTtsApiKey;
             }
 
             var extension = Path.GetExtension(fullPath).ToLower();
@@ -1080,6 +1111,8 @@ namespace AstraTTS.Core.Config
                 _persistedAdminApiKey = _persistedAdminApiKey,
                 _openAIApiKeyFromEnv = _openAIApiKeyFromEnv,
                 _persistedOpenAIApiKey = _persistedOpenAIApiKey,
+                _ttsApiKeyFromEnv = _ttsApiKeyFromEnv,
+                _persistedTtsApiKey = _persistedTtsApiKey,
                 DefaultAvatarId = DefaultAvatarId,
                 RuntimeModelId = RuntimeModelId,
                 Avatars = Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
@@ -1162,6 +1195,7 @@ namespace AstraTTS.Core.Config
                 EnableAdminEndpoints = EnableAdminEndpoints,
                 AdminApiKey = AdminApiKey,
                 OpenAIApiKey = OpenAIApiKey,
+                TtsApiKey = TtsApiKey,
                 AllowedBrowseRoots = AllowedBrowseRoots != null
                     ? new List<string>(AllowedBrowseRoots)
                     : null,

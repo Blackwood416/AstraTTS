@@ -294,5 +294,34 @@ namespace AstraTTS.Web.Tests
             var message = EvaluateClassifyAdminAuthFailure(statusCode, body);
             Assert.Null(message);
         }
+
+        [Fact]
+        public void ClassifyAdminAuthFailure_ClassifiesTtsApiKeyGuard_401AndNonLoopback403()
+        {
+            using var sdkWithKey = new AstraTtsSdk(new TTSConfig { TtsApiKey = "tts-secret" });
+            var guardWithKey = new TtsApiKeyGuard(sdkWithKey, NullLogger<TtsApiKeyGuard>.Instance);
+            var ctx401 = new DefaultHttpContext();
+            ctx401.Connection.RemoteIpAddress = IPAddress.Loopback;
+            var failure401 = guardWithKey.Authorize(ctx401);
+            Assert.NotNull(failure401);
+            Assert.Equal(StatusCodes.Status401Unauthorized, failure401!.Value.StatusCode);
+
+            var msg401 = EvaluateClassifyAdminAuthFailure(failure401.Value.StatusCode, failure401.Value.Message);
+            Assert.NotNull(msg401);
+            Assert.Contains("API Key", msg401);
+            Assert.Contains("TtsApiKey", msg401);
+
+            using var sdkNoKey = new AstraTtsSdk(new TTSConfig());
+            var guardNoKey = new TtsApiKeyGuard(sdkNoKey, NullLogger<TtsApiKeyGuard>.Instance);
+            var ctx403 = new DefaultHttpContext();
+            ctx403.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.10");
+            var failure403 = guardNoKey.Authorize(ctx403);
+            Assert.NotNull(failure403);
+            Assert.Equal(StatusCodes.Status403Forbidden, failure403!.Value.StatusCode);
+
+            var msg403 = EvaluateClassifyAdminAuthFailure(failure403.Value.StatusCode, failure403.Value.Message);
+            Assert.NotNull(msg403);
+            Assert.Contains("TtsApiKey", msg403);
+        }
     }
 }

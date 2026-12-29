@@ -45,6 +45,7 @@ namespace AstraTTS.Web.Controllers
         /// 不返回绝对路径；列表中的 errors/warnings 截断为前 5 条，完整内容见详情接口。
         /// </summary>
         [HttpGet]
+        [TtsApiKey]
         public async Task<IActionResult> GetModels(
             CancellationToken cancellationToken = default)
         {
@@ -76,6 +77,7 @@ namespace AstraTTS.Web.Controllers
 
         /// <summary>获取单个模型的完整校验详情（始终使用 TTL 缓存；含 files 摘要与完整 errors/warnings）。</summary>
         [HttpGet("{modelId}")]
+        [TtsApiKey]
         public async Task<IActionResult> GetModel(
             string modelId,
             CancellationToken cancellationToken = default,
@@ -122,6 +124,7 @@ namespace AstraTTS.Web.Controllers
         /// 当前配置的默认音色/模型目录校验摘要，便于服务端就绪检查。
         /// </summary>
         [HttpGet("current")]
+        [TtsApiKey]
         public async Task<IActionResult> GetCurrent(CancellationToken cancellationToken = default)
         {
             var config = _sdk.Config;

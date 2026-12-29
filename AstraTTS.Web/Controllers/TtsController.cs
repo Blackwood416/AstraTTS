@@ -8,6 +8,7 @@ using AstraTTS.Web.Middleware;
 using AstraTTS.Web.Models;
 using AstraTTS.Web.Services;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Encodings.Web;
@@ -73,6 +74,38 @@ namespace AstraTTS.Web.Controllers
                 ?? ModelCatalogService.SharedCache;
         }
 
+        private async Task<IActionResult?> TryAcquireBatchRateLimitAsync(int itemCount)
+        {
+            var httpContext = ControllerContext.HttpContext;
+            var limiter = httpContext?.RequestServices?.GetService<SynthesisRateLimiter>();
+            if (httpContext == null || limiter == null || !limiter.IsEnabled)
+            {
+                return null;
+            }
+
+            var (acquired, retryAfter) = await limiter.TryAcquireAdditionalForBatchAsync(
+                httpContext,
+                itemCount,
+                httpContext.RequestAborted);
+            if (acquired)
+            {
+                return null;
+            }
+
+            if (retryAfter.HasValue)
+            {
+                Response.Headers.RetryAfter =
+                    Math.Ceiling(retryAfter.Value.TotalSeconds).ToString(CultureInfo.InvariantCulture);
+            }
+
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                success = false,
+                message = "Too many requests. Please try again later.",
+                type = "RateLimitExceeded"
+            });
+        }
+
         private static List<string> ExtractStreamTokens(HttpRequest request)
         {
             var tokens = new List<string>(2);
@@ -100,6 +133,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("predict")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> Predict([FromBody] TtsRequest request)
         {
@@ -158,6 +192,7 @@ namespace AstraTTS.Web.Controllers
         /// 单项校验/推理失败不影响其他项，返回 JSON 含每项 WAV base64。
         /// </summary>
         [HttpPost("batch")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatch([FromBody] TtsBatchRequest? request)
         {
@@ -171,6 +206,9 @@ namespace AstraTTS.Web.Controllers
             int totalChars = request.Items.Sum(i => i?.Text?.Length ?? 0);
             if (totalChars > MaxSynthesisTextLength)
                 return BadRequest(new { error = $"total text length too large (max {MaxSynthesisTextLength} characters)" });
+
+            if (await TryAcquireBatchRateLimitAsync(request.Items.Count) is { } rateLimitResult)
+                return rateLimitResult;
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             int count = request.Items.Count;
@@ -295,11 +333,15 @@ namespace AstraTTS.Web.Controllers
         /// 最后写出 type=done 汇总。事件顺序为完成顺序，index 保留输入下标。
         /// </summary>
         [HttpPost("batch/stream")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> PredictBatchStream([FromBody] TtsBatchRequest? request)
         {
             if (ValidateBatchEnvelope(request) is { } envelopeError)
                 return BadRequest(new { error = envelopeError });
+
+            if (await TryAcquireBatchRateLimitAsync(request!.Items!.Count) is { } rateLimitResult)
+                return rateLimitResult;
 
             var sw = Stopwatch.StartNew();
             var items = request!.Items!;
@@ -515,6 +557,7 @@ namespace AstraTTS.Web.Controllers
         /// <param name="sampleSteps">V5 Euler 步数 4/8/16/32（可选）</param>
         /// <param name="cfgRate">V5 CFG 系数 0-2（可选）</param>
         [HttpGet("predict-stream")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task PredictStream(
             [FromQuery] string text,
@@ -623,6 +666,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="request">合成请求</param>
         [HttpPost("stream/create")]
+        [TtsApiKey]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
         public async Task<IActionResult> CreateStreamSession([FromBody] TtsRequest? request)
         {
@@ -902,6 +946,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取所有可用的音色列表。
         /// </summary>
         [HttpGet("avatars")]
+        [TtsApiKey]
         public IActionResult GetAvatars()
         {
             return Ok(_sdk.Avatars.Select(a => new { a.Id, a.Name, a.Description, ReferenceCount = a.References.Count }));
@@ -912,6 +957,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="avatarId">音色 ID</param>
         [HttpGet("avatars/{avatarId}")]
+        [TtsApiKey]
         public IActionResult GetAvatar(string avatarId)
         {
             var avatar = _sdk.GetAvatar(avatarId);
@@ -940,6 +986,7 @@ namespace AstraTTS.Web.Controllers
         /// </summary>
         /// <param name="avatarId">音色 ID</param>
         [HttpGet("avatars/{avatarId}/refs")]
+        [TtsApiKey]
         public IActionResult GetAvatarReferences(string avatarId)
         {
             var avatar = _sdk.GetAvatar(avatarId);
@@ -986,6 +1033,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取引擎信息。
         /// </summary>
         [HttpGet("info")]
+        [TtsApiKey]
         public IActionResult GetInfo()
         {
             var cfg = _sdk.Config;
@@ -1006,6 +1054,7 @@ namespace AstraTTS.Web.Controllers
         /// 获取健康状态。
         /// </summary>
         [HttpGet("status")]
+        [TtsApiKey]
         public IActionResult GetStatus()
         {
             var cfg = _sdk.Config;
@@ -1167,7 +1216,8 @@ namespace AstraTTS.Web.Controllers
             var keysToRemove = node
                 .Select(kvp => kvp.Key)
                 .Where(k => string.Equals(k, nameof(TTSConfig.AdminApiKey), StringComparison.OrdinalIgnoreCase)
-                         || string.Equals(k, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase))
+                         || string.Equals(k, nameof(TTSConfig.OpenAIApiKey), StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(k, nameof(TTSConfig.TtsApiKey), StringComparison.OrdinalIgnoreCase))
                 .ToList();
             foreach (var key in keysToRemove)
             {
@@ -1176,6 +1226,7 @@ namespace AstraTTS.Web.Controllers
 
             node["adminApiKeyConfigured"] = !string.IsNullOrEmpty(config.AdminApiKey);
             node["openAIApiKeyConfigured"] = !string.IsNullOrEmpty(config.OpenAIApiKey);
+            node["ttsApiKeyConfigured"] = !string.IsNullOrEmpty(config.TtsApiKey);
             return node;
         }
 
@@ -1205,6 +1256,15 @@ namespace AstraTTS.Web.Controllers
                     {
                         statusCode = StatusCodes.Status403Forbidden;
                         errorMessage = $"OpenAIApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.OpenAIApiKeyEnvVar}.";
+                        return false;
+                    }
+                }
+                else if (string.Equals(prop.Name, nameof(TTSConfig.TtsApiKey), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!IsUnchangedSecretField(prop.Value, current.TtsApiKey, current.PersistedTtsApiKey))
+                    {
+                        statusCode = StatusCodes.Status403Forbidden;
+                        errorMessage = $"TtsApiKey cannot be modified via HTTP API. Edit config.yaml on disk or set {TTSConfig.TtsApiKeyEnvVar}.";
                         return false;
                     }
                 }
@@ -1335,6 +1395,7 @@ namespace AstraTTS.Web.Controllers
             target.EnableAdminEndpoints = current.EnableAdminEndpoints;
             target.AdminApiKey = current.PersistedAdminApiKey;
             target.OpenAIApiKey = current.PersistedOpenAIApiKey;
+            target.TtsApiKey = current.PersistedTtsApiKey;
             target.ConverterPython = current.ConverterPython;
             target.ConverterUpstream = current.ConverterUpstream;
             target.ResourcesDir = current.ResourcesDir;
