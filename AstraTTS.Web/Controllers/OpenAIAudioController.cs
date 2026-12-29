@@ -41,7 +41,7 @@ namespace AstraTTS.Web.Controllers
     }
 
     /// <summary>
-    /// OpenAI Audio API 兼容端点：POST /v1/audio/speech 与 GET /v1/models。
+    /// OpenAI Audio API 兼容端点：POST /v1/audio/speech、GET /v1/models 与 GET /v1/models/{model}。
     /// 便于现有 OpenAI SDK / 客户端直接接入 AstraTTS V2 引擎。
     /// </summary>
     [ApiController]
@@ -117,6 +117,16 @@ namespace AstraTTS.Web.Controllers
             _shutdownCoordinator = shutdownCoordinator;
         }
 
+        private const string CanonicalModelId = "astra-tts";
+
+        private static readonly object CanonicalModel = new
+        {
+            id = CanonicalModelId,
+            @object = "model",
+            created = 0,
+            owned_by = "astratts"
+        };
+
         [HttpGet("models")]
         public IActionResult ListModels()
         {
@@ -125,18 +135,30 @@ namespace AstraTTS.Web.Controllers
                 @object = "list",
                 data = new[]
                 {
-                    new
-                    {
-                        id = "astra-tts",
-                        @object = "model",
-                        created = 0,
-                        owned_by = "astratts"
-                    }
+                    CanonicalModel
                 }
             });
         }
 
+
         private static readonly byte[] SseDoneEventBytes = Encoding.UTF8.GetBytes("data: {\"type\":\"speech.audio.done\"}\n\n");
+
+        [HttpGet("models/{model}")]
+        public IActionResult GetModel(string model)
+        {
+            if (string.Equals(model, CanonicalModelId, StringComparison.Ordinal))
+            {
+                return Ok(CanonicalModel);
+            }
+
+            return OpenAIError(
+                StatusCodes.Status404NotFound,
+                $"The model '{model}' does not exist",
+                OpenAIErrorResponses.InvalidRequestError,
+                param: "model",
+                code: "model_not_found");
+        }
+
 
         [HttpPost("audio/speech")]
         [EnableRateLimiting(RateLimitingPolicyNames.Synthesis)]
@@ -434,6 +456,7 @@ namespace AstraTTS.Web.Controllers
                     : OpenAIErrorResponses.GenericServerErrorMessage;
                 return OpenAIError(500, message, OpenAIErrorResponses.ServerError, null);
             }
+
 
         }
 
