@@ -519,6 +519,21 @@ namespace AstraTTS.Core.Config
         public int MaxLoadedModels { get; set; } = 0;
 
         /// <summary>
+        /// 多模型路由中允许所有已加载模型池占用的最大 Vulkan 设备显存预算（字节，含权重与工作区）。
+        /// 0 表示不限制（默认，向后兼容）。
+        /// 设为正数时，加载新模型前若超出预算，将按 LRU 回收最久未使用的空闲非默认模型池；
+        /// 若所有已加载模型池均被固定（默认池）或正在使用，则快速失败抛出容量异常。
+        /// </summary>
+        public long MaxVramBudgetBytes { get; set; } = 0;
+
+        /// <summary>
+        /// 多模型路由中允许所有已加载模型池占用的最大宿主 KV-Cache 内存预算（字节）。
+        /// 0 表示不限制（默认，向后兼容）。
+        /// 设为正数时，加载新模型前若超出预算，将按 LRU 回收最久未使用的空闲非默认模型池。
+        /// </summary>
+        public long MaxKvCacheBudgetBytes { get; set; } = 0;
+
+        /// <summary>
         /// V5 量化 gpt_step 自动批大小（1..4，默认 4）。
         /// 多个并发请求共享同一后端时自动合并为批处理；单请求仍走 B=1 路径。
         /// </summary>
@@ -1140,6 +1155,8 @@ namespace AstraTTS.Core.Config
                 ReuseMemory = ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = MaxLoadedModels,
+                MaxVramBudgetBytes = MaxVramBudgetBytes,
+                MaxKvCacheBudgetBytes = MaxKvCacheBudgetBytes,
                 GptStepBatchSize = GptStepBatchSize,
                 CfmStepBatchSize = CfmStepBatchSize,
 

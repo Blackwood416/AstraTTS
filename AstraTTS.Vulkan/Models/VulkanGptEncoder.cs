@@ -18,7 +18,7 @@ namespace AstraTTS.Vulkan;
 /// - Subgroup-32 SLM-tiled K/V attention (portable fallback if subgroupSize != 32).
 /// - Pre-transposed predict matvec.
 /// </summary>
-public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
+public sealed unsafe class VulkanGptEncoder : IGptEncoder, IVulkanMemoryTracked, IDisposable
 {
     private const int Hidden = 512;
     private const int Layers = 24;
@@ -72,10 +72,16 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
     private readonly VulkanBufferSlice _posTable, _textEmb, _audioEmb;
     private readonly VulkanBufferSlice _bertProjW, _bertProjB, _predictWT;
     private readonly LayerW[] _layers = new LayerW[Layers];
+    private VulkanArenaUploadBatch? _uploadBatch;
 
     private bool _disposed;
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 64UL << 20;
+
     public string ComputeBackend => "Vulkan F32";
+    public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+    public long DeviceWorkspaceBytes => (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
 
     public static VulkanGptEncoder Load(string path, VulkanRuntime runtime)
     {
@@ -112,8 +118,11 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -141,33 +150,43 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         _recorder = new VulkanGraphRecorder(runtime.Context, runtime.Ops);
         try
         {
-            _posTable = Upload(Get(tensors, "position_table", MaxPositions, Hidden));
-            _textAlpha = Get(tensors, "text_alpha", 1)[0];
-            _audioAlpha = Get(tensors, "audio_alpha", 1)[0];
-            _textEmb = Upload(Get(tensors, "text_embedding", TextVocab, Hidden));
-            _audioEmb = Upload(Get(tensors, "audio_embedding", AudioVocab, Hidden));
-            _bertProjW = Upload(Get(tensors, "bert_proj.weight", 1024, Hidden));
-            _bertProjB = Upload(Get(tensors, "bert_proj.bias", Hidden));
-            _predictWT = Upload(Transpose(Get(tensors, "predict.weight", Hidden, PredictVocab), Hidden, PredictVocab));
-
-            for (int n = 0; n < Layers; n++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                string p = $"layers.{n}.";
-                _layers[n] = new LayerW
+                _posTable = Upload(Get(tensors, "position_table", MaxPositions, Hidden));
+                _textAlpha = Get(tensors, "text_alpha", 1)[0];
+                _audioAlpha = Get(tensors, "audio_alpha", 1)[0];
+                _textEmb = Upload(Get(tensors, "text_embedding", TextVocab, Hidden));
+                _audioEmb = Upload(Get(tensors, "audio_embedding", AudioVocab, Hidden));
+                _bertProjW = Upload(Get(tensors, "bert_proj.weight", 1024, Hidden));
+                _bertProjB = Upload(Get(tensors, "bert_proj.bias", Hidden));
+                _predictWT = Upload(Transpose(Get(tensors, "predict.weight", Hidden, PredictVocab), Hidden, PredictVocab));
+
+                for (int n = 0; n < Layers; n++)
                 {
-                    InProjW = Upload(Get(tensors, p + "in_proj.weight", Hidden, 3 * Hidden)),
-                    InProjB = Upload(Get(tensors, p + "in_proj.bias", 3 * Hidden)),
-                    OutProjW = Upload(Get(tensors, p + "out_proj.weight", Hidden, Hidden)),
-                    OutProjB = Upload(Get(tensors, p + "out_proj.bias", Hidden)),
-                    Lin1W = Upload(Get(tensors, p + "linear1.weight", Hidden, Ffn)),
-                    Lin1B = Upload(Get(tensors, p + "linear1.bias", Ffn)),
-                    Lin2W = Upload(Get(tensors, p + "linear2.weight", Ffn, Hidden)),
-                    Lin2B = Upload(Get(tensors, p + "linear2.bias", Hidden)),
-                    Norm1G = Upload(Get(tensors, p + "norm1.weight", Hidden)),
-                    Norm1B = Upload(Get(tensors, p + "norm1.bias", Hidden)),
-                    Norm2G = Upload(Get(tensors, p + "norm2.weight", Hidden)),
-                    Norm2B = Upload(Get(tensors, p + "norm2.bias", Hidden)),
-                };
+                    string p = $"layers.{n}.";
+                    _layers[n] = new LayerW
+                    {
+                        InProjW = Upload(Get(tensors, p + "in_proj.weight", Hidden, 3 * Hidden)),
+                        InProjB = Upload(Get(tensors, p + "in_proj.bias", 3 * Hidden)),
+                        OutProjW = Upload(Get(tensors, p + "out_proj.weight", Hidden, Hidden)),
+                        OutProjB = Upload(Get(tensors, p + "out_proj.bias", Hidden)),
+                        Lin1W = Upload(Get(tensors, p + "linear1.weight", Hidden, Ffn)),
+                        Lin1B = Upload(Get(tensors, p + "linear1.bias", Ffn)),
+                        Lin2W = Upload(Get(tensors, p + "linear2.weight", Ffn, Hidden)),
+                        Lin2B = Upload(Get(tensors, p + "linear2.bias", Hidden)),
+                        Norm1G = Upload(Get(tensors, p + "norm1.weight", Hidden)),
+                        Norm1B = Upload(Get(tensors, p + "norm1.bias", Hidden)),
+                        Norm2G = Upload(Get(tensors, p + "norm2.weight", Hidden)),
+                        Norm2B = Upload(Get(tensors, p + "norm2.bias", Hidden)),
+                    };
+                }
+                uploadBatch.Flush();
+            }
+            finally
+            {
+                _uploadBatch = null;
             }
         }
         catch
@@ -449,6 +468,12 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
                 kSrc.CopyTo(kCache.AsSpan(dstOff, validElems));
                 vSrc.CopyTo(vCache.AsSpan(dstOff, validElems));
             });
+
+            if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+            {
+                _wsMaxT = 0;
+                _wsMaxL = 0;
+            }
         }
 
         if (padElems > 0)
@@ -492,6 +517,23 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
             XLen = new[] { (long)t },
             YLen = new[] { (long)p },
         };
+    }
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            if (_workspace.Trim(targetCapacityBytes))
+            {
+                _wsMaxT = 0;
+                _wsMaxL = 0;
+                return true;
+            }
+            return false;
+        }
     }
 
     public void Dispose()

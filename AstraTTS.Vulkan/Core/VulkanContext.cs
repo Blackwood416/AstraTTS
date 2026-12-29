@@ -546,6 +546,9 @@ public sealed unsafe class VulkanContext : IDisposable
             VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite);
     }
 
+    private long _submitCount;
+    internal long SubmitCount => Volatile.Read(ref _submitCount);
+
     public void SubmitAndWait(ulong timeoutNs = 30_000_000_000UL)
     {
         Check(DeviceApi.vkResetFences(Fence), "vkResetFences");
@@ -557,6 +560,7 @@ public sealed unsafe class VulkanContext : IDisposable
         var cmd = CommandBuffer;
         submit.pCommandBuffers = &cmd;
         Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
+        Interlocked.Increment(ref _submitCount);
         Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
     }
 
@@ -571,6 +575,7 @@ public sealed unsafe class VulkanContext : IDisposable
         var cmd = CommandBuffer;
         submit.pCommandBuffers = &cmd;
         Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
+        Interlocked.Increment(ref _submitCount);
         Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
         ulong* data = stackalloc ulong[2];
         Check(DeviceApi.vkGetQueryPoolResults(queryPool, 0, 2, (nuint)16, data, 8, VkQueryResultFlags.Bit64), "vkGetQueryPoolResults");

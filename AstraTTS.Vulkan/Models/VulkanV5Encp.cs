@@ -8,7 +8,7 @@ namespace AstraTTS.Vulkan;
 /// reference style encoder + quantizer decode + Conformer SSL/text encoders + MRTE cross-attention
 /// + bridge + WaveNet. All activations are time-major [frames, channels] on GPU.
 /// </summary>
-public sealed class VulkanV5Encp : IV5Encp, IDisposable
+public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
 {
     private const int Hidden = 192;
     private const int Heads = 2;
@@ -78,10 +78,16 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
 
     // Shared bounded LRU cache matching the CPU backend (refer spec -> ge; prompt tokens -> feaRef).
     private readonly V5EncpCache _cache = new();
+    private VulkanArenaUploadBatch? _uploadBatch;
 
     private bool _disposed;
 
+    internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
+    internal ulong WorkspaceTrimTargetBytes { get; set; } = 48UL << 20;
+
     public string ComputeBackend => "Vulkan F32";
+    public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
+    public long DeviceWorkspaceBytes => (long)(_workspace.Buffer?.AllocationSize ?? _workspace.Capacity);
 
     public static VulkanV5Encp Load(string path, VulkanRuntime runtime)
     {
@@ -118,8 +124,11 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
 
     private VulkanBufferSlice Upload(float[] data)
     {
+        var bytes = MemoryMarshal.AsBytes(data.AsSpan());
+        if (_uploadBatch != null)
+            return _uploadBatch.Stage(bytes);
         var slice = _weights.Allocate((ulong)data.Length * 4UL);
-        _weights.Upload(slice, MemoryMarshal.AsBytes(data.AsSpan()));
+        _weights.Upload(slice, bytes);
         return slice;
     }
 
@@ -213,41 +222,51 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         _staging = new VulkanStaging(runtime.Context);
         try
         {
-            _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
-            _textEmbedding = Get(tensors, "enc_p.text_embedding.weight", 732, Hidden);
-
-            _refW0 = UploadLinear(tensors, "ref_enc.spectral.0.fc.weight", "ref_enc.spectral.0.fc.bias", 704, 128);
-            _refW3 = UploadLinear(tensors, "ref_enc.spectral.3.fc.weight", "ref_enc.spectral.3.fc.bias", 128, 128);
-            _refTemporal0 = UploadConv(tensors, "ref_enc.temporal.0.conv1.conv");
-            _refTemporal1 = UploadConv(tensors, "ref_enc.temporal.1.conv1.conv");
-            _refWq = UploadLinear(tensors, "ref_enc.slf_attn.w_qs.weight", "ref_enc.slf_attn.w_qs.bias", 128, 128);
-            _refWk = UploadLinear(tensors, "ref_enc.slf_attn.w_ks.weight", "ref_enc.slf_attn.w_ks.bias", 128, 128);
-            _refWv = UploadLinear(tensors, "ref_enc.slf_attn.w_vs.weight", "ref_enc.slf_attn.w_vs.bias", 128, 128);
-            _refWfc = UploadLinear(tensors, "ref_enc.slf_attn.fc.weight", "ref_enc.slf_attn.fc.bias", 128, 128);
-            _refWout = UploadLinear(tensors, "ref_enc.fc.fc.weight", "ref_enc.fc.fc.bias", 128, 512);
-
-            _sslProj = UploadConv(tensors, "enc_p.ssl_proj");
-            _encSsl = UploadConformer(tensors, "enc_p.encoder_ssl", 3);
-            _encText = UploadConformer(tensors, "enc_p.encoder_text", 6);
-            _enc2 = UploadConformer(tensors, "enc_p.encoder2", 3);
-
-            _cPre = UploadConv(tensors, "enc_p.mrte.c_pre");
-            _textPre = UploadConv(tensors, "enc_p.mrte.text_pre");
-            _crossQ = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_q");
-            _crossK = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_k");
-            _crossV = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_v");
-            _crossO = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_o");
-            _cPost = UploadConv(tensors, "enc_p.mrte.c_post");
-
-            _bridge = UploadConv(tensors, "bridge.0");
-            _wnPre = UploadConv(tensors, "wns1.pre");
-            _wnCond = UploadConv(tensors, "wns1.enc.cond_layer");
-            for (int i = 0; i < WnLayers; i++)
+            using var uploadBatch = _weights.BeginUploadBatch();
+            _uploadBatch = uploadBatch;
+            try
             {
-                _wnIn[i] = UploadConv(tensors, $"wns1.enc.in_layers.{i}");
-                _wnResSkip[i] = UploadConv(tensors, $"wns1.enc.res_skip_layers.{i}");
+                _codebook = Get(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
+                _textEmbedding = Get(tensors, "enc_p.text_embedding.weight", 732, Hidden);
+
+                _refW0 = UploadLinear(tensors, "ref_enc.spectral.0.fc.weight", "ref_enc.spectral.0.fc.bias", 704, 128);
+                _refW3 = UploadLinear(tensors, "ref_enc.spectral.3.fc.weight", "ref_enc.spectral.3.fc.bias", 128, 128);
+                _refTemporal0 = UploadConv(tensors, "ref_enc.temporal.0.conv1.conv");
+                _refTemporal1 = UploadConv(tensors, "ref_enc.temporal.1.conv1.conv");
+                _refWq = UploadLinear(tensors, "ref_enc.slf_attn.w_qs.weight", "ref_enc.slf_attn.w_qs.bias", 128, 128);
+                _refWk = UploadLinear(tensors, "ref_enc.slf_attn.w_ks.weight", "ref_enc.slf_attn.w_ks.bias", 128, 128);
+                _refWv = UploadLinear(tensors, "ref_enc.slf_attn.w_vs.weight", "ref_enc.slf_attn.w_vs.bias", 128, 128);
+                _refWfc = UploadLinear(tensors, "ref_enc.slf_attn.fc.weight", "ref_enc.slf_attn.fc.bias", 128, 128);
+                _refWout = UploadLinear(tensors, "ref_enc.fc.fc.weight", "ref_enc.fc.fc.bias", 128, 512);
+
+                _sslProj = UploadConv(tensors, "enc_p.ssl_proj");
+                _encSsl = UploadConformer(tensors, "enc_p.encoder_ssl", 3);
+                _encText = UploadConformer(tensors, "enc_p.encoder_text", 6);
+                _enc2 = UploadConformer(tensors, "enc_p.encoder2", 3);
+
+                _cPre = UploadConv(tensors, "enc_p.mrte.c_pre");
+                _textPre = UploadConv(tensors, "enc_p.mrte.text_pre");
+                _crossQ = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_q");
+                _crossK = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_k");
+                _crossV = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_v");
+                _crossO = UploadConv(tensors, "enc_p.mrte.cross_attention.conv_o");
+                _cPost = UploadConv(tensors, "enc_p.mrte.c_post");
+
+                _bridge = UploadConv(tensors, "bridge.0");
+                _wnPre = UploadConv(tensors, "wns1.pre");
+                _wnCond = UploadConv(tensors, "wns1.enc.cond_layer");
+                for (int i = 0; i < WnLayers; i++)
+                {
+                    _wnIn[i] = UploadConv(tensors, $"wns1.enc.in_layers.{i}");
+                    _wnResSkip[i] = UploadConv(tensors, $"wns1.enc.res_skip_layers.{i}");
+                }
+                _wnProj = UploadConv(tensors, "wns1.proj");
+                uploadBatch.Flush();
             }
-            _wnProj = UploadConv(tensors, "wns1.proj");
+            finally
+            {
+                _uploadBatch = null;
+            }
         }
         catch
         {
@@ -513,6 +532,8 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
             rec.EndAndWait();
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
+            if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                _wsKey = default;
         }
 
         var result = new float[512 * outFrames];
@@ -629,6 +650,22 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         long[] promptSemantic, long[] promptPhones)
         => (ReferenceEquals(targetSemantic, promptSemantic) || targetSemantic.AsSpan().SequenceEqual(promptSemantic.AsSpan())) &&
            (ReferenceEquals(targetPhones, promptPhones) || targetPhones.AsSpan().SequenceEqual(promptPhones.AsSpan()));
+
+    public bool TrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        lock (_runtime.ExecutionLock)
+        lock (_runtime.Context.SyncRoot)
+        {
+            if (_disposed) return false;
+            if (_workspace.Trim(targetCapacityBytes))
+            {
+                _wsKey = default;
+                return true;
+            }
+            return false;
+        }
+    }
 
     public void Dispose()
     {

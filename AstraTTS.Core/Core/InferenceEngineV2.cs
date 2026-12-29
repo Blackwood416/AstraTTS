@@ -118,6 +118,61 @@ namespace AstraTTS.Core.Core
         internal IV5Encp? V5EncpBackend => _v5EncpBackend;
         internal IV5CfmCondition? CfmCondBackend => _cfmCondBackend;
         internal VulkanRuntime? VulkanRuntimeInstance => _vulkanRuntime;
+        internal KvCacheBufferPool? KvCachePool => _kvCachePool;
+
+        internal EngineMemoryUsage GetMemoryUsage()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return default;
+
+            long weightBytes = 0;
+            long workspaceBytes = 0;
+
+            void AddBackend(object? backend)
+            {
+                if (backend is IVulkanMemoryTracked tracked)
+                {
+                    weightBytes += tracked.DeviceWeightBytes;
+                    workspaceBytes += tracked.DeviceWorkspaceBytes;
+                }
+            }
+
+            AddBackend(_gptEncoderBackend);
+            AddBackend(_sovitsBackend);
+            AddBackend(_v5CfmStepBackend);
+            AddBackend(_v5VocoderBackend);
+            AddBackend(_cfmCondBackend);
+            AddBackend(_v5EncpBackend);
+
+            long kvBytes = _kvCachePool?.RetainedBytes ?? 0;
+            return new EngineMemoryUsage(weightBytes, workspaceBytes, kvBytes);
+        }
+
+        internal bool TrimIdleResources()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return false;
+
+            bool trimmed = false;
+
+            void TrimBackend(object? backend)
+            {
+                if (backend is IVulkanMemoryTracked tracked && tracked.TrimWorkspace(0))
+                    trimmed = true;
+            }
+
+            TrimBackend(_gptEncoderBackend);
+            TrimBackend(_sovitsBackend);
+            TrimBackend(_v5CfmStepBackend);
+            TrimBackend(_v5VocoderBackend);
+            TrimBackend(_cfmCondBackend);
+            TrimBackend(_v5EncpBackend);
+
+            if (_kvCachePool != null && _kvCachePool.Trim(0) > 0)
+                trimmed = true;
+
+            return trimmed;
+        }
 
         // ============================================================
         // 模型配置
@@ -2829,6 +2884,23 @@ namespace AstraTTS.Core.Core
             internal int MaxRetained => _maxRetained;
             internal int ArrayLength => _arrayLength;
             internal int Count => _stack.Count;
+            internal long RetainedBytes => (long)_stack.Count * _arrayLength * sizeof(float);
+
+            /// <summary>
+            /// Releases idle retained KV-cache arrays down to <paramref name="keepCount"/> without
+            /// disposing the pool or affecting any buffers currently rented by active inferences/retries.
+            /// </summary>
+            public int Trim(int keepCount = 0)
+            {
+                if (keepCount < 0) throw new ArgumentOutOfRangeException(nameof(keepCount));
+                int released = 0;
+                while (_stack.Count > keepCount && _stack.TryPop(out _))
+                {
+                    Interlocked.Decrement(ref _count);
+                    released++;
+                }
+                return released;
+            }
 
             public float[] Rent()
             {

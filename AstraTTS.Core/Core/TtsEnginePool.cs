@@ -38,6 +38,7 @@ namespace AstraTTS.Core.Core
         private readonly SemaphoreSlim _initLock = new(1, 1);
         private readonly object _stateLock = new();
         private readonly List<ITtsEngine> _retired = new();
+        private readonly List<ITtsEngine> _allEngines = new();
         private ITtsEngine? _templateEngine;
         private volatile bool _isInitialized;
         private volatile bool _disposed;
@@ -163,8 +164,12 @@ namespace AstraTTS.Core.Core
                         cancellationToken.ThrowIfCancellationRequested();
 
                         _templateEngine = template;
+                        _allEngines.Clear();
                         foreach (var engine in engines)
+                        {
+                            _allEngines.Add(engine);
                             _pool.Push(engine);
+                        }
                         engines.Clear();
                         _isInitialized = true;
                     }
@@ -448,6 +453,7 @@ namespace AstraTTS.Core.Core
                 _disposed = true;
                 _isInitialized = false;
                 _templateEngine = null;
+                _allEngines.Clear();
 
                 if (_highQueue.Count > 0 || _normalQueue.Count > 0)
                 {
@@ -498,6 +504,68 @@ namespace AstraTTS.Core.Core
 
         public int SamplingRate => _templateEngine?.SamplingRate ?? 32000;
         public bool IsVulkanActive => _templateEngine?.IsVulkanActive ?? false;
+
+        /// <summary>
+        /// 返回当前模型池占用的设备显存（权重 + 工作区）与宿主 KV-Cache 内存快照。
+        /// 复用内存模式下各引擎共享同一后端，只统计模板引擎；独立模式下累加所有引擎实例。
+        /// </summary>
+        public EngineMemoryUsage GetMemoryUsage()
+        {
+            List<ITtsEngine>? snapshot = null;
+            ITtsEngine? template = null;
+            lock (_stateLock)
+            {
+                if (_disposed || !_isInitialized)
+                    return default;
+                if (_config.ReuseMemory)
+                    template = _templateEngine;
+                else
+                    snapshot = new List<ITtsEngine>(_allEngines);
+            }
+
+            if (template != null)
+                return template.GetMemoryUsage();
+
+            if (snapshot == null)
+                return default;
+
+            EngineMemoryUsage total = default;
+            foreach (var engine in snapshot)
+                total += engine.GetMemoryUsage();
+            return total;
+        }
+
+        /// <summary>
+        /// 仅在模型池无活跃租约时回收空闲工作区显存与宿主 KV-Cache 缓存。
+        /// </summary>
+        public bool TrimIdleResources()
+        {
+            List<ITtsEngine>? snapshot = null;
+            ITtsEngine? template = null;
+            lock (_stateLock)
+            {
+                if (_disposed || !_isInitialized || _activeLeases > 0)
+                    return false;
+                if (_config.ReuseMemory)
+                    template = _templateEngine;
+                else
+                    snapshot = new List<ITtsEngine>(_allEngines);
+            }
+
+            if (template != null)
+                return template.TrimIdleResources();
+
+            if (snapshot == null)
+                return false;
+
+            bool trimmed = false;
+            foreach (var engine in snapshot)
+            {
+                if (engine.TrimIdleResources())
+                    trimmed = true;
+            }
+            return trimmed;
+        }
     }
 
     /// <summary>

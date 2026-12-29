@@ -5,6 +5,24 @@ using System.Threading.Tasks;
 namespace AstraTTS.Core.Core
 {
     /// <summary>
+    /// 引擎或模型池的设备显存（权重 + 工作区）与宿主 KV-Cache 内存统计快照。
+    /// </summary>
+    public readonly record struct EngineMemoryUsage(
+        long DeviceWeightBytes,
+        long DeviceWorkspaceBytes,
+        long HostKvCacheBytes)
+    {
+        public long TotalDeviceBytes => DeviceWeightBytes + DeviceWorkspaceBytes;
+        public long TotalTrackedBytes => DeviceWeightBytes + DeviceWorkspaceBytes + HostKvCacheBytes;
+
+        public static EngineMemoryUsage operator +(EngineMemoryUsage a, EngineMemoryUsage b)
+            => new(
+                a.DeviceWeightBytes + b.DeviceWeightBytes,
+                a.DeviceWorkspaceBytes + b.DeviceWorkspaceBytes,
+                a.HostKvCacheBytes + b.HostKvCacheBytes);
+    }
+
+    /// <summary>
     /// TTS 推理引擎接口，定义了标准化的推理流程。
     /// </summary>
     public interface ITtsEngine : IDisposable
@@ -23,6 +41,16 @@ namespace AstraTTS.Core.Core
         /// 当前实际生效的执行设备名称（如 "Vulkan/CPU"、"CPU"、"ONNX Runtime"）。
         /// </summary>
         string ActiveDevice => "CPU";
+
+        /// <summary>
+        /// 返回当前引擎占用的设备显存（权重与工作区）与宿主 KV-Cache 字节数。
+        /// </summary>
+        EngineMemoryUsage GetMemoryUsage() => default;
+
+        /// <summary>
+        /// 尝试回收空闲的设备工作区显存与宿主 KV-Cache 缓存，返回是否有内存被释放。
+        /// </summary>
+        bool TrimIdleResources() => false;
 
         /// <summary>
         /// 异步加载引擎所需的模型和资源。

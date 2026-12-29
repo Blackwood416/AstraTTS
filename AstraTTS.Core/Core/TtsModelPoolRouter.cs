@@ -35,7 +35,10 @@ namespace AstraTTS.Core.Core
         int Capacity,
         DateTimeOffset LastUsedUtc,
         int HighPriorityQueueDepth = 0,
-        int NormalPriorityQueueDepth = 0);
+        int NormalPriorityQueueDepth = 0,
+        long DeviceWeightBytes = 0,
+        long DeviceWorkspaceBytes = 0,
+        long HostKvCacheBytes = 0);
 
     /// <summary>
     /// 按音色/请求路由到不同模型目录的引擎池路由器。
@@ -44,6 +47,8 @@ namespace AstraTTS.Core.Core
     /// </summary>
     public class TtsModelPoolRouter : IDisposable
     {
+        internal static readonly TimeSpan DefaultIdleTrimInterval = TimeSpan.FromSeconds(30);
+
         private readonly TTSConfig _config;
         private readonly Func<TTSConfig, ITtsEngine>? _engineFactory;
         private readonly Func<DateTime> _utcNow;
@@ -53,6 +58,9 @@ namespace AstraTTS.Core.Core
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
         private bool _disposed;
+
+        internal TimeSpan IdleTrimThreshold { get; set; } = DefaultIdleTrimInterval;
+        internal Func<(string Key, string ModelId, bool UseEngineV2), EngineMemoryUsage>? IncomingMemoryEstimator { get; set; }
 
         internal SharedVulkanRuntimeRegistry VulkanRegistry => _vulkanRegistry;
         internal SharedBertRegistry BertRegistry => _bertRegistry;
@@ -313,6 +321,7 @@ namespace AstraTTS.Core.Core
                     .Select(s =>
                     {
                         var metrics = s.Pool.GetMetricsSnapshot();
+                        var memory = s.Initialized && s.Pool.IsInitialized ? s.Pool.GetMemoryUsage() : default;
                         return new ModelPoolStatus(
                             s.Key,
                             s.ModelId,
@@ -324,7 +333,10 @@ namespace AstraTTS.Core.Core
                             s.Pool.Capacity,
                             new DateTimeOffset(DateTime.SpecifyKind(s.LastUsedUtc, DateTimeKind.Utc)),
                             metrics.HighQueueDepth,
-                            metrics.NormalQueueDepth);
+                            metrics.NormalQueueDepth,
+                            memory.DeviceWeightBytes,
+                            memory.DeviceWorkspaceBytes,
+                            memory.HostKvCacheBytes);
                     })
                     .ToList();
             }
@@ -340,30 +352,45 @@ namespace AstraTTS.Core.Core
         internal int EvictIdlePools(DateTime utcNow)
         {
             int timeoutSeconds = _config.ModelPoolIdleTimeoutSeconds;
-            if (timeoutSeconds <= 0) return 0;
-            var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+            TimeSpan? timeout = timeoutSeconds > 0 ? TimeSpan.FromSeconds(timeoutSeconds) : null;
+            TimeSpan trimThreshold = timeout.HasValue
+                ? (timeout.Value < IdleTrimThreshold ? timeout.Value : IdleTrimThreshold)
+                : IdleTrimThreshold;
             string defaultKey = ResolveRoute(null).Key;
             var toDispose = new List<TtsEnginePool>();
+            var toTrim = new List<TtsEnginePool>();
 
             lock (_gate)
             {
                 if (_disposed) return 0;
                 foreach (var pair in _pools.ToList())
                 {
-                    if (string.Equals(pair.Key, defaultKey, StringComparison.Ordinal)) continue;
                     var slot = pair.Value;
                     if (slot.Evicted || slot.InUse > 0 || !slot.Initialized) continue;
                     if (slot.Pool.ActiveLeases > 0) continue;
-                    if (utcNow - slot.LastUsedUtc < timeout) continue;
 
-                    slot.Evicted = true;
-                    _pools.Remove(pair.Key);
-                    toDispose.Add(slot.Pool);
+                    TimeSpan idleFor = utcNow - slot.LastUsedUtc;
+                    bool isDefault = string.Equals(pair.Key, defaultKey, StringComparison.Ordinal);
+
+                    if (!isDefault && timeout.HasValue && idleFor >= timeout.Value)
+                    {
+                        slot.Evicted = true;
+                        _pools.Remove(pair.Key);
+                        toDispose.Add(slot.Pool);
+                        continue;
+                    }
+
+                    if (idleFor >= trimThreshold)
+                    {
+                        toTrim.Add(slot.Pool);
+                    }
                 }
             }
 
             foreach (var pool in toDispose)
                 _disposalQueue.Enqueue(pool);
+            foreach (var pool in toTrim)
+                pool.TrimIdleResources();
             return toDispose.Count;
         }
 
@@ -462,31 +489,107 @@ namespace AstraTTS.Core.Core
                 if (!_pools.TryGetValue(route.Key, out slot!))
                 {
                     int maxLoadedModels = _config.MaxLoadedModels;
-                    if (maxLoadedModels > 0 && _pools.Count >= maxLoadedModels)
-                    {
-                        int evictNeeded = _pools.Count - maxLoadedModels + 1;
-                        var candidates = _pools.Values
-                            .Where(s => !string.Equals(s.Key, defaultKey, StringComparison.Ordinal)
-                                        && !s.Evicted
-                                        && s.InUse == 0
-                                        && s.Pool.ActiveLeases == 0)
-                            .OrderBy(s => s.LastUsedUtc)
-                            .ThenBy(s => s.Key, StringComparer.Ordinal)
-                            .ToList();
+                    long maxVramBudgetBytes = _config.MaxVramBudgetBytes;
+                    long maxKvCacheBudgetBytes = _config.MaxKvCacheBudgetBytes;
 
-                        if (candidates.Count < evictNeeded)
+                    if (_pools.Count > 0 && (maxLoadedModels > 0 || maxVramBudgetBytes > 0 || maxKvCacheBudgetBytes > 0))
+                    {
+                        var usageByKey = new Dictionary<string, EngineMemoryUsage>(_pools.Count, StringComparer.Ordinal);
+                        long totalVramBytes = 0;
+                        long totalKvBytes = 0;
+                        int vramPoolCount = 0;
+                        int kvPoolCount = 0;
+
+                        foreach (var kvp in _pools)
                         {
-                            throw new InvalidOperationException(
-                                $"Model pool capacity limit ({maxLoadedModels}) reached; all loaded pools are either pinned or currently in use and cannot be evicted to load '{route.Key}'.");
+                            var u = kvp.Value.Initialized && kvp.Value.Pool.IsInitialized
+                                ? kvp.Value.Pool.GetMemoryUsage()
+                                : default;
+                            usageByKey[kvp.Key] = u;
+                            if (u.TotalDeviceBytes > 0)
+                            {
+                                totalVramBytes += u.TotalDeviceBytes;
+                                vramPoolCount++;
+                            }
+                            if (u.HostKvCacheBytes > 0)
+                            {
+                                totalKvBytes += u.HostKvCacheBytes;
+                                kvPoolCount++;
+                            }
                         }
 
-                        toDispose = new List<TtsEnginePool>(evictNeeded);
-                        for (int i = 0; i < evictNeeded; i++)
+                        EngineMemoryUsage estimatedIncoming;
+                        if (IncomingMemoryEstimator != null)
                         {
-                            var victim = candidates[i];
-                            victim.Evicted = true;
-                            _pools.Remove(victim.Key);
-                            toDispose.Add(victim.Pool);
+                            estimatedIncoming = IncomingMemoryEstimator(route);
+                        }
+                        else
+                        {
+                            long avgVram = vramPoolCount > 0 ? totalVramBytes / vramPoolCount : 0;
+                            long avgKv = kvPoolCount > 0 ? totalKvBytes / kvPoolCount : 0;
+                            estimatedIncoming = new EngineMemoryUsage(avgVram, 0, avgKv);
+                        }
+
+                        long estimatedVramBytes = estimatedIncoming.TotalDeviceBytes;
+                        long estimatedKvBytes = estimatedIncoming.HostKvCacheBytes;
+
+                        bool ExceedsCount(int count) => maxLoadedModels > 0 && count >= maxLoadedModels;
+                        bool ExceedsVram(long vram) => maxVramBudgetBytes > 0 && (vram + estimatedVramBytes) > maxVramBudgetBytes;
+                        bool ExceedsKv(long kv) => maxKvCacheBudgetBytes > 0 && (kv + estimatedKvBytes) > maxKvCacheBudgetBytes;
+
+                        if (ExceedsCount(_pools.Count) || ExceedsVram(totalVramBytes) || ExceedsKv(totalKvBytes))
+                        {
+                            var candidates = _pools.Values
+                                .Where(s => !string.Equals(s.Key, defaultKey, StringComparison.Ordinal)
+                                            && !s.Evicted
+                                            && s.InUse == 0
+                                            && s.Pool.ActiveLeases == 0)
+                                .OrderBy(s => s.LastUsedUtc)
+                                .ThenBy(s => s.Key, StringComparer.Ordinal)
+                                .ToList();
+
+                            int remainingCount = _pools.Count;
+                            long remainingVram = totalVramBytes;
+                            long remainingKv = totalKvBytes;
+                            var victims = new List<PoolSlot>();
+
+                            for (int i = 0; i < candidates.Count
+                                && (ExceedsCount(remainingCount) || ExceedsVram(remainingVram) || ExceedsKv(remainingKv)); i++)
+                            {
+                                var candidate = candidates[i];
+                                var u = usageByKey[candidate.Key];
+                                victims.Add(candidate);
+                                remainingCount--;
+                                remainingVram = Math.Max(0, remainingVram - u.TotalDeviceBytes);
+                                remainingKv = Math.Max(0, remainingKv - u.HostKvCacheBytes);
+                            }
+
+                            if (ExceedsCount(remainingCount))
+                            {
+                                throw new InvalidOperationException(
+                                    $"Model pool capacity limit ({maxLoadedModels}) reached; all loaded pools are either pinned or currently in use and cannot be evicted to load '{route.Key}'.");
+                            }
+                            if (ExceedsVram(remainingVram))
+                            {
+                                throw new InvalidOperationException(
+                                    $"Model pool VRAM budget ({maxVramBudgetBytes} bytes) exceeded (remaining={remainingVram} bytes, estimatedIncoming={estimatedVramBytes} bytes); all loaded pools are either pinned or currently in use and cannot be evicted to load '{route.Key}'.");
+                            }
+                            if (ExceedsKv(remainingKv))
+                            {
+                                throw new InvalidOperationException(
+                                    $"Model pool KV-cache budget ({maxKvCacheBudgetBytes} bytes) exceeded (remaining={remainingKv} bytes, estimatedIncoming={estimatedKvBytes} bytes); all loaded pools are either pinned or currently in use and cannot be evicted to load '{route.Key}'.");
+                            }
+
+                            if (victims.Count > 0)
+                            {
+                                toDispose = new List<TtsEnginePool>(victims.Count);
+                                foreach (var victim in victims)
+                                {
+                                    victim.Evicted = true;
+                                    _pools.Remove(victim.Key);
+                                    toDispose.Add(victim.Pool);
+                                }
+                            }
                         }
                     }
 
@@ -687,6 +790,8 @@ namespace AstraTTS.Core.Core
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = source.MaxLoadedModels,
+                MaxVramBudgetBytes = source.MaxVramBudgetBytes,
+                MaxKvCacheBudgetBytes = source.MaxKvCacheBudgetBytes,
                 GptStepBatchSize = source.GptStepBatchSize,
                 CfmStepBatchSize = source.CfmStepBatchSize,
 
