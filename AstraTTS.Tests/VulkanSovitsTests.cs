@@ -297,5 +297,71 @@ namespace AstraTTS.Tests
             Assert.Equal(codeCount * 1280, vkOut.Count);
             Assert.True(rs.RelL2 < 2e-3 && rs.Cos > 0.99999, $"stream noise=0.35 parity failed: rel={rs.RelL2:E3} max={rs.MaxAbs:E3} cos={rs.Cos:F8}");
         }
+
+        [SkippableFact]
+        public void VulkanSovits_SpeakerCache_HitsEvictsAndInterleaves()
+        {
+            string? models = ResolveModelsDir();
+            Skip.If(models == null || !File.Exists(Path.Combine(models, "sovits.safetensors")), "sovits weights unavailable");
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string path = Path.Combine(models!, "sovits.safetensors");
+            using var vk = VulkanSovits.Load(path, runtime, speakerCacheCapacity: 2);
+            Assert.Equal(2, vk.SpeakerCache.Capacity);
+
+            static (float[] Spec, int Len, float[]? Sv) MakeRef(int seed, int refFrames, bool withSv)
+            {
+                var rng = new Random(seed);
+                var spec = new float[1025 * refFrames];
+                for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2 - 1);
+                float[]? sv = null;
+                if (withSv)
+                {
+                    sv = new float[20480];
+                    for (int i = 0; i < sv.Length; i++) sv[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+                }
+                return (spec, refFrames, sv);
+            }
+
+            long[] codes = [1, 3, 5, 7];
+            long[] phones = [2, 4, 6, 8];
+            var spkA = MakeRef(501, 16, withSv: true);
+            var spkB = MakeRef(502, 20, withSv: false);
+            var spkC = MakeRef(503, 16, withSv: true);
+
+            var audioA1 = vk.Synthesize(codes, phones, spkA.Spec, spkA.Len, spkA.Sv, 0f);
+            Assert.Equal(1, vk.SpeakerCache.Misses);
+            Assert.Equal(0, vk.SpeakerCache.Hits);
+
+            using (var sB = vk.CreateStream(phones, spkB.Spec, spkB.Len, spkB.Sv, 0f))
+                Assert.Equal(codes.Length * 1280, sB.Push(codes, true).Length);
+            Assert.Equal(2, vk.SpeakerCache.Misses);
+            Assert.Equal(2, vk.SpeakerCache.Count);
+
+            // Interleaved warm hit on Speaker A (zero recomputation, identical audio).
+            var audioA2 = vk.Synthesize(codes, phones, spkA.Spec, spkA.Len, spkA.Sv, 0f);
+            Assert.Equal(audioA1, audioA2);
+            Assert.Equal(2, vk.SpeakerCache.Misses);
+            Assert.Equal(1, vk.SpeakerCache.Hits);
+
+            // Speaker C evicts LRU (Speaker B).
+            using (var sC = vk.CreateStream(phones, spkC.Spec, spkC.Len, spkC.Sv, 0f))
+                Assert.Equal(codes.Length * 1280, sC.Push(codes, true).Length);
+            Assert.Equal(3, vk.SpeakerCache.Misses);
+            Assert.Equal(1, vk.SpeakerCache.Evictions);
+            Assert.Equal(2, vk.SpeakerCache.Count);
+
+            // Speaker A still hits; Speaker B was evicted.
+            using (var sA = vk.CreateStream(phones, spkA.Spec, spkA.Len, spkA.Sv, 0f))
+                Assert.Equal(codes.Length * 1280, sA.Push(codes, true).Length);
+            Assert.Equal(3, vk.SpeakerCache.Misses);
+            Assert.Equal(2, vk.SpeakerCache.Hits);
+
+            using (var sB2 = vk.CreateStream(phones, spkB.Spec, spkB.Len, spkB.Sv, 0f))
+                Assert.Equal(codes.Length * 1280, sB2.Push(codes, true).Length);
+            Assert.Equal(4, vk.SpeakerCache.Misses);
+            Assert.Equal(2, vk.SpeakerCache.Evictions);
+        }
     }
 }

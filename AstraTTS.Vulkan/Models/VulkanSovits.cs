@@ -114,12 +114,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private readonly ResBlockW[] _resblocks = new ResBlockW[15];
 
     private readonly object _cacheLock = new();
-    private float[]? _cachedSpec;
-    private int _cachedSpecLen;
-    private bool _cachedHasSv;
-    private float[]? _cachedSv;
-    private float[]? _cachedGe;
-    private float[]? _cachedGe512;
+    private readonly SpeakerGeCache _speakerCache;
     private long[]? _cachedTextSeq;
     private float[]? _cachedTextEnc;
 
@@ -129,20 +124,21 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private readonly bool _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
 
     public string ComputeBackend => "Vulkan F32";
+    internal SpeakerGeCache SpeakerCache => _speakerCache;
 
-    public static VulkanSovits Load(string path, VulkanRuntime runtime)
+    public static VulkanSovits Load(string path, VulkanRuntime runtime, int? speakerCacheCapacity = null)
     {
         var tensors = SafeTensorFile.LoadSovits(path);
-        return new VulkanSovits(tensors, runtime, ownsRuntime: false);
+        return new VulkanSovits(tensors, runtime, ownsRuntime: false, speakerCacheCapacity);
     }
 
-    public static VulkanSovits Load(string path)
+    public static VulkanSovits Load(string path, int? speakerCacheCapacity = null)
     {
         var runtime = VulkanRuntime.Create();
         try
         {
             var tensors = SafeTensorFile.LoadSovits(path);
-            return new VulkanSovits(tensors, runtime, ownsRuntime: true);
+            return new VulkanSovits(tensors, runtime, ownsRuntime: true, speakerCacheCapacity);
         }
         catch
         {
@@ -279,10 +275,11 @@ public sealed class VulkanSovits : ISovits, IDisposable
         return new ConformerW { Layers = arr };
     }
 
-    private VulkanSovits(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime)
+    private VulkanSovits(Dictionary<string, SafeTensor> tensors, VulkanRuntime runtime, bool ownsRuntime, int? speakerCacheCapacity = null)
     {
         _runtime = runtime;
         _ownsRuntime = ownsRuntime;
+        _speakerCache = new SpeakerGeCache(SpeakerGeCache.ResolveCapacity(speakerCacheCapacity));
         _useSmallConv = runtime.Context.DeviceInfo.MaxComputeSharedMemorySize >= 20 * 1024;
         _useMedConv = runtime.Context.DeviceInfo.MaxComputeSharedMemorySize >= 32 * 1024;
         if (tensors.Count != 543)
@@ -687,34 +684,18 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb)
     {
-        int specElems = checked(704 * referSpecLen);
-        lock (_cacheLock)
-        {
-            if (_cachedSpec != null && _cachedSpecLen == referSpecLen &&
-                _cachedSpec.AsSpan(0, specElems).SequenceEqual(referSpec.AsSpan(0, specElems)) &&
-                _cachedHasSv == (svEmb != null) &&
-                (!_cachedHasSv || (_cachedSv != null && _cachedSv.AsSpan().SequenceEqual(svEmb!))))
-            {
-                return (_cachedGe!, _cachedGe512!);
-            }
-        }
+        var key = SpeakerGeCacheKey.Compute(referSpec, referSpecLen, svEmb);
+        return _speakerCache.GetOrAdd(key, () => ComputeGeUncached(referSpec, referSpecLen, svEmb));
+    }
 
+    private (float[] Ge, float[] Ge512) ComputeGeUncached(float[] referSpec, int referSpecLen, float[]? svEmb)
+    {
         var ge = RefEncode(referSpec, referSpecLen);
         var sv = ComputeSvProjection(svEmb);
         for (int i = 0; i < Gin; i++) ge[i] += sv[i];
         for (int i = 0; i < Gin; i++)
             if (ge[i] < 0f) ge[i] *= _preluSlope[i];
         var ge512 = ComputeGe512(ge);
-
-        lock (_cacheLock)
-        {
-            _cachedSpec = referSpec.AsSpan(0, specElems).ToArray();
-            _cachedSpecLen = referSpecLen;
-            _cachedHasSv = svEmb != null;
-            _cachedSv = svEmb != null ? (float[])svEmb.Clone() : null;
-            _cachedGe = ge;
-            _cachedGe512 = ge512;
-        }
         return (ge, ge512);
     }
 
@@ -1192,7 +1173,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
             _pendingGe = ge;
 
             _contextCodes = ParseEnvInt("ASTRATTS_V2_STREAM_CONTEXT", 12, 0, 64);
-            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 2, 0, 16), _contextCodes);
+            _overlapCodes = Math.Min(ParseEnvInt("ASTRATTS_V2_STREAM_OVERLAP", 4, 0, 16), _contextCodes);
             _lookaheadCodes = ParseEnvInt("ASTRATTS_V2_STREAM_LOOKAHEAD", 0, 0, 64);
 
             int maxOverlapSamples = _overlapCodes * SamplesPerCode;
@@ -1348,6 +1329,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _speakerCache.Clear();
         try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }

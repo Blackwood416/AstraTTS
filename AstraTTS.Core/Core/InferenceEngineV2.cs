@@ -1103,6 +1103,14 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // 流式推理 (生成器模式)
         // ============================================================
+        internal const int DefaultSovitsFirstChunk = 16;
+
+        internal static int ResolveSovitsFirstChunk(int chunkSize, string? envOverride = null)
+        {
+            if (int.TryParse(envOverride, out int sfc) && sfc > 0)
+                return Math.Min(sfc, chunkSize);
+            return Math.Min(DefaultSovitsFirstChunk, chunkSize);
+        }
         /// <summary>
         /// 流式推理：生成音频块
         /// </summary>
@@ -1252,12 +1260,10 @@ namespace AstraTTS.Core.Core
                         int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
                             ? v5t
                             : Math.Max(1, Environment.ProcessorCount - stepThreads);
-                        // Default first chunk = chunkSize (24): shorter lookahead=0 windows (12-16 codes)
-                        // can place the unprotected seam inside the opening phrase and hurt ASR CER.
+                        // Default first chunk = 16 codes (clamped to chunkSize), paired with 4-code overlap
+                        // crossfade to protect the opening seam while cutting first-chunk latency under 1s.
                         // Chunk 1 still decodes synchronously at full threads for lower first-chunk latency.
-                        int sovitsFirstChunk = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"), out int sfc) && sfc > 0
-                            ? Math.Min(sfc, chunkSize)
-                            : chunkSize;
+                        int sovitsFirstChunk = ResolveSovitsFirstChunk(chunkSize, Environment.GetEnvironmentVariable("ASTRATTS_V2_FIRST_CHUNK"));
                         bool sovitsFirstEmitted = false;
                         int sovitsLocalCalls = 0;
                         if (streamPipeline && sovitsStream is IThreadedVitsStream threadedSovits)
