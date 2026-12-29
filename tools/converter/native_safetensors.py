@@ -218,6 +218,7 @@ def convert_model(
     verify: bool = True,
     allow_template_sv_emb: bool = False,
     allow_unsafe_pickle: bool = False,
+    strict: bool | None = None,
 ) -> list[Path]:
     model_dir = model_dir.resolve()
     templates = templates.resolve() if templates is not None else None
@@ -272,12 +273,17 @@ def convert_model(
     elif verify:
         from verify_model_dir import format_report, verify_model_dir as verify_directory
 
+        effective_strict = (
+            strict
+            if strict is not None
+            else (True if resolved == "v5" else provenance_json is not None)
+        )
         report = verify_directory(
             model_dir,
             fmt=resolved,
             check_sources=True,
             check_values=True,
-            strict=provenance_json is not None,
+            strict=effective_strict,
             source_overrides=resolved_sources,
         )
         print(format_report(report), flush=True)
@@ -303,6 +309,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="comma-separated subset: " + ",".join(SCRIPTS))
     parser.add_argument("--skip-verify", action="store_true",
                         help="skip post-conversion model directory verification")
+    strict_group = parser.add_mutually_exclusive_group()
+    strict_group.add_argument(
+        "--strict",
+        dest="strict",
+        action="store_const",
+        const=True,
+        default=argparse.SUPPRESS,
+        help="enforce strict post-conversion verification (default for v5, and for v2 with provenance)",
+    )
+    strict_group.add_argument(
+        "--no-strict",
+        dest="strict",
+        action="store_const",
+        const=False,
+        default=argparse.SUPPRESS,
+        help="relax strict post-conversion verification (downgrade missing v5 parity or v2 provenance to warnings)",
+    )
+    parser.set_defaults(strict=None)
     parser.add_argument("--allow-template-sv-emb", action="store_true",
                         help="explicitly allow copying template sv_emb.npy when missing")
     args = parser.parse_args(argv)
@@ -323,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
             only=only,
             verify=not args.skip_verify,
             allow_template_sv_emb=args.allow_template_sv_emb,
+            strict=args.strict,
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI surface
