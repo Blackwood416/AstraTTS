@@ -158,6 +158,8 @@ namespace AstraTTS.Web.Services
         private readonly ModelCatalogCache _cache;
         private readonly TimeProvider _timeProvider;
 
+        internal string? ConverterBaseDirectory { get; set; }
+
         /// <summary>
         /// <paramref name="verifier"/> 接收模型目录的绝对路径与取消令牌；默认调用 verify_model_dir.py。
         /// </summary>
@@ -200,7 +202,7 @@ namespace AstraTTS.Web.Services
         public ModelVerifierStatus GetVerifierStatus()
         {
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
-            var converterDir = Path.GetFullPath(Path.Combine(resourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, ConverterBaseDirectory);
             var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
             if (!File.Exists(scriptPath))
                 return new ModelVerifierStatus(false, "Model verifier script not found: tools/converter/verify_model_dir.py");
@@ -463,10 +465,10 @@ namespace AstraTTS.Web.Services
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
             var format = result.Format is "v2" or "v5" ? result.Format : localFormat;
             var errors = result.Errors
-                .Select(e => SanitizeMessage(e, modelDir, source, modelId, resourcesDir))
+                .Select(e => SanitizeMessage(e, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory))
                 .ToList();
             var warnings = result.Warnings
-                .Select(w => SanitizeMessage(w, modelDir, source, modelId, resourcesDir))
+                .Select(w => SanitizeMessage(w, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory))
                 .ToList();
             var files = new Dictionary<string, ModelFileSummary>(StringComparer.Ordinal);
             foreach (var pair in result.Files)
@@ -474,7 +476,7 @@ namespace AstraTTS.Web.Services
 
             var validationError = result.ValidationError == null
                 ? null
-                : SanitizeMessage(result.ValidationError, modelDir, source, modelId, resourcesDir);
+                : SanitizeMessage(result.ValidationError, modelDir, source, modelId, resourcesDir, ConverterBaseDirectory);
 
             return new ModelCatalogEntry(
                 modelId,
@@ -610,7 +612,7 @@ namespace AstraTTS.Web.Services
             CancellationToken cancellationToken)
         {
             var resourcesDir = Path.GetFullPath(_config.ResourcesDir);
-            var converterDir = Path.GetFullPath(Path.Combine(resourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, ConverterBaseDirectory);
             var scriptPath = Path.Combine(converterDir, "verify_model_dir.py");
             if (!File.Exists(scriptPath))
                 return ModelVerificationResult.Unavailable(
@@ -796,13 +798,13 @@ namespace AstraTTS.Web.Services
             string modelDir,
             string source,
             string modelId,
-            string resourcesDir)
+            string resourcesDir,
+            string? converterBaseDirectory = null)
         {
             if (string.IsNullOrEmpty(message)) return message;
             var result = message;
             result = ReplacePath(result, modelDir, source + "/" + modelId);
-            var repoRoot = Path.GetFullPath(Path.Combine(resourcesDir, ".."));
-            var converterDir = Path.GetFullPath(Path.Combine(repoRoot, "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(resourcesDir, converterBaseDirectory);
             result = ReplacePath(result, converterDir, "tools/converter");
             result = ReplacePath(result, resourcesDir, "resources");
             return result.Replace('\\', '/');

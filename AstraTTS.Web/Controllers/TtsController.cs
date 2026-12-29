@@ -41,6 +41,7 @@ namespace AstraTTS.Web.Controllers
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
         internal TimeSpan ConverterKeepaliveInterval { get; set; } = DefaultConverterKeepaliveInterval;
+        internal string? ConverterBaseDirectory { get; set; }
 
         public TtsController(
             AstraTtsSdk sdk,
@@ -1854,7 +1855,7 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("converter/status")]
         public IActionResult GetConverterStatus()
         {
-            var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
             var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, _sdk.Config.ConverterPython);
 
             var v1Script = Path.Combine(converterDir, "v1_converter.py");
@@ -1871,7 +1872,10 @@ namespace AstraTTS.Web.Controllers
             bool v1Available = isPythonAvailable && System.IO.File.Exists(v1Script) && Directory.Exists(shellsDir);
             bool v2Available = isPythonAvailable && System.IO.File.Exists(v2Script)
                 && System.IO.File.Exists(nativeScript) && Directory.Exists(templatesV2);
-            var verifierStatus = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache()).GetVerifierStatus();
+            var verifierStatus = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache())
+            {
+                ConverterBaseDirectory = ConverterBaseDirectory
+            }.GetVerifierStatus();
             bool verifierAvailable = verifierStatus.Available;
             string? verifierError = verifierStatus.Error;
 
@@ -1932,7 +1936,7 @@ namespace AstraTTS.Web.Controllers
         [HttpGet("converter/probe")]
         public async Task<IActionResult> ProbeConverterDeps([FromQuery] string? python = null, [FromQuery] bool refresh = false)
         {
-            var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+            var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
             var configuredPython = _sdk.Config.ConverterPython;
             var pythonPath = ConverterPythonPolicy.ResolveDefaultPython(converterDir, configuredPython);
             if (!string.IsNullOrWhiteSpace(python))
@@ -2234,7 +2238,7 @@ namespace AstraTTS.Web.Controllers
                 HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
                 // Resolve paths
                 var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
-                var converterDir = Path.GetFullPath(Path.Combine(_sdk.Config.ResourcesDir, "..", "tools", "converter"));
+                var converterDir = ConverterDirectoryResolver.Resolve(_sdk.Config.ResourcesDir, ConverterBaseDirectory);
                 var configuredPython = _sdk.Config.ConverterPython;
                 string pythonPath;
                 if (!string.IsNullOrWhiteSpace(python))
@@ -2651,7 +2655,10 @@ namespace AstraTTS.Web.Controllers
 
                 if (process.ExitCode == 0)
                 {
-                    var catalogService = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache());
+                    var catalogService = new ModelCatalogService(_sdk.Config, cache: ResolveCatalogCache())
+                    {
+                        ConverterBaseDirectory = ConverterBaseDirectory
+                    };
                     var verifierStatus = format == "v1"
                         ? new ModelVerifierStatus(true, null)
                         : catalogService.GetVerifierStatus();
