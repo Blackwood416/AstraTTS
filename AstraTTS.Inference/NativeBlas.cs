@@ -27,7 +27,7 @@ internal static class NativeBlas
 
     private static readonly object Gate = new();
     private static int _threads = Math.Max(1, Environment.ProcessorCount);
-    private static readonly AsyncLocal<int> _threadCap = new();
+    private static readonly AsyncLocal<ThreadCapNode?> _threadCap = new();
     private static bool _initialized;
 #if ASTRA_NATIVE_BLAS
     private static bool _openBlasAvailable = true;
@@ -51,30 +51,178 @@ internal static class NativeBlas
         }
     }
 
+    internal static int ConfiguredThreads => Volatile.Read(ref _threads);
+
     internal static int Threads
     {
         get
         {
-            int cap = _threadCap.Value;
-            return cap > 0 ? Math.Min(_threads, cap) : _threads;
+            int configured = Volatile.Read(ref _threads);
+            var node = _threadCap.Value;
+            if (node == null) return configured;
+
+            int effective = configured;
+            for (var cur = node; cur != null; cur = cur.Parent)
+            {
+                int cap = cur.GetEffectiveCap(configured);
+                if (cap > 0 && cap < effective)
+                {
+                    effective = cap;
+                    if (effective == 1) return 1;
+                }
+            }
+            return effective;
         }
+    }
+
+    /// <summary>
+    /// Lock-free shared budget cell for dynamic per-lease CPU thread caps.
+    /// Readers observe updated <see cref="Divisor"/> values immediately via volatile reads
+    /// without acquiring locks in hot SGEMM loops.
+    /// </summary>
+    internal sealed class ThreadBudgetCell
+    {
+        private readonly int _maxThreads;
+        private int _divisor;
+
+        public ThreadBudgetCell(int maxThreads = 0)
+        {
+            _maxThreads = maxThreads > 0 ? maxThreads : 0;
+        }
+
+        public int Divisor
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _divisor);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => Volatile.Write(ref _divisor, value > 0 ? value : 0);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int GetBudget(int configuredThreads)
+        {
+            int d = Volatile.Read(ref _divisor);
+            if (d <= 0) return 0;
+            int maxThreads = _maxThreads > 0 ? Math.Min(configuredThreads, _maxThreads) : configuredThreads;
+            return Math.Max(1, maxThreads / d);
+        }
+    }
+
+    internal sealed class ThreadCapNode
+    {
+        public readonly ThreadCapNode? Parent;
+        public readonly int FixedCap;
+        private ThreadBudgetCell? _budgetCell;
+        // 0 = inactive/disposed, 1 = active, 2 = pending (dormant until activated or disposed)
+        private int _state;
+
+        public ThreadCapNode(ThreadCapNode? parent, int fixedCap)
+        {
+            Parent = parent;
+            FixedCap = fixedCap;
+            _state = 1;
+        }
+
+        public ThreadCapNode(ThreadCapNode? parent, ThreadBudgetCell budgetCell)
+        {
+            Parent = parent;
+            _budgetCell = budgetCell;
+            _state = 1;
+        }
+
+        public ThreadCapNode(ThreadCapNode? parent)
+        {
+            Parent = parent;
+            _state = 2;
+        }
+
+        public bool IsAlive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _state) != 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Activate(ThreadBudgetCell cell)
+        {
+            Volatile.Write(ref _budgetCell, cell);
+            Volatile.Write(ref _state, 1);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Deactivate()
+        {
+            Volatile.Write(ref _state, 0);
+            Volatile.Write(ref _budgetCell, null);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int GetEffectiveCap(int configuredThreads)
+        {
+            if (Volatile.Read(ref _state) != 1) return 0;
+            if (FixedCap > 0) return FixedCap;
+            var cell = Volatile.Read(ref _budgetCell);
+            return cell != null ? cell.GetBudget(configuredThreads) : 0;
+        }
+    }
+
+    private static void PruneInactiveHead()
+    {
+        var cur = _threadCap.Value;
+        var pruned = cur;
+        while (pruned != null && !pruned.IsAlive)
+            pruned = pruned.Parent;
+        if (!ReferenceEquals(pruned, cur))
+            _threadCap.Value = pruned;
     }
 
     internal readonly struct ThreadCapScope : IDisposable
     {
-        private readonly int _previous;
-        private readonly bool _active;
+        private readonly ThreadCapNode? _node;
 
-        internal ThreadCapScope(int previous, bool active)
+        internal ThreadCapScope(ThreadCapNode? node)
         {
-            _previous = previous;
-            _active = active;
+            _node = node;
         }
 
         public void Dispose()
         {
-            if (_active)
-                _threadCap.Value = _previous;
+            if (_node != null)
+            {
+                _node.Deactivate();
+                PruneInactiveHead();
+            }
+        }
+    }
+
+    /// <summary>
+    /// A dormant thread-cap slot pushed synchronously onto the caller's async execution context
+    /// before awaiting a queued or cold-init lease. It has no effect on <see cref="Threads"/>
+    /// until <see cref="Activate"/> is called; disposing without activating cleanly removes it.
+    /// </summary>
+    internal readonly struct DeferredThreadCap : IDisposable
+    {
+        private readonly ThreadCapNode? _node;
+
+        internal DeferredThreadCap(ThreadCapNode? node)
+        {
+            _node = node;
+        }
+
+        public ThreadCapScope Activate(ThreadBudgetCell budgetCell)
+        {
+            if (_node == null) return default;
+            _node.Activate(budgetCell);
+            return new ThreadCapScope(_node);
+        }
+
+        public void Dispose()
+        {
+            if (_node != null)
+            {
+                _node.Deactivate();
+                PruneInactiveHead();
+            }
         }
     }
 
@@ -87,25 +235,47 @@ internal static class NativeBlas
     {
         if (maxThreads <= 0)
             return default;
-        int prev = _threadCap.Value;
-        int effective = prev > 0 ? Math.Min(prev, maxThreads) : maxThreads;
-        _threadCap.Value = effective;
-        return new ThreadCapScope(prev, active: true);
+        var node = new ThreadCapNode(_threadCap.Value, maxThreads);
+        _threadCap.Value = node;
+        return new ThreadCapScope(node);
+    }
+
+    /// <summary>
+    /// Enters a dynamic thread cap backed by <paramref name="budgetCell"/> for the current async
+    /// execution context. Nested scopes intersect (take the minimum) and restore cleanly on dispose.
+    /// </summary>
+    internal static ThreadCapScope BeginDynamicThreadCap(ThreadBudgetCell budgetCell)
+    {
+        if (budgetCell == null) throw new ArgumentNullException(nameof(budgetCell));
+        var node = new ThreadCapNode(_threadCap.Value, budgetCell);
+        _threadCap.Value = node;
+        return new ThreadCapScope(node);
+    }
+
+    /// <summary>
+    /// Reserves a dormant dynamic thread-cap slot in the current async execution context before
+    /// an async boundary so that activating it after an await applies to the caller's continuation.
+    /// </summary>
+    internal static DeferredThreadCap BeginDeferredThreadCap()
+    {
+        var node = new ThreadCapNode(_threadCap.Value);
+        _threadCap.Value = node;
+        return new DeferredThreadCap(node);
     }
 
     public static void Initialize(int? threads = null)
     {
         lock (Gate)
         {
-            if (threads.HasValue) _threads = Math.Max(1, threads.Value);
-            else if (!_initialized) _threads = Math.Max(1, Environment.ProcessorCount);
+            if (threads.HasValue) Volatile.Write(ref _threads, Math.Max(1, threads.Value));
+            else if (!_initialized) Volatile.Write(ref _threads, Math.Max(1, Environment.ProcessorCount));
 #if ASTRA_NATIVE_BLAS
             if (!_initialized)
             {
                 try
                 {
                     Spreads.Native.BLASSettings.UseMKLIfAvailable = false;
-                    BLAS.BlasNumThreads = _threads;
+                    BLAS.BlasNumThreads = Volatile.Read(ref _threads);
                 }
                 catch (Exception ex) when (IsNativeLoadFailure(ex))
                 {

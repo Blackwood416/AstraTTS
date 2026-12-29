@@ -217,6 +217,18 @@ namespace AstraTTS.Core.Core
         public int? V5StreamCoreFramesMax { get; set; }
 
         /// <summary>
+        /// 句间静音停顿时长覆盖（毫秒，合法范围 0-5000）。
+        /// 如果不设置，则使用全局配置 <see cref="Config.TTSConfig.SentencePauseMs"/>。
+        /// </summary>
+        public int? SentencePauseMs { get; set; }
+
+        /// <summary>
+        /// 边界淡入淡出与次级切分交叉淡入淡出窗口覆盖（毫秒，合法范围 0-200）。
+        /// 如果不设置，则使用全局配置 <see cref="Config.TTSConfig.BoundaryFadeMs"/>。
+        /// </summary>
+        public int? BoundaryFadeMs { get; set; }
+
+        /// <summary>
         /// 默认配置。
         /// </summary>
         public static TtsOptions Default => new TtsOptions();

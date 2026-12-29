@@ -2,11 +2,12 @@
 
 // Fused F32 vec4 Conv1d as implicit GEMM over K = kernel * inC, single dispatch.
 // Uses non-transposed shared vec4 sA[64][5] and sB[16][16] (9 KB SLM, matching gemm_f32_vec4_full).
-// Requires inC % 16 == 0, outC % 4 == 0, tapStrideFloats % 4 == 0, and 16-byte aligned buffer offsets.
-// Fuses: raw input bounds padding + leaky ReLU, multi-tap accumulation, bias, optional residual.
+// Requires inC % 4 == 0, outC % 4 == 0, tapStrideFloats % 4 == 0, and 16-byte aligned buffer offsets.
+// Fuses: raw input bounds padding + leaky ReLU, multi-tap accumulation, bias, optional residual,
+// and optional output activation (outAct: 0 = None, 4 = LeakyRelu with outActParam).
 // Weight layout matches UploadConv: [kernel][tapStrideFloats], per-tap [inC, outC] row-major.
 //   push_constant: uint M(T), N(outC), K(kernel*inC), inC, kernel, dilation, pad,
-//                  tapStrideFloats, addResidual; float slope
+//                  tapStrideFloats, addResidual; float slope; uint outAct; float outActParam
 //   binding 0: X [T, inC] raw (bounds + leaky applied on load)
 //   binding 1: W packed [kernel][tapStrideFloats]
 //   binding 2: Bias [outC]
@@ -21,7 +22,7 @@ layout(set = 0, binding = 3) readonly buffer Res { vec4 rVec[]; };
 layout(set = 0, binding = 4) buffer Y { vec4 yVec[]; };
 layout(push_constant) uniform PC {
     uint M; uint N; uint K; uint inC; uint kernel; uint dilation; uint pad;
-    uint tapStrideFloats; uint addResidual; float slope;
+    uint tapStrideFloats; uint addResidual; float slope; uint outAct; float outActParam;
 } pc;
 
 shared vec4 sA[64][5];
@@ -29,6 +30,10 @@ shared vec4 sB[16][16];
 
 vec4 leaky4(vec4 v) {
     return mix(v, v * pc.slope, lessThan(v, vec4(0.0)));
+}
+
+vec4 outLeaky4(vec4 v) {
+    return mix(v, v * pc.outActParam, lessThan(v, vec4(0.0)));
 }
 
 void main() {
@@ -59,72 +64,76 @@ void main() {
     vec4 acc2 = vec4(0.0);
     vec4 acc3 = vec4(0.0);
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-        uint tap = k0 / pc.inC;
-        uint cStart = k0 - tap * pc.inC;
-        uint cStart4 = cStart >> 2u;
+    for (uint tap = 0u; tap < pc.kernel; tap++) {
         int rowOffset = int(tap) * int(pc.dilation) - int(pc.pad);
         bool rowFast = (int(blockRow) + rowOffset >= 0) &&
                        (int(blockRow + 63u) + rowOffset < int(pc.M));
+        uint tapWBase = tap * tapStride4;
 
-        if (fullRows && rowFast) {
-            int rawRow = int(blockRow + ar) + rowOffset;
-            sA[ar][ac4] = leaky4(xVec[uint(rawRow) * inC4 + cStart4 + ac4]);
-        } else {
-            uint gr = blockRow + ar;
-            int rawRow = int(gr) + rowOffset;
-            sA[ar][ac4] = (gr < pc.M && rawRow >= 0 && rawRow < int(pc.M))
-                ? leaky4(xVec[uint(rawRow) * inC4 + cStart4 + ac4])
-                : vec4(0.0);
+        for (uint cStart = 0u; cStart < pc.inC; cStart += 16u) {
+            uint cStart4 = cStart >> 2u;
+            uint c4 = cStart4 + ac4;
+
+            if (fullRows && rowFast && (cStart + 16u <= pc.inC)) {
+                int rawRow = int(blockRow + ar) + rowOffset;
+                sA[ar][ac4] = leaky4(xVec[uint(rawRow) * inC4 + c4]);
+            } else {
+                uint gr = blockRow + ar;
+                int rawRow = int(gr) + rowOffset;
+                sA[ar][ac4] = (c4 < inC4 && gr < pc.M && rawRow >= 0 && rawRow < int(pc.M))
+                    ? leaky4(xVec[uint(rawRow) * inC4 + c4])
+                    : vec4(0.0);
+            }
+
+            uint cB = cStart + br;
+            if (cB < pc.inC && (fullCols || validColB)) {
+                sB[br][bc4] = wVec[tapWBase + cB * N4 + gc4B];
+            } else {
+                sB[br][bc4] = vec4(0.0);
+            }
+
+            barrier();
+
+            for (uint kk4 = 0u; kk4 < 4u; kk4++) {
+                vec4 av0 = sA[rb][kk4];
+                vec4 av1 = sA[rb + 1u][kk4];
+                vec4 av2 = sA[rb + 2u][kk4];
+                vec4 av3 = sA[rb + 3u][kk4];
+                uint kb = kk4 << 2u;
+
+                vec4 bv0 = sB[kb][tx];
+                acc0 = fma(vec4(av0.x), bv0, acc0);
+                acc1 = fma(vec4(av1.x), bv0, acc1);
+                acc2 = fma(vec4(av2.x), bv0, acc2);
+                acc3 = fma(vec4(av3.x), bv0, acc3);
+
+                vec4 bv1 = sB[kb + 1u][tx];
+                acc0 = fma(vec4(av0.y), bv1, acc0);
+                acc1 = fma(vec4(av1.y), bv1, acc1);
+                acc2 = fma(vec4(av2.y), bv1, acc2);
+                acc3 = fma(vec4(av3.y), bv1, acc3);
+
+                vec4 bv2 = sB[kb + 2u][tx];
+                acc0 = fma(vec4(av0.z), bv2, acc0);
+                acc1 = fma(vec4(av1.z), bv2, acc1);
+                acc2 = fma(vec4(av2.z), bv2, acc2);
+                acc3 = fma(vec4(av3.z), bv2, acc3);
+
+                vec4 bv3 = sB[kb + 3u][tx];
+                acc0 = fma(vec4(av0.w), bv3, acc0);
+                acc1 = fma(vec4(av1.w), bv3, acc1);
+                acc2 = fma(vec4(av2.w), bv3, acc2);
+                acc3 = fma(vec4(av3.w), bv3, acc3);
+            }
+
+            barrier();
         }
-
-        uint wRow = tap * tapStride4 + (cStart + br) * N4;
-        if (fullCols) {
-            sB[br][bc4] = wVec[wRow + gc4B];
-        } else {
-            sB[br][bc4] = validColB ? wVec[wRow + gc4B] : vec4(0.0);
-        }
-
-        barrier();
-
-        for (uint kk4 = 0u; kk4 < 4u; kk4++) {
-            vec4 av0 = sA[rb][kk4];
-            vec4 av1 = sA[rb + 1u][kk4];
-            vec4 av2 = sA[rb + 2u][kk4];
-            vec4 av3 = sA[rb + 3u][kk4];
-            uint kb = kk4 << 2u;
-
-            vec4 bv0 = sB[kb][tx];
-            acc0 = fma(vec4(av0.x), bv0, acc0);
-            acc1 = fma(vec4(av1.x), bv0, acc1);
-            acc2 = fma(vec4(av2.x), bv0, acc2);
-            acc3 = fma(vec4(av3.x), bv0, acc3);
-
-            vec4 bv1 = sB[kb + 1u][tx];
-            acc0 = fma(vec4(av0.y), bv1, acc0);
-            acc1 = fma(vec4(av1.y), bv1, acc1);
-            acc2 = fma(vec4(av2.y), bv1, acc2);
-            acc3 = fma(vec4(av3.y), bv1, acc3);
-
-            vec4 bv2 = sB[kb + 2u][tx];
-            acc0 = fma(vec4(av0.z), bv2, acc0);
-            acc1 = fma(vec4(av1.z), bv2, acc1);
-            acc2 = fma(vec4(av2.z), bv2, acc2);
-            acc3 = fma(vec4(av3.z), bv2, acc3);
-
-            vec4 bv3 = sB[kb + 3u][tx];
-            acc0 = fma(vec4(av0.w), bv3, acc0);
-            acc1 = fma(vec4(av1.w), bv3, acc1);
-            acc2 = fma(vec4(av2.w), bv3, acc2);
-            acc3 = fma(vec4(av3.w), bv3, acc3);
-        }
-
-        barrier();
     }
 
     uint rowBase = blockRow + rb;
     uint col4 = col4Base + tx;
     bool addRes = pc.addResidual != 0u;
+    bool outLeaky = pc.outAct == 4u;
     if (fullRows && fullCols) {
         vec4 b = bVec[col4];
         vec4 r0 = acc0 + b, r1 = acc1 + b, r2 = acc2 + b, r3 = acc3 + b;
@@ -134,6 +143,12 @@ void main() {
             r1 += rVec[o0 + N4];
             r2 += rVec[o0 + 2u * N4];
             r3 += rVec[o0 + 3u * N4];
+        }
+        if (outLeaky) {
+            r0 = outLeaky4(r0);
+            r1 = outLeaky4(r1);
+            r2 = outLeaky4(r2);
+            r3 = outLeaky4(r3);
         }
         yVec[o0]           = r0;
         yVec[o0 + N4]      = r1;
@@ -145,24 +160,28 @@ void main() {
             uint idx = rowBase * N4 + col4;
             vec4 v = acc0 + b;
             if (addRes) v += rVec[idx];
+            if (outLeaky) v = outLeaky4(v);
             yVec[idx] = v;
         }
         if (rowBase + 1u < pc.M) {
             uint idx = (rowBase + 1u) * N4 + col4;
             vec4 v = acc1 + b;
             if (addRes) v += rVec[idx];
+            if (outLeaky) v = outLeaky4(v);
             yVec[idx] = v;
         }
         if (rowBase + 2u < pc.M) {
             uint idx = (rowBase + 2u) * N4 + col4;
             vec4 v = acc2 + b;
             if (addRes) v += rVec[idx];
+            if (outLeaky) v = outLeaky4(v);
             yVec[idx] = v;
         }
         if (rowBase + 3u < pc.M) {
             uint idx = (rowBase + 3u) * N4 + col4;
             vec4 v = acc3 + b;
             if (addRes) v += rVec[idx];
+            if (outLeaky) v = outLeaky4(v);
             yVec[idx] = v;
         }
     }

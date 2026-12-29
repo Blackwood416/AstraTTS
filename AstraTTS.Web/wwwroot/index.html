@@ -172,6 +172,12 @@
                                         </select>
                                     </div>
                                     <div class="field">
+                                        <label>模型绑定 (ModelId，可选)</label>
+                                        <input type="text" name="ModelId" id="edit-avatar-model-id" list="avatar-model-id-options" placeholder="留空自动匹配音色 ID，或输入共享模型 ID / 绝对路径">
+                                        <datalist id="avatar-model-id-options"></datalist>
+                                        <small class="field-hint">留空则按音色 ID 自动匹配同名模型目录；可填写其他目录模型 ID 或绝对路径</small>
+                                    </div>
+                                    <div class="field">
                                         <label>默认参考音频</label>
                                         <select name="DefaultReferenceId" class="styled-select">
                                             <option value="default">default</option>

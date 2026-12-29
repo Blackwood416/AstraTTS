@@ -32,14 +32,14 @@ namespace AstraTTS.Tests
                 config.Inference.V5StreamCoreFramesMax = 568;
                 config.Save(tempPath);
 
-                var loaded = TTSConfig.Load(tempPath);
+                var loaded = TTSConfig.DeserializeFile(tempPath);
                 Assert.Equal(160, loaded.Inference.V5StreamCoreFrames);
                 Assert.Equal(568, loaded.Inference.V5StreamCoreFramesMax);
 
                 // Unset values should load back as null.
                 var unsetConfig = new TTSConfig();
                 unsetConfig.Save(tempPath);
-                var loadedUnset = TTSConfig.Load(tempPath);
+                var loadedUnset = TTSConfig.DeserializeFile(tempPath);
                 Assert.Null(loadedUnset.Inference.V5StreamCoreFrames);
                 Assert.Null(loadedUnset.Inference.V5StreamCoreFramesMax);
             }
@@ -94,6 +94,52 @@ namespace AstraTTS.Tests
             Assert.Equal(420, overridden.V5StreamCoreFramesMax);
         }
 
+        [Fact]
+        public void ApplyConfig_WhenInferenceConfigIsNull_FallsBackToDefaultsAndPreservesExplicitOptions()
+        {
+            var defaults = new TTSConfig.InferenceConfig();
+            using var engine = CreateEngineWithConfig(new TTSConfig
+            {
+                DebugMode = true,
+                Inference = null!
+            });
+
+            var resolvedDefaults = engine.ApplyConfig(new TtsOptions());
+            Assert.True(resolvedDefaults.DebugMode);
+            Assert.True(engine.DebugMode);
+            Assert.Equal(defaults.MaxRetries, resolvedDefaults.MaxRetries);
+            Assert.Equal(defaults.MinTokenMultiplierChinese, resolvedDefaults.MinTokenMultiplierChinese);
+            Assert.Equal(defaults.MinTokenMultiplierJapanese, resolvedDefaults.MinTokenMultiplierJapanese);
+            Assert.Equal(defaults.MinTokenMultiplierEnglish, resolvedDefaults.MinTokenMultiplierEnglish);
+            Assert.Equal(defaults.MinTokenMultiplierOther, resolvedDefaults.MinTokenMultiplierOther);
+            Assert.Null(resolvedDefaults.SampleSteps);
+            Assert.Null(resolvedDefaults.CfgRate);
+            Assert.Null(resolvedDefaults.V5StreamCoreFrames);
+            Assert.Null(resolvedDefaults.V5StreamCoreFramesMax);
+
+            var overridden = engine.ApplyConfig(new TtsOptions
+            {
+                DebugMode = false,
+                MaxRetries = 5,
+                MinTokenMultiplierChinese = 1.5f,
+                SampleSteps = 8,
+                CfgRate = 0.7f,
+                V5StreamCoreFrames = 140,
+                V5StreamCoreFramesMax = 420
+            });
+            Assert.False(overridden.DebugMode);
+            Assert.False(engine.DebugMode);
+            Assert.Equal(5, overridden.MaxRetries);
+            Assert.Equal(1.5f, overridden.MinTokenMultiplierChinese);
+            Assert.Equal(defaults.MinTokenMultiplierJapanese, overridden.MinTokenMultiplierJapanese);
+            Assert.Equal(defaults.MinTokenMultiplierEnglish, overridden.MinTokenMultiplierEnglish);
+            Assert.Equal(defaults.MinTokenMultiplierOther, overridden.MinTokenMultiplierOther);
+            Assert.Equal(8, overridden.SampleSteps);
+            Assert.Equal(0.7f, overridden.CfgRate);
+            Assert.Equal(140, overridden.V5StreamCoreFrames);
+            Assert.Equal(420, overridden.V5StreamCoreFramesMax);
+        }
+
         [Theory]
         [InlineData(0, null)]
         [InlineData(-16, null)]
@@ -131,7 +177,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void ResolveV5StreamWindowOptions_VulkanActive_AutoSelects160And568_WhenUnset()
+        public void ResolveV5StreamWindowOptions_VulkanActive_AutoSelects120And568_WhenUnset()
         {
             var (core, maxCore) = InferenceEngineV2.ResolveV5StreamWindowOptions(
                 optionCoreFrames: null,
@@ -140,12 +186,13 @@ namespace AstraTTS.Tests
                 configMaxCoreFrames: null,
                 hasActiveVulkanV5AcousticModules: true);
 
-            Assert.Equal(160, core);
+            Assert.Equal(InferenceEngineV2.VulkanDefaultV5StreamCoreFrames, core);
+            Assert.Equal(120, core);
             Assert.Equal(568, maxCore);
         }
 
         [Fact]
-        public void ResolveV5StreamWindowOptions_CpuOnly_DoesNotAutoSelect160And568()
+        public void ResolveV5StreamWindowOptions_CpuOnly_DoesNotAutoSelectVulkanDefaults()
         {
             var (core, maxCore) = InferenceEngineV2.ResolveV5StreamWindowOptions(
                 optionCoreFrames: null,
@@ -172,29 +219,29 @@ namespace AstraTTS.Tests
 
             // Explicit V5StreamOptions / TtsOptions overrides TTSConfig and Vulkan auto-selection.
             var fromOptions = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: 360,
                 configCoreFrames: 220,
                 configMaxCoreFrames: 480,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 360), fromOptions);
+            Assert.Equal((100, 360), fromOptions);
 
             // Partial override: option CoreFrames wins, MaxCoreFrames falls back to config, then Vulkan.
             var partialConfig = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: null,
                 configCoreFrames: 220,
                 configMaxCoreFrames: 480,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 480), partialConfig);
+            Assert.Equal((100, 480), partialConfig);
 
             var partialVulkan = InferenceEngineV2.ResolveV5StreamWindowOptions(
-                optionCoreFrames: 120,
+                optionCoreFrames: 100,
                 optionMaxCoreFrames: null,
                 configCoreFrames: null,
                 configMaxCoreFrames: null,
                 hasActiveVulkanV5AcousticModules: true);
-            Assert.Equal((120, 568), partialVulkan);
+            Assert.Equal((100, 568), partialVulkan);
         }
 
         [Theory]
@@ -214,7 +261,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public void ClampV5StreamWindow_VulkanDefaultOnV5Opt_Uses160And568_WhenWithinContextLimit()
+        public void ClampV5StreamWindow_VulkanDefaultOnV5Opt_Uses120And568_WhenWithinContextLimit()
         {
             // v5opt ships stream_core_frames=568, total=1000, future=12; with ref=420, cap = 568.
             var (resolvedCore, resolvedMax) = InferenceEngineV2.ResolveV5StreamWindowOptions(
@@ -225,7 +272,7 @@ namespace AstraTTS.Tests
                 modelCoreFrames: 568, modelMaxCoreFrames: null,
                 totalChunkFrames: 1000, refCount: 420, futureFrames: 12);
 
-            Assert.Equal(160, core);
+            Assert.Equal(120, core);
             Assert.Equal(568, maxCore);
         }
 

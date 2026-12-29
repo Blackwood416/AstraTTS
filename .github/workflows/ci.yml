@@ -19,6 +19,15 @@ on:
         required: false
         default: false
         type: boolean
+      macos_runner:
+        description: 'macOS runner image label for macOS jobs (default: macos-15)'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
 
 permissions:
   contents: read
@@ -47,7 +56,7 @@ jobs:
             os: windows-latest
             timeout: 30
           - name: macos-arm64
-            os: macos-latest
+            os: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || 'macos-15' }}
             timeout: 45
 
     steps:
@@ -109,15 +118,15 @@ jobs:
       - name: Test core
         env:
           ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=core.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=core.trx" --results-directory TestResults
 
       - name: Test web
-        run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=web.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Web.Tests/AstraTTS.Web.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=web.trx" --results-directory TestResults
 
       - name: Test CLI
         env:
           ASTRATTS_REQUIRE_G2P_RESOURCES: '1'
-        run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --logger "trx;LogFileName=cli.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.CLI.Tests/AstraTTS.CLI.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=cli.trx" --results-directory TestResults
 
       - name: Smoke-test CLI
         shell: bash
@@ -161,7 +170,7 @@ jobs:
           DOTNET_EnableAVX: '0'
           DOTNET_EnableAVX2: '0'
           DOTNET_EnableFMA: '0'
-        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
+        run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
 
       - name: Publish and verify Linux (x64 + arm64)
         if: runner.os == 'Linux'
@@ -187,7 +196,7 @@ jobs:
             echo "$info"
             echo "$info" | grep -Eqi 'ELF 64-bit.*(ARM aarch64|AArch64)'
           done
-          for script in pack-release.sh pack-mac-dmg.sh init-env.sh; do bash -n "$script"; done
+          for script in pack-release.sh pack-mac-dmg.sh init-env.sh init-env-mac.sh; do bash -n "$script"; done
           expected_version="v$(tr -d '[:space:]' < VERSION)"
           ./pack-release.sh
           for arch in x64 arm64; do
@@ -255,6 +264,137 @@ jobs:
           if [ "$rc" -ne 23 ]; then
             echo "expected init-env.sh to exit 23 on pip failure, got $rc"
             cat "$init_dir/out.log"
+            exit 1
+          fi
+
+          # 3. Failing pip in init-env-mac.sh must exit non-zero (with unset PS1 during venv activate)
+          init_mac_dir="$tmpdir/init-mac"
+          mkdir -p "$init_mac_dir/bin"
+          cp init-env-mac.sh "$init_mac_dir/"
+          cp "$init_dir/bin/python3" "$init_dir/bin/pip" "$init_mac_dir/bin/"
+          cat > "$init_mac_dir/bin/ffplay" <<'EOF'
+          #!/bin/bash
+          exit 0
+          EOF
+          cat > "$init_mac_dir/bin/brew" <<'EOF'
+          #!/bin/bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "Homebrew 4.0.0"
+            exit 0
+          fi
+          exit 0
+          EOF
+          chmod +x "$init_mac_dir/bin/ffplay" "$init_mac_dir/bin/brew" "$init_mac_dir/init-env-mac.sh"
+          set +e
+          (cd "$init_mac_dir" && env -u PS1 PATH="$init_mac_dir/bin:$PATH" ./init-env-mac.sh >"$init_mac_dir/out.log" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 23 ]; then
+            echo "expected init-env-mac.sh to exit 23 on pip failure, got $rc"
+            cat "$init_mac_dir/out.log"
+            exit 1
+          fi
+
+          # 4. init-env.sh and init-env-mac.sh must tolerate optional onnxsim failure while installing torch
+          for script in init-env.sh init-env-mac.sh; do
+            opt_dir="$tmpdir/opt-${script%.sh}"
+            mkdir -p "$opt_dir/bin"
+            cp "$script" "$opt_dir/"
+            cp "$init_dir/bin/python3" "$opt_dir/bin/"
+            cp "$init_mac_dir/bin/ffplay" "$init_mac_dir/bin/brew" "$opt_dir/bin/"
+            cat > "$opt_dir/bin/pip" <<'EOF'
+          #!/bin/bash
+          printf '%s\n' "$*" >> pip.log
+          for arg in "$@"; do
+            if [ "$arg" = "onnxsim" ]; then
+              echo "simulated onnxsim build failure" >&2
+              exit 1
+            fi
+          done
+          exit 0
+          EOF
+            chmod +x "$opt_dir/bin/pip" "$opt_dir/$script"
+            (cd "$opt_dir" && env -u PS1 PATH="$opt_dir/bin:$PATH" "./$script" >"$opt_dir/out.log" 2>&1)
+            grep -Eq '(^| )torch( |$)' "$opt_dir/pip.log"
+            grep -Eq '(^| )onnxsim( |$)' "$opt_dir/pip.log"
+            if grep -Eq 'onnx .*onnxsim' "$opt_dir/pip.log"; then
+              echo "expected onnxsim to be installed separately from core deps in $script"
+              cat "$opt_dir/pip.log"
+              exit 1
+            fi
+          done
+
+          # 5. Failing hdiutil in pack-mac-dmg.sh must exit non-zero and clean up staging dir
+          dmg_hdiutil_dir="$tmpdir/dmg-hdiutil"
+          dmg_hdiutil_tmp="$tmpdir/dmg-hdiutil-tmp"
+          mkdir -p "$dmg_hdiutil_dir/bin" "$dmg_hdiutil_dir/publish-mac-arm64" "$dmg_hdiutil_tmp"
+          cp pack-mac-dmg.sh VERSION "$dmg_hdiutil_dir/"
+          echo "dummy" > "$dmg_hdiutil_dir/publish-mac-arm64/astra-server"
+          cat > "$dmg_hdiutil_dir/bin/ditto" <<'EOF'
+          #!/bin/bash
+          mkdir -p "$2"
+          cp -R "${1%/}/." "$2/"
+          EOF
+          cat > "$dmg_hdiutil_dir/bin/hdiutil" <<'EOF'
+          #!/bin/bash
+          echo "simulated hdiutil failure" >&2
+          exit 42
+          EOF
+          chmod +x "$dmg_hdiutil_dir/bin/ditto" "$dmg_hdiutil_dir/bin/hdiutil" "$dmg_hdiutil_dir/pack-mac-dmg.sh"
+          set +e
+          (cd "$dmg_hdiutil_dir" && TMPDIR="$dmg_hdiutil_tmp" PATH="$dmg_hdiutil_dir/bin:$PATH" ./pack-mac-dmg.sh >"$dmg_hdiutil_dir/out.log" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 42 ]; then
+            echo "expected pack-mac-dmg.sh to exit 42 on hdiutil failure, got $rc"
+            cat "$dmg_hdiutil_dir/out.log"
+            exit 1
+          fi
+          if [ -n "$(ls -A "$dmg_hdiutil_tmp")" ]; then
+            echo "expected pack-mac-dmg.sh to clean up staging dir on hdiutil failure:"
+            ls -la "$dmg_hdiutil_tmp"
+            exit 1
+          fi
+
+          # 6. Failing ditto in pack-mac-dmg.sh must exit non-zero and clean up staging dir
+          dmg_ditto_dir="$tmpdir/dmg-ditto"
+          dmg_ditto_tmp="$tmpdir/dmg-ditto-tmp"
+          mkdir -p "$dmg_ditto_dir/bin" "$dmg_ditto_dir/publish-mac-arm64" "$dmg_ditto_tmp"
+          cp pack-mac-dmg.sh VERSION "$dmg_ditto_dir/"
+          echo "dummy" > "$dmg_ditto_dir/publish-mac-arm64/astra-server"
+          cat > "$dmg_ditto_dir/bin/ditto" <<'EOF'
+          #!/bin/bash
+          echo "simulated ditto failure" >&2
+          exit 43
+          EOF
+          cat > "$dmg_ditto_dir/bin/hdiutil" <<'EOF'
+          #!/bin/bash
+          exit 0
+          EOF
+          chmod +x "$dmg_ditto_dir/bin/ditto" "$dmg_ditto_dir/bin/hdiutil" "$dmg_ditto_dir/pack-mac-dmg.sh"
+          set +e
+          (cd "$dmg_ditto_dir" && TMPDIR="$dmg_ditto_tmp" PATH="$dmg_ditto_dir/bin:$PATH" ./pack-mac-dmg.sh >"$dmg_ditto_dir/out.log" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 43 ]; then
+            echo "expected pack-mac-dmg.sh to exit 43 on ditto failure, got $rc"
+            cat "$dmg_ditto_dir/out.log"
+            exit 1
+          fi
+          if [ -n "$(ls -A "$dmg_ditto_tmp")" ]; then
+            echo "expected pack-mac-dmg.sh to clean up staging dir on ditto failure:"
+            ls -la "$dmg_ditto_tmp"
+            exit 1
+          fi
+
+          # 7. pack-mac-dmg.sh with no publish-mac-* directories must exit non-zero
+          dmg_empty_dir="$tmpdir/dmg-empty"
+          mkdir -p "$dmg_empty_dir/bin"
+          cp pack-mac-dmg.sh VERSION "$dmg_empty_dir/"
+          cp "$dmg_ditto_dir/bin/hdiutil" "$dmg_empty_dir/bin/"
+          chmod +x "$dmg_empty_dir/pack-mac-dmg.sh"
+          if (cd "$dmg_empty_dir" && PATH="$dmg_empty_dir/bin:$PATH" ./pack-mac-dmg.sh >/dev/null 2>&1); then
+            echo "expected pack-mac-dmg.sh to exit non-zero when no publish-mac-* directories exist"
             exit 1
           fi
 
@@ -404,7 +544,7 @@ jobs:
           test -f "$app_dir/Contents/Resources/app/config.yaml"
 
       - name: Upload test results on failure
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: test-results-${{ matrix.name }}
@@ -609,7 +749,7 @@ jobs:
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true
-    runs-on: macos-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || 'macos-15' }}
     timeout-minutes: 30
     env:
       ASTRATTS_V5_MODELS: ${{ github.workspace }}/resources/models_v2/v5opt

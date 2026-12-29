@@ -28,8 +28,13 @@ namespace AstraTTS.Web.Services
         private readonly LinkedList<Waiter> _waiters = new();
         private readonly AstraTtsSdk? _sdk;
         private readonly Func<int>? _maxConcurrencyProvider;
+        private readonly Func<int>? _maxQueueDepthProvider;
+        private readonly Func<int>? _retryAfterSecondsProvider;
         private int _lastKnownLimit;
+        private int _lastKnownMaxQueueDepth;
+        private int _lastKnownRetryAfterSeconds;
         private int _activeCount;
+        private int _queuedCount;
         private bool _disposed;
 
         public FfmpegProcessLimiter(AstraTtsSdk sdk)
@@ -38,28 +43,76 @@ namespace AstraTTS.Web.Services
             if (sdk != null)
             {
                 _maxConcurrencyProvider = () => sdk.Config.MaxConcurrentFfmpeg;
+                _maxQueueDepthProvider = () => sdk.Config.MaxFfmpegQueueDepth;
+                _retryAfterSecondsProvider = () => sdk.Config.QueueRetryAfterSeconds;
                 _lastKnownLimit = ReadLimit();
+                _lastKnownMaxQueueDepth = ReadMaxQueueDepth();
+                _lastKnownRetryAfterSeconds = ReadRetryAfterSeconds();
                 _sdk.ConfigChanged += OnConfigChanged;
             }
             else
             {
                 _lastKnownLimit = 2;
+                _lastKnownMaxQueueDepth = 16;
+                _lastKnownRetryAfterSeconds = 1;
             }
         }
 
-        public FfmpegProcessLimiter(int maxConcurrency)
+        public FfmpegProcessLimiter(int maxConcurrency, int maxQueueDepth = 16, int retryAfterSeconds = 1)
         {
             _lastKnownLimit = Math.Max(1, maxConcurrency);
+            _lastKnownMaxQueueDepth = maxQueueDepth;
+            _lastKnownRetryAfterSeconds = Math.Max(1, retryAfterSeconds);
         }
 
         /// <summary>当前生效的最大并发 ffmpeg 进程数。</summary>
         public int MaxConcurrency => ReadLimit();
 
+        /// <summary>当前生效的最大等待队列深度（0=全忙即拒，&lt;0=不限制）。</summary>
+        public int MaxQueueDepth => ReadMaxQueueDepth();
+
+        /// <summary>队列满时建议的 Retry-After 秒数。</summary>
+        public int RetryAfterSeconds => ReadRetryAfterSeconds();
+
         /// <summary>当前正在运行的 ffmpeg 进程数。</summary>
         public int ActiveCount => Volatile.Read(ref _activeCount);
 
+        /// <summary>当前正在排队等待 ffmpeg 槽位的请求数。</summary>
+        public int QueuedCount => Volatile.Read(ref _queuedCount);
+
         /// <summary>
-        /// 获取一个 ffmpeg 执行槽位。超时抛出 <see cref="TtsQueueTimeoutException"/>，
+        /// 快速非阻塞准入预检：当所有 ffmpeg 槽位均已占用且等待队列已达上限时，
+        /// 抛出 <see cref="TtsQueueFullException"/>，用于在合成前快速返回 HTTP 429。
+        /// 常规未满路径完全无锁；仅在疑似已满时加锁二次确认，避免并发瞬间的误判。
+        /// </summary>
+        public void ThrowIfQueueFull()
+        {
+            if (Volatile.Read(ref _disposed))
+                throw new ObjectDisposedException(nameof(FfmpegProcessLimiter));
+
+            int maxQueueDepth = ReadMaxQueueDepth();
+            if (maxQueueDepth < 0)
+                return;
+
+            int limit = ReadLimit();
+            if (Volatile.Read(ref _activeCount) < limit || Volatile.Read(ref _queuedCount) < maxQueueDepth)
+                return;
+
+            lock (_gate)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FfmpegProcessLimiter));
+
+                if (_activeCount >= limit && _waiters.Count >= maxQueueDepth)
+                {
+                    throw CreateQueueFullException(maxQueueDepth);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 获取一个 ffmpeg 执行槽位。队列已满抛出 <see cref="TtsQueueFullException"/>，
+        /// 超时抛出 <see cref="TtsQueueTimeoutException"/>，
         /// 客户端取消抛出 <see cref="OperationCanceledException"/>。
         /// </summary>
         public async Task<IDisposable> AcquireAsync(int timeoutMs, CancellationToken cancellationToken)
@@ -70,8 +123,10 @@ namespace AstraTTS.Web.Services
             cancellationToken.ThrowIfCancellationRequested();
 
             int limit = ReadLimit();
+            int maxQueueDepth = ReadMaxQueueDepth();
             Waiter? waiter = null;
             List<Waiter>? wokenWaiters = null;
+            bool queueFull = false;
 
             lock (_gate)
             {
@@ -90,16 +145,26 @@ namespace AstraTTS.Web.Services
                     _activeCount++;
                     Volatile.Write(ref _activeCount, _activeCount);
                 }
+                else if (maxQueueDepth >= 0 && _waiters.Count >= maxQueueDepth)
+                {
+                    queueFull = true;
+                }
                 else
                 {
                     waiter = new Waiter();
                     waiter.Node = _waiters.AddLast(waiter);
+                    Volatile.Write(ref _queuedCount, _waiters.Count);
                 }
             }
 
             if (wokenWaiters != null)
             {
                 GrantWaiters(wokenWaiters);
+            }
+
+            if (queueFull)
+            {
+                throw CreateQueueFullException(maxQueueDepth);
             }
 
             if (waiter == null)
@@ -140,6 +205,8 @@ namespace AstraTTS.Web.Services
         {
             int limit = Math.Max(1, config.MaxConcurrentFfmpeg);
             Volatile.Write(ref _lastKnownLimit, limit);
+            Volatile.Write(ref _lastKnownMaxQueueDepth, config.MaxFfmpegQueueDepth);
+            Volatile.Write(ref _lastKnownRetryAfterSeconds, Math.Max(1, config.QueueRetryAfterSeconds));
 
             List<Waiter>? toGrant = null;
             lock (_gate)
@@ -173,6 +240,50 @@ namespace AstraTTS.Web.Services
             }
         }
 
+        private int ReadMaxQueueDepth()
+        {
+            if (_maxQueueDepthProvider == null)
+                return Volatile.Read(ref _lastKnownMaxQueueDepth);
+
+            try
+            {
+                int maxQueueDepth = _maxQueueDepthProvider();
+                Volatile.Write(ref _lastKnownMaxQueueDepth, maxQueueDepth);
+                return maxQueueDepth;
+            }
+            catch (ObjectDisposedException)
+            {
+                return Volatile.Read(ref _lastKnownMaxQueueDepth);
+            }
+        }
+
+        private int ReadRetryAfterSeconds()
+        {
+            if (_retryAfterSecondsProvider == null)
+                return Volatile.Read(ref _lastKnownRetryAfterSeconds);
+
+            try
+            {
+                int retryAfter = Math.Max(1, _retryAfterSecondsProvider());
+                Volatile.Write(ref _lastKnownRetryAfterSeconds, retryAfter);
+                return retryAfter;
+            }
+            catch (ObjectDisposedException)
+            {
+                return Volatile.Read(ref _lastKnownRetryAfterSeconds);
+            }
+        }
+
+        private TtsQueueFullException CreateQueueFullException(int maxQueueDepth)
+        {
+            int retryAfterSeconds = ReadRetryAfterSeconds();
+            return new TtsQueueFullException(
+                maxQueueDepth,
+                retryAfterSeconds,
+                priority: null,
+                message: $"FFmpeg encoding wait queue is full (max queue depth: {maxQueueDepth}).");
+        }
+
         private void Release()
         {
             int limit = ReadLimit();
@@ -203,6 +314,7 @@ namespace AstraTTS.Web.Services
             {
                 var node = _waiters.First;
                 _waiters.RemoveFirst();
+                Volatile.Write(ref _queuedCount, _waiters.Count);
                 var waiter = node.Value;
                 waiter.Node = null;
                 if (waiter.Completed) continue;
@@ -236,6 +348,7 @@ namespace AstraTTS.Web.Services
                 if (waiter.Node != null)
                 {
                     _waiters.Remove(waiter.Node);
+                    Volatile.Write(ref _queuedCount, _waiters.Count);
                     waiter.Node = null;
                 }
             }
@@ -252,6 +365,7 @@ namespace AstraTTS.Web.Services
                 if (waiter.Node != null)
                 {
                     _waiters.Remove(waiter.Node);
+                    Volatile.Write(ref _queuedCount, _waiters.Count);
                     waiter.Node = null;
                 }
             }
@@ -283,6 +397,7 @@ namespace AstraTTS.Web.Services
                             pending.Add(waiter);
                         }
                     }
+                    Volatile.Write(ref _queuedCount, 0);
                 }
             }
 

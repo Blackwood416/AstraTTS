@@ -64,6 +64,16 @@ namespace AstraTTS.Web.Models
         /// </summary>
         [System.Text.Json.Serialization.JsonPropertyName("languages")]
         public List<string>? Languages { get; set; }
+
+        /// <summary>
+        /// 句间静音停顿时长覆盖（毫秒，合法范围 0-5000）。不指定则使用全局配置。
+        /// </summary>
+        public int? SentencePauseMs { get; set; }
+
+        /// <summary>
+        /// 边界淡入淡出及超长单句交叉淡入淡出窗口覆盖（毫秒，合法范围 0-200）。不指定则使用全局配置。
+        /// </summary>
+        public int? BoundaryFadeMs { get; set; }
     }
 
     /// <summary>Batch 请求项（可带客户端 id）。</summary>

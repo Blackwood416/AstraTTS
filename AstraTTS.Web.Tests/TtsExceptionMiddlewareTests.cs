@@ -1,4 +1,6 @@
+using System.Reflection;
 using System.Text.Json;
+using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using AstraTTS.Web.Middleware;
 using Microsoft.AspNetCore.Http;
@@ -274,6 +276,41 @@ namespace AstraTTS.Web.Tests
             Assert.Equal(StatusCodes.Status400BadRequest, statusCode);
             Assert.False(body.GetProperty("success").GetBoolean());
             Assert.False(body.TryGetProperty("error", out _));
+        }
+
+        [Theory]
+        [InlineData("/api/tts/predict")]
+        [InlineData("/v1/audio/speech")]
+        public async Task MissingReferenceAudio_TtsValidationException_DoesNotExposeHostPath(string requestPath)
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"astratts-missing-ref-{Guid.NewGuid():N}");
+            var avatar = new Avatar { Id = "chenxing" };
+            var reference = new ReferenceAudio { Id = "calm", AudioPath = "secret_ref_file.wav", Text = "你好" };
+            var config = new TTSConfig { ResourcesDir = tempRoot, DefaultAvatarId = "chenxing" };
+            config.Avatars.Add(avatar);
+
+            var resolveMethod = typeof(TtsEngineV2).GetMethod(
+                "ResolveReferenceAudioPath",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(resolveMethod);
+
+            var tie = Assert.Throws<TargetInvocationException>(() =>
+                resolveMethod!.Invoke(null, new object[] { config, avatar, reference }));
+            var validationEx = Assert.IsType<TtsValidationException>(tie.InnerException);
+
+            var (statusCode, body, _, _) = await InvokeWithExceptionAsync(validationEx, Environments.Production, requestPath);
+
+            Assert.Equal(StatusCodes.Status400BadRequest, statusCode);
+            string? message = requestPath.StartsWith("/v1/", StringComparison.Ordinal)
+                ? body.GetProperty("error").GetProperty("message").GetString()
+                : body.GetProperty("message").GetString();
+
+            Assert.NotNull(message);
+            Assert.Contains("chenxing", message);
+            Assert.Contains("calm", message);
+            Assert.DoesNotContain(tempRoot, message);
+            Assert.DoesNotContain("secret_ref_file.wav", message);
+            Assert.DoesNotContain("avatars", message);
         }
     }
 }

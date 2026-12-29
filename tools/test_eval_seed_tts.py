@@ -46,6 +46,77 @@ class TestEvalSeedTtsNormalization(unittest.TestCase):
         self.assertEqual(E.normalize_ja("20%引きで3.14円。", True), "二十パーセント引きで三点一四円")
         self.assertEqual(E.normalize_ja("サーバー", True), "サーバー")
 
+    def test_normalize_zh_years_and_dates(self) -> None:
+        ref = E.normalize_zh("2024年发布", True)
+        hyp = E.normalize_zh("二零二四年发布", True)
+        self.assertEqual(ref, "二零二四年发布")
+        self.assertEqual(E.edit_distance(list(ref), list(hyp)), 0)
+
+        self.assertEqual(E.normalize_zh("2024年10月1日", True), "二零二四年十月一日")
+        self.assertEqual(E.normalize_zh("请于2024-10-01出发", True), "请于二零二四年十月一日出发")
+        self.assertEqual(E.normalize_zh("日期2024/05/09", True), "日期二零二四年五月九日")
+        # Invalid month/day is not treated as a date
+        self.assertNotIn("十三月", E.normalize_zh("2024-13-40", True))
+
+    def test_normalize_zh_phones_hotlines_and_long_digit_codes(self) -> None:
+        ref = E.normalize_zh("拨打10086", True)
+        hyp = E.normalize_zh("拨打一零零八六", True)
+        self.assertEqual(ref, "拨打一零零八六")
+        self.assertEqual(E.edit_distance(list(ref), list(hyp)), 0)
+
+        self.assertEqual(E.normalize_zh("请致电95588", True), "请致电九五五八八")
+        self.assertEqual(E.normalize_zh("客服热线：12345", True), "客服热线一二三四五")
+        self.assertEqual(E.normalize_zh("号码为12306", True), "号码为一二三零六")
+        self.assertEqual(E.normalize_zh("验证码：0421", True), "验证码零四二一")
+        self.assertEqual(E.normalize_zh("手机13800138000", True), "手机一三八零零一三八零零零")
+        self.assertEqual(E.normalize_zh("热线400-123-4567", True), "热线四零零一二三四五六七")
+        self.assertEqual(E.normalize_zh("座机010-12345678", True), "座机零一零一二三四五六七八")
+        self.assertEqual(E.normalize_zh("订单1234567已发货", True), "订单一二三四五六七已发货")
+
+        # Regression guards: decimals, comma-grouped numbers, negatives, and bare cardinals remain cardinal
+        self.assertEqual(E.normalize_zh("圆周率3.1415926", True), "圆周率三点一四一五九二六")
+        self.assertEqual(E.normalize_zh("共1,000,000元", True), "共一百万元")
+        self.assertEqual(E.normalize_zh("共2024个", True), "共二千零二十四个")
+        self.assertEqual(E.normalize_zh("亏损-1234567元", True), "亏损负一百二十三万四千五百六十七元")
+
+    def test_normalize_en_ordinals_and_invalid_suffix_guards(self) -> None:
+        self.assertEqual(E.normalize_en("1st place", True), "first place")
+        self.assertEqual(E.normalize_en("21st century", True), "twenty first century")
+        self.assertEqual(E.normalize_en("2nd, 3rd, 4th, 5th", True), "second third fourth fifth")
+        self.assertEqual(E.normalize_en("8th, 9th, 11th, 12th, 13th", True), "eighth ninth eleventh twelfth thirteenth")
+        self.assertEqual(E.normalize_en("20th, 22nd, 23rd, 100th", True), "twentieth twenty second twenty third one hundredth")
+        self.assertEqual(E.normalize_en("1ST PLACE", True), "first place")
+
+        # Invalid ordinal suffixes must not be converted as ordinals
+        self.assertNotEqual(E.normalize_en("1th", True), "first")
+        self.assertNotEqual(E.normalize_en("2st", True), "second")
+        self.assertNotEqual(E.normalize_en("3th", True), "third")
+        self.assertNotEqual(E.normalize_en("11st", True), "eleventh")
+        self.assertEqual(E.normalize_en("1th", True), "one th")
+        self.assertEqual(E.normalize_en("2st", True), "two st")
+
+    def test_normalize_en_spoken_years_and_cardinal_guards(self) -> None:
+        self.assertEqual(E.normalize_en("in 2024", True), "in twenty twenty four")
+        self.assertEqual(E.normalize_en("from 1999", True), "from nineteen ninety nine")
+        self.assertEqual(E.normalize_en("since 2005", True), "since two thousand and five")
+        self.assertEqual(E.normalize_en("until 2000", True), "until two thousand")
+        self.assertEqual(E.normalize_en("before 1905", True), "before nineteen oh five")
+        self.assertEqual(E.normalize_en("after 2010", True), "after twenty ten")
+        self.assertEqual(E.normalize_en("by 2025", True), "by twenty twenty five")
+        self.assertEqual(E.normalize_en("January 2024", True), "january twenty twenty four")
+        self.assertEqual(E.normalize_en("May 1st, 2024", True), "may first twenty twenty four")
+        self.assertEqual(E.normalize_en("from 2020 to 2024", True), "from twenty twenty to twenty twenty four")
+
+        # Non-year 4-digit quantities must keep cardinal form
+        self.assertEqual(E.normalize_en("$2024", True), "two thousand twenty four")
+        self.assertEqual(E.normalize_en("2024 items", True), "two thousand twenty four items")
+        self.assertEqual(E.normalize_en("in 2024.5", True), "in two thousand twenty four point five")
+
+    def test_normalize_disabled_unchanged_for_new_patterns(self) -> None:
+        self.assertEqual(E.normalize_zh("2024年拨打10086", False), "2024年拨打10086")
+        self.assertEqual(E.normalize_en("1st place in 2024", False), "1st place in 2024")
+        self.assertEqual(E.normalize_ja("2024年", False), "2024年")
+
 
 class TestEvalSeedTtsErrorClassification(unittest.TestCase):
     def test_single_char_deletion_is_not_polyphone(self) -> None:

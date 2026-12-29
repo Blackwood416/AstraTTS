@@ -156,6 +156,23 @@ public sealed partial class SafetensorsGptStepF32
         }
     }
 
+    public void PauseDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            if (_activeSessions > 0) _activeSessions--;
+            Monitor.PulseAll(_batchLock);
+        }
+    }
+
+    public void ResumeDecodeSession()
+    {
+        lock (_batchLock)
+        {
+            _activeSessions++;
+        }
+    }
+
     private void InitBatch(int? batchSize)
     {
         int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_SIZE"), out int eb) ? eb : 0;
@@ -533,7 +550,7 @@ public sealed partial class SafetensorsGptStepF32
         lock (_stepLock)
         {
             var ws = _batchWorkspace ??= new BatchWorkspace();
-            int threads = _pool.ThreadCount;
+            int threads = Math.Clamp(NativeBlas.Threads, 1, _pool.ThreadCount);
             ws.Ensure(B, threads);
 
             for (int b = 0; b < B; b++)
@@ -547,7 +564,7 @@ public sealed partial class SafetensorsGptStepF32
                 ws.VNews[b] = input.VNewDest ?? new float[Layers * Hidden];
             }
 
-            _pool.BeginSession();
+            _pool.BeginSession(threads);
             try
             {
                 // Loop slots by stride: on low-core hosts _pool.ThreadCount can be smaller than B.
@@ -676,7 +693,7 @@ public sealed partial class SafetensorsGptStepF32
     private unsafe void ForwardAttentionBatch(int layerIndex, int B, int newBase, BatchWorkspace ws)
     {
         long layerCacheBase = (long)layerIndex * CacheSeq * Hidden;
-        int threads = _pool.ThreadCount;
+        int threads = _pool.ActiveThreadCount;
         int totalTasks = B * Heads;
 
         void HeadChunk(int tid)
@@ -867,7 +884,7 @@ public sealed partial class SafetensorsGptStepF32
         F32Weight w, float[]? bias, float[] outputs, int outputOffset)
     {
         int outDim = w.OutDim;
-        int threads = _pool.ThreadCount;
+        int threads = _pool.ActiveThreadCount;
         _pool.Dispatch(tid =>
         {
             int o0 = tid * outDim / threads;

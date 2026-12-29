@@ -128,6 +128,7 @@ PoolCapacity: 4
 # MaxConsecutiveHighPriorityLeases: 4   # 防饥饿：Normal 非空时最多连续放行 High 的次数
 # MaxBatchConcurrency: 0                # 单次 batch 最大并发租约数（<=0 自动取 PoolCapacity）
 # MaxConcurrentFfmpeg: 2                # OpenAI 端点并发 ffmpeg 子进程上限
+# MaxFfmpegQueueDepth: 16               # OpenAI 端点等待 ffmpeg 编码槽位的最大队列深度（0=全忙立即429；<0=不限）
 # 是否复用内存：开启后不同会话将共享模型实例以节省内存
 ReuseMemory: true
 # 多模型空闲池回收超时（秒）；0 = 不回收。启用后将定期回收空闲非默认模型以释放内存（默认模型始终保留）
@@ -146,6 +147,8 @@ CfmStepBatchSize: 4
 
 # --- 合成参数默认值 ---
 Speed: 1.0                       # 语速控制 (0.5 - 2.0)
+SentencePauseMs: 200             # 句间静音停顿时长（毫秒，0-5000；设为 0 关闭停顿）
+BoundaryFadeMs: 10               # 句间淡入淡出及超长单句切分交叉淡入淡出窗口（毫秒，0-200；设为 0 关闭平滑）
 StreamingMode: true              # CLI是否默认开启流式播放反馈
 StreamingChunkSize: 22           # 流式合成的 Token 分块大小（越小延迟越低，但 CPU 压力越大）
                                  # 注意：v5 的流式窗口由模型 config.json 的 v5.stream_* 控制，此项只影响 v1/v2
@@ -195,6 +198,11 @@ Inference:
 # Authorization: Bearer <key> 或 X-Api-Key: <key>；留空表示不鉴权（本地开发默认）。
 # 可通过环境变量 ASTRATTS_OPENAI_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）。
 # OpenAIApiKey: ""
+# TtsApiKey: 原生 TTS 合成与发现端点 (/api/tts/*) API Key。非空时要求
+# Authorization: Bearer <key>、X-Api-Key: <key> 或 X-Admin-Key: <key>；留空时回退使用 OpenAIApiKey，
+# 同时当 EnableAdminEndpoints=true 时始终接受有效的 AdminApiKey。未配置任何密钥时仅放行本机直连回环请求。
+# 可通过环境变量 ASTRATTS_TTS_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）。
+# TtsApiKey: ""
 # AllowedBrowseRoots: fs/browse 允许浏览的根目录白名单（留空/不配置 = 不限制）。
 # AllowedBrowseRoots: []
 # ConverterPython: 转换器使用的 Python 解释器路径（留空 = 自动解析内置 runtime / venv / python3）。

@@ -114,6 +114,14 @@ namespace AstraTTS.Web.Tests
                 => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
         }
 
+        private static void CreateMinimalV1ModelFiles(string resourcesDir, string avatarId)
+        {
+            var modelDir = Path.Combine(resourcesDir, "models_v1", avatarId);
+            Directory.CreateDirectory(modelDir);
+            foreach (var name in new[] { "t2s_encoder.onnx", "t2s_first_stage_decoder.onnx", "t2s_stage_decoder.onnx", "vits.onnx" })
+                File.WriteAllText(Path.Combine(modelDir, name), "stub");
+        }
+
         private sealed class ConverterTestEnv : IDisposable
         {
             public string Root { get; }
@@ -123,6 +131,25 @@ namespace AstraTTS.Web.Tests
             public string PthFile { get; }
             public string FakePython { get; }
             public string PidFile { get; }
+
+            public ConverterTestEnv(Func<string, SubprocessStubOptions> buildStubOptions)
+            {
+                Root = Path.Combine(Path.GetTempPath(), "astratts-conv-test-" + Guid.NewGuid().ToString("N"));
+                ResourcesDir = Path.Combine(Root, "resources");
+                ConverterDir = Path.Combine(Root, "tools", "converter");
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "models_v1"));
+                Directory.CreateDirectory(Path.Combine(ResourcesDir, "avatars"));
+                Directory.CreateDirectory(ConverterDir);
+
+                File.WriteAllText(Path.Combine(ConverterDir, "v1_converter.py"), "# stub\n");
+                CkptFile = Path.Combine(Root, "model.ckpt");
+                PthFile = Path.Combine(Root, "model.pth");
+                File.WriteAllText(CkptFile, "ckpt");
+                File.WriteAllText(PthFile, "pth");
+                PidFile = Path.Combine(Root, "child.pid");
+
+                FakePython = SubprocessTestHarness.DeployStubExecutable(ConverterDir, buildStubOptions(PidFile));
+            }
 
             public ConverterTestEnv(string scriptBodyUnix, string scriptBodyWindows)
             {
@@ -156,7 +183,10 @@ namespace AstraTTS.Web.Tests
             }
 
             public (TtsController Controller, AstraTtsSdk Sdk, DefaultHttpContext Http, Stream Body, FakeResponseBodyFeature BodyFeature)
-                CreateController(Stream? customBody = null, CancellationToken requestAborted = default)
+                CreateController(
+                    Stream? customBody = null,
+                    CancellationToken requestAborted = default,
+                    ModelCatalogCache? catalogCache = null)
             {
                 var config = new TTSConfig
                 {
@@ -173,7 +203,7 @@ namespace AstraTTS.Web.Tests
                 var bodyFeature = new FakeResponseBodyFeature(body);
                 http.Features.Set<IHttpResponseBodyFeature>(bodyFeature);
 
-                var controller = new TtsController(sdk, new StreamSessionManager())
+                var controller = new TtsController(sdk, new StreamSessionManager(), catalogCache: catalogCache)
                 {
                     ControllerContext = new ControllerContext { HttpContext = http }
                 };
@@ -192,41 +222,6 @@ namespace AstraTTS.Web.Tests
                     // best effort
                 }
             }
-        }
-
-        private static async Task<int> WaitForPidFileAsync(string pidFile, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(pidFile))
-                {
-                    var text = (await File.ReadAllTextAsync(pidFile)).Trim();
-                    if (int.TryParse(text, out int pid) && pid > 0)
-                        return pid;
-                }
-                await Task.Delay(25);
-            }
-            throw new TimeoutException($"Timed out waiting for PID file: {pidFile}");
-        }
-
-        private static async Task<bool> WaitForProcessExitAsync(int pid, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                try
-                {
-                    using var p = Process.GetProcessById(pid);
-                    if (p.HasExited) return true;
-                }
-                catch (ArgumentException)
-                {
-                    return true;
-                }
-                await Task.Delay(25);
-            }
-            return false;
         }
 
         [Fact]
@@ -264,9 +259,11 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task ConverterRun_WhenAlreadyRunning_Returns409Conflict()
         {
-            using var env = new ConverterTestEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new ConverterTestEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                SleepMs = 30_000
+            });
 
             using var firstCts = new CancellationTokenSource();
             var (firstController, firstSdk, _, _, _) = env.CreateController(requestAborted: firstCts.Token);
@@ -274,24 +271,44 @@ namespace AstraTTS.Web.Tests
             using var _1 = firstSdk;
             using var _2 = secondSdk;
 
+            int pid = 0;
             var firstTask = firstController.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
-            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
 
-            await secondController.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            try
+            {
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(10));
 
-            Assert.Equal(StatusCodes.Status409Conflict, secondHttp.Response.StatusCode);
-            secondBody.Position = 0;
-            var conflictPayload = Encoding.UTF8.GetString(((MemoryStream)secondBody).ToArray());
-            Assert.Contains("already in progress", conflictPayload, StringComparison.OrdinalIgnoreCase);
+                await secondController.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
 
-            firstCts.Cancel();
-            await firstTask;
-            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                Assert.Equal(StatusCodes.Status409Conflict, secondHttp.Response.StatusCode);
+                secondBody.Position = 0;
+                var conflictPayload = Encoding.UTF8.GetString(((MemoryStream)secondBody).ToArray());
+                Assert.Contains("already in progress", conflictPayload, StringComparison.OrdinalIgnoreCase);
+
+                firstCts.Cancel();
+                await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!firstCts.IsCancellationRequested)
+                    firstCts.Cancel();
+                try
+                {
+                    await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Ensure ConverterRunLock is released even if the test fails mid-way.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
+            }
 
             // Verify lock was released so a subsequent conversion can run.
-            using var thirdEnv = new ConverterTestEnv(
-                "#!/bin/sh\necho done\n",
-                "@echo off\r\necho done\r\n");
+            using var thirdEnv = new ConverterTestEnv(_ => new SubprocessStubOptions
+            {
+                StdoutText = "done\n"
+            });
             var (thirdController, thirdSdk, thirdHttp, _, _) = thirdEnv.CreateController();
             using var _3 = thirdSdk;
             await thirdController.ConverterRun(thirdEnv.CkptFile, thirdEnv.PthFile, "test_avatar", format: "v1");
@@ -301,19 +318,30 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task ConverterRun_ConcurrentStdoutAndStderr_SerializesSseWrites()
         {
-            using var env = new ConverterTestEnv(
-                "#!/bin/sh\n" +
-                "(i=0; while [ $i -lt 40 ]; do echo \"stdout-$i\"; i=$((i+1)); done) &\n" +
-                "(i=0; while [ $i -lt 40 ]; do echo \"stderr-$i\" >&2; i=$((i+1)); done) &\n" +
-                "wait\n",
-                "@echo off\r\n" +
-                "for /L %%i in (0,1,39) do (echo stdout-%%i & echo stderr-%%i 1>&2)\r\n");
+            using var env = new ConverterTestEnv(_ => new SubprocessStubOptions
+            {
+                StdoutLines = 40,
+                StderrLines = 40
+            });
 
+            using var cts = new CancellationTokenSource();
             var detectingStream = new ConcurrentWriteDetectingStream();
-            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream);
+            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream, requestAborted: cts.Token);
             using var _ = sdk;
 
-            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            var runTask = controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            try
+            {
+                await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                if (!runTask.IsCompleted)
+                {
+                    cts.Cancel();
+                    try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+            }
 
             Assert.False(detectingStream.OverlapDetected);
 
@@ -337,70 +365,118 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task ConverterRun_WhenRequestAborted_KillsSubprocessAndStopsWritingSse()
         {
-            using var env = new ConverterTestEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new ConverterTestEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                SleepMs = 30_000
+            });
 
             using var cts = new CancellationTokenSource();
             var (controller, sdk, _, _, _) = env.CreateController(requestAborted: cts.Token);
             using var _ = sdk;
 
+            int pid = 0;
             var runTask = controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
-            int pid = await WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(5));
+            try
+            {
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(10));
 
-            cts.Cancel();
-            await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                cts.Cancel();
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-            Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Ensure ConverterRunLock is released even if the test fails mid-way.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
+            }
         }
 
         [Fact]
         public async Task ConverterRun_WhenTimedOut_KillsSubprocessAndEmitsErrorAndDone()
         {
-            using var env = new ConverterTestEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n");
+            using var env = new ConverterTestEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                SleepMs = 30_000
+            });
 
-            var (controller, sdk, _, body, _) = env.CreateController();
-            controller.ConverterTimeout = TimeSpan.FromMilliseconds(300);
+            using var cts = new CancellationTokenSource();
+            var (controller, sdk, _, body, _) = env.CreateController(requestAborted: cts.Token);
+            controller.ConverterTimeout = TimeSpan.FromMilliseconds(750);
             using var _ = sdk;
 
-            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1")
-                .WaitAsync(TimeSpan.FromSeconds(5));
-
-            if (File.Exists(env.PidFile) && int.TryParse((await File.ReadAllTextAsync(env.PidFile)).Trim(), out int pid))
+            int pid = 0;
+            var runTask = controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            try
             {
-                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
-            }
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-            var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
-            Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
-            Assert.Contains("timed out", sseText, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+                pid = await SubprocessTestHarness.WaitForPidFileAsync(env.PidFile, TimeSpan.FromSeconds(2));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+                var sseText = Encoding.UTF8.GetString(((MemoryStream)body).ToArray());
+                Assert.Contains("\"type\":\"error\"", sseText, StringComparison.Ordinal);
+                Assert.Contains("timed out", sseText, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("\"type\":\"done\"", sseText, StringComparison.Ordinal);
+            }
+            finally
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+                try
+                {
+                    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // Ensure ConverterRunLock is released even if the test fails mid-way.
+                }
+                SubprocessTestHarness.TryKillProcessTree(pid);
+            }
         }
 
         [Fact]
         public async Task ConverterRun_EmitsKeepaliveDuringSilentPhase_WithoutOverlappingOutputWrites()
         {
-            using var env = new ConverterTestEnv(
-                "#!/bin/sh\n" +
-                "sleep 0.25\n" +
-                "(i=0; while [ $i -lt 20 ]; do echo \"stdout-$i\"; i=$((i+1)); done) &\n" +
-                "(i=0; while [ $i -lt 20 ]; do echo \"stderr-$i\" >&2; i=$((i+1)); done) &\n" +
-                "wait\n" +
-                "sleep 0.2\n",
-                "@echo off\r\n" +
-                "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 250\"\r\n" +
-                "for /L %%i in (0,1,19) do (echo stdout-%%i & echo stderr-%%i 1>&2)\r\n" +
-                "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 200\"\r\n");
+            using var env = new ConverterTestEnv(_ => new SubprocessStubOptions
+            {
+                PreSleepMs = 250,
+                StdoutLines = 20,
+                StderrLines = 20,
+                SleepMs = 200
+            });
 
+            using var cts = new CancellationTokenSource();
             var detectingStream = new ConcurrentWriteDetectingStream();
-            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream);
+            CreateMinimalV1ModelFiles(env.ResourcesDir, "test_avatar");
+            var (controller, sdk, _, _, _) = env.CreateController(customBody: detectingStream, requestAborted: cts.Token);
             controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(50);
             using var _ = sdk;
 
-            await controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1")
-                .WaitAsync(TimeSpan.FromSeconds(10));
+            var runTask = controller.ConverterRun(env.CkptFile, env.PthFile, "test_avatar", format: "v1");
+            try
+            {
+                await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                if (!runTask.IsCompleted)
+                {
+                    cts.Cancel();
+                    try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+            }
 
             Assert.False(detectingStream.OverlapDetected);
 
@@ -441,35 +517,56 @@ namespace AstraTTS.Web.Tests
         public async Task ConverterRun_KeepaliveStopsCleanly_OnTimeoutAndAbort()
         {
             // 1. Timeout case: keepalive frames emitted during wait, then stopped cleanly before timeout error/done.
-            using (var timeoutEnv = new ConverterTestEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            using (var timeoutEnv = new ConverterTestEnv(pidFile => new SubprocessStubOptions
             {
+                PidFile = pidFile,
+                SleepMs = 30_000
+            }))
+            {
+                using var cts = new CancellationTokenSource();
                 var detectingStream = new ConcurrentWriteDetectingStream();
-                var (controller, sdk, _, _, _) = timeoutEnv.CreateController(customBody: detectingStream);
+                var (controller, sdk, _, _, _) = timeoutEnv.CreateController(customBody: detectingStream, requestAborted: cts.Token);
                 controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(40);
-                controller.ConverterTimeout = TimeSpan.FromMilliseconds(220);
+                controller.ConverterTimeout = TimeSpan.FromMilliseconds(600);
                 using var _ = sdk;
 
-                await controller.ConverterRun(timeoutEnv.CkptFile, timeoutEnv.PthFile, "test_avatar", format: "v1")
-                    .WaitAsync(TimeSpan.FromSeconds(5));
-
-                if (File.Exists(timeoutEnv.PidFile) && int.TryParse((await File.ReadAllTextAsync(timeoutEnv.PidFile)).Trim(), out int pid))
+                int pid = 0;
+                var runTask = controller.ConverterRun(timeoutEnv.CkptFile, timeoutEnv.PthFile, "test_avatar", format: "v1");
+                try
                 {
-                    Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
-                }
+                    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-                Assert.False(detectingStream.OverlapDetected);
-                var frames = detectingStream.GetWrittenText().Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
-                Assert.Contains(": keepalive", frames);
-                Assert.StartsWith("data: ", frames[^1], StringComparison.Ordinal);
-                Assert.Contains("\"type\":\"done\"", frames[^1], StringComparison.Ordinal);
+                    pid = await SubprocessTestHarness.WaitForPidFileAsync(timeoutEnv.PidFile, TimeSpan.FromSeconds(2));
+                    Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+                    Assert.False(detectingStream.OverlapDetected);
+                    var frames = detectingStream.GetWrittenText().Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+                    Assert.Contains(": keepalive", frames);
+                    Assert.StartsWith("data: ", frames[^1], StringComparison.Ordinal);
+                    Assert.Contains("\"type\":\"done\"", frames[^1], StringComparison.Ordinal);
+                }
+                finally
+                {
+                    if (!cts.IsCancellationRequested)
+                        cts.Cancel();
+                    try
+                    {
+                        await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch
+                    {
+                        // Ensure ConverterRunLock is released even if the test fails mid-way.
+                    }
+                    SubprocessTestHarness.TryKillProcessTree(pid);
+                }
             }
 
             // 2. Abort case: keepalive frames emitted during wait, then stopped cleanly without lingering writes.
-            using (var abortEnv = new ConverterTestEnv(
-                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
-                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            using (var abortEnv = new ConverterTestEnv(pidFile => new SubprocessStubOptions
+            {
+                PidFile = pidFile,
+                SleepMs = 30_000
+            }))
             {
                 using var cts = new CancellationTokenSource();
                 var detectingStream = new ConcurrentWriteDetectingStream();
@@ -477,19 +574,37 @@ namespace AstraTTS.Web.Tests
                 controller.ConverterKeepaliveInterval = TimeSpan.FromMilliseconds(40);
                 using var _ = sdk;
 
+                int pid = 0;
                 var runTask = controller.ConverterRun(abortEnv.CkptFile, abortEnv.PthFile, "test_avatar", format: "v1");
-                int pid = await WaitForPidFileAsync(abortEnv.PidFile, TimeSpan.FromSeconds(5));
-                await Task.Delay(150);
+                try
+                {
+                    pid = await SubprocessTestHarness.WaitForPidFileAsync(abortEnv.PidFile, TimeSpan.FromSeconds(10));
+                    await Task.Delay(150);
 
-                cts.Cancel();
-                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.True(await WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                    cts.Cancel();
+                    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
 
-                Assert.False(detectingStream.OverlapDetected);
-                var lengthAtExit = detectingStream.Length;
-                await Task.Delay(120);
-                Assert.Equal(lengthAtExit, detectingStream.Length);
-                Assert.Contains(": keepalive", detectingStream.GetWrittenText(), StringComparison.Ordinal);
+                    Assert.False(detectingStream.OverlapDetected);
+                    var lengthAtExit = detectingStream.Length;
+                    await Task.Delay(120);
+                    Assert.Equal(lengthAtExit, detectingStream.Length);
+                    Assert.Contains(": keepalive", detectingStream.GetWrittenText(), StringComparison.Ordinal);
+                }
+                finally
+                {
+                    if (!cts.IsCancellationRequested)
+                        cts.Cancel();
+                    try
+                    {
+                        await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch
+                    {
+                        // Ensure ConverterRunLock is released even if the test fails mid-way.
+                    }
+                    SubprocessTestHarness.TryKillProcessTree(pid);
+                }
             }
         }
 
@@ -580,6 +695,7 @@ namespace AstraTTS.Web.Tests
 
             Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
             File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            CreateMinimalV1ModelFiles(env.ResourcesDir, "default");
 
             var (v1Controller, v1Sdk, _, v1Body, _) = env.CreateController();
             using var _1 = v1Sdk;
@@ -600,6 +716,210 @@ namespace AstraTTS.Web.Tests
             Assert.Contains("\"type\":\"log\"", v2Sse, StringComparison.Ordinal);
             Assert.Contains("\"data\":\"ok\"", v2Sse, StringComparison.Ordinal);
             Assert.DoesNotContain("共享基础模型模板目录", v2Sse, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task ConverterRun_NonZeroExitTimeoutAndCancellation_InvalidateTargetModelCatalogCache()
+        {
+            static ModelCatalogCache SeedCache(string targetKey, string targetId, string otherKey, string otherId)
+            {
+                var cache = new ModelCatalogCache();
+                var now = DateTimeOffset.UtcNow;
+                cache.Entries[targetKey] = new ModelCatalogCache.CacheEntry(
+                    new ModelCatalogEntry(targetId, "v1", "models_v1", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), now),
+                    now.AddMinutes(5));
+                cache.Entries[otherKey] = new ModelCatalogCache.CacheEntry(
+                    new ModelCatalogEntry(otherId, "v1", "models_v1", true, true, null, Array.Empty<string>(), Array.Empty<string>(), new Dictionary<string, ModelFileSummary>(), now),
+                    now.AddMinutes(5));
+                return cache;
+            }
+
+            // 1. Non-zero exit code invalidates target model cache entry and forces re-verification on next GetModelAsync.
+            using (var failEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho boom >&2\nexit 1\n",
+                "@echo off\r\necho boom 1>&2\r\nexit /b 1\r\n"))
+            {
+                var modelDir = Path.Combine(failEnv.ResourcesDir, "models_v1", "reconv_fail");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_fail", "other-key", "other_model");
+                var (controller, sdk, _, _, _) = failEnv.CreateController(catalogCache: cache);
+                using var _ = sdk;
+
+                await controller.ConverterRun(failEnv.CkptFile, failEnv.PthFile, "reconv_fail", format: "v1");
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+
+                var catalogService = new ModelCatalogService(sdk.Config, cache: cache);
+                var rechecked = await catalogService.GetModelAsync("reconv_fail", refresh: false, CancellationToken.None);
+                Assert.NotNull(rechecked);
+                Assert.False(rechecked!.Valid);
+            }
+
+            // 2. Timeout invalidates target model cache entry.
+            using (var timeoutEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                var modelDir = Path.Combine(timeoutEnv.ResourcesDir, "models_v1", "reconv_timeout");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_timeout", "other-key", "other_model");
+                var (controller, sdk, _, _, _) = timeoutEnv.CreateController(catalogCache: cache);
+                controller.ConverterTimeout = TimeSpan.FromMilliseconds(250);
+                using var _ = sdk;
+
+                await controller.ConverterRun(timeoutEnv.CkptFile, timeoutEnv.PthFile, "reconv_timeout", format: "v1")
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+
+                if (File.Exists(timeoutEnv.PidFile) && int.TryParse((await File.ReadAllTextAsync(timeoutEnv.PidFile)).Trim(), out int pid))
+                {
+                    Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+                }
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+            }
+
+            // 3. Client cancellation invalidates target model cache entry.
+            using (var cancelEnv = new ConverterTestEnv(
+                "#!/bin/sh\necho $$ > \"{PID_FILE}\"\nsleep 30\n",
+                "@echo off\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '{PID_FILE}'; Start-Sleep -Seconds 30\"\r\n"))
+            {
+                var modelDir = Path.Combine(cancelEnv.ResourcesDir, "models_v1", "reconv_cancel");
+                Directory.CreateDirectory(modelDir);
+                var cache = SeedCache(Path.GetFullPath(modelDir), "reconv_cancel", "other-key", "other_model");
+                using var cts = new CancellationTokenSource();
+                var (controller, sdk, _, _, _) = cancelEnv.CreateController(requestAborted: cts.Token, catalogCache: cache);
+                using var _ = sdk;
+
+                var runTask = controller.ConverterRun(cancelEnv.CkptFile, cancelEnv.PthFile, "reconv_cancel", format: "v1");
+                int pid = await SubprocessTestHarness.WaitForPidFileAsync(cancelEnv.PidFile, TimeSpan.FromSeconds(5));
+                cts.Cancel();
+                await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(await SubprocessTestHarness.WaitForProcessExitAsync(pid, TimeSpan.FromSeconds(5)));
+
+                Assert.False(cache.Entries.ContainsKey(Path.GetFullPath(modelDir)));
+                Assert.True(cache.Entries.ContainsKey("other-key"));
+            }
+        }
+
+        [Fact]
+        public async Task ConverterRun_V1Conversion_EmitsVerificationSseEventWithV1FormatAndModelsV1Source()
+        {
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "out_dir=\"\"\n" +
+                "while [ $# -gt 0 ]; do\n" +
+                "  if [ \"$1\" = \"--out\" ]; then shift; out_dir=\"$1\"; fi\n" +
+                "  shift\n" +
+                "done\n" +
+                "mkdir -p \"$out_dir\"\n" +
+                "for f in t2s_encoder.onnx t2s_first_stage_decoder.onnx t2s_stage_decoder.onnx vits.onnx; do\n" +
+                "  : > \"$out_dir/$f\"\n" +
+                "done\n",
+                "@echo off\r\n" +
+                "setlocal enabledelayedexpansion\r\n" +
+                "set out_dir=\r\n" +
+                ":loop\r\n" +
+                "if \"%~1\"==\"\" goto done\r\n" +
+                "if \"%~1\"==\"--out\" (set out_dir=%~2& shift)\r\n" +
+                "shift\r\n" +
+                "goto loop\r\n" +
+                ":done\r\n" +
+                "mkdir \"%out_dir%\" 2>nul\r\n" +
+                "for %%f in (t2s_encoder.onnx t2s_first_stage_decoder.onnx t2s_stage_decoder.onnx vits.onnx) do type nul > \"%out_dir%\\%%f\"\r\n");
+
+            // Even if a models_v2 directory with the same ID exists, V1 conversion must verify models_v1.
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "v1_voice"));
+            var cache = new ModelCatalogCache();
+            var (controller, sdk, _, body, _) = env.CreateController(catalogCache: cache);
+            using var _ = sdk;
+
+            await controller.ConverterRun(env.CkptFile, env.PthFile, "v1_voice", format: "v1");
+
+            var rawSse = Encoding.UTF8.GetString(((MemoryStream)body).ToArray()).Replace("\r\n", "\n");
+            var verificationFrame = rawSse.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault(f => f.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+
+            using var doc = JsonDocument.Parse(verificationFrame!["data: ".Length..]);
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal("v1_voice", verification.GetProperty("id").GetString());
+            Assert.Equal("v1", verification.GetProperty("format").GetString());
+            Assert.Equal("models_v1", verification.GetProperty("source").GetString());
+            Assert.True(verification.GetProperty("valid").GetBoolean());
+            Assert.True(verification.GetProperty("validationAvailable").GetBoolean());
+            Assert.Equal(0, verification.GetProperty("errorCount").GetInt32());
+            Assert.Contains("\"type\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"success\"", rawSse, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("v2")]
+        [InlineData("v5")]
+        public async Task ConverterRun_FallbackMode_AcceptsSharedBertAndEmitsWarning(string format)
+        {
+            var filesWithoutBert = format == "v2"
+                ? "ssl.safetensors gpt_encoder.safetensors gpt_step.safetensors vq_encoder.safetensors sovits.safetensors sv_emb.npy"
+                : "ssl.safetensors gpt_encoder.safetensors gpt_step.safetensors vq_encoder.safetensors v5_frontend.safetensors cfm_cond.safetensors cfm_step.safetensors v5_encp.safetensors vocoder.safetensors";
+
+            using var env = new ConverterTestEnv(
+                "#!/bin/sh\n" +
+                "out_dir=\"\"\n" +
+                "while [ $# -gt 0 ]; do\n" +
+                "  if [ \"$1\" = \"--out\" ]; then shift; out_dir=\"$1\"; fi\n" +
+                "  shift\n" +
+                "done\n" +
+                "mkdir -p \"$out_dir\"\n" +
+                $"for f in {filesWithoutBert}; do\n" +
+                "  : > \"$out_dir/$f\"\n" +
+                "done\n",
+                "@echo off\r\n" +
+                "setlocal enabledelayedexpansion\r\n" +
+                "set out_dir=\r\n" +
+                ":loop\r\n" +
+                "if \"%~1\"==\"\" goto done\r\n" +
+                "if \"%~1\"==\"--out\" (set out_dir=%~2& shift)\r\n" +
+                "shift\r\n" +
+                "goto loop\r\n" +
+                ":done\r\n" +
+                "mkdir \"%out_dir%\" 2>nul\r\n" +
+                $"for %%f in ({filesWithoutBert}) do type nul > \"%out_dir%\\%%f\"\r\n");
+
+            Directory.CreateDirectory(Path.Combine(env.ResourcesDir, "models_v2", "default"));
+            File.WriteAllText(Path.Combine(env.ConverterDir, "v2_converter.py"), "# stub\n");
+            // Do NOT create verify_model_dir.py so ConverterRun enters verifier-unavailable fallback mode.
+            var sharedBertDir = Path.Combine(env.ResourcesDir, "shared", "v1_extra", "bert");
+            Directory.CreateDirectory(sharedBertDir);
+            File.WriteAllText(Path.Combine(sharedBertDir, "bert.safetensors"), "shared-bert");
+            var vocoderFile = Path.Combine(env.Root, "vocoder.pth");
+            File.WriteAllText(vocoderFile, "vocoder");
+
+            var (controller, sdk, _, body, _) = env.CreateController(catalogCache: new ModelCatalogCache());
+            using var _ = sdk;
+
+            await controller.ConverterRun(
+                env.CkptFile,
+                env.PthFile,
+                $"shared_bert_{format}",
+                format: format,
+                vocoder: format == "v5" ? vocoderFile : null,
+                allowTemplateSvEmb: format == "v2");
+
+            var rawSse = Encoding.UTF8.GetString(((MemoryStream)body).ToArray()).Replace("\r\n", "\n");
+            Assert.DoesNotContain("\"type\":\"error\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"type\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"success\"", rawSse, StringComparison.Ordinal);
+            Assert.Contains("shared/v1_extra/bert/bert.safetensors", rawSse, StringComparison.Ordinal);
+
+            var verificationFrame = rawSse.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault(f => f.Contains("\"type\":\"verification\"", StringComparison.Ordinal));
+            Assert.NotNull(verificationFrame);
+            Assert.DoesNotContain(env.Root, verificationFrame!, StringComparison.OrdinalIgnoreCase);
+            using var doc = JsonDocument.Parse(verificationFrame!["data: ".Length..]);
+            var verification = doc.RootElement.GetProperty("verification");
+            Assert.Equal(1, verification.GetProperty("warningCount").GetInt32());
+            Assert.Contains("shared BERT", verification.GetProperty("warnings")[0].GetString(), StringComparison.OrdinalIgnoreCase);
         }
     }
 }

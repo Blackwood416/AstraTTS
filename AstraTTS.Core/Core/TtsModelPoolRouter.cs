@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
@@ -57,6 +58,7 @@ namespace AstraTTS.Core.Core
         private readonly AsyncDisposalQueue _disposalQueue;
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
+        private readonly CancellationTokenSource _shutdownCts = new();
         private bool _disposed;
 
         internal TimeSpan IdleTrimThreshold { get; set; } = DefaultIdleTrimInterval;
@@ -80,7 +82,8 @@ namespace AstraTTS.Core.Core
             public string ModelId { get; }
             public bool UseEngineV2 { get; }
             public TtsEnginePool Pool { get; }
-            public SemaphoreSlim InitGate { get; } = new(1, 1);
+            public Task? InitTask;            // 受 _gate 保护：单飞共享初始化任务
+            public bool Initializing;         // 受 _gate 保护：共享初始化任务是否仍在运行
             public volatile bool Initialized;
             public volatile Exception? InitError;
             public int InUse;                 // 受 _gate 保护：正在初始化/租借中的请求数
@@ -119,6 +122,23 @@ namespace AstraTTS.Core.Core
         public IReadOnlyList<string> ModelKeys
         {
             get { lock (_gate) return _pools.Keys.ToList(); }
+        }
+
+        /// <summary>
+        /// 获取当前已加载（已创建且未驱逐）的模型池路由 key 集合快照。
+        /// </summary>
+        internal HashSet<string> GetLoadedRouteKeys()
+        {
+            lock (_gate)
+            {
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var pair in _pools)
+                {
+                    if (!pair.Value.Evicted)
+                        keys.Add(pair.Key);
+                }
+                return keys;
+            }
         }
 
         /// <summary>所有模型池当前已租出的引擎数量之和。</summary>
@@ -265,26 +285,44 @@ namespace AstraTTS.Core.Core
         /// <summary>
         /// 按音色 ID 与优先级租借对应模型池的引擎实例。使用完毕后需 Dispose 返回的 Lease。
         /// </summary>
-        public async Task<EngineLease> LeaseAsync(
+        public Task<EngineLease> LeaseAsync(
             string? avatarId,
             EngineLeasePriority priority,
             CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-            cancellationToken.ThrowIfCancellationRequested();
-            ValidateAvatarId(avatarId);
-            EvictIdlePools();
+            var deferredCap = AstraTTS.Inference.NativeBlas.BeginDeferredThreadCap();
+            return LeaseWithDeferredCapAsync(avatarId, priority, deferredCap, cancellationToken);
+        }
 
-            var route = ResolveRoute(avatarId);
-            var slot = AcquireSlot(route);
+        private async Task<EngineLease> LeaseWithDeferredCapAsync(
+            string? avatarId,
+            EngineLeasePriority priority,
+            AstraTTS.Inference.NativeBlas.DeferredThreadCap deferredCap,
+            CancellationToken cancellationToken)
+        {
             try
             {
-                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-                return await slot.Pool.LeaseAsync(priority, cancellationToken).ConfigureAwait(false);
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
+                ValidateAvatarId(avatarId);
+                EvictIdlePools();
+
+                var route = ResolveRoute(avatarId);
+                var slot = AcquireSlot(route);
+                try
+                {
+                    await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+                    return await slot.Pool.LeaseWithDeferredCapAsync(priority, deferredCap, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseSlot(slot);
+                }
             }
-            finally
+            catch
             {
-                ReleaseSlot(slot);
+                deferredCap.Dispose();
+                throw;
             }
         }
 
@@ -366,7 +404,7 @@ namespace AstraTTS.Core.Core
                 foreach (var pair in _pools.ToList())
                 {
                     var slot = pair.Value;
-                    if (slot.Evicted || slot.InUse > 0 || !slot.Initialized) continue;
+                    if (slot.Evicted || slot.InUse > 0 || slot.Initializing || !slot.Initialized) continue;
                     if (slot.Pool.ActiveLeases > 0) continue;
 
                     TimeSpan idleFor = utcNow - slot.LastUsedUtc;
@@ -432,20 +470,27 @@ namespace AstraTTS.Core.Core
             if (!string.IsNullOrWhiteSpace(avatar.ModelId))
             {
                 bool useV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
-                string modelId = avatar.ModelId!.Trim();
+                string modelId = ValidateModelIdForEngine(avatar.ModelId!.Trim(), useV2);
                 return (BuildRouteKey(useV2, modelId), modelId, useV2);
             }
 
             bool candidateUseV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
             string candidateBaseDir = candidateUseV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
-            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(candidateBaseDir, avatar.Id)))
+            if (!string.IsNullOrEmpty(avatar.Id))
             {
-                return (BuildRouteKey(candidateUseV2, avatar.Id), avatar.Id, candidateUseV2);
+                if (!ResourcePathSecurity.IsValidResourceId(avatar.Id))
+                    throw new TtsValidationException($"无效的音色 ID '{avatar.Id}'。");
+
+                if (ResourcePathSecurity.TryResolveResourceDirectory(candidateBaseDir, avatar.Id, out var candidateDir, out _)
+                    && Directory.Exists(candidateDir))
+                {
+                    return (BuildRouteKey(candidateUseV2, avatar.Id), avatar.Id, candidateUseV2);
+                }
             }
 
             // 次级音色未设置 ModelId 且无专属模型目录：继承默认音色的路由（若未显式覆盖 UseEngineV2，一并继承其引擎版本）。
             bool resolvedUseV2 = avatar.UseEngineV2 ?? defaultRoute.UseEngineV2;
-            string resolvedModelId = defaultRoute.ModelId;
+            string resolvedModelId = ValidateModelIdForEngine(defaultRoute.ModelId, resolvedUseV2);
             return (BuildRouteKey(resolvedUseV2, resolvedModelId), resolvedModelId, resolvedUseV2);
         }
 
@@ -455,20 +500,35 @@ namespace AstraTTS.Core.Core
             bool useV2 = defaultAvatar?.UseEngineV2 ?? _config.UseEngineV2;
             string modelId = defaultAvatar != null
                 ? ResolveModelId(defaultAvatar, useV2, _config.DefaultAvatarId)
-                : _config.DefaultAvatarId;
+                : ValidateModelIdForEngine(_config.DefaultAvatarId, useV2);
             return (BuildRouteKey(useV2, modelId), modelId, useV2);
         }
 
         private string ResolveModelId(Avatar avatar, bool useV2, string fallbackModelId)
         {
             if (!string.IsNullOrWhiteSpace(avatar.ModelId))
-                return avatar.ModelId!.Trim();
+                return ValidateModelIdForEngine(avatar.ModelId!.Trim(), useV2);
 
             string baseDir = useV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
-            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(baseDir, avatar.Id)))
-                return avatar.Id;
+            if (!string.IsNullOrEmpty(avatar.Id))
+            {
+                if (!ResourcePathSecurity.IsValidResourceId(avatar.Id))
+                    throw new TtsValidationException($"无效的音色 ID '{avatar.Id}'。");
 
-            return fallbackModelId;
+                if (ResourcePathSecurity.TryResolveResourceDirectory(baseDir, avatar.Id, out var avatarDir, out _)
+                    && Directory.Exists(avatarDir))
+                    return avatar.Id;
+            }
+
+            return ValidateModelIdForEngine(fallbackModelId, useV2);
+        }
+
+        private string ValidateModelIdForEngine(string modelId, bool useV2)
+        {
+            string baseDir = useV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out _, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+            return modelId;
         }
 
         private static string BuildRouteKey(bool useV2, string modelId)
@@ -543,6 +603,7 @@ namespace AstraTTS.Core.Core
                                 .Where(s => !string.Equals(s.Key, defaultKey, StringComparison.Ordinal)
                                             && !s.Evicted
                                             && s.InUse == 0
+                                            && !s.Initializing
                                             && s.Pool.ActiveLeases == 0)
                                 .OrderBy(s => s.LastUsedUtc)
                                 .ThenBy(s => s.Key, StringComparer.Ordinal)
@@ -643,41 +704,85 @@ namespace AstraTTS.Core.Core
             if (slot.Initialized && slot.InitError == null)
                 return;
 
-            await slot.InitGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (slot.InitError != null)
-                    throw slot.InitError;
-                if (slot.Initialized)
-                    return;
+            cancellationToken.ThrowIfCancellationRequested();
 
-                try
-                {
-                    await slot.Pool.InitializeAsync(cancellationToken).ConfigureAwait(false);
-                    slot.Initialized = true;
-                }
-                catch (Exception ex)
-                {
-                    // 初始化失败或被取消：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
-                    slot.InitError = ex;
-                    RemoveSlot(slot);
-                    slot.Pool.Dispose();
-                    throw;
-                }
-            }
-            finally
-            {
-                slot.InitGate.Release();
-            }
-        }
-
-        private void RemoveSlot(PoolSlot slot)
-        {
+            Task initTask;
             lock (_gate)
             {
-                slot.Evicted = true;
-                if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
-                    _pools.Remove(slot.Key);
+                if (slot.InitError != null)
+                    ExceptionDispatchInfo.Capture(slot.InitError).Throw();
+                if (slot.Initialized)
+                    return;
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+
+                initTask = slot.InitTask ??= StartSlotInitializationLocked(slot);
+            }
+
+            await initTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            var error = slot.InitError;
+            if (error != null)
+                ExceptionDispatchInfo.Capture(error).Throw();
+        }
+
+        private Task StartSlotInitializationLocked(PoolSlot slot)
+        {
+            slot.Initializing = true;
+            var shutdownToken = _shutdownCts.Token;
+            return Task.Run(() => RunSlotInitializationAsync(slot, shutdownToken));
+        }
+
+        private async Task RunSlotInitializationAsync(PoolSlot slot, CancellationToken shutdownToken)
+        {
+            Exception? error = null;
+            bool shouldDisposePool = false;
+
+            try
+            {
+                await slot.Pool.InitializeAsync(shutdownToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+                shouldDisposePool = true;
+            }
+
+            lock (_gate)
+            {
+                slot.Initializing = false;
+                if (error == null)
+                {
+                    if (_disposed || slot.Evicted)
+                    {
+                        error = new ObjectDisposedException(nameof(TtsModelPoolRouter));
+                        slot.InitError = error;
+                        shouldDisposePool = true;
+                    }
+                    else
+                    {
+                        slot.Initialized = true;
+                        slot.LastUsedUtc = _utcNow();
+                    }
+                }
+                else
+                {
+                    if (_disposed && error is OperationCanceledException && shutdownToken.IsCancellationRequested)
+                    {
+                        error = new ObjectDisposedException(nameof(TtsModelPoolRouter), error);
+                    }
+
+                    // 初始化失败或路由器已销毁：移除并销毁失败的池，避免污染路由缓存；下一次请求会重建并重试。
+                    slot.InitError = error;
+                    slot.Evicted = true;
+                    if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
+                        _pools.Remove(slot.Key);
+                }
+            }
+
+            if (shouldDisposePool)
+            {
+                try { slot.Pool.Dispose(); } catch { /* best effort */ }
             }
         }
 
@@ -701,13 +806,22 @@ namespace AstraTTS.Core.Core
         public void Dispose()
         {
             List<TtsEnginePool> pools;
+            List<Task> inFlightInits;
             lock (_gate)
             {
                 if (_disposed) return;
                 _disposed = true;
                 pools = _pools.Values.Select(s => s.Pool).ToList();
+                inFlightInits = _pools.Values
+                    .Where(s => s.InitTask != null && !s.InitTask.IsCompleted)
+                    .Select(s => s.InitTask!)
+                    .ToList();
+                foreach (var slot in _pools.Values)
+                    slot.Evicted = true;
                 _pools.Clear();
             }
+
+            try { _shutdownCts.Cancel(); } catch { /* best effort */ }
 
             foreach (var pool in pools)
             {
@@ -715,10 +829,29 @@ namespace AstraTTS.Core.Core
                 pool.Dispose();
             }
 
-            // 等待所有已入队的后台淘汰池释放完毕，再确定性释放共享 BERT / Vulkan 注册表。
-            _disposalQueue.Dispose();
-            _bertRegistry.Dispose();
-            _vulkanRegistry.Dispose();
+            // 后台冷加载仍可能使用共享 BERT / Vulkan 注册表与 disposal 队列，必须在所有
+            // in-flight 初始化完成后再释放这些共享资源，避免 ObjectDisposedException / native UAF。
+            void DisposeSharedResources()
+            {
+                try { _disposalQueue.Dispose(); } catch { /* best effort */ }
+                try { _bertRegistry.Dispose(); } catch { /* best effort */ }
+                try { _vulkanRegistry.Dispose(); } catch { /* best effort */ }
+                try { _shutdownCts.Dispose(); } catch { /* best effort */ }
+            }
+
+            if (inFlightInits.Count == 0)
+            {
+                DisposeSharedResources();
+            }
+            else
+            {
+                _ = Task.WhenAll(inFlightInits).ContinueWith(
+                    static (_, state) => ((Action)state!)(),
+                    (Action)DisposeSharedResources,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
 
         /// <summary>
@@ -727,6 +860,10 @@ namespace AstraTTS.Core.Core
         /// </summary>
         internal static TTSConfig CreatePoolConfig(TTSConfig source, string modelId, bool useEngineV2)
         {
+            string baseDir = useEngineV2 ? source.ModelsV2BaseDir : source.ModelsV1BaseDir;
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out _, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+
             return new TTSConfig
             {
                 ResourcesDir = source.ResourcesDir,
@@ -787,6 +924,7 @@ namespace AstraTTS.Core.Core
                 MaxConsecutiveHighPriorityLeases = source.MaxConsecutiveHighPriorityLeases,
                 MaxBatchConcurrency = source.MaxBatchConcurrency,
                 MaxConcurrentFfmpeg = source.MaxConcurrentFfmpeg,
+                MaxFfmpegQueueDepth = source.MaxFfmpegQueueDepth,
                 ReuseMemory = source.ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = source.ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = source.MaxLoadedModels,
@@ -799,6 +937,8 @@ namespace AstraTTS.Core.Core
                 NoiseScale = source.NoiseScale,
                 TopK = source.TopK,
                 Temperature = source.Temperature,
+                SentencePauseMs = source.SentencePauseMs,
+                BoundaryFadeMs = source.BoundaryFadeMs,
 
                 StreamingChunkSize = source.StreamingChunkSize,
                 StreamingPreBufferChunks = source.StreamingPreBufferChunks,

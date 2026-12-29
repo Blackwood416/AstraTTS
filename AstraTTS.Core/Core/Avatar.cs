@@ -27,9 +27,9 @@ namespace AstraTTS.Core.Core
         public bool? UseEngineV2 { get; set; }
 
         /// <summary>
-        /// 此音色显式使用的模型 ID 或模型目录（可选）。
-        /// 非空时直接作为模型目录名/路径（相对模型基础目录 models_v2 / models_v1，
-        /// 或绝对路径），优先级高于按 Avatar.Id 自动探测目录。
+        /// 此音色显式使用的模型 ID（可选）。
+        /// 非空时必须为合法的资源 ID（仅允许 [A-Za-z0-9_.-]+，不含路径分隔符与 ".."），
+        /// 解析为模型基础目录 models_v2 / models_v1 下的子目录，优先级高于按 Avatar.Id 自动探测目录。
         /// null/空字符串表示自动：若模型基础目录下存在与 Avatar.Id 同名的目录则使用它，
         /// 否则回退到 DefaultAvatarId 对应的默认模型。
         /// </summary>
@@ -99,25 +99,19 @@ namespace AstraTTS.Core.Core
         public string? Language { get; set; }
 
         /// <summary>
-        /// 获取完整的音频路径。如果是相对路径，则拼接 Avatar 的 references 目录。
+        /// 获取完整的音频路径，严格限制在 {avatarsDir}/{avatarId}/references 目录之内（含符号链接解析）。
         /// </summary>
         /// <param name="avatarsDir">音色目录根路径</param>
         /// <param name="avatarId">音色 ID</param>
         public string GetFullAudioPath(string avatarsDir, string avatarId)
         {
-            if (string.IsNullOrEmpty(AudioPath))
+            if (string.IsNullOrWhiteSpace(AudioPath))
                 return "";
 
-            // 1. 如果是绝对路径，直接返回
-            if (Path.IsPathRooted(AudioPath))
-                return AudioPath;
+            if (!ResourcePathSecurity.TryResolveReferenceAudioPath(avatarsDir, avatarId, AudioPath, out var resolvedPath, out var error))
+                throw new TtsValidationException($"无效的参考音频路径（音色 '{avatarId}'，参考音频 '{Id}'）: {error}");
 
-            // 2. 检查是否已经是相对于当前目录的可访问路径
-            if (File.Exists(AudioPath))
-                return Path.GetFullPath(AudioPath);
-
-            // 3. 默认行为：拼接 {avatarsDir}/{avatarId}/references/{AudioPath}
-            return Path.Combine(avatarsDir, avatarId, "references", AudioPath);
+            return resolvedPath;
         }
     }
 }

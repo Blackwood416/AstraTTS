@@ -606,7 +606,7 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
-        public async Task Router_CancelColdLoad_InLeaseAsync_ThrowsOperationCanceled_RemovesSlot_AndAllowsRetry()
+        public async Task Router_CancelColdLoad_InLeaseAsync_ThrowsOperationCanceled_PreservesSharedSlot_AndAllowsSubsequentReuse()
         {
             using var ws = new TempV2Workspace();
             ws.CreateV2ModelDir("default");
@@ -624,6 +624,7 @@ namespace AstraTTS.Tests
             };
 
             var loadStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLoad = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             int aliceAttempts = 0;
             var aliceEngines = new List<CancellableFakeEngine>();
 
@@ -638,7 +639,7 @@ namespace AstraTTS.Tests
                         if (Interlocked.Increment(ref aliceAttempts) == 1)
                         {
                             loadStarted.TrySetResult(true);
-                            await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                            await releaseLoad.Task.WaitAsync(ct).ConfigureAwait(false);
                         }
                     };
                 }
@@ -654,19 +655,20 @@ namespace AstraTTS.Tests
             cts.Cancel();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaseTask);
-            Assert.Equal(1, router.PoolCount);
+            Assert.Equal(2, router.PoolCount);
             Assert.Single(aliceEngines);
-            Assert.Equal(1, aliceEngines[0].DisposeCount);
+            Assert.Equal(0, aliceEngines[0].DisposeCount);
 
-            // Subsequent non-cancelled request rebuilds and succeeds.
+            // Release the shared cold load; subsequent non-cancelled request reuses the same pool without reloading.
+            releaseLoad.TrySetResult(true);
             using (var lease = await router.LeaseAsync("alice")) { }
             Assert.Equal(2, router.PoolCount);
-            Assert.Equal(2, aliceEngines.Count);
-            Assert.Equal(0, aliceEngines[1].DisposeCount);
+            Assert.Single(aliceEngines);
+            Assert.Equal(0, aliceEngines[0].DisposeCount);
         }
 
         [Fact]
-        public async Task Router_CancelColdLoad_InInitializeAsync_DisposesPartiallyLoadedEngines_AndRemovesSlot()
+        public async Task Router_DisposeDuringColdLoad_InInitializeAsync_DisposesPartiallyLoadedEngines_AndRemovesSlot()
         {
             using var ws = new TempV2Workspace();
             ws.CreateV2ModelDir("default");
@@ -681,10 +683,11 @@ namespace AstraTTS.Tests
             };
 
             var secondLoadStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondLoadCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             int loadIndex = 0;
             var engines = new List<CancellableFakeEngine>();
 
-            using var router = new TtsModelPoolRouter(config, _ =>
+            var router = new TtsModelPoolRouter(config, _ =>
             {
                 var engine = new CancellableFakeEngine();
                 lock (engines) engines.Add(engine);
@@ -694,18 +697,26 @@ namespace AstraTTS.Tests
                     if (idx == 2)
                     {
                         secondLoadStarted.TrySetResult(true);
-                        await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (ct.IsCancellationRequested)
+                                secondLoadCancelled.TrySetResult(true);
+                        }
                     }
                 };
                 return engine;
             });
 
-            using var cts = new CancellationTokenSource();
-            var initTask = router.InitializeAsync(cts.Token);
+            var initTask = router.InitializeAsync();
             await secondLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            cts.Cancel();
+            router.Dispose();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => initTask);
+            await secondLoadCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => initTask);
             Assert.Equal(0, router.PoolCount);
             Assert.False(router.IsInitialized);
             Assert.Equal(2, engines.Count);

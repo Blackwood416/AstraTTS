@@ -105,14 +105,21 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _load_f32_initializer(tensor, label: str) -> np.ndarray:
+    arr = numpy_helper.to_array(tensor)
+    if arr.dtype not in (np.float16, np.float32):
+        raise ValueError(f"{label}: expected FP16/FP32, got {arr.dtype}")
+    return np.ascontiguousarray(arr.astype(np.float32, copy=False))
+
+
 def _take_initializer(initializers, name, tensors, used, out_name=None):
     if name not in initializers:
         raise ValueError(f"missing initializer {name}")
-    used.add(name)
-    arr = numpy_helper.to_array(initializers[name]).astype(np.float32, copy=False)
+    arr = _load_f32_initializer(initializers[name], name)
     if not np.isfinite(arr).all():
         raise ValueError(f"{name}: non-finite values")
-    tensors[out_name or name] = np.ascontiguousarray(arr)
+    used.add(name)
+    tensors[out_name or name] = arr
 
 
 def _fold_weight_norm(initializers, base, tensors, used):
@@ -121,8 +128,8 @@ def _fold_weight_norm(initializers, base, tensors, used):
     v_name = base + ".weight_v"
     if g_name not in initializers or v_name not in initializers:
         raise ValueError(f"missing weight_norm tensors for {base}")
-    g = numpy_helper.to_array(initializers[g_name]).astype(np.float32, copy=False)
-    v = numpy_helper.to_array(initializers[v_name]).astype(np.float32, copy=False)
+    g = _load_f32_initializer(initializers[g_name], g_name)
+    v = _load_f32_initializer(initializers[v_name], v_name)
     if g.ndim != 3 or v.ndim != 3 or g.shape[1:] != (1, 1) or g.shape[0] != v.shape[0]:
         raise ValueError(f"{base}: unexpected weight_norm shapes g={g.shape} v={v.shape}")
     norm = np.sqrt(np.sum(v * v, axis=(1, 2), keepdims=True))

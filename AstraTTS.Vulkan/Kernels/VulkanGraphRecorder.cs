@@ -11,6 +11,7 @@ public sealed class VulkanGraphRecorder
     public VulkanOperatorLibrary Ops { get; }
     public int DispatchCount { get; private set; }
     public bool IsRecording => _recording;
+    internal Action<string>? DispatchObserver { get; set; }
     private bool _recording;
 
     internal delegate void DispatchSpanCallback(
@@ -94,6 +95,7 @@ public sealed class VulkanGraphRecorder
                 var pipe = Ops.GetPipeline(shader, pushConstantSize, bindingCount);
                 pipe.RecordWithSlices(Context.CommandBuffer, slices, pushConstants, gx, gy, gz);
             }
+            DispatchObserver?.Invoke(shader);
             DispatchCount++;
             if (barrierAfter && _onDispatch == null && _onDispatchSpan == null) Context.ComputeBarrier();
         }

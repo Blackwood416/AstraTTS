@@ -62,12 +62,19 @@ namespace AstraTTS.Core.Config
         /// <summary>
         /// 获取指定 Avatar 的 V1 模型目录
         /// </summary>
-        public string GetModelsV1Dir(string avatarId) => Path.Combine(ModelsV1BaseDir, avatarId);
+        public string GetModelsV1Dir(string avatarId) => ResolveModelDir(ModelsV1BaseDir, avatarId);
 
         /// <summary>
         /// 获取指定 Avatar 的 V2 模型目录
         /// </summary>
-        public string GetModelsV2Dir(string avatarId) => Path.Combine(ModelsV2BaseDir, avatarId);
+        public string GetModelsV2Dir(string avatarId) => ResolveModelDir(ModelsV2BaseDir, avatarId);
+
+        private static string ResolveModelDir(string baseDir, string modelId)
+        {
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out var resolvedDir, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+            return resolvedDir;
+        }
 
         /// <summary>
         /// 运行时模型目录 ID 覆盖（仅由多模型路由器按池设置，不持久化到配置文件）。
@@ -500,6 +507,12 @@ namespace AstraTTS.Core.Config
         public int MaxConcurrentFfmpeg { get; set; } = 2;
 
         /// <summary>
+        /// OpenAI Audio 端点（/v1/audio/speech）等待 ffmpeg 编码槽位的最大队列深度。默认 16。
+        /// 设为 0 表示 ffmpeg 槽位全忙时立即拒绝（HTTP 429）；小于 0 表示不限制队列深度。
+        /// </summary>
+        public int MaxFfmpegQueueDepth { get; set; } = 16;
+
+        /// <summary>
         /// 是否复用内存（共享模型 Session）。默认为 true。
         /// </summary>
         public bool ReuseMemory { get; set; } = true;
@@ -568,6 +581,16 @@ namespace AstraTTS.Core.Config
         /// 采样温度 (越高越随机)
         /// </summary>
         public float Temperature { get; set; } = 1.0f;
+
+        /// <summary>
+        /// 句间静音停顿时长（毫秒，合法范围 0-5000，默认 200ms）。设为 0 可关闭句间静音插入。
+        /// </summary>
+        public int SentencePauseMs { get; set; } = Core.AudioBoundaryStitcher.DefaultSentencePauseMs;
+
+        /// <summary>
+        /// 句间淡入淡出及超长单句切分交叉淡入淡出窗口时长（毫秒，合法范围 0-200，默认 10ms）。设为 0 可关闭边界平滑。
+        /// </summary>
+        public int BoundaryFadeMs { get; set; } = Core.AudioBoundaryStitcher.DefaultBoundaryFadeMs;
 
         // ============================================================
         // 流式配置
@@ -677,8 +700,20 @@ namespace AstraTTS.Core.Config
 
         [JsonIgnore]
         [YamlIgnore]
-        public string? CustomDictFullPath =>
-            string.IsNullOrEmpty(G2P.CustomDictPath) ? null : Path.Combine(SharedDir, G2P.CustomDictPath);
+        public string? CustomDictFullPath
+        {
+            get
+            {
+                var customDictPath = G2P?.CustomDictPath;
+                if (string.IsNullOrWhiteSpace(customDictPath))
+                    return null;
+
+                if (!ResourcePathSecurity.TryResolveRelativePathWithinRoot(customDictPath, SharedDir, out var resolved, out var error))
+                    throw new TtsValidationException($"无效的自定义词典路径 (G2P.CustomDictPath): {error}");
+
+                return resolved;
+            }
+        }
 
         // ============================================================
         // Web 管理端点安全
@@ -705,6 +740,14 @@ namespace AstraTTS.Core.Config
         public string? OpenAIApiKey { get; set; }
 
         /// <summary>
+        /// 原生 TTS 合成与发现端点 (/api/tts/*) API Key。非空时要求请求头
+        /// Authorization: Bearer &lt;key&gt;、X-Api-Key: &lt;key&gt; 或 X-Admin-Key: &lt;key&gt;；
+        /// 留空时回退使用 OpenAIApiKey，同时当 EnableAdminEndpoints=true 时始终接受有效的 AdminApiKey。
+        /// 未配置任何密钥时仅放行本机直连回环请求，非回环或反代转发请求返回 403。
+        /// </summary>
+        public string? TtsApiKey { get; set; }
+
+        /// <summary>
         /// /api/tts/fs/browse 允许浏览的根目录白名单。留空/未配置 = 不限制（仅拒绝非法路径）。
         /// </summary>
         public List<string>? AllowedBrowseRoots { get; set; }
@@ -727,11 +770,14 @@ namespace AstraTTS.Core.Config
 
         public const string AdminApiKeyEnvVar = "ASTRATTS_ADMIN_API_KEY";
         public const string OpenAIApiKeyEnvVar = "ASTRATTS_OPENAI_API_KEY";
+        public const string TtsApiKeyEnvVar = "ASTRATTS_TTS_API_KEY";
 
         private bool _adminApiKeyFromEnv;
         private string? _persistedAdminApiKey;
         private bool _openAIApiKeyFromEnv;
         private string? _persistedOpenAIApiKey;
+        private bool _ttsApiKeyFromEnv;
+        private string? _persistedTtsApiKey;
 
         [JsonIgnore]
         [YamlIgnore]
@@ -743,14 +789,22 @@ namespace AstraTTS.Core.Config
 
         [JsonIgnore]
         [YamlIgnore]
+        public bool IsTtsApiKeyFromEnvironment => _ttsApiKeyFromEnv;
+
+        [JsonIgnore]
+        [YamlIgnore]
         public string? PersistedAdminApiKey => _adminApiKeyFromEnv ? _persistedAdminApiKey : AdminApiKey;
 
         [JsonIgnore]
         [YamlIgnore]
         public string? PersistedOpenAIApiKey => _openAIApiKeyFromEnv ? _persistedOpenAIApiKey : OpenAIApiKey;
 
+        [JsonIgnore]
+        [YamlIgnore]
+        public string? PersistedTtsApiKey => _ttsApiKeyFromEnv ? _persistedTtsApiKey : TtsApiKey;
+
         /// <summary>
-        /// 应用环境变量密钥覆盖（ASTRATTS_ADMIN_API_KEY / ASTRATTS_OPENAI_API_KEY）。
+        /// 应用环境变量密钥覆盖（ASTRATTS_ADMIN_API_KEY / ASTRATTS_OPENAI_API_KEY / ASTRATTS_TTS_API_KEY）。
         /// 环境变量非空时优先于配置文件，同时保留原始磁盘值以便保存时不将环境变量密钥写回磁盘。
         /// </summary>
         public void ApplyEnvironmentOverrides(Func<string, string?>? getEnvironmentVariable = null)
@@ -777,6 +831,17 @@ namespace AstraTTS.Core.Config
                     _openAIApiKeyFromEnv = true;
                 }
                 OpenAIApiKey = envOpenAIKey;
+            }
+
+            var envTtsKey = getter(TtsApiKeyEnvVar)?.Trim();
+            if (!string.IsNullOrEmpty(envTtsKey))
+            {
+                if (!_ttsApiKeyFromEnv)
+                {
+                    _persistedTtsApiKey = TtsApiKey;
+                    _ttsApiKeyFromEnv = true;
+                }
+                TtsApiKey = envTtsKey;
             }
         }
 
@@ -882,6 +947,8 @@ namespace AstraTTS.Core.Config
                 config = new TTSConfig();
             }
             config.ApplyEnvironmentOverrides();
+            if (Core.AudioBoundaryStitcher.ValidateSettings(config.SentencePauseMs, config.BoundaryFadeMs) is { } boundaryError)
+                throw new InvalidDataException($"Invalid audio boundary settings in config: {boundaryError}");
             return config;
         }
 
@@ -917,11 +984,12 @@ namespace AstraTTS.Core.Config
             }
 
             var toSerialize = this;
-            if (_adminApiKeyFromEnv || _openAIApiKeyFromEnv)
+            if (_adminApiKeyFromEnv || _openAIApiKeyFromEnv || _ttsApiKeyFromEnv)
             {
                 toSerialize = (TTSConfig)MemberwiseClone();
                 if (_adminApiKeyFromEnv) toSerialize.AdminApiKey = _persistedAdminApiKey;
                 if (_openAIApiKeyFromEnv) toSerialize.OpenAIApiKey = _persistedOpenAIApiKey;
+                if (_ttsApiKeyFromEnv) toSerialize.TtsApiKey = _persistedTtsApiKey;
             }
 
             var extension = Path.GetExtension(fullPath).ToLower();
@@ -1095,6 +1163,8 @@ namespace AstraTTS.Core.Config
                 _persistedAdminApiKey = _persistedAdminApiKey,
                 _openAIApiKeyFromEnv = _openAIApiKeyFromEnv,
                 _persistedOpenAIApiKey = _persistedOpenAIApiKey,
+                _ttsApiKeyFromEnv = _ttsApiKeyFromEnv,
+                _persistedTtsApiKey = _persistedTtsApiKey,
                 DefaultAvatarId = DefaultAvatarId,
                 RuntimeModelId = RuntimeModelId,
                 Avatars = Avatars?.Select(CloneAvatar).ToList() ?? new List<Avatar>(),
@@ -1152,6 +1222,7 @@ namespace AstraTTS.Core.Config
                 MaxConsecutiveHighPriorityLeases = MaxConsecutiveHighPriorityLeases,
                 MaxBatchConcurrency = MaxBatchConcurrency,
                 MaxConcurrentFfmpeg = MaxConcurrentFfmpeg,
+                MaxFfmpegQueueDepth = MaxFfmpegQueueDepth,
                 ReuseMemory = ReuseMemory,
                 ModelPoolIdleTimeoutSeconds = ModelPoolIdleTimeoutSeconds,
                 MaxLoadedModels = MaxLoadedModels,
@@ -1164,6 +1235,8 @@ namespace AstraTTS.Core.Config
                 NoiseScale = NoiseScale,
                 TopK = TopK,
                 Temperature = Temperature,
+                SentencePauseMs = SentencePauseMs,
+                BoundaryFadeMs = BoundaryFadeMs,
 
                 StreamingChunkSize = StreamingChunkSize,
                 StreamingPreBufferChunks = StreamingPreBufferChunks,
@@ -1179,6 +1252,7 @@ namespace AstraTTS.Core.Config
                 EnableAdminEndpoints = EnableAdminEndpoints,
                 AdminApiKey = AdminApiKey,
                 OpenAIApiKey = OpenAIApiKey,
+                TtsApiKey = TtsApiKey,
                 AllowedBrowseRoots = AllowedBrowseRoots != null
                     ? new List<string>(AllowedBrowseRoots)
                     : null,
