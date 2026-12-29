@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
+using AstraTTS.Core.Utils;
 using AstraTTS.Web.Configuration;
 using AstraTTS.Web.Controllers;
 using AstraTTS.Web.Middleware;
@@ -18,6 +19,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using NAudio.Wave;
 
 namespace AstraTTS.Web.Tests
 {
@@ -137,12 +139,19 @@ namespace AstraTTS.Web.Tests
                 var bad = items.Single(e => e.GetProperty("index").GetInt32() == 1);
                 Assert.False(bad.GetProperty("success").GetBoolean());
                 Assert.Contains("empty", bad.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("sampleRate").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("audioDurationSec").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("synthesisTimeMs").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("tokenCount").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("wavBase64").ValueKind);
+
                 var first = items.Single(e => e.GetProperty("index").GetInt32() == 0);
                 Assert.True(first.GetProperty("success").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, first.GetProperty("error").ValueKind);
                 Assert.Equal("a", first.GetProperty("id").GetString());
                 Assert.Equal(32000, first.GetProperty("sampleRate").GetInt32());
                 byte[] wav = Convert.FromBase64String(first.GetProperty("wavBase64").GetString()!);
-                Assert.StartsWith("RIFF", Encoding.ASCII.GetString(wav, 0, 4));
+                AssertValidIeeeFloatWav(wav, expectedSampleRate: 32000, expectedSampleCount: 32);
 
                 var done = events[^1];
                 Assert.Equal("done", done.GetProperty("type").GetString());
@@ -160,29 +169,165 @@ namespace AstraTTS.Web.Tests
         [Fact]
         public async Task PredictBatch_ReturnsCompactJsonWithItemErrors()
         {
-            var (controller, sdk, res, _, _) = await CreateControllerAsync();
+            var (controller, sdk, res, http, body) = await CreateControllerAsync();
             try
             {
                 var request = new TtsBatchRequest
                 {
                     Items = new List<TtsBatchItemRequest>
                     {
-                        new() { Id = "a", Text = "hello" },
+                        new() { Id = "a", Text = "hello 你好" },
                         new() { Id = "bad", Text = "  " }
                     }
                 };
 
                 var result = await controller.PredictBatch(request);
 
-                var file = Assert.IsType<FileContentResult>(result);
-                Assert.StartsWith("application/json", file.ContentType, StringComparison.OrdinalIgnoreCase);
-                string json = Encoding.UTF8.GetString(file.FileContents);
+                Assert.IsType<EmptyResult>(result);
+                Assert.Equal(StatusCodes.Status200OK, http.Response.StatusCode);
+                Assert.Equal("application/json; charset=utf-8", http.Response.ContentType);
+                Assert.Equal("2", http.Response.Headers["X-Batch-Count"].ToString());
+                Assert.Equal("1", http.Response.Headers["X-Batch-Succeeded"].ToString());
+                Assert.Equal("1", http.Response.Headers["X-Batch-Failed"].ToString());
+                Assert.False(string.IsNullOrWhiteSpace(http.Response.Headers["X-Synthesis-Time"].ToString()));
+
+                body.Position = 0;
+                string json = Encoding.UTF8.GetString(body.ToArray());
                 Assert.DoesNotContain("\n", json);
+                Assert.Contains("hello 你好", json, StringComparison.Ordinal);
+
                 using var doc = JsonDocument.Parse(json);
-                Assert.Equal(2, doc.RootElement.GetProperty("count").GetInt32());
-                Assert.Equal(1, doc.RootElement.GetProperty("succeeded").GetInt32());
-                Assert.Equal(1, doc.RootElement.GetProperty("failed").GetInt32());
-                Assert.Equal(2, doc.RootElement.GetProperty("items").GetArrayLength());
+                var root = doc.RootElement;
+                Assert.Equal(2, root.GetProperty("count").GetInt32());
+                Assert.Equal(1, root.GetProperty("succeeded").GetInt32());
+                Assert.Equal(1, root.GetProperty("failed").GetInt32());
+                var items = root.GetProperty("items");
+                Assert.Equal(2, items.GetArrayLength());
+
+                var ok = items[0];
+                Assert.Equal(0, ok.GetProperty("index").GetInt32());
+                Assert.Equal("a", ok.GetProperty("id").GetString());
+                Assert.Equal("hello 你好", ok.GetProperty("text").GetString());
+                Assert.True(ok.GetProperty("success").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, ok.GetProperty("error").ValueKind);
+                Assert.Equal(32000, ok.GetProperty("sampleRate").GetInt32());
+                Assert.Equal(1, ok.GetProperty("tokenCount").GetInt32());
+                Assert.False(ok.TryGetProperty("type", out _));
+                byte[] wav = Convert.FromBase64String(ok.GetProperty("wavBase64").GetString()!);
+                AssertValidIeeeFloatWav(wav, expectedSampleRate: 32000, expectedSampleCount: 32);
+
+                var bad = items[1];
+                Assert.Equal(1, bad.GetProperty("index").GetInt32());
+                Assert.Equal("bad", bad.GetProperty("id").GetString());
+                Assert.False(bad.GetProperty("success").GetBoolean());
+                Assert.Contains("empty", bad.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("sampleRate").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("audioDurationSec").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("synthesisTimeMs").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("tokenCount").ValueKind);
+                Assert.Equal(JsonValueKind.Null, bad.GetProperty("wavBase64").ValueKind);
+            }
+            finally
+            {
+                sdk.Dispose();
+                res.Dispose();
+            }
+        }
+
+        private static void AssertValidIeeeFloatWav(byte[] wav, int expectedSampleRate, int expectedSampleCount)
+        {
+            Assert.True(wav.Length >= 44 + expectedSampleCount * 4, $"WAV too short: {wav.Length} bytes");
+            Assert.Equal("RIFF", Encoding.ASCII.GetString(wav, 0, 4));
+            Assert.Equal("WAVE", Encoding.ASCII.GetString(wav, 8, 4));
+
+            using var ms = new MemoryStream(wav, writable: false);
+            using var reader = new WaveFileReader(ms);
+            Assert.Equal(expectedSampleRate, reader.WaveFormat.SampleRate);
+            Assert.Equal(1, reader.WaveFormat.Channels);
+            Assert.Equal(WaveFormatEncoding.IeeeFloat, reader.WaveFormat.Encoding);
+            Assert.Equal(32, reader.WaveFormat.BitsPerSample);
+            Assert.Equal(expectedSampleCount, reader.SampleCount);
+        }
+
+        [Fact]
+        public void AudioHelper_SaveWav_TryGetBufferSucceedsWithoutResizingAfterDispose()
+        {
+            float[] samples = Enumerable.Range(0, 128).Select(i => (float)Math.Sin(i * 0.1)).ToArray();
+            int expectedCapacity = 64 + samples.Length * 4;
+            using var ms = new MemoryStream(expectedCapacity);
+            AudioHelper.SaveWav(ms, samples, 48000);
+
+            Assert.True(ms.TryGetBuffer(out var segment));
+            Assert.Equal(expectedCapacity, segment.Array!.Length);
+            byte[] copied = ms.ToArray();
+            Assert.Equal(copied, segment.ToArray());
+            AssertValidIeeeFloatWav(copied, expectedSampleRate: 48000, expectedSampleCount: samples.Length);
+
+            using var readStream = new MemoryStream(copied, writable: false);
+            using var reader = new WaveFileReader(readStream);
+            var sp = reader.ToSampleProvider();
+            var decoded = new float[samples.Length];
+            int read = sp.Read(decoded, 0, decoded.Length);
+            Assert.Equal(samples.Length, read);
+            for (int i = 0; i < samples.Length; i++)
+                Assert.Equal(samples[i], decoded[i], precision: 6);
+        }
+
+        private sealed class CancellingWriteStream : Stream
+        {
+            private readonly CancellationTokenSource _cts;
+
+            public CancellingWriteStream(CancellationTokenSource cts) => _cts = cts;
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => 0;
+            public override long Position { get => 0; set => throw new NotSupportedException(); }
+            public override void Flush() => throw new OperationCanceledException(_cts.Token);
+            public override Task FlushAsync(CancellationToken cancellationToken)
+            {
+                _cts.Cancel();
+                return Task.FromCanceled(_cts.Token);
+            }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _cts.Cancel();
+                throw new OperationCanceledException(_cts.Token);
+            }
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                _cts.Cancel();
+                return ValueTask.FromCanceled(_cts.Token);
+            }
+        }
+
+        [Fact]
+        public async Task PredictBatch_ClientDisconnectDuringStreaming_ReturnsEmptyResultCleanly()
+        {
+            var (controller, sdk, res, http, _) = await CreateControllerAsync();
+            try
+            {
+                using var cts = new CancellationTokenSource();
+                http.RequestAborted = cts.Token;
+                http.Response.Body = new CancellingWriteStream(cts);
+
+                var request = new TtsBatchRequest
+                {
+                    Items = new List<TtsBatchItemRequest>
+                    {
+                        new() { Id = "a", Text = "hello" },
+                        new() { Id = "b", Text = "world" }
+                    }
+                };
+
+                var result = await controller.PredictBatch(request);
+
+                Assert.IsType<EmptyResult>(result);
+                Assert.True(cts.IsCancellationRequested);
             }
             finally
             {

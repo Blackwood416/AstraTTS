@@ -265,67 +265,55 @@ namespace AstraTTS.Web.Controllers
                 }
             }
 
-            var responseItems = new List<object>(count);
             int succeeded = 0;
             for (int i = 0; i < count; i++)
             {
-                var r = results[i]!;
-                if (r.Success && r.Result != null)
-                {
+                var r = results[i];
+                if (r != null && r.Success && r.Result != null)
                     succeeded++;
-                    int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : _sdk.SamplingRate;
-                    double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
-                    using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
-                    AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
-                    responseItems.Add(new
-                    {
-                        index = i,
-                        id = request.Items[i]?.Id,
-                        text = r.Text,
-                        success = true,
-                        error = (string?)null,
-                        sampleRate,
-                        audioDurationSec = audioSeconds,
-                        synthesisTimeMs = r.Result.Stats?.TotalMs,
-                        tokenCount = r.Result.TokenCount,
-                        wavBase64 = Convert.ToBase64String(ms.ToArray())
-                    });
-                }
-                else
-                {
-                    responseItems.Add(new
-                    {
-                        index = i,
-                        id = request.Items[i]?.Id,
-                        text = r.Text,
-                        success = false,
-                        error = r.Error ?? "synthesis failed",
-                        sampleRate = (int?)null,
-                        audioDurationSec = (double?)null,
-                        synthesisTimeMs = (double?)null,
-                        tokenCount = (int?)null,
-                        wavBase64 = (string?)null
-                    });
-                }
             }
 
             sw.Stop();
+            double totalMs = sw.Elapsed.TotalMilliseconds;
+            Response.StatusCode = StatusCodes.Status200OK;
+            Response.ContentType = "application/json; charset=utf-8";
             Response.Headers.Append("X-Batch-Count", count.ToString());
             Response.Headers.Append("X-Batch-Succeeded", succeeded.ToString());
             Response.Headers.Append("X-Batch-Failed", (count - succeeded).ToString());
-            Response.Headers.Append("X-Synthesis-Time", sw.Elapsed.TotalMilliseconds.ToString("F2"));
-            var payload = new
+            Response.Headers.Append("X-Synthesis-Time", totalMs.ToString("F2"));
+
+            // Batch 响应包含大量 base64 WAV；直接流式写入 Response.Body，避免同时保留全部 float[]、
+            // UTF-16 wavBase64 字符串和整包 UTF-8 byte[] 在 LOH 上。
+            var ct = HttpContext.RequestAborted;
+            try
             {
-                count,
-                succeeded,
-                failed = count - succeeded,
-                totalMs = sw.Elapsed.TotalMilliseconds,
-                items = responseItems
-            };
-            // Batch 响应包含大量 base64 WAV；使用紧凑 UTF-8 序列化，避免全局 WriteIndented
-            // 输出格式化器在数 MB JSON 上的开销（实测可省 ~0.3–0.5 s）。
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, StreamJsonOptions);
-            return File(bytes, "application/json; charset=utf-8");
+                await using var writer = new Utf8JsonWriter(Response.Body, StreamJsonWriterOptions);
+                writer.WriteStartObject();
+                writer.WriteNumber("count", count);
+                writer.WriteNumber("succeeded", succeeded);
+                writer.WriteNumber("failed", count - succeeded);
+                writer.WriteNumber("totalMs", totalMs);
+                writer.WriteStartArray("items");
+
+                for (int i = 0; i < count; i++)
+                {
+                    var r = results[i]!;
+                    WriteBatchItemJson(writer, i, request.Items[i]?.Id, r, _sdk.SamplingRate, includeType: false);
+                    results[i] = null;
+                    await writer.FlushAsync(ct);
+                }
+
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+                await writer.FlushAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (!Response.HasStarted)
+                    Response.StatusCode = 499;
+            }
+
+            return new EmptyResult();
         }
 
         /// <summary>
@@ -358,6 +346,17 @@ namespace AstraTTS.Web.Controllers
                 await Response.Body.FlushAsync(ct);
             }
 
+            async Task WriteItemEventAsync(int index, string? id, TtsBatchItemResult itemResult)
+            {
+                await using (var writer = new Utf8JsonWriter(Response.Body, StreamJsonWriterOptions))
+                {
+                    WriteBatchItemJson(writer, index, id, itemResult, _sdk.SamplingRate, includeType: true);
+                    await writer.FlushAsync(ct);
+                }
+                await Response.Body.WriteAsync(NewlineBytes, ct);
+                await Response.Body.FlushAsync(ct);
+            }
+
             int succeeded = 0;
             int failed = 0;
 
@@ -381,8 +380,8 @@ namespace AstraTTS.Web.Controllers
                     var invalid = prepared.Results[i];
                     if (invalid == null) continue;
                     if (invalid.Success) succeeded++; else failed++;
-                    await WriteEventAsync(BuildBatchItemPayload(i, items[i]?.Id, invalid,
-                        _sdk.SamplingRate, includeType: true));
+                    await WriteItemEventAsync(i, items[i]?.Id, invalid);
+                    prepared.Results[i] = null;
                 }
             }
 
@@ -396,8 +395,7 @@ namespace AstraTTS.Web.Controllers
                         int originalIndex = prepared.ValidIndices[br.Index];
                         var result = br with { Index = originalIndex, Text = prepared.ValidItems[br.Index].Text };
                         if (result.Success) succeeded++; else failed++;
-                        await WriteEventAsync(BuildBatchItemPayload(originalIndex, items[originalIndex]?.Id, result,
-                            _sdk.SamplingRate, includeType: true));
+                        await WriteItemEventAsync(originalIndex, items[originalIndex]?.Id, result);
                     }
                 }
 
@@ -442,6 +440,14 @@ namespace AstraTTS.Web.Controllers
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
+
+        private static readonly JsonWriterOptions StreamJsonWriterOptions = new()
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            Indented = false
+        };
+
+        private static readonly byte[] NewlineBytes = "\n"u8.ToArray();
 
         private bool IsBatchStreamRequested()
         {
@@ -508,38 +514,55 @@ namespace AstraTTS.Web.Controllers
             return (validIndices, validItems, results);
         }
 
-        private static Dictionary<string, object?> BuildBatchItemPayload(int index, string? id, TtsBatchItemResult r, int fallbackSampleRate, bool includeType)
+        private static void WriteBatchItemJson(
+            Utf8JsonWriter writer,
+            int index,
+            string? id,
+            TtsBatchItemResult r,
+            int fallbackSampleRate,
+            bool includeType)
         {
-            var payload = new Dictionary<string, object?>();
-            if (includeType) payload["type"] = "item";
-            payload["index"] = index;
-            payload["id"] = id;
-            payload["text"] = r.Text;
+            writer.WriteStartObject();
+            if (includeType)
+                writer.WriteString("type", "item");
+            writer.WriteNumber("index", index);
+            writer.WriteString("id", id);
+            writer.WriteString("text", r.Text);
+
             if (r.Success && r.Result != null)
             {
                 int sampleRate = r.Result.SampleRate > 0 ? r.Result.SampleRate : fallbackSampleRate;
                 double audioSeconds = sampleRate > 0 ? (double)r.Result.Audio.Length / sampleRate : 0;
-                using var ms = new MemoryStream(44 + r.Result.Audio.Length * 4);
+                // 32-bit IEEE float WAV header is 58 bytes (RIFF + fmt + fact + data); reserve 64 bytes to avoid LOH resize.
+                using var ms = new MemoryStream(64 + r.Result.Audio.Length * 4);
                 AudioHelper.SaveWav(ms, r.Result.Audio, sampleRate);
-                payload["success"] = true;
-                payload["error"] = null;
-                payload["sampleRate"] = sampleRate;
-                payload["audioDurationSec"] = audioSeconds;
-                payload["synthesisTimeMs"] = r.Result.Stats?.TotalMs;
-                payload["tokenCount"] = r.Result.TokenCount;
-                payload["wavBase64"] = Convert.ToBase64String(ms.ToArray());
+                ReadOnlySpan<byte> wavBytes = ms.TryGetBuffer(out var wavSegment)
+                    ? wavSegment.AsSpan()
+                    : ms.ToArray();
+
+                writer.WriteBoolean("success", true);
+                writer.WriteNull("error");
+                writer.WriteNumber("sampleRate", sampleRate);
+                writer.WriteNumber("audioDurationSec", audioSeconds);
+                if (r.Result.Stats is { } stats)
+                    writer.WriteNumber("synthesisTimeMs", stats.TotalMs);
+                else
+                    writer.WriteNull("synthesisTimeMs");
+                writer.WriteNumber("tokenCount", r.Result.TokenCount);
+                writer.WriteBase64String("wavBase64", wavBytes);
             }
             else
             {
-                payload["success"] = false;
-                payload["error"] = r.Error ?? "synthesis failed";
-                payload["sampleRate"] = null;
-                payload["audioDurationSec"] = null;
-                payload["synthesisTimeMs"] = null;
-                payload["tokenCount"] = null;
-                payload["wavBase64"] = null;
+                writer.WriteBoolean("success", false);
+                writer.WriteString("error", r.Error ?? "synthesis failed");
+                writer.WriteNull("sampleRate");
+                writer.WriteNull("audioDurationSec");
+                writer.WriteNull("synthesisTimeMs");
+                writer.WriteNull("tokenCount");
+                writer.WriteNull("wavBase64");
             }
-            return payload;
+
+            writer.WriteEndObject();
         }
 
         /// <summary>
