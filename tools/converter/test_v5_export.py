@@ -399,6 +399,22 @@ class WriteConfigVerificationTests(unittest.TestCase):
             self.assertEqual(eo_ok["numeric_check"], {"cfm_step_80": 1.2e-5})
             self.assertEqual(set(eo_ok["wrapper_check"].keys()), set(wrapper_reports.keys()))
 
+            cfg_v5dev = V.write_config(
+                out_dir,
+                {},
+                {"data": {"sampling_rate": 32000}},
+                "v5dev",
+                str(sovits),
+                str(vocoder),
+                {"cfm_step_80": 1.2e-5},
+                precision="fp16-weights",
+                verify=True,
+                wrapper_reports=wrapper_reports,
+            )
+            self.assertEqual(cfg_v5dev["model"]["version"], "v5dev")
+            self.assertEqual(cfg_v5dev["export_options"]["sample_steps"], 32)
+            self.assertAlmostEqual(cfg_v5dev["export_options"]["cfg_rate"], 1.30)
+
 
 EXPECTED_WRAPPER_CHECK_KEYS = {
     "cfm_upstream_eq_80_pos",
@@ -427,6 +443,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
         templates_dir: Path | None = None,
         gpt_path: Path | None = None,
         prepared_gpt: dict | None = None,
+        model_version: str = "v5turbo",
     ):
         vits, gen, wrappers = _build_synthetic_v5_stack(cancel_perturbation=cancel_perturbation)
         param_snap = {k: v.detach().clone() for k, v in vits.named_parameters()}
@@ -437,14 +454,14 @@ class ExportV5IntegrationTests(unittest.TestCase):
         sovits_file.write_bytes(b"synthetic-sovits")
         vocoder_file.write_bytes(b"synthetic-vocoder")
         if out_dir is None:
-            out_dir = tmp_dir / f"out_{precision}_{'verified' if verify else 'noverify'}"
+            out_dir = tmp_dir / f"out_{model_version}_{precision}_{'verified' if verify else 'noverify'}"
 
-        ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": "v5turbo"}}}
+        ckpt = {"weight": {}, "config": {"data": {"sampling_rate": 32000}, "model": {"version": model_version}}}
         hps = ckpt["config"]
 
         patches = [
             mock.patch.object(V, "bootstrap_upstream", return_value=tmp_dir),
-            mock.patch.object(V, "detect_version", return_value="v5turbo"),
+            mock.patch.object(V, "detect_version", return_value=model_version),
             mock.patch.object(V, "build_vits", return_value=(vits, hps)),
             mock.patch.object(V, "build_vocoder", return_value=gen),
             mock.patch.object(V, "_make_wrappers", return_value=wrappers),
@@ -461,7 +478,7 @@ class ExportV5IntegrationTests(unittest.TestCase):
                 sovits_path=str(sovits_file),
                 vocoder_path=str(vocoder_file),
                 out_dir=str(out_dir),
-                model_version="v5turbo",
+                model_version=model_version,
                 templates_dir=str(templates_dir) if templates_dir is not None else None,
                 verify=verify,
                 ckpt=ckpt,
@@ -728,6 +745,30 @@ class ExportV5IntegrationTests(unittest.TestCase):
 
             # No leftover staging directories
             self.assertEqual([p for p in tmp_path.iterdir() if ".staging_" in p.name], [])
+
+    def test_export_v5dev_defaults_and_numeric_verification(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5dev_export_test_") as tmp:
+            result, out_dir, _, _, _ = self._run_synthetic_export(
+                Path(tmp), precision="fp16-weights", cancel_perturbation=False, model_version="v5dev"
+            )
+            self.assertIs(result["verified"], True)
+            cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["model"]["version"], "v5dev")
+            eo = cfg["export_options"]
+            self.assertEqual(eo["sample_steps"], 32)
+            self.assertAlmostEqual(eo["cfg_rate"], 1.30)
+            self.assertIs(eo["verified"], True)
+            nc = eo["numeric_check"]
+            for required_key in (
+                "v5_frontend_32000",
+                "vq_encoder_200",
+                "encp_fearef_ref_len50",
+                "cfm_cond_80",
+                "cfm_step_80",
+                "cfm_step_masked_ones_80",
+                "vocoder_60",
+            ):
+                self.assertIn(required_key, nc, f"missing numeric_check key: {required_key}")
 
 
 def _make_v5_ckpt(declared_version: str | None = None) -> dict:

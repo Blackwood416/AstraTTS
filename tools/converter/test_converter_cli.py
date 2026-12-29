@@ -119,6 +119,40 @@ class NativeSafetensorsOrchestrationTests(unittest.TestCase):
         (d_v5 / "cfm_step.onnx").write_bytes(b"x")
         self.assertEqual(native_safetensors.detect_format(d_v5, None, "auto"), "v5")
 
+        d_nested_v2 = self.root / "d_nested_v2"
+        d_nested_v2.mkdir()
+        (d_nested_v2 / "config.json").write_text(
+            json.dumps({"model": {"version": "v2ProPlus"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v2, None, "auto"), "v2")
+
+        d_nested_v5turbo = self.root / "d_nested_v5turbo"
+        d_nested_v5turbo.mkdir()
+        (d_nested_v5turbo / "config.json").write_text(
+            json.dumps({"model": {"version": "v5turbo"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v5turbo, None, "auto"), "v5")
+
+        d_nested_v5dev = self.root / "d_nested_v5dev"
+        d_nested_v5dev.mkdir()
+        (d_nested_v5dev / "config.json").write_text(
+            json.dumps({"model": {"version": "v5dev"}, "data": {"sampling_rate": 32000}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_v5dev, None, "auto"), "v5")
+
+        # Nested model.version takes precedence over flat fallbacks
+        d_nested_precedence = self.root / "d_nested_precedence"
+        d_nested_precedence.mkdir()
+        (d_nested_precedence / "config.json").write_text(
+            json.dumps({"model": {"version": "v2ProPlus"}, "version": "v5turbo"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(native_safetensors.detect_format(d_nested_precedence, None, "auto"), "v2")
+
+        # Legacy flat fallback keys remain supported when model.version is absent
         d_cfg_v5 = self.root / "d_cfg_v5"
         d_cfg_v5.mkdir()
         (d_cfg_v5 / "config.json").write_text(json.dumps({"version": "v5turbo"}), encoding="utf-8")

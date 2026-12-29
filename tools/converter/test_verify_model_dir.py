@@ -114,11 +114,13 @@ def write_sv_emb(path: Path, shape: tuple[int, ...] = (1, 20480), descr: str = "
     )
 
 
-def make_v5_config() -> dict:
+def make_v5_config(version: str = "v5turbo") -> dict:
+    sample_steps = 4 if version == "v5turbo" else 32
+    cfg_rate = 0.0 if version == "v5turbo" else 1.30
     return {
         "data": {"sampling_rate": 32000},
-        "model": {"version": "v5turbo"},
-        "export_options": {"sample_steps": 4, "cfg_rate": 0.0},
+        "model": {"version": version},
+        "export_options": {"sample_steps": sample_steps, "cfg_rate": cfg_rate},
         "v5": {
             "temperature": 0.875,
             "reference_frames": 500,
@@ -260,6 +262,58 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertEqual(report["tensor_counts"]["vocoder.safetensors"], 194)
         self.assertEqual(report["errors"], [])
         self.assertIn("OK", verifier.format_report(report))
+
+    def test_valid_v5dev_directory(self) -> None:
+        cfg = make_v5_config("v5dev")
+        cfg["export_options"]["precision"] = "fp16-weights"
+        cfg["export_options"]["verified"] = True
+        cfg["export_options"]["numeric_check"] = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+        }
+        model_dir = make_model_dir(self.root / "valid_v5dev", "v5", config=cfg)
+        for strict in (False, True):
+            report = self._verify(model_dir, strict=strict)
+            self.assertTrue(report["valid"], report["errors"])
+            self.assertEqual(report["format"], "v5")
+            self.assertEqual(report["format_source"], "config.json model.version")
+            cfg_entry = report["files"]["config.json"]
+            self.assertEqual(cfg_entry["version"], "v5dev")
+            self.assertEqual(cfg_entry["sample_steps"], 32)
+            self.assertAlmostEqual(cfg_entry["cfg_rate"], 1.30)
+            self.assertEqual(report["errors"], [])
+
+    def test_invalid_v5dev_config_reports_errors(self) -> None:
+        cfg = make_v5_config("v5dev")
+        cfg["export_options"]["sample_steps"] = 128
+        cfg["export_options"]["cfg_rate"] = -0.5
+        cfg["v5"]["output_sampling_rate"] = 32000
+        cfg["v5"]["spec_min"] = 2.0
+        cfg["v5"]["spec_max"] = -1.0
+        bad_dir = make_model_dir(self.root / "invalid_v5dev_cfg", "v5", config=cfg)
+        report = self._verify(bad_dir)
+        self.assertFalse(report["valid"])
+        self.assertEqual(report["format"], "v5")
+        joined = "\n".join(report["errors"])
+        self.assertIn("export_options.sample_steps", joined)
+        self.assertIn("export_options.cfg_rate", joined)
+        self.assertIn("v5.output_sampling_rate", joined)
+        self.assertIn("v5.spec_min", joined)
+
+        cfg_no_export = make_v5_config("v5dev")
+        del cfg_no_export["export_options"]
+        no_export_dir = make_model_dir(self.root / "invalid_v5dev_no_export", "v5", config=cfg_no_export)
+        strict_report = self._verify(no_export_dir, strict=True)
+        self.assertFalse(strict_report["valid"])
+        self.assertTrue(
+            any("export_options missing" in err for err in strict_report["errors"]),
+            strict_report["errors"],
+        )
 
     def test_valid_v2_directory(self) -> None:
         model_dir = make_model_dir(self.root / "valid_v2", "v2")

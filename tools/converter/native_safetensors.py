@@ -101,9 +101,9 @@ def detect_format(model_dir: Path, templates: Path | None, explicit: str | None)
                     or config.get("model_version")
                     or ""
                 ).strip().lower()
-                if version.startswith("v5"):
+                if "v5" in version:
                     return "v5"
-                if version.startswith("v2"):
+                if "v2" in version:
                     return "v2"
                 export_opts = config.get("export_options")
                 if isinstance(export_opts, dict) and export_opts.get("model_version"):
