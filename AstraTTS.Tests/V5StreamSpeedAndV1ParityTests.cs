@@ -20,8 +20,8 @@ namespace AstraTTS.Tests
 {
     /// <summary>
     /// Unit tests for:
-    /// 1) V5 streaming speed fallback in InferenceEngineV2.InferStream (unit speed keeps CreateV5Streaming,
-    ///    non-unit speed falls back to RunSoVITS with StretchSemanticTokens).
+    /// 1) V5 streaming speed handling in InferenceEngineV2.InferStream (both unit and non-unit speeds use
+    ///    CreateV5Streaming, feeding incrementally stretched semantic tokens for non-unit speeds).
     /// 2) TtsEngineV1 parity: BERT alignment across spaces via PhoneSpans, corner-quote reference language
     ///    detection, and padShortInput: false for short reference prompts.
     /// </summary>
@@ -183,12 +183,26 @@ namespace AstraTTS.Tests
         }
 
         [Theory]
-        [InlineData(0.8f, 25)]  // Math.Round(20 / 0.8) = 25
-        [InlineData(1.25f, 16)] // Math.Round(20 / 1.25) = 16
-        public async Task InferStream_V5NonUnitSpeed_SkipsCreateV5StreamingAndMatchesRunSoVITSDuration(
-            float speed, int expectedStretchedTokens)
+        [InlineData(0.5f, 40, false)]  // Math.Round(20 / 0.5) = 40
+        [InlineData(0.8f, 25, false)]  // Math.Round(20 / 0.8) = 25
+        [InlineData(1.25f, 16, false)] // Math.Round(20 / 1.25) = 16
+        [InlineData(2.0f, 10, false)]  // Math.Round(20 / 2.0) = 10
+        [InlineData(0.8f, 25, true)]   // pipelined V5 native stream
+        [InlineData(1.25f, 16, true)]  // pipelined V5 native stream
+        public async Task InferStream_V5NonUnitSpeed_UsesCreateV5StreamingAndMatchesRunSoVITSDuration(
+            float speed, int expectedStretchedTokens, bool streamPipeline)
         {
             var (engine, encp, prompt) = CreateFakeV5Engine(validTokens: 20);
+            if (streamPipeline)
+            {
+                var cfg = new TTSConfig { StreamPipeline = true };
+                cfg.Inference.MaxRetries = 1;
+                cfg.Inference.MinTokenMultiplierChinese = 0.1f;
+                cfg.Inference.MinTokenMultiplierEnglish = 0.1f;
+                cfg.Inference.MinTokenMultiplierJapanese = 0.1f;
+                cfg.Inference.MinTokenMultiplierOther = 0.1f;
+                SetPrivateField(engine, "_config", cfg);
+            }
             using (engine)
             {
                 long[] targetPhones = new long[] { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -208,13 +222,30 @@ namespace AstraTTS.Tests
                 }
 
                 // CreateV5Streaming immediately invokes RunV5Encp with promptPhones as targetPhones;
-                // non-unit speed must skip CreateV5Streaming so no such call occurs.
-                Assert.DoesNotContain(encp.Calls, c => c.TargetPhones.SequenceEqual(prompt.PromptPhones));
-                Assert.NotEmpty(encp.Calls);
-                Assert.Equal(expectedStretchedTokens, encp.Calls[^1].TargetSemantic.Length);
+                // non-unit speed must stay on native V5 streaming.
+                Assert.Contains(encp.Calls, c => c.TargetPhones.SequenceEqual(prompt.PromptPhones));
+                var targetCalls = encp.Calls.Where(c => c.TargetPhones.SequenceEqual(targetPhones)).ToList();
+                Assert.NotEmpty(targetCalls);
+
+                long[] rawTokens = Enumerable.Range(10, 20).Select(i => (long)i).ToArray();
+                long[] expectedStretched = InferenceEngineV2.StretchSemanticTokens(rawTokens, speed);
+                Assert.Equal(expectedStretchedTokens, expectedStretched.Length);
+
+                // Every target call must be a monotonically growing immutable prefix of expectedStretched.
+                int prevLen = 0;
+                foreach (var call in targetCalls)
+                {
+                    Assert.True(call.TargetSemantic.Length >= prevLen, "Target semantic prefix must not shrink.");
+                    Assert.True(call.TargetSemantic.Length <= expectedStretched.Length);
+                    for (int i = 0; i < call.TargetSemantic.Length; i++)
+                    {
+                        Assert.Equal(expectedStretched[i], call.TargetSemantic[i]);
+                    }
+                    prevLen = call.TargetSemantic.Length;
+                }
+                Assert.Equal(expectedStretched, targetCalls[^1].TargetSemantic);
 
                 // Duration (total PCM samples) must match non-streaming RunSoVITS at the same speed.
-                long[] rawTokens = Enumerable.Range(10, 20).Select(i => (long)i).ToArray();
                 float[] nonStreamAudio = engine.RunSoVITS(
                     rawTokens, targetPhones, new float[1025, 4], null,
                     speed: speed, sampleSteps: 4, cfgRate: 0f, v5Prompt: prompt);

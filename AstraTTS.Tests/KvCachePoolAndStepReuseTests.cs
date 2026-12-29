@@ -436,19 +436,14 @@ namespace AstraTTS.Tests
             Assert.Equal(1, encoder.EncodeWithDestCalls);
             Assert.Equal(2, pool.Count);
 
-            // 2. Retry path with speed != 1.0f (disables native SoVITS stream so MaxRetries=2 runs).
-            // Attempt 1 gets EOS immediately (fails minExpectedTokens=8, emits 160-sample audio -> Wait: set FakeSovits to return empty so retry actually runs).
+            // 2. Non-unit speed stays on native SoVITS streaming (single attempt) and returns pooled buffers once.
             step.NextTokenSelector = _ => 1024;
-            var retryOpts = new TtsOptions { MaxRetries = 2, MinTokenMultiplierChinese = 5.0f, Speed = 1.2f };
-            await Assert.ThrowsAsync<Exception>(async () =>
+            var nonUnitOpts = new TtsOptions { MaxRetries = 2, MinTokenMultiplierChinese = 5.0f, Speed = 1.2f };
+            await foreach (var _ in engine.InferStream(
+                refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
+                options: nonUnitOpts, speed: 1.2f))
             {
-                await foreach (var _ in engine.InferStream(
-                    refPhones, refBert, tgtPhones, tgtBert, prompts, referSpec, null,
-                    options: retryOpts, speed: 1.2f))
-                {
-                }
-            });
-            // Pool bound is 8, so if cloned retry snapshots had been returned, pool.Count would be 4.
+            }
             Assert.Equal(2, pool.Count);
         }
 
