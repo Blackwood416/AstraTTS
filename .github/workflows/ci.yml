@@ -19,6 +19,15 @@ on:
         required: false
         default: false
         type: boolean
+      macos_runner:
+        description: 'macOS runner image label for macOS jobs (default: macos-15)'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
 
 permissions:
   contents: read
@@ -47,7 +56,7 @@ jobs:
             os: windows-latest
             timeout: 30
           - name: macos-arm64
-            os: macos-latest
+            os: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || 'macos-15' }}
             timeout: 45
 
     steps:
@@ -740,7 +749,7 @@ jobs:
   macos-real-model:
     name: macos-arm64 real models (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.real_models == true
-    runs-on: macos-latest
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || 'macos-15' }}
     timeout-minutes: 30
     env:
       ASTRATTS_V5_MODELS: ${{ github.workspace }}/resources/models_v2/v5opt
