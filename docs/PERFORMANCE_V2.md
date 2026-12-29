@@ -1420,3 +1420,30 @@ M5 优化完成（与 agy 协作，提交后工作树干净）：
 - 注意：本地 Whisper 会把“一千元/三点五/百分之二十”转写为 `1000元/3.5/20%`，CER 评测必须统一
   数字归一化口径；详见 `docs/G2P.md`。
 
+## 44. V2 合成质量守护（Issue #162）
+
+针对 v1.3.0 实测中的长静音、语义复读、KV Cache 截断、高频白噪坍缩与超长擦音尾音，新增纯托管质量守护链路：
+
+### 44.1 语义 token 层（`V2QualityGuard.cs` / `InferenceEngineV2`）
+
+- `SemanticTokenGuard`：连续相同 token 38 步告警、63 步（约 2.5 s）强制早停；尾部长度 4–48 的周期 n-gram
+  连续重复 ≥3 次判定复读循环并早停；非流式路径裁剪多余循环/连击尾部，流式路径在首块音频吐出前可自动重试。
+- 低熵 + EOS 兜底：在 `SampleTopK` 前统计 top-1 概率与归一化熵；超过 soft 长度预算后对候选中的 EOS
+  做温和偏置；持续低熵且 EOS 不在 top-5 超过 50 步时早停；`hardMaxTokens = min(maxSteps, max(250, minExpected*5.5))`
+  防止无意义地撞到 KV Cache 上限。
+- KV Cache 预算：`ComputeMaxTargetPhones` 由 `availableBudget / 5` 收紧为 `/ 6`（约 17% 自回归余量），
+  减少正常长句生成到 783–859 token 才截断的概率。
+- 配置（`Inference`）：`EnableQualityGuards`（默认 true）、`QualityGuardMaxSilenceMs`（默认 2000）、
+  `QualityGuardMaxIdenticalTokens`（默认 63）、`QualityGuardNoiseCollapseMs`（默认 500）、
+  `QualityGuardSibilanceMs`（默认 700）、`QualityGuardAutoRetry`（默认 false）、`QualityGuardMaxRetries`（默认 1）。
+
+### 44.2 音频层（`AudioQualityAnalyzer` / `AudioQualityGate` / `TtsEngineV2`）
+
+- 4 阶 Butterworth 高通（fc=3 kHz，两个 biquad 级联）按 20 ms 帧长 / 10 ms 帧移计算 RMS、ZCR 与 HF ratio。
+- 检测：连续静音超过上限、低能量高频白噪坍缩（RMS≤0.05、HF≥0.80、ZCR≥0.20 持续 ≥500 ms）、
+  异常拖长擦音（HF≥0.80 持续 ≥700 ms，噪声坍缩优先）。
+- 处理：`AudioQualityGate` 在保持正常样本逐样本不变的前提下裁剪超过上限的连续静音；流式检测到
+  噪声坍缩/擦音时停止继续输出并提前终止生成；非流式在 `QualityGuardAutoRetry=true` 时按原因调整采样参数
+  重试（静音/复读升温 +0.15、topK +4；噪声坍缩/擦音降温 -0.1），并记录结构化告警日志。
+- 测试：`V2QualityGuardTests`（41 项纯组件测试）+ `V2QualityIntegrationTests`（token 守护、自动重试）+
+  `V2SentenceChunkingAndReferenceTests` 中的静音裁剪/噪声重试/流式裁剪端到端假后端测试。

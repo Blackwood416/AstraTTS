@@ -59,6 +59,10 @@ Web (AstraTTS.Web) / CLI (AstraTTS.CLI) / SDK (AstraTtsSdk)
 - 非流式：`TtsEngineV2.PredictAsync` → `InferenceEngineV2.InferTokens` + `RunSoVITS`。
 - 流式：`PredictStreamAsync` → `InferStream`；v2ProPlus 使用 `SafetensorsSovits.CreateStream`
   做增量 `enc_p` + flow + decoder 滑窗，后台重叠生成与声学解码。
+- 质量守护：语义 token 层 `SemanticTokenGuard`（相同 token 连击/周期复读/EOS 与长度兜底）与音频层
+  `AudioQualityAnalyzer` / `AudioQualityGate`（长静音裁剪、高频噪声坍缩与超长擦音检测）；由
+  `TtsEngineV2` / `InferenceEngineV2` 按 `Inference.EnableQualityGuards` 等配置启用，详见
+  `docs/PERFORMANCE_V2.md` §44。
 
 ### 2.2 V5（CFM DiT + 48 kHz 声码器）
 

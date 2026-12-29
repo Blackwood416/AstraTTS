@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using AstraTTS.Core.Config;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
 using AstraTTS.Vulkan;
@@ -289,6 +290,8 @@ namespace AstraTTS.Core.Core
             bool useVulkan = accelerator == "vulkan" || accelerator == "auto";
             if (!useVulkan && accelerator.Length > 0 && accelerator != "cpu")
                 throw new InvalidDataException($"V2Accelerator='{config.V2Accelerator}' 无效，可选值：cpu / auto / vulkan");
+            if (!useVulkan)
+                Console.WriteLine("[V2] 加速器: cpu（原生 CPU）。如需 GPU 加速，可在 config.yaml 设置 V2Accelerator: auto 或 vulkan，或在 WebUI 控制中心切换。");
             var vulkanModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (config.VulkanModules != null && config.VulkanModules.Count > 0)
             {
@@ -359,7 +362,11 @@ namespace AstraTTS.Core.Core
                     _vulkanRuntime = null;
                     vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
                 }
-                if (_vulkanRuntime == null) { vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false; }
+                if (_vulkanRuntime == null)
+                {
+                    vkCfm = false; vkCfmCond = false; vkVocoder = false; vkEncp = false; vkGptEncoder = false; vkSovits = false;
+                    Console.WriteLine("[V2] 加速器: cpu（Vulkan 不可用或已回退）。可在 config.yaml 设置 V2Accelerator: auto 或 vulkan 重试 GPU 加速。");
+                }
             }
 
             string RequireFile(string path, string what)
@@ -1043,17 +1050,38 @@ namespace AstraTTS.Core.Core
         // ============================================================
         // Top-K 采样
         // ============================================================
+        internal readonly record struct TopKSamplingInfo(
+            float Top1Probability,
+            float NormalizedEntropy,
+            bool EosInTopK,
+            int EosRank);
+
         internal long SampleTopK(float[] topkValues, long[] topkIndices, float temperature = 1.0f, int topK = 15)
+            => SampleTopK(topkValues, topkIndices, temperature, topK, out _);
+
+        internal long SampleTopK(float[] topkValues, long[] topkIndices, float temperature, int topK, out TopKSamplingInfo info)
         {
             int available = Math.Min(topkValues.Length, topkIndices.Length);
             if (available == 0)
             {
+                info = new TopKSamplingInfo(1f, 0f, false, -1);
                 return 1024;
             }
 
             int k = topK > 0 ? Math.Clamp(topK, 1, available) : available;
+            int eosRank = -1;
+            for (int i = 0; i < available; i++)
+            {
+                if (topkIndices[i] >= 1024)
+                {
+                    eosRank = i;
+                    break;
+                }
+            }
+
             if (k == 1 || temperature <= 0f)
             {
+                info = new TopKSamplingInfo(1f, 0f, eosRank >= 0, eosRank);
                 return topkIndices[0];
             }
 
@@ -1082,10 +1110,17 @@ namespace AstraTTS.Core.Core
                 topkValues[i] = MathF.Exp(topkValues[i] - maxVal);
                 sum += topkValues[i];
             }
+            float top1 = 0f;
+            float entropy = 0f;
             for (int i = 0; i < k; i++)
             {
                 topkValues[i] /= sum;
+                float p = topkValues[i];
+                if (p > top1) top1 = p;
+                if (p > 0f) entropy -= p * MathF.Log(p);
             }
+            float normalizedEntropy = k > 1 ? Math.Clamp(entropy / MathF.Log(k), 0f, 1f) : 0f;
+            info = new TopKSamplingInfo(top1, normalizedEntropy, eosRank >= 0 && eosRank < k, eosRank);
 
             // 采样
             float r = (float)_random.NextDouble();
@@ -1100,6 +1135,25 @@ namespace AstraTTS.Core.Core
             }
 
             return topkIndices[k - 1];
+        }
+
+        /// <summary>在 SampleTopK 之前对 EOS 候选做温和偏置，避免超长/复读时一直不触发 EOS。</summary>
+        private static void ApplySoftEosNudge(float[] topkValues, long[] topkIndices, int generatedCount, int minExpectedTokens, int softMaxTokens)
+        {
+            if (generatedCount < minExpectedTokens || generatedCount < softMaxTokens) return;
+            int eosIndex = -1;
+            int available = Math.Min(topkValues.Length, topkIndices.Length);
+            for (int i = 0; i < available; i++)
+            {
+                if (topkIndices[i] >= 1024)
+                {
+                    eosIndex = i;
+                    break;
+                }
+            }
+            if (eosIndex < 0) return;
+            float bias = MathF.Min(5.0f, 0.1f * (generatedCount - softMaxTokens + 1));
+            topkValues[eosIndex] += bias;
         }
 
         // ============================================================
@@ -1200,12 +1254,21 @@ namespace AstraTTS.Core.Core
             {
                 // ========== 2. GPT Step Loop with Retry ==========
                 int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
+                var quality = _config?.Inference ?? new TTSConfig.InferenceConfig();
+                bool qualityGuards = quality.EnableQualityGuards;
+                int qualityMaxIdentical = quality.QualityGuardMaxIdenticalTokens;
+                int qualityAutoRetries = qualityGuards && quality.QualityGuardAutoRetry
+                    ? Math.Clamp(quality.QualityGuardMaxRetries, 0, 5)
+                    : 0;
                 // V5 使用窗口流式合成：音频一旦产出就无法回退，所以不做整句重试
-                // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试
+                // v2ProPlus 原生 SoVITS 流式同理：一旦吐出音频块就不能整句重试；
+                // 但开启质量门禁自动重试时，在首块音频吐出前允许丢弃本次尝试并重采。
                 // 变速通过增量语义 token 重采样在原生流式路径内完成，不再退化到旧的非 native 整前缀重算路径。
                 bool useNativeSovitsStream = !_isV5 && _sovitsBackend != null;
                 bool useV5NativeStream = _isV5;
-                int maxRetries = (useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value;
+                int maxRetries = useNativeSovitsStream && !useV5NativeStream && qualityAutoRetries > 0
+                    ? qualityAutoRetries + 1
+                    : ((useV5NativeStream || useNativeSovitsStream) ? 1 : options.MaxRetries!.Value);
                 int retryCount = 0;
                 bool emittedAnyAudio = false;
                 // 旧的非 native 流式重试会修改 kCache/vCache；在允许重试时保留一份原始快照。
@@ -1285,14 +1348,35 @@ namespace AstraTTS.Core.Core
                             threadedSovits.MaxThreads = sovitsOverlapThreads;
 
                         long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature, topK);
+                        int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
+                        int softMaxTokens = Math.Max(150, (int)(minExpectedTokens * 3.8));
+                        int hardMaxTokens = Math.Min(maxSteps, Math.Max(250, (int)(minExpectedTokens * 5.5)));
+                        SemanticTokenGuard? tokenGuard = null;
+                        if (qualityGuards)
+                        {
+                            int stopRun = qualityMaxIdentical > 0 ? qualityMaxIdentical : int.MaxValue;
+                            int warnRun = Math.Min(SemanticTokenGuard.DefaultIdenticalRunWarn, stopRun);
+                            tokenGuard = new SemanticTokenGuard(identicalRunWarn: warnRun, identicalRunStop: stopRun);
+                        }
+                        bool qualityStopRequested = false;
+                        string? qualityStopReason = null;
+                        int lowEntropyStreak = 0;
+                        if (currentToken < EOS_TOKEN && tokenGuard != null)
+                        {
+                            var initialDecision = tokenGuard.Observe(currentToken);
+                            if (initialDecision.Stop)
+                            {
+                                qualityStopRequested = true;
+                                qualityStopReason = initialDecision.Reason.ToString();
+                            }
+                        }
                         generatedTokens.Add(currentToken);
                         if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
                         int lastEmitPosition = 0;
                         int lastAudioLength = 0;
-                        int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
 
-                        if (currentToken < EOS_TOKEN)
+                        if (currentToken < EOS_TOKEN && !qualityStopRequested)
                         {
                             float[] attemptK = kCache, attemptV = vCache;
                             bool cacheOwnsBuffers = kvBuffersOwned;
@@ -1311,9 +1395,47 @@ namespace AstraTTS.Core.Core
                                 // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
                                 var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
 
-                                currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
-                        generatedTokens.Add(currentToken);
-                        if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
+                                if (qualityGuards)
+                                    ApplySoftEosNudge(topkValuesNext, topkIndicesNext, generatedTokens.Count, minExpectedTokens, softMaxTokens);
+                                currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK, out var samplingInfo);
+                                if (qualityGuards && currentToken < EOS_TOKEN)
+                                {
+                                    bool eosNear = samplingInfo.EosRank >= 0 && samplingInfo.EosRank < 5;
+                                    bool lowEntropy = samplingInfo.NormalizedEntropy < 0.15f || samplingInfo.Top1Probability > 0.97f;
+                                    if (generatedTokens.Count >= softMaxTokens && lowEntropy && !eosNear)
+                                        lowEntropyStreak++;
+                                    else
+                                        lowEntropyStreak = 0;
+
+                                    if (tokenGuard != null)
+                                    {
+                                        var decision = tokenGuard.Observe(currentToken);
+                                        if (decision.Warn && !decision.Stop)
+                                            DebugLog($"[V2] ⚠️ 质量守护告警: {decision.Reason} run={decision.RunLength}");
+                                        if (decision.Stop)
+                                        {
+                                            qualityStopRequested = true;
+                                            qualityStopReason = decision.Reason.ToString();
+                                        }
+                                    }
+                                    if (!qualityStopRequested && lowEntropyStreak >= 50)
+                                    {
+                                        qualityStopRequested = true;
+                                        qualityStopReason = "LowEntropyNoEos";
+                                    }
+                                    if (!qualityStopRequested && generatedTokens.Count + 1 >= hardMaxTokens)
+                                    {
+                                        qualityStopRequested = true;
+                                        qualityStopReason = "LengthBudgetExceeded";
+                                    }
+                                }
+                                if (qualityStopRequested)
+                                {
+                                    Console.WriteLine($"[V2] ⚠️ 质量门禁早停: reason={qualityStopReason}, step={step}, tokens={generatedTokens.Count}, maxSteps={maxSteps}");
+                                    break;
+                                }
+                                generatedTokens.Add(currentToken);
+                                if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
 
                         // 检查是否应该输出音频块
                         bool isEOS = currentToken >= EOS_TOKEN;
@@ -1336,7 +1458,11 @@ namespace AstraTTS.Core.Core
                                     pendingBlocks = null;
                                     foreach (var block in done)
                                     {
-                                        if (block.Length > 0) yield return block;
+                                        if (block.Length > 0)
+                                        {
+                                            emittedAnyAudio = true;
+                                            yield return block;
+                                        }
                                     }
                                 }
 
@@ -1366,7 +1492,11 @@ namespace AstraTTS.Core.Core
                                         }
                                         foreach (var block in blocks)
                                         {
-                                            if (block.Length > 0) yield return block;
+                                            if (block.Length > 0)
+                                            {
+                                                emittedAnyAudio = true;
+                                                yield return block;
+                                            }
                                         }
                                     }
                                 }
@@ -1398,7 +1528,11 @@ namespace AstraTTS.Core.Core
                                         pendingSovits = null;
                                         Stats.SovitsMs += doneMs;
                                         Stats.SovitsCalls++;
-                                        if (doneAudio.Length > 0) yield return doneAudio;
+                                        if (doneAudio.Length > 0)
+                                        {
+                                            emittedAnyAudio = true;
+                                            yield return doneAudio;
+                                        }
                                     }
                                     if (pendingSovits == null)
                                     {
@@ -1441,7 +1575,11 @@ namespace AstraTTS.Core.Core
                                                 sovitsEmittedTokens = validCount;
                                                 if (finalNow) sovitsFinalized = true;
                                                 lastEmitPosition = generatedTokens.Count;
-                                                if (firstAudio.Length > 0) yield return firstAudio;
+                                                if (firstAudio.Length > 0)
+                                                {
+                                                    emittedAnyAudio = true;
+                                                    yield return firstAudio;
+                                                }
                                             }
                                             else
                                             {
@@ -1489,7 +1627,11 @@ namespace AstraTTS.Core.Core
                                         Stats.SovitsCalls++;
                                         sovitsEmittedTokens = validCount;
                                         if (isEOS) sovitsFinalized = true;
-                                        if (chunkAudio.Length > 0) yield return chunkAudio;
+                                        if (chunkAudio.Length > 0)
+                                        {
+                                            emittedAnyAudio = true;
+                                            yield return chunkAudio;
+                                        }
                                     }
                                     lastEmitPosition = generatedTokens.Count;
                                 }
@@ -1534,7 +1676,16 @@ namespace AstraTTS.Core.Core
                             gptKvCache = null;
                         }
 
-                    if (generatedTokens.Count + 1 >= maxSteps && !generatedTokens.Any(t => t >= 1024))
+                    if (qualityStopRequested && !emittedAnyAudio && retryCount < maxRetries
+                        && useNativeSovitsStream && !useV5NativeStream)
+                    {
+                        if (DebugMode)
+                            DebugLog($"[V2 Stream] 质量门禁触发 ({qualityStopReason})，首块音频前重试 {retryCount}/{maxRetries}...");
+                        // 丢弃本次尝试并进入下一次 while；finally 会释放 sovitsStream / 等待在途任务。
+                        continue;
+                    }
+
+                    if (generatedTokens.Count >= maxSteps && !generatedTokens.Any(t => t >= 1024))
                     {
                         Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
                                           $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
@@ -1549,7 +1700,11 @@ namespace AstraTTS.Core.Core
                             pendingSovits = null;
                             Stats.SovitsMs += doneMs;
                             Stats.SovitsCalls++;
-                            if (doneAudio.Length > 0) yield return doneAudio;
+                            if (doneAudio.Length > 0)
+                            {
+                                emittedAnyAudio = true;
+                                yield return doneAudio;
+                            }
                         }
                         if (!sovitsFinalized)
                         {
@@ -1582,7 +1737,11 @@ namespace AstraTTS.Core.Core
                             var tailAudio = sovitsStream.Push(delta, true, cancellationToken, BatchPriority.High);
                             Stats.SovitsMs += Stopwatch.GetElapsedTime(st).TotalMilliseconds;
                             Stats.SovitsCalls++;
-                            if (tailAudio.Length > 0) yield return tailAudio;
+                            if (tailAudio.Length > 0)
+                            {
+                                emittedAnyAudio = true;
+                                yield return tailAudio;
+                            }
                             sovitsFinalized = true;
                         }
                         DebugLog($"[V2] native SoVITS 流式完成: {generatedTokens.Count} tokens, " +
@@ -1603,7 +1762,11 @@ namespace AstraTTS.Core.Core
                             pendingBlocks = null;
                             foreach (var block in done)
                             {
-                                if (block.Length > 0) yield return block;
+                                if (block.Length > 0)
+                                {
+                                    emittedAnyAudio = true;
+                                    yield return block;
+                                }
                             }
                         }
 
@@ -1613,7 +1776,11 @@ namespace AstraTTS.Core.Core
                             var tailTokens = validTokens.ToArray();
                             foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
                             {
-                                if (block.Length > 0) yield return block;
+                                if (block.Length > 0)
+                                {
+                                    emittedAnyAudio = true;
+                                    yield return block;
+                                }
                             }
                         }
                         DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
@@ -1719,11 +1886,24 @@ namespace AstraTTS.Core.Core
             PhoneLanguage[]? languageTags = null, TtsOptions? options = null,
             int topK = 15, float temperature = 1.0f,
             CancellationToken cancellationToken = default)
+            => InferTokensWithQuality(
+                refPhonemeIds, refBertFeature, phonemeIds, bertFeature, promptCodes,
+                languageTags, options, topK, temperature, cancellationToken, out _);
+
+        internal long[] InferTokensWithQuality(
+            long[] refPhonemeIds, float[,] refBertFeature,
+            long[] phonemeIds, float[,] bertFeature,
+            long[] promptCodes,
+            PhoneLanguage[]? languageTags, TtsOptions? options,
+            int topK, float temperature,
+            CancellationToken cancellationToken,
+            out string? qualityStopReason)
         {
             cancellationToken.ThrowIfCancellationRequested();
             options = ApplyConfig(options);
             if (_gptEncoderBackend == null || _gptStepBackend == null)
                 throw new InvalidOperationException("模型未加载");
+            qualityStopReason = null;
 
             // 拼接参考和目标音素
             var allPhonemeIds = refPhonemeIds.Concat(phonemeIds).ToArray();
@@ -1754,6 +1934,9 @@ namespace AstraTTS.Core.Core
 
             bool success = false;
             long[]? finalResult = null;
+            var quality = _config?.Inference ?? new TTSConfig.InferenceConfig();
+            bool qualityGuards = quality.EnableQualityGuards;
+            int qualityMaxIdentical = quality.QualityGuardMaxIdenticalTokens;
             try
             {
                 int minExpectedTokens = CalculateMinExpectedTokens(phonemeIds, languageTags, options);
@@ -1763,13 +1946,35 @@ namespace AstraTTS.Core.Core
                 while (retryCount < maxRetries)
                 {
                     retryCount++;
+                    qualityStopReason = null;
                     const long EOS_TOKEN = 1024;
                     var generatedTokens = new List<long>();
                     long currentToken = SampleTopK(topkValues.ToArray(), topkIndices.ToArray(), temperature, topK);
 
                     int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
+                    int softMaxTokens = Math.Max(150, (int)(minExpectedTokens * 3.8));
+                    int hardMaxTokens = Math.Min(maxSteps, Math.Max(250, (int)(minExpectedTokens * 5.5)));
+                    SemanticTokenGuard? tokenGuard = null;
+                    if (qualityGuards)
+                    {
+                        int stopRun = qualityMaxIdentical > 0 ? qualityMaxIdentical : int.MaxValue;
+                        int warnRun = Math.Min(SemanticTokenGuard.DefaultIdenticalRunWarn, stopRun);
+                        tokenGuard = new SemanticTokenGuard(identicalRunWarn: warnRun, identicalRunStop: stopRun);
+                    }
+                    bool qualityStop = false;
+                    string? stopReason = null;
+                    int lowEntropyStreak = 0;
+                    if (currentToken < EOS_TOKEN && tokenGuard != null)
+                    {
+                        var initialDecision = tokenGuard.Observe(currentToken);
+                        if (initialDecision.Stop)
+                        {
+                            qualityStop = true;
+                            stopReason = initialDecision.Reason.ToString();
+                        }
+                    }
 
-                    if (currentToken < EOS_TOKEN)
+                    if (currentToken < EOS_TOKEN && !qualityStop)
                     {
                         generatedTokens.Add(currentToken);
 
@@ -1780,13 +1985,81 @@ namespace AstraTTS.Core.Core
                             cancellationToken.ThrowIfCancellationRequested();
                             var (topkValuesNext, topkIndicesNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
 
-                            currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK);
+                            if (qualityGuards)
+                                ApplySoftEosNudge(topkValuesNext, topkIndicesNext, generatedTokens.Count, minExpectedTokens, softMaxTokens);
+                            currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK, out var samplingInfo);
                             if (currentToken >= EOS_TOKEN) break;
+
+                            if (qualityGuards)
+                            {
+                                bool eosNear = samplingInfo.EosRank >= 0 && samplingInfo.EosRank < 5;
+                                bool lowEntropy = samplingInfo.NormalizedEntropy < 0.15f || samplingInfo.Top1Probability > 0.97f;
+                                if (generatedTokens.Count >= softMaxTokens && lowEntropy && !eosNear)
+                                    lowEntropyStreak++;
+                                else
+                                    lowEntropyStreak = 0;
+
+                                if (tokenGuard != null)
+                                {
+                                    var decision = tokenGuard.Observe(currentToken);
+                                    if (decision.Warn && !decision.Stop)
+                                        DebugLog($"[V2] ⚠️ 质量守护告警: {decision.Reason} run={decision.RunLength}");
+                                    if (decision.Stop)
+                                    {
+                                        qualityStop = true;
+                                        stopReason = decision.Reason.ToString();
+                                    }
+                                }
+                                if (!qualityStop && lowEntropyStreak >= 50)
+                                {
+                                    qualityStop = true;
+                                    stopReason = "LowEntropyNoEos";
+                                }
+                                if (!qualityStop && generatedTokens.Count + 1 >= hardMaxTokens)
+                                {
+                                    qualityStop = true;
+                                    stopReason = "LengthBudgetExceeded";
+                                }
+                            }
+
+                            if (qualityStop)
+                            {
+                                Console.WriteLine($"[V2] ⚠️ 质量门禁早停: reason={stopReason}, step={step}, tokens={generatedTokens.Count}, maxSteps={maxSteps}");
+                                break;
+                            }
                             generatedTokens.Add(currentToken);
                         }
                     }
 
-                    if (generatedTokens.Count + 1 >= maxSteps)
+                    if (qualityStop && stopReason != null)
+                    {
+                        qualityStopReason = stopReason;
+                        if (stopReason == SemanticGuardReason.Loop.ToString() && tokenGuard != null)
+                        {
+                            int keep = tokenGuard.GetTrimmedLength();
+                            if (keep > 0 && keep < generatedTokens.Count)
+                                generatedTokens.RemoveRange(keep, generatedTokens.Count - keep);
+                        }
+                        else if (stopReason == SemanticGuardReason.IdenticalRun.ToString() && generatedTokens.Count > 4)
+                        {
+                            int run = 1;
+                            for (int i = generatedTokens.Count - 1; i > 0 && generatedTokens[i] == generatedTokens[i - 1]; i--)
+                                run++;
+                            if (run > 4)
+                                generatedTokens.RemoveRange(generatedTokens.Count - (run - 4), run - 4);
+                        }
+
+                        // 质量门禁已明确判定退化并完成裁剪：返回保留下来的有效前缀（即使短于常规最小长度），
+                        // 由上层可选自动重试决定是否重采，避免直接抛出推理失败。
+                        if (generatedTokens.Count > 0)
+                        {
+                            success = true;
+                            finalResult = generatedTokens.ToArray();
+                            break;
+                        }
+                    }
+
+                    if (generatedTokens.Count >= maxSteps && !generatedTokens.Any(t => t >= 1024))
                     {
                         Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
                                           $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +

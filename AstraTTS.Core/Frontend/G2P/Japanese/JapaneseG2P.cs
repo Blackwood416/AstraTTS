@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -27,6 +28,8 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
 
         // OpenJTalk 不是线程安全的，需要使用锁来同步所有 API 调用及生命周期状态
         private static readonly object _lock = new object();
+
+        private static readonly ConcurrentDictionary<string, byte> SkippedCustomDictLogged = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         // 实例级缓存频繁出现的短语或词组，避免跨实例污染并减少重复调用昂贵的 OpenJTalk API
         private readonly Dictionary<string, G2PResult> _cache = new Dictionary<string, G2PResult>(MaxCacheSize);
@@ -218,7 +221,7 @@ namespace AstraTTS.Core.Frontend.G2P.Japanese
                     .ToArray();
                 if (count > 0)
                     Console.WriteLine($"[JapaneseG2P] Loaded {count} custom Japanese words from {path}");
-                if (skipped > 0)
+                if (skipped > 0 && SkippedCustomDictLogged.TryAdd($"ja:{Path.GetFullPath(path)}", 0))
                     Console.WriteLine($"[JapaneseG2P] Skipped {skipped} non-Japanese custom dictionary entries from {path}");
             }
             catch (Exception ex)

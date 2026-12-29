@@ -102,6 +102,10 @@
                             <label>资源存放目录</label>
                             <span id="stat-resources-dir">--</span>
                         </div>
+                        <div class="status-item">
+                            <label>V2 加速后端 / 精度 / 实际设备</label>
+                            <span id="stat-accelerator">--</span>
+                        </div>
                     </div>
                 </div>
             </section>
@@ -273,7 +277,7 @@
                         </div>
 
                         <div class="config-group">
-                            <h3>ONNX线程优化</h3>
+                            <h3>V1 兼容与线程优化（ONNX）</h3>
                             <div class="field">
                                 <label>内存优化级别 (0-2)</label>
                                 <select name="GraphOptimizationLevel">
@@ -289,6 +293,30 @@
                             <div class="field">
                                 <label>跨操作线程数 (InterOp)</label>
                                 <input type="number" name="InterOpNumThreads">
+                            </div>
+                        </div>
+
+                        <div class="config-group">
+                            <h3>V2 加速后端（Vulkan）</h3>
+                            <div class="field">
+                                <label>V2 加速后端 (V2Accelerator)</label>
+                                <select name="V2Accelerator">
+                                    <option value="cpu">cpu - 默认，保持兼容</option>
+                                    <option value="auto">auto - 检测到 Vulkan 时启用，失败回退 CPU</option>
+                                    <option value="vulkan">vulkan - 强制启用</option>
+                                </select>
+                                <small class="field-hint">默认 cpu 保持兼容；auto 检测到 Vulkan 时启用，失败回退 CPU；vulkan 强制启用</small>
+                            </div>
+                            <div class="field">
+                                <label>Vulkan 计算精度 (VulkanPrecision)</label>
+                                <select name="VulkanPrecision">
+                                    <option value="f32">f32 - 通用着色器路径（默认）</option>
+                                    <option value="fp16">fp16 - V5 cfm_step 混合精度</option>
+                                    <option value="auto">auto - 设备支持时启用 fp16</option>
+                                </select>
+                            </div>
+                            <div class="field checkbox-field">
+                                <label><input type="checkbox" name="VulkanFallbackToCpu" checked> Vulkan 初始化/执行失败时回退 CPU (VulkanFallbackToCpu)</label>
                             </div>
                         </div>
 

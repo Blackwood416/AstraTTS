@@ -98,7 +98,8 @@ UseDirectML: false
 # 不依赖 Vulkan SDK；权重常驻显存（A770 上 cfm_step F32 ~1.3 GB / FP16-mixed ~960 MB +
 # vocoder ~50 MB + v5_encp ~180 MB + gpt_encoder ~300 MB + sovits ~190 MB），静态条件在 CFG
 # 多步间缓存，整模块录进单个 command buffer 提交。
-# V2Accelerator: cpu
+# V2Accelerator: cpu             # cpu（默认，保持跨平台兼容）| auto（检测到 Vulkan 即启用，失败自动回退 CPU）| vulkan（强制启用，失败按 VulkanFallbackToCpu 回退）
+# 也可在 WebUI 控制中心直接切换 V2 加速后端与 Vulkan 精度。
 # VulkanDeviceIndex: -1          # -1 = 自动选择独显；0 = 第一块
 # VulkanValidation: false        # 开发时可开 Validation Layer
 # VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
@@ -155,6 +156,14 @@ Inference:
   MinTokenMultiplierJapanese: 1.7
   MinTokenMultiplierEnglish: 1.3
   MinTokenMultiplierOther: 0.5   # 标点和其他符号的重试系数
+  # --- V2 合成质量守护（Issue #162：长静音 / 复读 / KV 截断 / 高频噪声坍缩）---
+  EnableQualityGuards: true        # 总开关：token 重复/EOS 防护 + 音频静音/高频异常检测
+  QualityGuardMaxSilenceMs: 2000   # 连续静音裁剪上限（ms，0 禁用）
+  QualityGuardMaxIdenticalTokens: 63 # 连续相同语义 token 早停阈值（约 2.5s，0 禁用）
+  QualityGuardNoiseCollapseMs: 500 # 高频白噪/啸叫持续多久判定异常（ms，0 禁用）
+  QualityGuardSibilanceMs: 700     # 异常拖长擦音持续多久判定异常（ms，0 禁用）
+  QualityGuardAutoRetry: false     # 质量门禁触发时自动重试（流式仅在首块音频吐出前重试）
+  QualityGuardMaxRetries: 1        # 自动重试次数上限（0-5）
   # --- v5 (CFM 条件流匹配) 专用，v1/v2 忽略 ---
   # Euler 积分步数：合法值 4/8/16/32。v5turbo 建议 4，v5dev 建议 32。
   # 留空时用模型 config.json 的 export_options.sample_steps。

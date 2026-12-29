@@ -47,6 +47,19 @@ const Config = {
         form.GraphOptimizationLevel.value = App.getProp(c, 'graphOptimizationLevel') ?? 1;
         form.IntraOpNumThreads.value = App.getProp(c, 'intraOpNumThreads') ?? 0;
         form.InterOpNumThreads.value = App.getProp(c, 'interOpNumThreads') ?? 0;
+
+        // --- V2 加速后端（Vulkan） ---
+        if (form.V2Accelerator) {
+            const accel = String(App.getProp(c, 'v2Accelerator') ?? 'cpu').trim().toLowerCase();
+            form.V2Accelerator.value = ['cpu', 'auto', 'vulkan'].includes(accel) ? accel : 'cpu';
+        }
+        if (form.VulkanPrecision) {
+            const precision = String(App.getProp(c, 'vulkanPrecision') ?? 'f32').trim().toLowerCase();
+            form.VulkanPrecision.value = ['f32', 'fp16', 'auto'].includes(precision) ? precision : 'f32';
+        }
+        if (form.VulkanFallbackToCpu) {
+            form.VulkanFallbackToCpu.checked = !!(App.getProp(c, 'vulkanFallbackToCpu') ?? true);
+        }
         
         // --- Pool (NEW) ---
         if (form.PoolCapacity) form.PoolCapacity.value = App.getProp(c, 'poolCapacity') ?? 1;
@@ -116,6 +129,11 @@ const Config = {
         setProp(cfg, 'GraphOptimizationLevel', parseInt(form.GraphOptimizationLevel.value));
         setProp(cfg, 'IntraOpNumThreads', parseInt(form.IntraOpNumThreads.value));
         setProp(cfg, 'InterOpNumThreads', parseInt(form.InterOpNumThreads.value));
+
+        // V2 加速后端（Vulkan）：仅写回 UI 暴露字段，其余配置通过 {...App.state.config} 保留
+        setProp(cfg, 'V2Accelerator', form.V2Accelerator?.value || 'cpu');
+        setProp(cfg, 'VulkanPrecision', form.VulkanPrecision?.value || 'f32');
+        setProp(cfg, 'VulkanFallbackToCpu', form.VulkanFallbackToCpu?.checked ?? true);
 
         // New core params
         setProp(cfg, 'PoolCapacity', parseInt(form.PoolCapacity?.value || 1));

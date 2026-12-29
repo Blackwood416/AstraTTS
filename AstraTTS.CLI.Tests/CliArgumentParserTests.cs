@@ -144,6 +144,8 @@ namespace AstraTTS.CLI.Tests
             Assert.Contains("AstraTTS CLI Tool", stdout.ToString());
             Assert.Contains("Usage: AstraTTS.CLI [options] [text]", stdout.ToString());
             Assert.Contains("--sample-steps", stdout.ToString());
+            Assert.Contains("--g2p-dump <text>", stdout.ToString());
+            Assert.Contains("positional text", stdout.ToString());
             Assert.Equal(string.Empty, stderr.ToString());
         }
 

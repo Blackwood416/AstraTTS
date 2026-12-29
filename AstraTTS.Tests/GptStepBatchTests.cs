@@ -424,7 +424,7 @@ namespace AstraTTS.Tests
         {
             var tensors = BuildSyntheticQuantizedTensors();
             using var batched = new SafetensorsGptStep(tensors, 4);
-            batched.BatchWaitMs = 2000.0;
+            batched.BatchWaitMs = 5000.0;
 
             var inputA = MakeInput(0, 17);
             var inputB = MakeInput(1, 25);

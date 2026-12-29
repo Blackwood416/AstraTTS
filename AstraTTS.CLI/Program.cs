@@ -1074,7 +1074,7 @@ namespace AstraTTS.CLI
             writer.WriteLine("  --sample-steps <int> CFM ODE steps (4|8|16|32)");
             writer.WriteLine("  --cfg <float>        CFM CFG rate (0-2.0)");
             writer.WriteLine("  --debug              Enable detailed debug logging");
-            writer.WriteLine("  --g2p-dump           Inference-free G2P diagnostic dump (normalized text, segments, phones, IDs, Word2Ph)");
+            writer.WriteLine("  --g2p-dump <text>    Inference-free G2P diagnostic dump for positional text (normalized text, segments, phones, IDs, Word2Ph); use -- before text starting with '-'");
             writer.WriteLine("  --lang <zh|en|ja>    Explicit language hint for --g2p-dump");
             writer.WriteLine("  --bench [runs]       Benchmark: warmup + N runs, print per-stage timings and RTF");
             writer.WriteLine("  --json               With --bench or --g2p-dump, print machine-readable JSON to stdout only");
