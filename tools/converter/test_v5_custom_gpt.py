@@ -80,8 +80,9 @@ class _FakeArray:
 
 
 class _FakeTensor:
-    def __init__(self, data):
-        self._arr = _FakeArray(data)
+    def __init__(self, data, dtype: str = "float32"):
+        self._arr = _FakeArray(data, dtype=dtype)
+        self.dtype = dtype
 
     def detach(self):
         return self
@@ -89,7 +90,12 @@ class _FakeTensor:
     def cpu(self):
         return self
 
+    def float(self):
+        return _FakeTensor(self._arr.to_list(), dtype="float32")
+
     def numpy(self):
+        if self.dtype in ("torch.bfloat16", "bfloat16"):
+            raise TypeError("Got unsupported ScalarType BFloat16")
         return self._arr
 
 
@@ -522,6 +528,74 @@ class V5CustomGptTests(unittest.TestCase):
         self.assertEqual([c[0] for c in call_order], ["export_v5", "convert_native"])
         self.assertEqual(call_order[0][1]["gpt_path"], str(gpt))
         self.assertEqual(call_order[1][1]["fmt"], "v5")
+
+    def test_inject_gpt_onnx_casts_bfloat16_tensors_before_numpy(self) -> None:
+        tmpl_dir = self.root / "templates_bf16"
+        _build_synthetic_templates(tmpl_dir)
+        gpt_file = self.root / "bf16_gpt.ckpt"
+        gpt_file.write_bytes(b"PK-fake-bf16-gpt")
+
+        raw_ckpt = _make_valid_gpt_ckpt(_make_symbol_table(732))
+        bf16_weights = {
+            f"_orig_mod.module.{k}": _FakeTensor(v.numpy().to_list(), dtype="torch.bfloat16")
+            for k, v in raw_ckpt["weight"].items()
+        }
+        store = {str(gpt_file.resolve()): {"state_dict": bf16_weights, "symbol_to_id": _make_symbol_table(732)}}
+
+        with mock.patch.dict(sys.modules, _make_fake_modules(store)):
+            prepared = v5_export.prepare_custom_gpt(
+                gpt_path=str(gpt_file),
+                templates_dir=str(tmpl_dir),
+                sovits_ckpt={"symbol_to_id": _make_symbol_table(732)},
+            )
+
+        self.assertEqual(prepared["encoder_stats"]["matched"], 7)
+        self.assertEqual(prepared["step_stats"]["matched"], 4)
+        enc_inits = {i.name: i.arr.to_list() for i in prepared["encoder_model"].graph.initializer}
+        self.assertEqual(enc_inits["onnx::MatMul_bert"], [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+        self.assertEqual(enc_inits["t2s_model.model.ar_text_position.alpha"], [2.5])
+
+        # Also verify with real torch.bfloat16 + real onnx when installed
+        try:
+            import numpy as np
+            import onnx
+            from onnx import TensorProto, helper, numpy_helper
+            import torch
+        except ImportError:
+            return
+
+        real_onnx_path = self.root / "real_bf16_tmpl.onnx"
+        inits = [
+            numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name="t2s_model.model.ar_audio_position.alpha"),
+            numpy_helper.from_array(np.zeros((2, 3), dtype=np.float32), name="onnx::MatMul_pred"),
+        ]
+        nodes = [
+            helper.make_node("MatMul", ["x", "onnx::MatMul_pred"], ["y"], name="/ar_predict_layer/MatMul"),
+        ]
+        graph = helper.make_graph(
+            nodes,
+            "bf16_real_test",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3])],
+            initializer=inits,
+        )
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), str(real_onnx_path))
+
+        real_sd = {
+            "t2s_model.model.ar_audio_position.alpha": torch.tensor([3.5], dtype=torch.bfloat16),
+            "t2s_model.model.ar_predict_layer.weight": torch.tensor(
+                [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=torch.bfloat16
+            ),
+        }
+        injected_model, stats = v5_export._inject_gpt_onnx(real_onnx_path, real_sd, is_encoder=False)
+        self.assertEqual(stats["matched"], 2)
+        out_inits = {init.name: numpy_helper.to_array(init) for init in injected_model.graph.initializer}
+        self.assertEqual(out_inits["t2s_model.model.ar_audio_position.alpha"].dtype, np.float32)
+        np.testing.assert_allclose(out_inits["t2s_model.model.ar_audio_position.alpha"], np.array([3.5], dtype=np.float32))
+        np.testing.assert_allclose(
+            out_inits["onnx::MatMul_pred"],
+            np.array([[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]], dtype=np.float32),
+        )
 
 
 if __name__ == "__main__":

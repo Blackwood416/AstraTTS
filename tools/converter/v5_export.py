@@ -142,6 +142,56 @@ def _import_upstream():
 # ---------------------------------------------------------------------------
 # checkpoint loading / version detection
 # ---------------------------------------------------------------------------
+_STATE_DICT_KEY_PREFIXES = ("module.", "_orig_mod.")
+
+
+def _strip_state_dict_key_prefixes(key: str) -> str:
+    clean_k = key
+    while True:
+        for prefix in _STATE_DICT_KEY_PREFIXES:
+            if clean_k.startswith(prefix):
+                clean_k = clean_k[len(prefix):]
+                break
+        else:
+            return clean_k
+
+
+def _normalize_sovits_state_dict(ckpt: object) -> dict:
+    if isinstance(ckpt, dict):
+        if "weight" in ckpt and isinstance(ckpt["weight"], dict):
+            weights = ckpt["weight"]
+        elif "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+            weights = ckpt["state_dict"]
+        else:
+            weights = ckpt
+    else:
+        weights = ckpt
+
+    if not isinstance(weights, dict):
+        return {}
+
+    cleaned: dict = {}
+    for k, v in weights.items():
+        clean_k = _strip_state_dict_key_prefixes(k) if isinstance(k, str) else k
+        cleaned[clean_k] = v
+    return cleaned
+
+
+def _normalize_sovits_checkpoint(ckpt: object) -> dict:
+    if isinstance(ckpt, dict):
+        if "weight" in ckpt and isinstance(ckpt["weight"], dict):
+            normalized = dict(ckpt)
+            normalized["weight"] = _normalize_sovits_state_dict(ckpt)
+            normalized.setdefault("config", {})
+            return normalized
+        if "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+            normalized = {k: v for k, v in ckpt.items() if k != "state_dict"}
+            normalized["weight"] = _normalize_sovits_state_dict(ckpt)
+            normalized.setdefault("config", {})
+            return normalized
+    return {"weight": _normalize_sovits_state_dict(ckpt), "config": {}}
+
+
 def load_checkpoint(path: str, *, allow_unsafe_pickle: bool = False):
     from _safe_torch_load import safe_torch_load
 
@@ -157,9 +207,7 @@ def load_checkpoint(path: str, *, allow_unsafe_pickle: bool = False):
         logger_obj=log,
         desc="SoVITS checkpoint",
     )
-    if isinstance(ckpt, dict) and "weight" in ckpt:
-        return ckpt
-    return {"weight": ckpt, "config": {}}
+    return _normalize_sovits_checkpoint(ckpt)
 
 
 class UnsupportedCheckpointVersionError(ValueError):
@@ -168,19 +216,24 @@ class UnsupportedCheckpointVersionError(ValueError):
 
 def detect_version(ckpt: dict, explicit: str | None = None) -> str:
     """Decide v5turbo / v5dev from the checkpoint, refusing to guess silently."""
-    sd = ckpt["weight"]
+    sd = _normalize_sovits_state_dict(ckpt)
+    proj_out = sd.get("cfm.estimator.proj_out.weight")
     has_v5_dit = (
-        "cfm.estimator.proj_out.weight" in sd
-        and tuple(sd["cfm.estimator.proj_out.weight"].shape) == (100, 1024)
+        proj_out is not None
+        and hasattr(proj_out, "shape")
+        and tuple(proj_out.shape) == (100, 1024)
     )
+    ssl_proj = sd.get("ssl_proj.weight")
     has_v5_ssl = (
-        "ssl_proj.weight" in sd and tuple(sd["ssl_proj.weight"].shape) == (768, 768, 2)
+        ssl_proj is not None
+        and hasattr(ssl_proj, "shape")
+        and tuple(ssl_proj.shape) == (768, 768, 2)
     )
     # v3/v4 share the same DiT backbone + CFM head, but they enable the step embedding
     # (``use_step_embedding=True``), which adds ``cfm.estimator.d_embed.*`` parameters.
     # v5 sets ``use_step_embedding=False`` so those keys are absent.
-    is_v3v4 = any(k.startswith("cfm.estimator.d_embed.") for k in sd)
-    declared = (ckpt.get("config") or {}).get("model", {}).get("version")
+    is_v3v4 = any(isinstance(k, str) and k.startswith("cfm.estimator.d_embed.") for k in sd)
+    declared = (ckpt.get("config") or {}).get("model", {}).get("version") if isinstance(ckpt, dict) else None
 
     if is_v3v4:
         raise UnsupportedCheckpointVersionError(
@@ -237,7 +290,7 @@ def build_vits(ckpt: dict, version: str):
         **model_kwargs,
     )
 
-    sd = ckpt["weight"]
+    sd = _normalize_sovits_state_dict(ckpt)
     missing, unexpected = vits.load_state_dict(sd, strict=False)
     if missing or unexpected:
         raise RuntimeError(
@@ -731,11 +784,7 @@ def _extract_gpt_state_dict(ckpt: dict) -> dict:
     cleaned = {}
     for k, v in weights.items():
         if isinstance(v, torch.Tensor):
-            clean_k = k
-            if clean_k.startswith("module."):
-                clean_k = clean_k[7:]
-            if clean_k.startswith("_orig_mod."):
-                clean_k = clean_k[10:]
+            clean_k = _strip_state_dict_key_prefixes(k) if isinstance(k, str) else k
             cleaned[clean_k] = v.detach().cpu()
 
     if not cleaned:
@@ -894,7 +943,17 @@ def _inject_gpt_onnx(
             missing.append(init_name)
             continue
 
-        arr = matched_tensor.numpy() if hasattr(matched_tensor, "numpy") else np.asarray(matched_tensor)
+        if hasattr(matched_tensor, "numpy"):
+            tensor = matched_tensor
+            if hasattr(tensor, "detach"):
+                tensor = tensor.detach()
+            if hasattr(tensor, "cpu"):
+                tensor = tensor.cpu()
+            if str(getattr(tensor, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(tensor, "float"):
+                tensor = tensor.float()
+            arr = tensor.numpy()
+        else:
+            arr = np.asarray(matched_tensor)
         if transpose_2d and arr.ndim == 2:
             arr = arr.T
 

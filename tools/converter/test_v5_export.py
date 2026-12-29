@@ -813,5 +813,182 @@ class VerifyV5StreamingOptionTests(unittest.TestCase):
                     )
 
 
+class V5CheckpointNormalizationTests(unittest.TestCase):
+    def test_load_checkpoint_unwraps_state_dict_strips_prefixes_and_preserves_metadata(self) -> None:
+        raw_ckpt = {
+            "state_dict": {
+                "module._orig_mod.cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+                "_orig_mod.module.ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+                "module.enc_p.proj.weight": np.ones((4, 4), dtype=np.float32),
+                "_orig_mod.quantizer.weight": np.ones((2, 2), dtype=np.float32),
+            },
+            "config": {"model": {"version": "v5dev"}, "data": {"n_speakers": 1}},
+            "symbol_to_id": {"a": 0, "b": 1},
+            "iteration": 42,
+        }
+        with tempfile.TemporaryDirectory(prefix="v5_ckpt_norm_") as tmp:
+            ckpt_path = Path(tmp) / "wrapped_v5.pth"
+            ckpt_path.write_bytes(b"stub")
+            with mock.patch("_safe_torch_load.safe_torch_load", return_value=raw_ckpt):
+                loaded = V.load_checkpoint(str(ckpt_path))
+
+        self.assertIn("weight", loaded)
+        self.assertNotIn("state_dict", loaded)
+        self.assertEqual(loaded["config"], raw_ckpt["config"])
+        self.assertEqual(loaded["symbol_to_id"], raw_ckpt["symbol_to_id"])
+        self.assertEqual(loaded["iteration"], 42)
+        self.assertEqual(
+            set(loaded["weight"].keys()),
+            {
+                "cfm.estimator.proj_out.weight",
+                "ssl_proj.weight",
+                "enc_p.proj.weight",
+                "quantizer.weight",
+            },
+        )
+        self.assertEqual(V.detect_version(loaded), "v5dev")
+
+    def test_detect_version_handles_wrapped_and_prefixed_raw_checkpoints(self) -> None:
+        proj_out = np.zeros((100, 1024), dtype=np.float32)
+        ssl_proj = np.zeros((768, 768, 2), dtype=np.float32)
+
+        cases = [
+            (
+                "state_dict_module_prefix",
+                {
+                    "state_dict": {
+                        "module.cfm.estimator.proj_out.weight": proj_out,
+                        "module.ssl_proj.weight": ssl_proj,
+                    },
+                    "config": {"model": {"version": "v5turbo"}},
+                },
+                "v5turbo",
+            ),
+            (
+                "state_dict_orig_mod_prefix",
+                {
+                    "state_dict": {
+                        "_orig_mod.cfm.estimator.proj_out.weight": proj_out,
+                        "_orig_mod.ssl_proj.weight": ssl_proj,
+                    },
+                    "config": {"model": {"version": "v5dev"}},
+                },
+                "v5dev",
+            ),
+            (
+                "weight_stacked_prefixes",
+                {
+                    "weight": {
+                        "module._orig_mod.cfm.estimator.proj_out.weight": proj_out,
+                        "_orig_mod.module.ssl_proj.weight": ssl_proj,
+                    },
+                    "config": {"model": {"version": "v5dev"}},
+                },
+                "v5dev",
+            ),
+            (
+                "flat_prefixed_dict",
+                {
+                    "module._orig_mod.cfm.estimator.proj_out.weight": proj_out,
+                    "_orig_mod.ssl_proj.weight": ssl_proj,
+                },
+                "v5turbo",
+            ),
+        ]
+
+        for label, ckpt, expected in cases:
+            with self.subTest(case=label):
+                if label == "flat_prefixed_dict":
+                    with self.assertLogs(V.log, level="WARNING"):
+                        self.assertEqual(V.detect_version(ckpt), expected)
+                else:
+                    self.assertEqual(V.detect_version(ckpt), expected)
+
+        # Prefixed v3/v4 checkpoints must still be rejected as unsupported
+        v3v4_prefixed = {
+            "state_dict": {
+                "module._orig_mod.cfm.estimator.proj_out.weight": proj_out,
+                "module._orig_mod.ssl_proj.weight": ssl_proj,
+                "module._orig_mod.cfm.estimator.d_embed.weight": np.zeros((16, 16), dtype=np.float32),
+            },
+            "config": {},
+        }
+        with self.assertRaises(V.UnsupportedCheckpointVersionError):
+            V.detect_version(v3v4_prefixed)
+
+    def test_build_vits_normalizes_state_dict_and_stacked_prefixes(self) -> None:
+        loaded_sd_holder: dict = {}
+
+        class _FakeVits:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.eval_called = False
+
+            def load_state_dict(self, sd, strict=False):
+                loaded_sd_holder["sd"] = dict(sd)
+                expected_keys = {"cfm.estimator.proj_out.weight", "ssl_proj.weight"}
+                missing = sorted(expected_keys - set(sd.keys()))
+                unexpected = sorted(set(sd.keys()) - expected_keys)
+                return missing, unexpected
+
+            def eval(self):
+                self.eval_called = True
+                return self
+
+            def parameters(self):
+                return []
+
+        raw_ckpt = {
+            "state_dict": {
+                "module._orig_mod.cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+                "_orig_mod.module.ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+            },
+            "config": {
+                "data": {"filter_length": 2048, "hop_length": 640, "n_speakers": 0},
+                "model": {"version": "v5dev"},
+                "train": {"segment_size": 20480},
+            },
+        }
+        fake_up = {"torch": None, "SynthesizerTrnV3": _FakeVits}
+        with mock.patch.object(V, "_import_upstream", return_value=fake_up):
+            vits, hps = V.build_vits(raw_ckpt, "v5dev")
+
+        self.assertTrue(vits.eval_called)
+        self.assertEqual(hps, raw_ckpt["config"])
+        self.assertEqual(
+            set(loaded_sd_holder["sd"].keys()),
+            {"cfm.estimator.proj_out.weight", "ssl_proj.weight"},
+        )
+
+    def test_v2_converter_auto_detects_wrapped_prefixed_v5_checkpoint(self) -> None:
+        import v2_converter
+
+        raw_ckpt = {
+            "state_dict": {
+                "module._orig_mod.cfm.estimator.proj_out.weight": np.zeros((100, 1024), dtype=np.float32),
+                "_orig_mod.module.ssl_proj.weight": np.zeros((768, 768, 2), dtype=np.float32),
+            },
+            "config": {"model": {"version": "v5turbo"}},
+        }
+        with tempfile.TemporaryDirectory(prefix="v5_autodetect_") as tmp:
+            root = Path(tmp)
+            sovits = root / "wrapped_v5.pth"
+            sovits.write_bytes(b"stub")
+            tmpl = root / "templates"
+            tmpl.mkdir()
+            out_dir = root / "out"
+
+            with mock.patch("_safe_torch_load.safe_torch_load", return_value=raw_ckpt), mock.patch.object(
+                v2_converter, "_resolve_templates", return_value=tmpl
+            ), mock.patch.object(v2_converter, "convert_v2") as mock_convert_v2:
+                with self.assertRaises(SystemExit) as ctx:
+                    v2_converter.main(["--sovits", str(sovits), "--templates", str(tmpl), "--out", str(out_dir)])
+                # Parser exits with code 2 because V5 was detected and --vocoder is required,
+                # proving it did NOT fall back to V2.
+                self.assertEqual(ctx.exception.code, 2)
+                mock_convert_v2.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

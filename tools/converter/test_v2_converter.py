@@ -1072,6 +1072,70 @@ class V2AudioFBankAndProvenanceTests(unittest.TestCase):
             self.assertTrue(explicit_report["valid"], explicit_report["errors"])
             self.assertEqual(explicit_report["warnings"], [])
 
+    def test_to_numpy_casts_bfloat16_and_preserves_other_dtypes(self) -> None:
+        import v2_converter
+
+        class _Bf16StubTensor:
+            def __init__(self, arr: np.ndarray, dtype: str = "torch.bfloat16") -> None:
+                self._arr = arr
+                self.dtype = dtype
+
+            def detach(self) -> "_Bf16StubTensor":
+                return self
+
+            def cpu(self) -> "_Bf16StubTensor":
+                return self
+
+            def float(self) -> "_Bf16StubTensor":
+                return _Bf16StubTensor(self._arr.astype(np.float32), dtype="torch.float32")
+
+            def numpy(self) -> np.ndarray:
+                if self.dtype in ("torch.bfloat16", "bfloat16"):
+                    raise TypeError("Got unsupported ScalarType BFloat16")
+                return self._arr
+
+        class _MinimalStubTensor:
+            def __init__(self, arr: np.ndarray) -> None:
+                self._arr = arr
+
+            def detach(self) -> "_MinimalStubTensor":
+                return self
+
+            def cpu(self) -> "_MinimalStubTensor":
+                return self
+
+            def numpy(self) -> np.ndarray:
+                return self._arr
+
+        src = np.array([[1.25, -2.5], [0.0, 3.5]], dtype=np.float32)
+        bf16_stub_out = v2_converter._to_numpy(_Bf16StubTensor(src))
+        self.assertEqual(bf16_stub_out.dtype, np.float32)
+        np.testing.assert_allclose(bf16_stub_out, src)
+
+        min_out = v2_converter._to_numpy(_MinimalStubTensor(src.astype(np.float16)))
+        self.assertEqual(min_out.dtype, np.float16)
+
+        try:
+            import torch as _torch
+        except ImportError:
+            return
+
+        bf16_t = _torch.tensor([[1.25, -2.5], [0.0, 3.5]], dtype=_torch.bfloat16)
+        bf16_np = v2_converter._to_numpy(bf16_t)
+        self.assertEqual(bf16_np.dtype, np.float32)
+        np.testing.assert_allclose(bf16_np, src, rtol=1e-2, atol=1e-2)
+
+        fp16_t = _torch.tensor([1.0, 2.0], dtype=_torch.float16)
+        self.assertEqual(v2_converter._to_numpy(fp16_t).dtype, np.float16)
+
+        fp32_t = _torch.tensor([1.0, 2.0], dtype=_torch.float32)
+        self.assertEqual(v2_converter._to_numpy(fp32_t).dtype, np.float32)
+
+        int64_t = _torch.tensor([1, 2, 3], dtype=_torch.int64)
+        int64_np = v2_converter._to_numpy(int64_t)
+        self.assertEqual(int64_np.dtype, np.int64)
+        np.testing.assert_array_equal(int64_np, np.array([1, 2, 3], dtype=np.int64))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
