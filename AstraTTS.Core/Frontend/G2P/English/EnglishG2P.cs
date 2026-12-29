@@ -93,6 +93,12 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return true;
         }
 
+        // CMUDict 中被过滤的缩写词（与 Genie-TTS 一致），直接按字母表拼读避免被错误切分
+        private static readonly HashSet<string> FilteredAcronyms = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ae", "ai", "ar", "ios", "hud", "os"
+        };
+
         // 单字母发音词典 (用于字母拼读保底)
         private static readonly Dictionary<string, string[]> _manualDict = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
@@ -165,9 +171,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     if (parenIdx > 0) word = word.Substring(0, parenIdx);
 
                     // Filter problematic words as in Genie-TTS
-                    string lowerWord = word.ToLowerInvariant();
-                    if (lowerWord == "ae" || lowerWord == "ai" || lowerWord == "ar" ||
-                        lowerWord == "ios" || lowerWord == "hud" || lowerWord == "os") continue;
+                    if (FilteredAcronyms.Contains(word)) continue;
 
                     if (_cmuDict.ContainsKey(word)) continue;
                     _cmuDict[word] = parts.Skip(1).ToArray();
@@ -423,6 +427,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
             return sb.ToString();
         }
 
+
         private bool HasDictionaryEntry(string word)
         {
             if (string.IsNullOrEmpty(word)) return false;
@@ -469,6 +474,49 @@ namespace AstraTTS.Core.Frontend.G2P.English
             }
 
             return current;
+        }
+
+        private bool TryLookupDictionary(string lowerWord, out string[] phonemes)
+        {
+            if (_customDict.TryGetValue(lowerWord, out var customPhones) && customPhones.Length > 0)
+            {
+                phonemes = customPhones;
+                return true;
+            }
+
+            if (_specialDict.TryGetValue(lowerWord, out var specialPhones) && specialPhones.Length > 0)
+            {
+                phonemes = specialPhones;
+                return true;
+            }
+
+            if (_cmuDict.TryGetValue(lowerWord, out var cmuPhones) && cmuPhones.Length > 0)
+            {
+                bool isCommonShortWord = lowerWord == "i" || lowerWord == "a" || lowerWord == "o" ||
+                                         lowerWord == "an" || lowerWord == "am" || lowerWord == "is" ||
+                                         lowerWord == "it" || lowerWord == "in" || lowerWord == "on" ||
+                                         lowerWord == "or" || lowerWord == "at" || lowerWord == "to";
+                if (cmuPhones.Length >= 2 || lowerWord.Length >= 2 || isCommonShortWord)
+                {
+                    phonemes = cmuPhones;
+                    return true;
+                }
+            }
+
+            phonemes = Array.Empty<string>();
+            return false;
+        }
+
+        private static List<string> SpellOutWord(string lower)
+        {
+            var phones = new List<string>();
+            foreach (char c in lower)
+            {
+                if (_manualDict.TryGetValue(c.ToString(), out var letterPhones))
+                    phones.AddRange(letterPhones);
+            }
+            return phones;
+
         }
 
         private List<string> QueryWord(string word, string? tag, int priorityMode)
@@ -594,8 +642,13 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 if (phonemes.Length > 0 && (phonemes.Length >= 2 || lower.Length >= 2 || isCommonShortWord)) return phonemes.ToList();
             }
 
-            // 6. Manual Dict (Single Letters)
+            // 6. Manual Dict (Single Letters) and CMUDict-Filtered Acronyms
             if (_manualDict.TryGetValue(lower, out var manualPhones)) return manualPhones.ToList();
+            if (FilteredAcronyms.Contains(lower))
+            {
+                var acronymPhones = SpellOutWord(lower);
+                if (acronymPhones.Count > 0) return acronymPhones;
+            }
 
             // 6.5 Possessives (before CamelCase and compound segmentation so possessives resolve their base word
             //     with original casing preserved, e.g. A's, AM's, PM's, OpenAI's, students', James')
@@ -649,19 +702,25 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            // 8. Compound Word Segmentation
-            if (_wordSegmenter != null)
+            // 8. Compound Word Segmentation (only accept dictionary-backed >=2-char segments; skip apostrophe tokens)
+            if (_wordSegmenter != null && !lower.Contains('\''))
+
             {
                 var segments = _wordSegmenter.Segment(lower);
                 if (segments.Length > 1)
                 {
                     List<string> combinedPhones = new List<string>();
+                    bool allSegmentsMatched = true;
                     foreach (var segment in segments)
                     {
-                        var segPhones = QueryWord(segment, null, priorityMode);
+                        if (segment.Length < 2 || !TryLookupDictionary(segment, out var segPhones))
+                        {
+                            allSegmentsMatched = false;
+                            break;
+                        }
                         combinedPhones.AddRange(segPhones.Where(p => p != "SP"));
                     }
-                    if (combinedPhones.Count > 0) return combinedPhones;
+                    if (allSegmentsMatched && combinedPhones.Count > 0) return combinedPhones;
                 }
             }
 
@@ -674,11 +733,7 @@ namespace AstraTTS.Core.Frontend.G2P.English
 
             if (oovPhones.Count == 0)
             {
-                foreach (char c in lower)
-                {
-                    if (_manualDict.TryGetValue(c.ToString(), out var letterPhones))
-                        oovPhones.AddRange(letterPhones);
-                }
+                oovPhones = SpellOutWord(lower);
             }
             return oovPhones.Count > 0 ? oovPhones : new List<string> { "SP" };
         }
