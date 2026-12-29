@@ -18,8 +18,10 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using NAudio.Wave;
+using Microsoft.Extensions.Logging;
 
 namespace AstraTTS.Web.Tests
 {
@@ -894,6 +896,125 @@ namespace AstraTTS.Web.Tests
                 sdk.Dispose();
                 res.Dispose();
             }
+        }
+
+        private sealed class FakeHostEnvironment : IHostEnvironment
+        {
+            public string EnvironmentName { get; set; } = Environments.Production;
+            public string ApplicationName { get; set; } = "AstraTTS.Web.Tests";
+            public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        }
+
+        private sealed class ThrowOnceOnWriteStream : MemoryStream
+        {
+            private readonly int _failOnWriteCall;
+            private readonly string _errorMessage;
+            private int _writeCalls;
+
+            public ThrowOnceOnWriteStream(int failOnWriteCall, string errorMessage)
+            {
+                _failOnWriteCall = failOnWriteCall;
+                _errorMessage = errorMessage;
+            }
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (++_writeCalls == _failOnWriteCall)
+                    throw new InvalidOperationException(_errorMessage);
+                return base.WriteAsync(buffer, cancellationToken);
+            }
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                if (++_writeCalls == _failOnWriteCall)
+                    throw new InvalidOperationException(_errorMessage);
+                return base.WriteAsync(buffer, offset, count, cancellationToken);
+            }
+        }
+
+        private sealed class RecordingLogger<T> : ILogger<T>
+        {
+            public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                Entries.Add((logLevel, formatter(state, exception), exception));
+            }
+        }
+
+        [Theory]
+        [InlineData("Production", false)]
+        [InlineData(null, false)]
+        [InlineData("Development", true)]
+        public async Task PredictBatchStream_MidStreamException_RedactsErrorOutsideDevelopment(
+            string? environmentName,
+            bool expectRawMessage)
+        {
+            const string secretDetail = "Sensitive stream detail /etc/astratts/secret.key";
+            using var res = new TempResources();
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default" } }
+            };
+            using var sdk = new AstraTtsSdk(config, _ => new FakeEngine());
+            await sdk.InitializeAsync();
+
+            var http = new DefaultHttpContext();
+            // Fail on the 2nd write (the first item event, after "start" has already started the stream),
+            // allowing the catch block's 3rd write ("error" event) to succeed.
+            var body = new ThrowOnceOnWriteStream(failOnWriteCall: 2, secretDetail);
+            http.Response.Body = body;
+
+            var logger = new RecordingLogger<TtsController>();
+            IHostEnvironment? env = environmentName == null
+                ? null
+                : new FakeHostEnvironment { EnvironmentName = environmentName };
+
+            var controller = new TtsController(sdk, new StreamSessionManager(), environment: env, logger: logger)
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var request = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest> { new() { Id = "a", Text = "hello" } }
+            };
+
+            var result = await controller.PredictBatchStream(request);
+            Assert.IsType<EmptyResult>(result);
+
+            body.Position = 0;
+            var lines = Encoding.UTF8.GetString(body.ToArray())
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var errorEvent = Assert.Single(lines.Select(l => JsonDocument.Parse(l).RootElement.Clone()),
+                e => e.GetProperty("type").GetString() == "error");
+            var errorMessage = errorEvent.GetProperty("error").GetString();
+
+            Assert.NotNull(errorMessage);
+            if (expectRawMessage)
+            {
+                Assert.Contains(secretDetail, errorMessage);
+            }
+            else
+            {
+                Assert.Equal("An internal server error occurred.", errorMessage);
+                Assert.DoesNotContain(secretDetail, errorMessage);
+            }
+
+            Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Exception?.Message == secretDetail);
         }
     }
 }

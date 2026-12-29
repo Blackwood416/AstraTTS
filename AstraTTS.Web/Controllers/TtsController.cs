@@ -29,6 +29,7 @@ namespace AstraTTS.Web.Controllers
         public const int MaxSynthesisTextLength = 20000;
         public const int MaxStreamTextLength = MaxSynthesisTextLength;
         private const string StreamRetryAfterSeconds = "5";
+        private const string GenericInternalServerErrorMessage = "An internal server error occurred.";
         private static readonly SemaphoreSlim ConverterRunLock = new(1, 1);
         internal static readonly TimeSpan DefaultConverterTimeout = TimeSpan.FromMinutes(30);
         internal static readonly TimeSpan DefaultConverterKeepaliveInterval = TimeSpan.FromSeconds(15);
@@ -38,6 +39,8 @@ namespace AstraTTS.Web.Controllers
         private readonly AdminEndpointGuard? _adminGuard;
         private readonly ShutdownCoordinator? _shutdownCoordinator;
         private readonly ModelCatalogCache? _catalogCache;
+        private readonly IHostEnvironment? _environment;
+        private readonly ILogger<TtsController>? _logger;
 
         internal TimeSpan ConverterTimeout { get; set; } = DefaultConverterTimeout;
         internal TimeSpan ConverterKeepaliveInterval { get; set; } = DefaultConverterKeepaliveInterval;
@@ -48,13 +51,17 @@ namespace AstraTTS.Web.Controllers
             StreamSessionManager sessionManager,
             AdminEndpointGuard? adminGuard = null,
             ShutdownCoordinator? shutdownCoordinator = null,
-            ModelCatalogCache? catalogCache = null)
+            ModelCatalogCache? catalogCache = null,
+            IHostEnvironment? environment = null,
+            ILogger<TtsController>? logger = null)
         {
             _sdk = sdk;
             _sessionManager = sessionManager;
             _adminGuard = adminGuard;
             _shutdownCoordinator = shutdownCoordinator;
             _catalogCache = catalogCache;
+            _environment = environment;
+            _logger = logger;
         }
 
         private bool IsShuttingDown => (_shutdownCoordinator?.IsShuttingDown ?? false) || _sessionManager.IsShuttingDown;
@@ -74,6 +81,7 @@ namespace AstraTTS.Web.Controllers
                 ?? HttpContext?.RequestServices?.GetService<ModelCatalogCache>()
                 ?? ModelCatalogService.SharedCache;
         }
+
 
         private async Task<IActionResult?> TryAcquireBatchRateLimitAsync(int itemCount)
         {
@@ -105,6 +113,34 @@ namespace AstraTTS.Web.Controllers
                 message = "Too many requests. Please try again later.",
                 type = "RateLimitExceeded"
             });
+        }
+
+        private IHostEnvironment? ResolveHostEnvironment()
+        {
+            return _environment
+                ?? HttpContext?.RequestServices?.GetService<IHostEnvironment>();
+        }
+
+        private ILogger<TtsController> ResolveLogger()
+        {
+            return _logger
+                ?? HttpContext?.RequestServices?.GetService<ILogger<TtsController>>()
+                ?? NullLogger<TtsController>.Instance;
+        }
+
+        private bool IsDevelopmentEnvironment()
+        {
+            return ResolveHostEnvironment()?.IsDevelopment() ?? false;
+        }
+
+        private string FormatPublicErrorMessage(
+            Exception ex,
+            string operation,
+            string genericMessage = GenericInternalServerErrorMessage)
+        {
+            ResolveLogger().LogError(ex, "[AstraTTS.Web] {Operation} failed", operation);
+            return IsDevelopmentEnvironment() ? ex.Message : genericMessage;
+
         }
 
         private static List<string> ExtractStreamTokens(HttpRequest request)
@@ -460,12 +496,13 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex) when (streamStarted || Response.HasStarted)
             {
+                var errorMessage = FormatPublicErrorMessage(ex, nameof(PredictBatchStream));
                 try
                 {
                     await WriteEventAsync(new
                     {
                         type = "error",
-                        error = ex.Message,
+                        error = errorMessage,
                         totalMs = sw.Elapsed.TotalMilliseconds
                     });
                 }
@@ -1065,8 +1102,7 @@ namespace AstraTTS.Web.Controllers
                     r.Id,
                     r.Name,
                     r.Text,
-                    r.Language,
-                    r.AudioPath
+                    r.Language
                 })
             });
         }
@@ -1088,8 +1124,7 @@ namespace AstraTTS.Web.Controllers
                 r.Id,
                 r.Name,
                 r.Text,
-                r.Language,
-                r.AudioPath
+                r.Language
             }));
         }
 
@@ -1111,7 +1146,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(Reload)) });
             }
             finally
             {
@@ -1161,7 +1196,7 @@ namespace AstraTTS.Web.Controllers
                 ActiveLeases = _sdk.ActiveLeases,
                 AvailableEngines = _sdk.AvailableEngines,
                 DefaultAvatarId = cfg.DefaultAvatarId,
-                ModelVersion = cfg.ModelsV2Dir,
+                ModelVersion = cfg.UseEngineV2 ? "v2" : "v1",
                 Models = _sdk.GetModelPools()
             });
         }
@@ -1215,7 +1250,8 @@ namespace AstraTTS.Web.Controllers
                 }
                 catch (JsonException ex)
                 {
-                    return BadRequest(new { success = false, error = ex.Message, message = "Invalid configuration payload." });
+                    var detail = FormatPublicErrorMessage(ex, nameof(UpdateConfig), "Invalid configuration payload.");
+                    return BadRequest(new { success = false, error = detail, message = "Invalid configuration payload." });
                 }
 
                 if (newConfig == null)
@@ -1231,7 +1267,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(UpdateConfig)) });
             }
             finally
             {
@@ -1277,7 +1313,11 @@ namespace AstraTTS.Web.Controllers
                     var configDir = Path.GetDirectoryName(Path.GetFullPath(TTSConfig.LoadedPath));
                     var primaryPath = Path.Combine(configDir ?? "", "config.template.yaml");
                     var fallbackPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.template.yaml");
-                    return StatusCode(404, new { success = false, message = $"config.template.yaml not found at {primaryPath} or {fallbackPath}." });
+                    ResolveLogger().LogWarning(
+                        "[AstraTTS.Web] config.template.yaml not found at {PrimaryPath} or {FallbackPath}.",
+                        primaryPath,
+                        fallbackPath);
+                    return StatusCode(404, new { success = false, message = "Default configuration template (config.template.yaml) was not found." });
                 }
 
                 var previousConfig = _sdk.Config.Clone();
@@ -1290,7 +1330,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(ResetConfig)) });
             }
             finally
             {
@@ -1737,7 +1777,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { success = false, message = ex.Message });
+                return StatusCode(500, new { success = false, message = FormatPublicErrorMessage(ex, nameof(SaveAndApplyConfigAsync)) });
             }
         }
 
@@ -1878,7 +1918,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { error = ex.Message });
+                return StatusCode(500, new { error = FormatPublicErrorMessage(ex, nameof(BrowseFileSystem)) });
             }
         }
 
@@ -2078,7 +2118,7 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = ex.Message });
+                return Ok(new { pythonPath, modules = (Dictionary<string, bool>?)null, error = FormatPublicErrorMessage(ex, nameof(ProbeConverterDeps), "依赖探测失败") });
             }
         }
 
@@ -2155,11 +2195,11 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return BadRequest(new { error = ex.Message, message = "Invalid path." });
+                return BadRequest(new { error = FormatPublicErrorMessage(ex, nameof(CopyFile), "Invalid path."), message = "Invalid path." });
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { error = ex.Message });
+                return StatusCode(500, new { error = FormatPublicErrorMessage(ex, nameof(CopyFile)) });
             }
         }
 
@@ -2913,7 +2953,8 @@ namespace AstraTTS.Web.Controllers
             }
             catch (Exception ex)
             {
-                await TrySendTerminalError($"Exception: {ex.Message}");
+                var errorMessage = FormatPublicErrorMessage(ex, nameof(ConverterRun));
+                await TrySendTerminalError(IsDevelopmentEnvironment() ? $"Exception: {errorMessage}" : errorMessage);
             }
             finally
             {

@@ -5,6 +5,10 @@ using AstraTTS.Web.Controllers;
 using AstraTTS.Web.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace AstraTTS.Web.Tests
 {
@@ -233,6 +237,266 @@ namespace AstraTTS.Web.Tests
             var obj = Assert.IsType<ObjectResult>(result);
             Assert.Equal(500, obj.StatusCode);
             Assert.Equal(1.0f, sdk.Config.Speed);
+        }
+
+        private sealed class FakeHostEnvironment : IHostEnvironment
+        {
+            public string EnvironmentName { get; set; } = Environments.Production;
+            public string ApplicationName { get; set; } = "AstraTTS.Web.Tests";
+            public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        }
+
+        private sealed class RecordingLogger<T> : ILogger<T>
+        {
+            public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                Entries.Add((logLevel, formatter(state, exception), exception));
+            }
+        }
+
+        private static JsonElement SerializeActionResultValue(object? value)
+        {
+            var json = JsonSerializer.Serialize(value);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.Clone();
+        }
+
+        [Fact]
+        public async Task GetStatus_DoesNotExposeHostFilesystemPaths()
+        {
+            using var ws = new TempWorkspace();
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = ws.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default", Name = "Default" } }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new ConfigurableFakeEngine(0, () => false));
+            await sdk.InitializeAsync();
+
+            var controller = CreateController(sdk);
+            var ok = Assert.IsType<OkObjectResult>(controller.GetStatus());
+            var body = SerializeActionResultValue(ok.Value);
+            var rawJson = body.GetRawText();
+
+            var modelVersion = body.GetProperty("ModelVersion").GetString();
+            Assert.Equal("v2", modelVersion);
+            Assert.DoesNotContain(ws.Root, rawJson);
+            Assert.DoesNotContain("models_v2", rawJson);
+        }
+
+        [Fact]
+        public async Task GetAvatarAndReferences_DoNotExposeAudioPathOrHostPaths()
+        {
+            using var ws = new TempWorkspace();
+            var secretAudioPath = Path.Combine(ws.Root, "secret_dir", "private_voice.wav");
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = ws.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar>
+                {
+                    new Avatar
+                    {
+                        Id = "default",
+                        Name = "Default",
+                        DefaultReferenceId = "ref1",
+                        References = new List<ReferenceAudio>
+                        {
+                            new ReferenceAudio
+                            {
+                                Id = "ref1",
+                                Name = "Calm",
+                                Text = "Hello",
+                                Language = "en",
+                                AudioPath = secretAudioPath
+                            }
+                        }
+                    }
+                }
+            };
+            using var sdk = new AstraTtsSdk(cfg, _ => new ConfigurableFakeEngine(0, () => false));
+            await sdk.InitializeAsync();
+
+            var controller = CreateController(sdk);
+
+            var avatarOk = Assert.IsType<OkObjectResult>(controller.GetAvatar("default"));
+            var avatarBody = SerializeActionResultValue(avatarOk.Value);
+            var avatarRaw = avatarBody.GetRawText();
+            var avatarRef = Assert.Single(avatarBody.GetProperty("References").EnumerateArray());
+            Assert.False(avatarRef.TryGetProperty("AudioPath", out _));
+            Assert.False(avatarRef.TryGetProperty("audioPath", out _));
+            Assert.DoesNotContain(ws.Root, avatarRaw);
+            Assert.DoesNotContain("private_voice.wav", avatarRaw);
+
+            var refsOk = Assert.IsType<OkObjectResult>(controller.GetAvatarReferences("default"));
+            var refsBody = SerializeActionResultValue(refsOk.Value);
+            var refsRaw = refsBody.GetRawText();
+            var singleRef = Assert.Single(refsBody.EnumerateArray());
+            Assert.False(singleRef.TryGetProperty("AudioPath", out _));
+            Assert.False(singleRef.TryGetProperty("audioPath", out _));
+            Assert.DoesNotContain(ws.Root, refsRaw);
+            Assert.DoesNotContain("private_voice.wav", refsRaw);
+        }
+
+        [Fact]
+        public async Task ResetConfig_WhenTemplateMissing_ReturnsGeneric404WithoutHostPaths()
+        {
+            using var ws = new TempWorkspace();
+            var cfg = new TTSConfig
+            {
+                ResourcesDir = ws.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default", Name = "Default" } }
+            };
+            cfg.Save(ws.ConfigPath);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+
+            // Ensure base directory template does not accidentally exist during this test
+            var baseTemplate = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.template.yaml");
+            string? backupPath = null;
+            if (File.Exists(baseTemplate))
+            {
+                backupPath = baseTemplate + ".bak." + Guid.NewGuid().ToString("N");
+                File.Move(baseTemplate, backupPath);
+            }
+
+            try
+            {
+                using var sdk = new AstraTtsSdk(loaded, _ => new ConfigurableFakeEngine(0, () => false));
+                await sdk.InitializeAsync();
+
+                var logger = new RecordingLogger<TtsController>();
+                var controller = new TtsController(
+                    sdk,
+                    new StreamSessionManager(),
+                    environment: new FakeHostEnvironment { EnvironmentName = Environments.Production },
+                    logger: logger)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+                };
+
+                var result = await controller.ResetConfig();
+                var obj = Assert.IsType<ObjectResult>(result);
+                Assert.Equal(404, obj.StatusCode);
+
+                var body = SerializeActionResultValue(obj.Value);
+                var message = body.GetProperty("message").GetString();
+                Assert.NotNull(message);
+                Assert.DoesNotContain(ws.Root, message);
+                Assert.DoesNotContain(AppDomain.CurrentDomain.BaseDirectory, message);
+                Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains(ws.Root));
+            }
+            finally
+            {
+                if (backupPath != null && File.Exists(backupPath))
+                    File.Move(backupPath, baseTemplate, overwrite: true);
+            }
+        }
+
+        [Theory]
+        [InlineData("Production", false, false)]
+        [InlineData(null, false, false)]
+        [InlineData("Development", true, false)]
+        [InlineData("Development", true, true)]
+        public async Task ControllerCatchBlocks_RedactExceptionsOutsideDevelopment_AndLogFullException(
+            string? environmentName,
+            bool expectRawMessage,
+            bool resolveFromRequestServices)
+        {
+            using var ws = new TempWorkspace();
+            var initial = new TTSConfig
+            {
+                ResourcesDir = ws.Root,
+                DefaultAvatarId = "default",
+                Speed = 1.0f,
+                UseEngineV2 = true,
+                PoolCapacity = 1,
+                Avatars = new List<Avatar> { new Avatar { Id = "default", Name = "Default" } }
+            };
+            initial.Save(ws.ConfigPath);
+            var loaded = TTSConfig.Load(ws.ConfigPath);
+
+            bool failLoads = false;
+            using var sdk = new AstraTtsSdk(loaded, _ => new ConfigurableFakeEngine(0, () => failLoads));
+            await sdk.InitializeAsync();
+            failLoads = true;
+
+            var logger = new RecordingLogger<TtsController>();
+            IHostEnvironment? env = environmentName == null
+                ? null
+                : new FakeHostEnvironment { EnvironmentName = environmentName };
+
+            var http = new DefaultHttpContext();
+            TtsController controller;
+            if (resolveFromRequestServices)
+            {
+                var services = new ServiceCollection();
+                if (env != null) services.AddSingleton<IHostEnvironment>(env);
+                services.AddSingleton<ILogger<TtsController>>(logger);
+                http.RequestServices = services.BuildServiceProvider();
+                controller = new TtsController(sdk, new StreamSessionManager())
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http }
+                };
+            }
+            else
+            {
+                controller = new TtsController(sdk, new StreamSessionManager(), environment: env, logger: logger)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = http }
+                };
+            }
+
+            // 1. Reload catch block
+            var reloadObj = Assert.IsType<ObjectResult>(await controller.Reload());
+            Assert.Equal(500, reloadObj.StatusCode);
+            var reloadMsg = SerializeActionResultValue(reloadObj.Value).GetProperty("message").GetString();
+
+            // 2. UpdateConfig catch block
+            var updated = sdk.Config.Clone();
+            updated.Speed = 1.5f;
+            var updateObj = Assert.IsType<ObjectResult>(await controller.UpdateConfig(JsonSerializer.SerializeToElement(updated)));
+            Assert.Equal(500, updateObj.StatusCode);
+            var updateMsg = SerializeActionResultValue(updateObj.Value).GetProperty("message").GetString();
+
+            // 3. SaveAndApplyConfigAsync catch block (via AddOrUpdateAvatar)
+            var saveObj = Assert.IsType<ObjectResult>(await controller.AddOrUpdateAvatar(new Avatar { Id = "broken", Name = "Broken" }));
+            Assert.Equal(500, saveObj.StatusCode);
+            var saveMsg = SerializeActionResultValue(saveObj.Value).GetProperty("message").GetString();
+
+            foreach (var msg in new[] { reloadMsg, updateMsg, saveMsg })
+            {
+                Assert.NotNull(msg);
+                if (expectRawMessage)
+                {
+                    Assert.Contains("Simulated reload failure", msg);
+                }
+                else
+                {
+                    Assert.Equal("An internal server error occurred.", msg);
+                    Assert.DoesNotContain("Simulated reload failure", msg);
+                }
+            }
+
+            Assert.True(logger.Entries.Count(e => e.Level == LogLevel.Error && e.Exception?.Message.Contains("Simulated reload failure") == true) >= 3);
         }
     }
 }
