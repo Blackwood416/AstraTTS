@@ -448,6 +448,99 @@ namespace AstraTTS.Tests
             }
         }
 
+        [Theory]
+        [InlineData("注意：東京です")]
+        [InlineData("注意；東京です")]
+        [InlineData("注意:東京です")]
+        [InlineData("注意;東京です")]
+        [InlineData("人々は幸せです")]
+        [InlineData("東京〜大阪です")]
+        [InlineData("人々")]
+        public void MixedLanguageG2P_JapaneseWithColonSemicolonIterationMarkAndWaveDash_RoutesAsSingleJapaneseSegment(string input)
+        {
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+
+            var res = mixed.Process(input);
+            var segments = res.Segments ?? new List<LanguageSegment>();
+
+            Assert.Single(segments);
+            Assert.Equal(PhoneLanguage.Japanese, segments[0].Language);
+            Assert.DoesNotContain("UNK", res.Phones);
+        }
+
+        [Theory]
+        [InlineData("注意：APIです")]
+        [InlineData("注意；APIです")]
+        [InlineData("注意:APIです")]
+        [InlineData("注意;APIです")]
+        [InlineData("人々はOKです")]
+        [InlineData("東京〜OKです")]
+        public void MixedLanguageG2P_MixedJapaneseEnglishWithPunctuationAndIterationMark_DoesNotTriggerThreeLanguageError(string input)
+        {
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+
+            var res = mixed.Process(input);
+            var segments = res.Segments ?? new List<LanguageSegment>();
+
+            Assert.NotEmpty(segments);
+            Assert.Contains(segments, s => s.Language == PhoneLanguage.Japanese);
+            Assert.Contains(segments, s => s.Language == PhoneLanguage.English);
+            Assert.DoesNotContain(segments, s => s.Language == PhoneLanguage.Chinese);
+            Assert.DoesNotContain("UNK", res.Phones);
+        }
+
+        [Fact]
+        public void MixedLanguageG2P_CrossLanguageWaveDash_MapsToValidCommaPhoneme()
+        {
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+
+            var split = mixed.SplitByLanguage("東京〜OKです");
+            Assert.Contains(split, s => s.segment == "〜" && s.lang == MixedLanguageG2P.Language.Punctuation);
+            Assert.DoesNotContain(split, s => s.lang == MixedLanguageG2P.Language.Chinese);
+
+            var res = mixed.Process("東京〜OKです");
+            Assert.Contains(",", res.Phones);
+            Assert.DoesNotContain("〜", res.Phones);
+            Assert.DoesNotContain("UNK", res.Phones);
+        }
+
+        [Fact]
+        public void MixedLanguageG2P_ChineseWithWaveDash_RoutesAsChineseWithoutFalseJapaneseDetection()
+        {
+            const string input = "今天天气真好〜很漂亮";
+
+            var zhEnOnly = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
+            var resZhEn = zhEnOnly.Process(input);
+            var segsZhEn = resZhEn.Segments ?? new List<LanguageSegment>();
+            Assert.Single(segsZhEn);
+            Assert.Equal(PhoneLanguage.Chinese, segsZhEn[0].Language);
+            Assert.DoesNotContain("UNK", resZhEn.Phones);
+
+            var allLangs = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+            var resAll = allLangs.Process(input);
+            var segsAll = resAll.Segments ?? new List<LanguageSegment>();
+            Assert.Single(segsAll);
+            Assert.Equal(PhoneLanguage.Chinese, segsAll[0].Language);
+            Assert.DoesNotContain("UNK", resAll.Phones);
+        }
+
+        [Theory]
+        [InlineData("会議は10:30からです")]
+        [InlineData("注意： 10:30です")]
+        [InlineData("10:30に東京です")]
+        public void MixedLanguageG2P_JapaneseTimeString_KeepsColonIntactForJapaneseTextNormalizer(string input)
+        {
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+
+            var res = mixed.Process(input);
+            var segments = res.Segments ?? new List<LanguageSegment>();
+
+            Assert.Single(segments);
+            Assert.Equal(PhoneLanguage.Japanese, segments[0].Language);
+            Assert.Contains("10時30分", segments[0].Text);
+            Assert.DoesNotContain("UNK", res.Phones);
+        }
+
         public void Dispose()
         {
             _japanese.Dispose();
