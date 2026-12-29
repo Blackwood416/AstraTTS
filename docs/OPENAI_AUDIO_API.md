@@ -76,13 +76,19 @@ with client.audio.speech.with_streaming_response.create(
 
 ## 鉴权
 
-在 `config.yaml` 配置 `OpenAIApiKey`（默认空）：
+在 `config.yaml` 配置 `OpenAIApiKey`（或通过环境变量 `ASTRATTS_OPENAI_API_KEY` 覆盖，默认空）：
 
-- 为空/未配置：`/v1/*` 不鉴权，保持向后兼容（首次访问打印一次警告）。
-- 非空：`/v1/audio/speech` 与 `/v1/models` 需要 `Authorization: Bearer <OpenAIApiKey>` 或
-  `X-Api-Key: <OpenAIApiKey>`；缺失/错误返回 **401**、`WWW-Authenticate: Bearer` 和 OpenAI 错误格式
-  `{ "error": { "message": ..., "type": "invalid_request_error", "param": null, "code": "invalid_api_key" } }`。
-- 管理端点仍由 `EnableAdminEndpoints` / `AdminApiKey` 独立保护，互不影响。
+- **密钥优先级与回退**：
+  - `OpenAIApiKey` 非空时，要求使用 `OpenAIApiKey`（此时不接受 `TtsApiKey`）。
+  - `OpenAIApiKey` 为空时，自动回退使用 `TtsApiKey`（`ASTRATTS_TTS_API_KEY`）。
+  - 当 `EnableAdminEndpoints=true` 且 `AdminApiKey` 非空时，同时接受有效的 `AdminApiKey`。
+  - 以上任一生效密钥存在时，`/v1/audio/speech`、`/v1/models` 与 `/v1/models/{model}` 需要通过 `Authorization: Bearer <key>`、`X-Api-Key: <key>` 或 `X-Admin-Key: <key>` 传递密钥；缺失或错误返回 **401**、`WWW-Authenticate: Bearer` 和 OpenAI 错误格式
+    `{ "error": { "message": ..., "type": "invalid_request_error", "param": null, "code": "invalid_api_key" } }`。
+- **未配置任何密钥（`OpenAIApiKey`、`TtsApiKey` 与启用的 `AdminApiKey` 均为空）**：
+  - 仅放行本机直连回环请求（`127.0.0.1` / `::1` 且不含代理转发头），并在首次访问时打印一次警告。
+  - 非回环请求或携带 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` / `X-Original-For` / `X-Original-Proto` 的反代转发请求一律返回 **403**（无 `WWW-Authenticate` 头）与 OpenAI 错误格式
+    `{ "error": { "message": ..., "type": "invalid_request_error", "param": null, "code": null } }`。
+- 管理端点仍由 `EnableAdminEndpoints` / `AdminApiKey` 独立保护；当 `EnableAdminEndpoints=false` 时，`/v1/*` 也不会接受 `AdminApiKey`。
 
 ## 说明与限制
 

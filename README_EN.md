@@ -231,7 +231,7 @@ After starting, open this computer's LAN IP address in the browser on another de
 | Variable | Description | Precedence & Behavior |
 | :--- | :--- | :--- |
 | `ASTRATTS_ADMIN_API_KEY` | Admin endpoint API key (used by WebUI and `/api/tts/*` admin endpoints) | When non-empty (trimmed), overrides `AdminApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_ADMIN_API_KEY` > `config.yaml` `AdminApiKey` > empty (direct loopback only; Docker bridge, LAN, and proxy-forwarded requests receive HTTP 403). |
-| `ASTRATTS_OPENAI_API_KEY` | API key for OpenAI-compatible endpoints (`/v1/audio/speech`, `/v1/models`) | When non-empty (trimmed), overrides `OpenAIApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_OPENAI_API_KEY` > `config.yaml` `OpenAIApiKey` > empty (unauthenticated). |
+| `ASTRATTS_OPENAI_API_KEY` | API key for OpenAI-compatible endpoints (`/v1/audio/speech`, `/v1/models`) | When non-empty (trimmed), overrides `OpenAIApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_OPENAI_API_KEY` > `config.yaml` `OpenAIApiKey` > fallback to `TtsApiKey` (and `AdminApiKey` when `EnableAdminEndpoints=true`) > empty (direct loopback only; Docker bridge, LAN, and proxy-forwarded requests receive HTTP 403). |
 | `ASTRATTS_CONFIG` | Path to the configuration file (auto-created with defaults if missing) | Precedence: CLI `-c` / `--config` > `ASTRATTS_CONFIG` > `./config.yaml` / `./config.json` (current working directory) > `<AppDir>/config.yaml` / `<AppDir>/config.json`. |
 | `ASTRATTS_PORT` | Fallback loopback port (integer `1-65535`, binds `http://127.0.0.1:<port>`) | Precedence: CLI `--urls` > `ASPNETCORE_URLS` (note: the Docker image sets `ASPNETCORE_URLS=http://+:5000`) > `ASTRATTS_PORT` > ASP.NET Core default (`http://localhost:5000`). |
 
@@ -411,7 +411,7 @@ Inference:
 # Admin endpoint security (optional)
 EnableAdminEndpoints: true    # false disables /config, avatar writes, fs/*, converter/*
 AdminApiKey: ""               # when set, require Authorization: Bearer <key> or X-Admin-Key: <key>
-OpenAIApiKey: ""              # when set, /v1/* requires Authorization: Bearer <key> or X-Api-Key: <key>
+OpenAIApiKey: ""              # when set, /v1/* requires Bearer / X-Api-Key / X-Admin-Key; falls back to TtsApiKey (and enabled AdminApiKey); direct loopback only if all empty
 # AllowedBrowseRoots:          # allowed roots for fs/browse (unset = unrestricted)
 #   - "resources"
 # ConverterPython: ""         # custom converter Python path (must be whitelisted)

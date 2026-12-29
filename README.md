@@ -233,7 +233,7 @@ docker build --target full \
 | 环境变量 | 说明 | 优先级与行为 |
 | :--- | :--- | :--- |
 | `ASTRATTS_ADMIN_API_KEY` | 管理端点 API Key（用于 WebUI 及 `/api/tts/*` 管理接口鉴权） | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `AdminApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_ADMIN_API_KEY` > `config.yaml` 中的 `AdminApiKey` > 留空（仅允许本机直连回环地址，Docker 网桥/局域网/代理转发请求返回 HTTP 403）。 |
-| `ASTRATTS_OPENAI_API_KEY` | OpenAI 兼容端点（`/v1/audio/speech`、`/v1/models`）API Key | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `OpenAIApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_OPENAI_API_KEY` > `config.yaml` 中的 `OpenAIApiKey` > 留空（不鉴权）。 |
+| `ASTRATTS_OPENAI_API_KEY` | OpenAI 兼容端点（`/v1/audio/speech`、`/v1/models`）API Key | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `OpenAIApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_OPENAI_API_KEY` > `config.yaml` 中的 `OpenAIApiKey` > 回退 `TtsApiKey`（及启用管理端点时的 `AdminApiKey`） > 均留空时仅允许本机直连回环地址（Docker 网桥/局域网/代理转发请求返回 HTTP 403）。 |
 | `ASTRATTS_CONFIG` | 指定配置文件路径（不存在时自动创建默认配置） | 优先级：CLI `-c` / `--config` > `ASTRATTS_CONFIG` > 当前工作目录 `./config.yaml` / `./config.json` > 程序目录 `<AppDir>/config.yaml` / `<AppDir>/config.json`。 |
 | `ASTRATTS_PORT` | 回退监听端口（合法整数 `1-65535`，绑定为 `http://127.0.0.1:<port>`） | 优先级：CLI `--urls` > `ASPNETCORE_URLS`（注：Docker 镜像默认设置 `ASPNETCORE_URLS=http://+:5000`） > `ASTRATTS_PORT` > ASP.NET Core 默认值（`http://localhost:5000`）。 |
 
@@ -410,7 +410,7 @@ Inference:
 # 管理端点安全（可选）
 EnableAdminEndpoints: true    # false 时禁用 /config、avatars 写、fs/*、converter/*
 AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-Admin-Key: <key>
-OpenAIApiKey: ""              # 非空时 /v1/* 需 Authorization: Bearer <key> 或 X-Api-Key: <key>
+OpenAIApiKey: ""              # 非空时 /v1/* 需 Bearer / X-Api-Key / X-Admin-Key；留空回退 TtsApiKey（及启用时的 AdminApiKey），全空仅放行直连回环
 # AllowedBrowseRoots:          # fs/browse 允许的根目录白名单（不配 = 不限制）
 #   - "resources"
 # ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）
