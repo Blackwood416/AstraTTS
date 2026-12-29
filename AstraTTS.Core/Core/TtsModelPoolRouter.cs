@@ -425,20 +425,27 @@ namespace AstraTTS.Core.Core
             if (!string.IsNullOrWhiteSpace(avatar.ModelId))
             {
                 bool useV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
-                string modelId = avatar.ModelId!.Trim();
+                string modelId = ValidateModelIdForEngine(avatar.ModelId!.Trim(), useV2);
                 return (BuildRouteKey(useV2, modelId), modelId, useV2);
             }
 
             bool candidateUseV2 = avatar.UseEngineV2 ?? _config.UseEngineV2;
             string candidateBaseDir = candidateUseV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
-            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(candidateBaseDir, avatar.Id)))
+            if (!string.IsNullOrEmpty(avatar.Id))
             {
-                return (BuildRouteKey(candidateUseV2, avatar.Id), avatar.Id, candidateUseV2);
+                if (!ResourcePathSecurity.IsValidResourceId(avatar.Id))
+                    throw new TtsValidationException($"无效的音色 ID '{avatar.Id}'。");
+
+                if (ResourcePathSecurity.TryResolveResourceDirectory(candidateBaseDir, avatar.Id, out var candidateDir, out _)
+                    && Directory.Exists(candidateDir))
+                {
+                    return (BuildRouteKey(candidateUseV2, avatar.Id), avatar.Id, candidateUseV2);
+                }
             }
 
             // 次级音色未设置 ModelId 且无专属模型目录：继承默认音色的路由（若未显式覆盖 UseEngineV2，一并继承其引擎版本）。
             bool resolvedUseV2 = avatar.UseEngineV2 ?? defaultRoute.UseEngineV2;
-            string resolvedModelId = defaultRoute.ModelId;
+            string resolvedModelId = ValidateModelIdForEngine(defaultRoute.ModelId, resolvedUseV2);
             return (BuildRouteKey(resolvedUseV2, resolvedModelId), resolvedModelId, resolvedUseV2);
         }
 
@@ -448,20 +455,35 @@ namespace AstraTTS.Core.Core
             bool useV2 = defaultAvatar?.UseEngineV2 ?? _config.UseEngineV2;
             string modelId = defaultAvatar != null
                 ? ResolveModelId(defaultAvatar, useV2, _config.DefaultAvatarId)
-                : _config.DefaultAvatarId;
+                : ValidateModelIdForEngine(_config.DefaultAvatarId, useV2);
             return (BuildRouteKey(useV2, modelId), modelId, useV2);
         }
 
         private string ResolveModelId(Avatar avatar, bool useV2, string fallbackModelId)
         {
             if (!string.IsNullOrWhiteSpace(avatar.ModelId))
-                return avatar.ModelId!.Trim();
+                return ValidateModelIdForEngine(avatar.ModelId!.Trim(), useV2);
 
             string baseDir = useV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
-            if (!string.IsNullOrEmpty(avatar.Id) && Directory.Exists(Path.Combine(baseDir, avatar.Id)))
-                return avatar.Id;
+            if (!string.IsNullOrEmpty(avatar.Id))
+            {
+                if (!ResourcePathSecurity.IsValidResourceId(avatar.Id))
+                    throw new TtsValidationException($"无效的音色 ID '{avatar.Id}'。");
 
-            return fallbackModelId;
+                if (ResourcePathSecurity.TryResolveResourceDirectory(baseDir, avatar.Id, out var avatarDir, out _)
+                    && Directory.Exists(avatarDir))
+                    return avatar.Id;
+            }
+
+            return ValidateModelIdForEngine(fallbackModelId, useV2);
+        }
+
+        private string ValidateModelIdForEngine(string modelId, bool useV2)
+        {
+            string baseDir = useV2 ? _config.ModelsV2BaseDir : _config.ModelsV1BaseDir;
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out _, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+            return modelId;
         }
 
         private static string BuildRouteKey(bool useV2, string modelId)
@@ -712,6 +734,10 @@ namespace AstraTTS.Core.Core
         /// </summary>
         internal static TTSConfig CreatePoolConfig(TTSConfig source, string modelId, bool useEngineV2)
         {
+            string baseDir = useEngineV2 ? source.ModelsV2BaseDir : source.ModelsV1BaseDir;
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out _, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+
             return new TTSConfig
             {
                 ResourcesDir = source.ResourcesDir,

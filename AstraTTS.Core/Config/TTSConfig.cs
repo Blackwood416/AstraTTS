@@ -62,12 +62,19 @@ namespace AstraTTS.Core.Config
         /// <summary>
         /// 获取指定 Avatar 的 V1 模型目录
         /// </summary>
-        public string GetModelsV1Dir(string avatarId) => Path.Combine(ModelsV1BaseDir, avatarId);
+        public string GetModelsV1Dir(string avatarId) => ResolveModelDir(ModelsV1BaseDir, avatarId);
 
         /// <summary>
         /// 获取指定 Avatar 的 V2 模型目录
         /// </summary>
-        public string GetModelsV2Dir(string avatarId) => Path.Combine(ModelsV2BaseDir, avatarId);
+        public string GetModelsV2Dir(string avatarId) => ResolveModelDir(ModelsV2BaseDir, avatarId);
+
+        private static string ResolveModelDir(string baseDir, string modelId)
+        {
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(baseDir, modelId, out var resolvedDir, out var error))
+                throw new TtsValidationException($"无效的模型目录 ID: {error}");
+            return resolvedDir;
+        }
 
         /// <summary>
         /// 运行时模型目录 ID 覆盖（仅由多模型路由器按池设置，不持久化到配置文件）。
@@ -668,8 +675,20 @@ namespace AstraTTS.Core.Config
 
         [JsonIgnore]
         [YamlIgnore]
-        public string? CustomDictFullPath =>
-            string.IsNullOrEmpty(G2P.CustomDictPath) ? null : Path.Combine(SharedDir, G2P.CustomDictPath);
+        public string? CustomDictFullPath
+        {
+            get
+            {
+                var customDictPath = G2P?.CustomDictPath;
+                if (string.IsNullOrWhiteSpace(customDictPath))
+                    return null;
+
+                if (!ResourcePathSecurity.TryResolveRelativePathWithinRoot(customDictPath, SharedDir, out var resolved, out var error))
+                    throw new TtsValidationException($"无效的自定义词典路径 (G2P.CustomDictPath): {error}");
+
+                return resolved;
+            }
+        }
 
         // ============================================================
         // Web 管理端点安全

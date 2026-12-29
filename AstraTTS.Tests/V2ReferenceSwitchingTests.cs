@@ -148,9 +148,9 @@ namespace AstraTTS.Tests
                     TtsEngineV2.ResolveReferenceAudioPath(config, avatar, missing));
                 Assert.Contains("chenxing", ex.Message);
                 Assert.Contains("missing", ex.Message);
-                Assert.DoesNotContain(tempRoot, ex.Message);
-                Assert.DoesNotContain("missing.wav", ex.Message);
-                Assert.DoesNotContain("references", ex.Message);
+                Assert.DoesNotContain(tempRoot, ex.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("missing.wav", ex.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("references", ex.Message, StringComparison.OrdinalIgnoreCase);
             }
             finally
             {
@@ -270,9 +270,9 @@ namespace AstraTTS.Tests
                 var ex = Assert.Throws<TtsValidationException>(() => engine.EnsureReference(null, null));
                 Assert.Contains("chenxing", ex.Message);
                 Assert.Contains("default", ex.Message);
-                Assert.DoesNotContain(tempRoot, ex.Message);
-                Assert.DoesNotContain("missing.wav", ex.Message);
-                Assert.DoesNotContain("references", ex.Message);
+                Assert.DoesNotContain(tempRoot, ex.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("missing.wav", ex.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("references", ex.Message, StringComparison.OrdinalIgnoreCase);
             }
             finally
             {

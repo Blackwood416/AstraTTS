@@ -1,191 +1,194 @@
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+
 namespace AstraTTS.Web.Services
 {
     /// <summary>
     /// 管理端点的路径与标识符校验辅助方法。纯静态、无副作用，便于单元测试。
+    /// 资源 ID 与符号链接感知的根目录约束委托给 <see cref="ResourcePathSecurity"/>。
     /// </summary>
     public static class WebInputValidation
     {
-        public const int MaxResourceIdLength = 128;
+        public const int MaxResourceIdLength = ResourcePathSecurity.MaxResourceIdLength;
 
         /// <summary>
-        /// 校验 avatarId / referenceId / 目标目录 ID：仅允许 [A-Za-z0-9_.-]+，
+        /// 校验 avatarId / referenceId / modelId / 目标目录 ID：仅允许 [A-Za-z0-9_.-]+，
         /// 拒绝空值、路径分隔符、".." 以及单独的 "."。
         /// </summary>
-        public static bool IsValidResourceId(string? id)
-        {
-            if (string.IsNullOrEmpty(id) || id.Length > MaxResourceIdLength) return false;
-            if (id == "." || id == ".." || id.Contains("..", StringComparison.Ordinal)) return false;
-            foreach (char c in id)
-            {
-                bool allowed = (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9')
-                    || c == '_' || c == '-' || c == '.';
-                if (!allowed) return false;
-            }
-            return true;
-        }
+        public static bool IsValidResourceId(string? id) => ResourcePathSecurity.IsValidResourceId(id);
 
         /// <summary>
-        /// 判断已解析的路径是否位于根目录之内（含根目录本身）。
-        /// 比较前对两侧执行 Path.GetFullPath，解析已存在路径中的符号链接/目录联接（realpath），
-        /// 并使用目录分隔符边界避免 "resources_evil" 误判。
-        /// Windows 下大小写不敏感，其它平台大小写敏感。
+        /// 判断已解析的路径是否位于根目录之内（含根目录本身，含符号链接解析）。
         /// </summary>
-        public static bool IsPathWithinRoot(string? path, string? root)
-        {
-            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root)) return false;
-            try
-            {
-                var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-                var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-                if (!IsLexicallyWithin(fullPath, fullRoot)) return false;
-
-                // 词法检查通过后继续解析符号链接，防止 root 内的链接指向外部目录。
-                var realPath = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullPath, 0));
-                var realRoot = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullRoot, 0));
-                return IsLexicallyWithin(realPath, realRoot);
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
-                                           or IOException or UnauthorizedAccessException)
-            {
-                return false;
-            }
-        }
+        public static bool IsPathWithinRoot(string? path, string? root) => ResourcePathSecurity.IsPathWithinRoot(path, root);
 
         /// <summary>
         /// 判断两个路径在规范化并解析符号链接后是否指向同一位置。
         /// Windows 与 macOS 下按大小写不敏感比较，其它平台大小写敏感。
         /// </summary>
-        public static bool IsSamePath(string? pathA, string? pathB) =>
-            IsSamePath(pathA, pathB, OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
+        public static bool IsSamePath(string? pathA, string? pathB) => ResourcePathSecurity.IsSamePath(pathA, pathB);
 
         /// <summary>
         /// 判断两个路径在规范化并解析符号链接后是否指向同一位置（显式指定是否忽略大小写，便于跨平台单元测试）。
         /// </summary>
-        public static bool IsSamePath(string? pathA, string? pathB, bool ignoreCase)
-        {
-            if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB)) return false;
-            try
-            {
-                var comparison = ignoreCase
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-
-                var fullA = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pathA));
-                var fullB = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pathB));
-                if (string.Equals(fullA, fullB, comparison)) return true;
-
-                var realA = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullA, 0));
-                var realB = Path.TrimEndingDirectorySeparator(ResolveRealPath(fullB, 0));
-                return string.Equals(realA, realB, comparison);
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
-                                           or IOException or UnauthorizedAccessException)
-            {
-                return false;
-            }
-        }
-
-        private static bool IsLexicallyWithin(string fullPath, string fullRoot)
-        {
-            var comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-
-            if (string.Equals(fullPath, fullRoot, comparison)) return true;
-
-            // 根目录（如 "/" 或 "C:\"）保留尾部分隔符；其余补一个分隔符再比较前缀。
-            var rootWithSeparator = fullRoot.EndsWith(Path.DirectorySeparatorChar)
-                || fullRoot.EndsWith(Path.AltDirectorySeparatorChar)
-                ? fullRoot
-                : fullRoot + Path.DirectorySeparatorChar;
-
-            return fullPath.StartsWith(rootWithSeparator, comparison);
-        }
-
-        /// <summary>
-        /// 逐段解析绝对路径中的符号链接/目录联接（已存在段），不存在的尾部保持词法拼接。
-        /// 最多跟随 32 层链接，超过则抛出 IOException 由调用方拒绝。
-        /// </summary>
-        private static string ResolveRealPath(string fullPath, int depth)
-        {
-            if (depth > 32) throw new IOException("Too many symbolic links in path.");
-
-            string? pathRoot = Path.GetPathRoot(fullPath);
-            if (string.IsNullOrEmpty(pathRoot)) return fullPath;
-
-            string current = pathRoot;
-            string remainder = fullPath.Substring(pathRoot.Length);
-            var segments = remainder.Split(
-                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
-                StringSplitOptions.RemoveEmptyEntries);
-
-            foreach (var segment in segments)
-            {
-                string next = Path.Combine(current, segment);
-                string? linkTarget = TryGetLinkTarget(next);
-                if (linkTarget != null)
-                {
-                    string targetFull = Path.IsPathRooted(linkTarget)
-                        ? linkTarget
-                        : Path.Combine(Path.GetDirectoryName(next) ?? current, linkTarget);
-                    current = ResolveRealPath(Path.GetFullPath(targetFull), depth + 1);
-                }
-                else
-                {
-                    current = next;
-                }
-            }
-
-            return Path.GetFullPath(current);
-        }
-
-        private static string? TryGetLinkTarget(string path)
-        {
-            FileSystemInfo? info = null;
-            try
-            {
-                var attributes = File.GetAttributes(path);
-                if ((attributes & FileAttributes.Directory) != 0)
-                    info = new DirectoryInfo(path);
-                else
-                    info = new FileInfo(path);
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException
-                                           or IOException or UnauthorizedAccessException)
-            {
-                return null;
-            }
-
-            if (info.LinkTarget == null) return null;
-            try
-            {
-                var final = info.ResolveLinkTarget(returnFinalTarget: true);
-                return final?.FullName ?? info.LinkTarget;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // 损坏/悬空链接：仍返回其字面目标，交给上层按目标路径做包含判断。
-                return info.LinkTarget;
-            }
-        }
+        public static bool IsSamePath(string? pathA, string? pathB, bool ignoreCase) =>
+            ResourcePathSecurity.IsSamePath(pathA, pathB, ignoreCase);
 
         /// <summary>路径字符串是否包含 NUL 字符。</summary>
-        public static bool ContainsNullChar(string? value) => value != null && value.Contains('\0');
+        public static bool ContainsNullChar(string? value) => ResourcePathSecurity.ContainsNullChar(value);
 
         /// <summary>
         /// 路径是否包含 ".." 段（同时识别 '/' 与 '\' 两种分隔符，跨平台安全）。
         /// </summary>
-        public static bool HasTraversalSegment(string? path)
+        public static bool HasTraversalSegment(string? path) => ResourcePathSecurity.HasTraversalSegment(path);
+
+        /// <summary>
+        /// 集中校验通过 HTTP 提交的完整配置中的资源 ID 与路径字段，确保所有路径严格约束在 ResourcesDir 之内。
+        /// </summary>
+        public static bool TryValidateConfigForMutation(TTSConfig? config, out string? error)
         {
-            if (string.IsNullOrEmpty(path)) return false;
-            var segments = path.Split('/', '\\');
-            foreach (var segment in segments)
+            error = null;
+            if (config == null)
             {
-                if (segment == "..") return true;
+                error = "Configuration payload is empty.";
+                return false;
             }
-            return false;
+
+            if (!IsValidResourceId(config.DefaultAvatarId))
+            {
+                error = "DefaultAvatarId may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+                return false;
+            }
+
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV1BaseDir, config.DefaultAvatarId, out _, out _)
+                || !ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV2BaseDir, config.DefaultAvatarId, out _, out _))
+            {
+                error = "DefaultAvatarId resolves outside the configured model directory.";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(config.G2P?.CustomDictPath))
+            {
+                if (!ResourcePathSecurity.TryResolveRelativePathWithinRoot(config.G2P!.CustomDictPath, config.SharedDir, out _, out var dictError))
+                {
+                    error = $"Invalid G2P.CustomDictPath: {dictError}";
+                    return false;
+                }
+            }
+
+            if (config.Avatars != null)
+            {
+                foreach (var avatar in config.Avatars)
+                {
+                    if (!TryValidateAvatarForMutation(avatar, config, out error))
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 集中校验通过 HTTP 添加/更新的 Avatar（含 Id、ModelId、DefaultReferenceId 与全部 References）。
+        /// </summary>
+        public static bool TryValidateAvatarForMutation(Avatar? avatar, TTSConfig config, out string? error)
+        {
+            error = null;
+            if (avatar == null)
+            {
+                error = "Avatar body is required.";
+                return false;
+            }
+
+            if (!IsValidResourceId(avatar.Id))
+            {
+                error = "Avatar ID is required and may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+                return false;
+            }
+
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(config.AvatarsDir, avatar.Id, out _, out _))
+            {
+                error = "Avatar directory resolves outside AvatarsDir.";
+                return false;
+            }
+
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV1BaseDir, avatar.Id, out _, out _)
+                || !ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV2BaseDir, avatar.Id, out _, out _))
+            {
+                error = "Avatar model directory resolves outside the configured model directory.";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(avatar.ModelId))
+            {
+                var trimmedModelId = avatar.ModelId.Trim();
+                if (!IsValidResourceId(trimmedModelId))
+                {
+                    error = "ModelId may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+                    return false;
+                }
+
+                if (!ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV1BaseDir, trimmedModelId, out _, out _)
+                    || !ResourcePathSecurity.TryResolveResourceDirectory(config.ModelsV2BaseDir, trimmedModelId, out _, out _))
+                {
+                    error = "ModelId resolves outside the configured model directory.";
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(avatar.DefaultReferenceId)
+                && !IsValidResourceId(avatar.DefaultReferenceId))
+            {
+                error = "DefaultReferenceId may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+                return false;
+            }
+
+            if (avatar.References != null)
+            {
+                foreach (var reference in avatar.References)
+                {
+                    if (!TryValidateReferenceForMutation(avatar.Id, reference, config, out error))
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 集中校验通过 HTTP 添加/更新的 ReferenceAudio（含 avatarId、reference.Id 与 AudioPath 相对路径约束）。
+        /// </summary>
+        public static bool TryValidateReferenceForMutation(string? avatarId, ReferenceAudio? reference, TTSConfig config, out string? error)
+        {
+            error = null;
+            if (!IsValidResourceId(avatarId))
+            {
+                error = "Invalid avatar ID.";
+                return false;
+            }
+
+            if (!ResourcePathSecurity.TryResolveResourceDirectory(config.AvatarsDir, avatarId, out _, out _))
+            {
+                error = "Avatar directory resolves outside AvatarsDir.";
+                return false;
+            }
+
+            if (reference == null || !IsValidResourceId(reference.Id))
+            {
+                error = "Reference IDs may only contain letters, digits, '_', '-', '.' (no path separators or '..').";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(reference.AudioPath))
+            {
+                if (!ResourcePathSecurity.TryResolveReferenceAudioPath(config.AvatarsDir, avatarId, reference.AudioPath, out _, out var audioError))
+                {
+                    error = $"Invalid reference AudioPath: {audioError}";
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
