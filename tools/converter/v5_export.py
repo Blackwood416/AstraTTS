@@ -736,20 +736,16 @@ def _check(name, ref, got, tol=2e-3, subgraph=None, precision=None):
 
 
 # ---------------------------------------------------------------------------
-# custom GPT checkpoint validation & ONNX template injection
+# custom GPT checkpoint validation, strict ONNX injection & ORT parity checks
 # ---------------------------------------------------------------------------
 EXPECTED_GPT_SYMBOL_COUNT = 732
-MIN_GPT_MATCH_RATIO = 0.95
 GPT_KEY_PREFIXES = ("t2s_model", "t2s_model.model", "model")
 GPT_LAYERS = 24
-_UNSUPPORTED_QUANTIZED_ONNX_OPS = frozenset({
-    "QLinearMatMul",
-    "QLinearConv",
-    "QLinearAdd",
-    "QLinearGlobalAveragePool",
-    "ConvInteger",
-})
-_QUANTIZED_ONNX_OPS = frozenset({"MatMulInteger", "DynamicQuantizeLinear"}) | _UNSUPPORTED_QUANTIZED_ONNX_OPS
+GPT_HIDDEN = 512
+GPT_HEADS = 16
+GPT_HEAD_DIM = 32
+GPT_TOP_K = 50
+GPT_PARITY_TOL = 5e-3
 
 
 def _load_gpt_checkpoint(path: str, *, allow_unsafe_pickle: bool = False) -> dict:
@@ -859,314 +855,16 @@ def _validate_gpt_symbols(gpt_raw: dict, sovits_ckpt: dict | None, templates: Pa
     return gpt_symbols
 
 
-def _is_quantized_onnx_graph(model) -> bool:
-    for node in model.graph.node:
-        if node.op_type in _QUANTIZED_ONNX_OPS:
-            return True
-    for init in model.graph.initializer:
-        if init.name.endswith("_quantized"):
-            return True
-    return False
-
-
-def _lookup_state_dict_tensor(name: str, state_dict: dict, key_prefixes: tuple[str, ...] = GPT_KEY_PREFIXES):
-    if name in state_dict:
-        return state_dict[name]
-    for p in key_prefixes:
-        candidate = f"{p}.{name}"
-        if candidate in state_dict:
-            return state_dict[candidate]
-        if name.startswith(f"{p}."):
-            candidate = name[len(p) + 1:]
-            if candidate in state_dict:
-                return state_dict[candidate]
-    return None
-
-
-def _build_gpt_matmul_weight_map(graph, is_encoder: bool) -> dict[str, str]:
-    """Map anonymous ONNX MatMul weight initializers to PyTorch T2S state_dict parameter names."""
-    node_to_param: dict[str, str] = {
-        "/ar_predict_layer/MatMul": "t2s_model.model.ar_predict_layer.weight",
-    }
-    if is_encoder:
-        node_to_param["/bert_proj/MatMul"] = "t2s_model.model.bert_proj.weight"
-
-    for n in range(GPT_LAYERS):
-        base = f"t2s_model.model.h.layers.{n}"
-        mm_base = 6 * n
-        in_proj_node = "/MatMul" if n == 0 else f"/MatMul_{mm_base}"
-        node_to_param[in_proj_node] = f"{base}.self_attn.in_proj_weight"
-        node_to_param[f"/MatMul_{mm_base + 3}"] = f"{base}.self_attn.out_proj.weight"
-        node_to_param[f"/MatMul_{mm_base + 4}"] = f"{base}.linear1.weight"
-        node_to_param[f"/MatMul_{mm_base + 5}"] = f"{base}.linear2.weight"
-
-    init_map: dict[str, str] = {}
-    for node in graph.node:
-        if node.op_type == "MatMul" and node.name in node_to_param and len(node.input) >= 2:
-            init_map[node.input[1]] = node_to_param[node.name]
-    return init_map
-
-
-def _inject_quantized_gpt_step_weights(
-    model,
-    template_name: str,
-    state_dict: dict,
-) -> tuple[set[str], int]:
-    """Re-quantize all 97 MatMulInteger linear projections in a quantized gpt_step.onnx graph."""
-    import numpy as np
-    from onnx import TensorProto, numpy_helper
-
-    converter_dir = str(Path(__file__).resolve().parent)
-    if converter_dir not in sys.path:
-        sys.path.insert(0, converter_dir)
-    from gpt_step_safetensors import get_linear_mappings, symmetric_per_channel_quantize_int8
-
-    initializers = {init.name: init for init in model.graph.initializer}
-    nodes_by_op_name = {(node.op_type, node.name): node for node in model.graph.node}
-    mappings = get_linear_mappings(quantized=True)
-    expected_node_names = {node_name for node_name, *_ in mappings}
-
-    extra_mmi = sorted(
-        node.name
-        for node in model.graph.node
-        if node.op_type == "MatMulInteger" and node.name not in expected_node_names
-    )
-    if extra_mmi:
-        raise ValueError(
-            f"{template_name} 包含未映射的 MatMulInteger 节点: {extra_mmi[:5]}"
-        )
-
-    handled_inits: set[str] = set()
-    quantized_matched = 0
-
-    for node_name, _out_prefix, pt_key, expected_in, expected_out in mappings:
-        node = nodes_by_op_name.get(("MatMulInteger", node_name))
-        if node is None:
-            raise ValueError(f"{template_name} 缺少期望的 MatMulInteger 节点: {node_name}")
-        if len(node.input) < 2:
-            raise ValueError(f"{template_name} 节点 {node_name} 缺少权重输入")
-        q_name = node.input[1]
-        if not q_name.endswith("_quantized"):
-            raise ValueError(f"{template_name} 节点 {node_name} 的量化权重名不符合约定: {q_name}")
-        base = q_name[: -len("_quantized")]
-        scale_name = base + "_scale"
-        zp_name = base + "_zero_point"
-        missing_q = [n for n in (q_name, scale_name, zp_name) if n not in initializers]
-        if missing_q:
-            raise ValueError(
-                f"{template_name} 节点 {node_name} 缺少量化 initializer: {missing_q}"
-            )
-
-        q_init = initializers[q_name]
-        scale_init = initializers[scale_name]
-        zp_init = initializers[zp_name]
-
-        if q_init.data_type != TensorProto.INT8:
-            raise ValueError(
-                f"{template_name} 量化权重类型不支持 ({q_name}): 期望 INT8，实际 data_type={q_init.data_type}"
-            )
-        q_dims = tuple(q_init.dims)
-        expected_shape = (expected_in, expected_out)
-        if q_dims != expected_shape:
-            raise ValueError(
-                f"{template_name} 模板量化权重形状异常 ({q_name}): 期望 {expected_shape}，实际 {q_dims}"
-            )
-        if scale_init.data_type != TensorProto.FLOAT or tuple(scale_init.dims) != (expected_out,):
-            raise ValueError(
-                f"{template_name} 量化 scale 形状或类型异常 ({scale_name}): "
-                f"期望 FP32 {(expected_out,)}，实际 data_type={scale_init.data_type} shape={tuple(scale_init.dims)}"
-            )
-        existing_zp = numpy_helper.to_array(zp_init)
-        if existing_zp.size != expected_out or bool(np.any(existing_zp != 0)):
-            raise ValueError(
-                f"{template_name} 量化 zero_point 不支持非对称量化 ({zp_name}): "
-                f"仅支持全零对称每通道 zero_point（期望元素数 {expected_out}）"
-            )
-
-        matched_tensor = _lookup_state_dict_tensor(pt_key, state_dict)
-        if matched_tensor is None:
-            raise ValueError(
-                f"{template_name} 缺少量化权重对应的 checkpoint 参数: {pt_key} (节点 {node_name})"
-            )
-
-        arr = matched_tensor.numpy() if hasattr(matched_tensor, "numpy") else np.asarray(matched_tensor)
-        if arr.ndim != 2:
-            raise ValueError(
-                f"{template_name} 权重维度异常 ({q_name} <- {pt_key}): 期望 2D，实际 {list(arr.shape)}"
-            )
-        w_in_out = np.ascontiguousarray(arr.T, dtype=np.float32)
-        if tuple(w_in_out.shape) != expected_shape:
-            raise ValueError(
-                f"{template_name} 权重形状不匹配 ({q_name} <- {pt_key}): "
-                f"模板期望 {list(expected_shape)}，checkpoint 转置后为 {list(w_in_out.shape)}"
-            )
-        if not np.isfinite(w_in_out).all():
-            raise ValueError(f"{template_name} 权重包含 NaN/Inf: {q_name}")
-
-        q_arr, scale_arr = symmetric_per_channel_quantize_int8(w_in_out)
-        zp_arr = np.zeros(existing_zp.shape, dtype=existing_zp.dtype)
-
-        q_init.CopyFrom(numpy_helper.from_array(q_arr, name=q_name))
-        scale_init.CopyFrom(numpy_helper.from_array(scale_arr, name=scale_name))
-        zp_init.CopyFrom(numpy_helper.from_array(zp_arr, name=zp_name))
-
-        handled_inits.update((q_name, scale_name, zp_name))
-        quantized_matched += 1
-
-    extra_q_inits = sorted(
-        name
-        for name in initializers
-        if name.endswith("_quantized") and name not in handled_inits
-    )
-    if extra_q_inits:
-        raise ValueError(
-            f"{template_name} 包含未映射的量化权重 initializer: {extra_q_inits[:5]}"
-        )
-
-    return handled_inits, quantized_matched
-
-
-def _inject_gpt_onnx(
-    template_onnx_path: Path,
-    state_dict: dict,
-    is_encoder: bool,
-    min_match_ratio: float = MIN_GPT_MATCH_RATIO,
-):
-    import numpy as np
-    import onnx
-    from onnx import TensorProto, numpy_helper
-
-    if not template_onnx_path.is_file():
-        raise FileNotFoundError(f"模板 GPT ONNX 不存在: {template_onnx_path}")
-
-    model = onnx.load(str(template_onnx_path), load_external_data=False)
-    unsupported_ops = sorted({
-        node.op_type for node in model.graph.node if node.op_type in _UNSUPPORTED_QUANTIZED_ONNX_OPS
-    })
-    if unsupported_ops:
-        raise ValueError(
-            f"模板 {template_onnx_path.name} 包含不支持的量化算子 {unsupported_ops}；"
-            "仅支持未量化 FP32 模板或对称每通道 INT8 MatMulInteger gpt_step.onnx 模板。"
-        )
-
-    has_matmul_integer = any(node.op_type == "MatMulInteger" for node in model.graph.node)
-    if is_encoder:
-        if _is_quantized_onnx_graph(model):
-            raise ValueError(
-                f"模板 {template_onnx_path.name} 已是 INT8 量化图，无法注入自定义 GPT 权重；"
-                "gpt_encoder.onnx 仅支持未量化的 FP32 模板。"
-            )
-    elif not has_matmul_integer and _is_quantized_onnx_graph(model):
-        raise ValueError(
-            f"模板 {template_onnx_path.name} 包含量化节点或权重但缺少 MatMulInteger 节点，"
-            "无法重打包 INT8 权重；请提供标准 MatMulInteger INT8 或 FP32 模板。"
-        )
-
-    handled_quant_inits: set[str] = set()
-    quantized_matched = 0
-    if not is_encoder and has_matmul_integer:
-        handled_quant_inits, quantized_matched = _inject_quantized_gpt_step_weights(
-            model, template_onnx_path.name, state_dict
-        )
-        matmul_map: dict[str, str] = {}
-    else:
-        matmul_map = _build_gpt_matmul_weight_map(model.graph, is_encoder=is_encoder)
-
-    total_float_inits = 0
-    matched = 0
-    missing: list[str] = []
-
-    for init in model.graph.initializer:
-        if init.name in handled_quant_inits:
-            continue
-        if init.data_type != TensorProto.FLOAT:
-            continue
-        total_float_inits += 1
-        init_name = init.name
-        transpose_2d = False
-
-        matched_tensor = _lookup_state_dict_tensor(init_name, state_dict)
-        if matched_tensor is None and init_name in matmul_map:
-            mapped_name = matmul_map[init_name]
-            matched_tensor = _lookup_state_dict_tensor(mapped_name, state_dict)
-            transpose_2d = True
-
-        if matched_tensor is None:
-            missing.append(init_name)
-            continue
-
-        if hasattr(matched_tensor, "numpy"):
-            tensor = matched_tensor
-            if hasattr(tensor, "detach"):
-                tensor = tensor.detach()
-            if hasattr(tensor, "cpu"):
-                tensor = tensor.cpu()
-            if str(getattr(tensor, "dtype", "")) in ("torch.bfloat16", "bfloat16") and hasattr(tensor, "float"):
-                tensor = tensor.float()
-            arr = tensor.numpy()
-        else:
-            arr = np.asarray(matched_tensor)
-        if transpose_2d and arr.ndim == 2:
-            arr = arr.T
-
-        init_shape = list(init.dims)
-        if init_shape and list(arr.shape) != init_shape:
-            if not transpose_2d and arr.ndim == 2 and list(arr.T.shape) == init_shape:
-                arr = arr.T
-            else:
-                raise ValueError(
-                    f"{template_onnx_path.name} 权重形状不匹配 ({init_name}): "
-                    f"模板期望 {init_shape}，checkpoint 提供 {list(arr.shape)}"
-                )
-
-        arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
-        if not np.isfinite(arr_f32).all():
-            raise ValueError(f"{template_onnx_path.name} 权重包含 NaN/Inf: {init_name}")
-
-        new_init = numpy_helper.from_array(arr_f32, name=init_name)
-        init.CopyFrom(new_init)
-        matched += 1
-
-    if total_float_inits == 0:
-        raise ValueError(f"模板 {template_onnx_path.name} 不包含任何 FP32 权重 initializer")
-
-    match_ratio = matched / total_float_inits
-    if quantized_matched > 0:
-        log.info(
-            "  自定义 GPT 注入校验 %s: INT8 线性层 %d 个, FP32 权重 %d/%d (%.1f%%)",
-            template_onnx_path.name, quantized_matched, matched, total_float_inits, match_ratio * 100.0,
-        )
-    else:
-        log.info(
-            "  自定义 GPT 注入校验 %s: 匹配 %d/%d (%.1f%%)",
-            template_onnx_path.name, matched, total_float_inits, match_ratio * 100.0,
-        )
-    if match_ratio < min_match_ratio:
-        sample = missing[:5]
-        raise ValueError(
-            f"{template_onnx_path.name} 权重匹配率过低: {matched}/{total_float_inits} "
-            f"({match_ratio * 100:.1f}% < {min_match_ratio * 100:.1f}%)，"
-            f"未匹配示例: {sample}"
-        )
-
-    total_all = total_float_inits + quantized_matched * 3
-    matched_all = matched + quantized_matched * 3
-    ratio_all = matched_all / total_all
-    stats = {"matched": matched_all, "total": total_all, "ratio": ratio_all}
-    if quantized_matched > 0:
-        stats["quantized_matched"] = quantized_matched
-    return model, stats
-
-
 def prepare_custom_gpt(
     gpt_path: str,
     templates_dir: str | None,
     sovits_ckpt: dict | None = None,
-    min_match_ratio: float = MIN_GPT_MATCH_RATIO,
     *,
     allow_unsafe_pickle: bool = False,
 ) -> dict:
     """Validate custom GPT checkpoint and inject weights into template graphs in memory."""
+    from _onnx_weight_injector import inject_weights_into_model
+
     if not templates_dir:
         raise ValueError("使用 --gpt 注入自定义 GPT 权重时必须提供 --templates（包含 gpt_encoder.onnx / gpt_step.onnx）")
 
@@ -1178,20 +876,372 @@ def prepare_custom_gpt(
     gpt_sd = _extract_gpt_state_dict(gpt_raw)
     gpt_symbols = _validate_gpt_symbols(gpt_raw, sovits_ckpt, templates)
 
-    enc_model, enc_stats = _inject_gpt_onnx(
-        templates / "gpt_encoder.onnx", gpt_sd, is_encoder=True, min_match_ratio=min_match_ratio
+    enc_model, enc_stats = inject_weights_into_model(
+        templates / "gpt_encoder.onnx",
+        gpt_sd,
+        key_prefixes=GPT_KEY_PREFIXES,
+        graph_kind="gpt_encoder",
+        reject_quantized=True,
     )
-    step_model, step_stats = _inject_gpt_onnx(
-        templates / "gpt_step.onnx", gpt_sd, is_encoder=False, min_match_ratio=min_match_ratio
+    log.info(
+        "  自定义 GPT 注入校验 gpt_encoder.onnx: 匹配 %d/%d (100.0%%, anonymous=%d)",
+        enc_stats["matched"],
+        enc_stats["total"],
+        enc_stats["anonymous_matched"],
+    )
+    step_model, step_stats = inject_weights_into_model(
+        templates / "gpt_step.onnx",
+        gpt_sd,
+        key_prefixes=GPT_KEY_PREFIXES,
+        graph_kind="gpt_step",
+        reject_quantized=False,
+    )
+    log.info(
+        "  自定义 GPT 注入校验 gpt_step.onnx: 匹配 %d/%d (100.0%%, anonymous=%d, quantized=%d)",
+        step_stats["matched"],
+        step_stats["total"],
+        step_stats["anonymous_matched"],
+        step_stats["quantized_matched"],
     )
     return {
         "gpt_path": gpt_path,
         "gpt_symbols": gpt_symbols,
+        "gpt_sd": gpt_sd,
         "encoder_model": enc_model,
         "step_model": step_model,
         "encoder_stats": enc_stats,
         "step_stats": step_stats,
     }
+
+
+def _gpt_sinusoidal_position_table(max_pos: int, hidden: int = GPT_HIDDEN):
+    import math
+    import torch
+
+    position = torch.arange(0, max_pos, dtype=torch.float32).unsqueeze(1)
+    div_term = torch.exp(
+        torch.arange(0, hidden, 2, dtype=torch.float32) * (-math.log(10000.0) / hidden)
+    )
+    pe = torch.zeros(max_pos, hidden, dtype=torch.float32)
+    pe[:, 0::2] = torch.sin(position * div_term)
+    pe[:, 1::2] = torch.cos(position * div_term)
+    return pe
+
+
+def _require_gpt_tensor(gpt_sd: dict, key: str):
+    import torch
+    from _onnx_weight_injector import _lookup_state_dict
+
+    _found, val = _lookup_state_dict(gpt_sd, key, GPT_KEY_PREFIXES)
+    if val is None:
+        raise ValueError(f"GPT checkpoint 缺少 PyTorch 参考推理所需权重: {key!r}")
+    if isinstance(val, torch.Tensor):
+        return val.detach().cpu().to(dtype=torch.float32)
+    return torch.as_tensor(val, dtype=torch.float32)
+
+
+def _gpt_pytorch_reference_encoder(gpt_sd: dict, phoneme_ids, prompts, bert_feature):
+    """Pure PyTorch FP32 reference forward pass for gpt_encoder.onnx."""
+    import math
+    import torch
+    import torch.nn.functional as F
+
+    t_len = int(phoneme_ids.shape[1])
+    p_len = int(prompts.shape[1])
+    total_len = t_len + p_len
+    pe = _gpt_sinusoidal_position_table(max(t_len, p_len, 16), GPT_HIDDEN)
+
+    text_alpha = _require_gpt_tensor(gpt_sd, "ar_text_position.alpha")
+    audio_alpha = _require_gpt_tensor(gpt_sd, "ar_audio_position.alpha")
+    text_emb_w = _require_gpt_tensor(gpt_sd, "ar_text_embedding.word_embeddings.weight")
+    audio_emb_w = _require_gpt_tensor(gpt_sd, "ar_audio_embedding.word_embeddings.weight")
+    bert_proj_w = _require_gpt_tensor(gpt_sd, "bert_proj.weight")
+    bert_proj_b = _require_gpt_tensor(gpt_sd, "bert_proj.bias")
+    predict_w = _require_gpt_tensor(gpt_sd, "ar_predict_layer.weight")
+
+    text_h = (
+        F.embedding(phoneme_ids, text_emb_w)
+        + F.linear(bert_feature.transpose(1, 2), bert_proj_w, bert_proj_b)
+        + text_alpha * pe[:t_len].unsqueeze(0)
+    )
+    audio_h = (
+        F.embedding(prompts, audio_emb_w)
+        + audio_alpha * pe[:p_len].unsqueeze(0)
+    )
+    h = torch.cat([text_h, audio_h], dim=1)  # [1, L, 512]
+
+    # Mask: text queries [0..T-1] attend to text keys [0..T-1];
+    # audio queries [T..L-1] attend causally to [0..q].
+    attn_mask = torch.full((total_len, total_len), float("-inf"), dtype=torch.float32)
+    attn_mask[:t_len, :t_len] = 0.0
+    for q_idx in range(t_len, total_len):
+        attn_mask[q_idx, : q_idx + 1] = 0.0
+
+    scale = 1.0 / math.sqrt(GPT_HEAD_DIM)
+    k_layers = []
+    v_layers = []
+
+    for n in range(GPT_LAYERS):
+        base = f"h.layers.{n}"
+        in_proj_w = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.in_proj_weight")
+        in_proj_b = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.in_proj_bias")
+        out_proj_w = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.out_proj.weight")
+        out_proj_b = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.out_proj.bias")
+        lin1_w = _require_gpt_tensor(gpt_sd, f"{base}.linear1.weight")
+        lin1_b = _require_gpt_tensor(gpt_sd, f"{base}.linear1.bias")
+        lin2_w = _require_gpt_tensor(gpt_sd, f"{base}.linear2.weight")
+        lin2_b = _require_gpt_tensor(gpt_sd, f"{base}.linear2.bias")
+        norm1_w = _require_gpt_tensor(gpt_sd, f"{base}.norm1.weight")
+        norm1_b = _require_gpt_tensor(gpt_sd, f"{base}.norm1.bias")
+        norm2_w = _require_gpt_tensor(gpt_sd, f"{base}.norm2.weight")
+        norm2_b = _require_gpt_tensor(gpt_sd, f"{base}.norm2.bias")
+
+        qkv = F.linear(h, in_proj_w, in_proj_b)
+        q, k, v = qkv.split(GPT_HIDDEN, dim=-1)
+        k_layers.append(k)
+        v_layers.append(v)
+
+        qh = q.view(1, total_len, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+        kh = k.view(1, total_len, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+        vh = v.view(1, total_len, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+
+        scores = torch.matmul(qh, kh.transpose(-2, -1)) * scale + attn_mask
+        probs = torch.softmax(scores, dim=-1)
+        attn = torch.matmul(probs, vh).transpose(1, 2).contiguous().view(1, total_len, GPT_HIDDEN)
+
+        h = F.layer_norm(h + F.linear(attn, out_proj_w, out_proj_b), (GPT_HIDDEN,), norm1_w, norm1_b, eps=1e-5)
+        ff = F.linear(F.relu(F.linear(h, lin1_w, lin1_b)), lin2_w, lin2_b)
+        h = F.layer_norm(h + ff, (GPT_HIDDEN,), norm2_w, norm2_b, eps=1e-5)
+
+    logits = F.linear(h[:, -1, :], predict_w)
+    topk_vals, topk_idx = torch.topk(logits, k=GPT_TOP_K, dim=-1)
+    k_cache = torch.stack(k_layers, dim=0)  # [24, 1, L, 512]
+    v_cache = torch.stack(v_layers, dim=0)  # [24, 1, L, 512]
+    return topk_vals, topk_idx, k_cache, v_cache
+
+
+def _gpt_pytorch_reference_step(gpt_sd: dict, samples, k_cache, v_cache, x_len: int, y_len: int, idx: int):
+    """Pure PyTorch FP32 reference forward pass for one autoregressive gpt_step.onnx step."""
+    import math
+    import torch
+    import torch.nn.functional as F
+
+    pos = int(y_len) + int(idx)
+    write_pos = int(x_len) + int(y_len) + int(idx)
+    pe = _gpt_sinusoidal_position_table(pos + 2, GPT_HIDDEN)
+
+    audio_alpha = _require_gpt_tensor(gpt_sd, "ar_audio_position.alpha")
+    audio_emb_w = _require_gpt_tensor(gpt_sd, "ar_audio_embedding.word_embeddings.weight")
+    predict_w = _require_gpt_tensor(gpt_sd, "ar_predict_layer.weight")
+
+    h = F.embedding(samples, audio_emb_w) + audio_alpha * pe[pos : pos + 1].unsqueeze(0)  # [1, 1, 512]
+
+    scale = 1.0 / math.sqrt(GPT_HEAD_DIM)
+    k_new_layers = []
+    v_new_layers = []
+
+    for n in range(GPT_LAYERS):
+        base = f"h.layers.{n}"
+        in_proj_w = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.in_proj_weight")
+        in_proj_b = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.in_proj_bias")
+        out_proj_w = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.out_proj.weight")
+        out_proj_b = _require_gpt_tensor(gpt_sd, f"{base}.self_attn.out_proj.bias")
+        lin1_w = _require_gpt_tensor(gpt_sd, f"{base}.linear1.weight")
+        lin1_b = _require_gpt_tensor(gpt_sd, f"{base}.linear1.bias")
+        lin2_w = _require_gpt_tensor(gpt_sd, f"{base}.linear2.weight")
+        lin2_b = _require_gpt_tensor(gpt_sd, f"{base}.linear2.bias")
+        norm1_w = _require_gpt_tensor(gpt_sd, f"{base}.norm1.weight")
+        norm1_b = _require_gpt_tensor(gpt_sd, f"{base}.norm1.bias")
+        norm2_w = _require_gpt_tensor(gpt_sd, f"{base}.norm2.weight")
+        norm2_b = _require_gpt_tensor(gpt_sd, f"{base}.norm2.bias")
+
+        qkv = F.linear(h, in_proj_w, in_proj_b)
+        q, k_new, v_new = qkv.split(GPT_HIDDEN, dim=-1)
+        k_new_layers.append(k_new[:, 0, :])
+        v_new_layers.append(v_new[:, 0, :])
+
+        k_full = torch.cat([k_cache[n, :, :write_pos, :], k_new], dim=1)
+        v_full = torch.cat([v_cache[n, :, :write_pos, :], v_new], dim=1)
+        valid_len = write_pos + 1
+
+        qh = q.view(1, 1, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+        kh = k_full.view(1, valid_len, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+        vh = v_full.view(1, valid_len, GPT_HEADS, GPT_HEAD_DIM).transpose(1, 2)
+
+        scores = torch.matmul(qh, kh.transpose(-2, -1)) * scale
+        probs = torch.softmax(scores, dim=-1)
+        attn = torch.matmul(probs, vh).transpose(1, 2).contiguous().view(1, 1, GPT_HIDDEN)
+
+        h = F.layer_norm(h + F.linear(attn, out_proj_w, out_proj_b), (GPT_HIDDEN,), norm1_w, norm1_b, eps=1e-5)
+        ff = F.linear(F.relu(F.linear(h, lin1_w, lin1_b)), lin2_w, lin2_b)
+        h = F.layer_norm(h + ff, (GPT_HIDDEN,), norm2_w, norm2_b, eps=1e-5)
+
+    logits = F.linear(h[:, 0, :], predict_w)
+    topk_vals, topk_idx = torch.topk(logits, k=GPT_TOP_K, dim=-1)
+    k_new_all = torch.stack(k_new_layers, dim=0)  # [24, 1, 512]
+    v_new_all = torch.stack(v_new_layers, dim=0)  # [24, 1, 512]
+    return topk_vals, topk_idx, k_new_all, v_new_all
+
+
+def _verify_custom_gpt_ort_parity(
+    enc_path: Path | str,
+    step_path: Path | str,
+    gpt_sd: dict,
+    reports: dict,
+    *,
+    precision: str = "fp32",
+) -> None:
+    """Run ONNX Runtime parity checks on custom gpt_encoder.onnx and gpt_step.onnx against PyTorch."""
+    import numpy as np
+    import torch
+
+    log.info("自定义 GPT (gpt_encoder.onnx / gpt_step.onnx) ORT / PyTorch 数值对齐检查")
+    rng = np.random.default_rng(1234)
+    t_len = 6
+    p_len = 4
+    total_len = t_len + p_len
+
+    phoneme_ids_np = np.array([[1, 17, 42, 105, 312, 700]], dtype=np.int64)
+    prompts_np = np.array([[3, 25, 128, 512]], dtype=np.int64)
+    bert_np = (rng.standard_normal((1, 1024, t_len)).astype(np.float32)) * 0.25
+
+    enc_sess = _ort_session(str(enc_path))
+    enc_raw = enc_sess.run(
+        None,
+        {
+            "phoneme_ids": phoneme_ids_np,
+            "prompts": prompts_np,
+            "bert_feature": bert_np,
+        },
+    )
+    enc_out = {out.name: val for out, val in zip(enc_sess.get_outputs(), enc_raw)}
+    for required_out in ("topk_values", "k_cache", "v_cache"):
+        if required_out not in enc_out:
+            raise AssertionError(f"gpt_encoder.onnx 缺少必需输出: {required_out!r}")
+
+    with torch.inference_mode():
+        ref_enc_topk, _ref_enc_idx, ref_k_cache, ref_v_cache = _gpt_pytorch_reference_encoder(
+            gpt_sd,
+            torch.from_numpy(phoneme_ids_np),
+            torch.from_numpy(prompts_np),
+            torch.from_numpy(bert_np),
+        )
+
+    got_enc_topk = np.asarray(enc_out["topk_values"], dtype=np.float32)
+    ref_enc_topk_np = ref_enc_topk.numpy()
+    if ref_enc_topk_np.size == got_enc_topk.size and ref_enc_topk_np.shape != got_enc_topk.shape:
+        ref_enc_topk_np = ref_enc_topk_np.reshape(got_enc_topk.shape)
+    reports["gpt_encoder_topk_values"] = _check(
+        "gpt_enc_topk",
+        ref_enc_topk_np,
+        got_enc_topk,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_encoder.onnx",
+        precision=precision,
+    )
+
+    got_enc_k = np.asarray(enc_out["k_cache"], dtype=np.float32)[:, :, :total_len, :]
+    got_enc_v = np.asarray(enc_out["v_cache"], dtype=np.float32)[:, :, :total_len, :]
+    reports["gpt_encoder_k_cache"] = _check(
+        "gpt_enc_k",
+        ref_k_cache.numpy(),
+        got_enc_k,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_encoder.onnx",
+        precision=precision,
+    )
+    reports["gpt_encoder_v_cache"] = _check(
+        "gpt_enc_v",
+        ref_v_cache.numpy(),
+        got_enc_v,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_encoder.onnx",
+        precision=precision,
+    )
+
+    step_sess = _ort_session(str(step_path))
+    cache_len = int(enc_out["k_cache"].shape[2])
+    for inp in step_sess.get_inputs():
+        if inp.name == "k_cache" and len(inp.shape) >= 3 and isinstance(inp.shape[2], int) and inp.shape[2] > 0:
+            cache_len = inp.shape[2]
+            break
+    if cache_len <= total_len:
+        cache_len = total_len + 4
+
+    k_in = np.zeros((GPT_LAYERS, 1, cache_len, GPT_HIDDEN), dtype=np.float32)
+    v_in = np.zeros((GPT_LAYERS, 1, cache_len, GPT_HIDDEN), dtype=np.float32)
+    k_in[:, :, :total_len, :] = ref_k_cache.numpy()
+    v_in[:, :, :total_len, :] = ref_v_cache.numpy()
+
+    samples_np = np.array([[42]], dtype=np.int64)
+    x_len_np = np.array([t_len], dtype=np.int64)
+    y_len_np = np.array([p_len], dtype=np.int64)
+    idx_np = np.array([0], dtype=np.int64)
+
+    step_raw = step_sess.run(
+        None,
+        {
+            "samples": samples_np,
+            "k_cache": k_in,
+            "v_cache": v_in,
+            "x_len": x_len_np,
+            "y_len": y_len_np,
+            "idx": idx_np,
+        },
+    )
+    step_out = {out.name: val for out, val in zip(step_sess.get_outputs(), step_raw)}
+    if "topk_values" not in step_out:
+        raise AssertionError("gpt_step.onnx 缺少必需输出: 'topk_values'")
+
+    with torch.inference_mode():
+        ref_step_topk, _ref_step_idx, ref_k_new, ref_v_new = _gpt_pytorch_reference_step(
+            gpt_sd,
+            torch.from_numpy(samples_np),
+            torch.from_numpy(k_in),
+            torch.from_numpy(v_in),
+            t_len,
+            p_len,
+            0,
+        )
+
+    got_step_topk = np.asarray(step_out["topk_values"], dtype=np.float32)
+    ref_step_topk_np = ref_step_topk.numpy()
+    if ref_step_topk_np.size == got_step_topk.size and ref_step_topk_np.shape != got_step_topk.shape:
+        ref_step_topk_np = ref_step_topk_np.reshape(got_step_topk.shape)
+    reports["gpt_step_topk_values"] = _check(
+        "gpt_step_topk",
+        ref_step_topk_np,
+        got_step_topk,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_step.onnx",
+        precision=precision,
+    )
+
+    if "k_new" in step_out and "v_new" in step_out:
+        got_k_new = np.asarray(step_out["k_new"], dtype=np.float32)
+        got_v_new = np.asarray(step_out["v_new"], dtype=np.float32)
+    elif "k_cache_new" in step_out and "v_cache_new" in step_out:
+        got_k_new = np.asarray(step_out["k_cache_new"], dtype=np.float32)[:, :, total_len, :]
+        got_v_new = np.asarray(step_out["v_cache_new"], dtype=np.float32)[:, :, total_len, :]
+    else:
+        raise AssertionError("gpt_step.onnx 缺少必需的 K/V 输出（k_new/v_new 或 k_cache_new/v_cache_new）")
+
+    reports["gpt_step_k_new"] = _check(
+        "gpt_step_k",
+        ref_k_new.numpy(),
+        got_k_new,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_step.onnx",
+        precision=precision,
+    )
+    reports["gpt_step_v_new"] = _check(
+        "gpt_step_v",
+        ref_v_new.numpy(),
+        got_v_new,
+        tol=GPT_PARITY_TOL,
+        subgraph="gpt_step.onnx",
+        precision=precision,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1480,6 +1530,18 @@ def export_v5(
                 "cfm_cond.onnx", "vocoder_48k.onnx", "v5_frontend.onnx"))
             log.info("  子图总体积: %.1f -> %.1f MB", total_before / 1048576, total_after / 1048576)
 
+        # ---------------- custom GPT ONNX (saved before ORT verification) ----------------
+        gpt_enc_out = None
+        gpt_step_out = None
+        if prepared_gpt is not None:
+            import onnx
+
+            gpt_enc_out = stage_dir / "gpt_encoder.onnx"
+            gpt_step_out = stage_dir / "gpt_step.onnx"
+            onnx.save(prepared_gpt["encoder_model"], str(gpt_enc_out))
+            onnx.save(prepared_gpt["step_model"], str(gpt_step_out))
+            log.info("已写入自定义 GPT 子图: %s, %s", gpt_enc_out.name, gpt_step_out.name)
+
         # ---------------- numeric verification against PyTorch ----------------
         if verify:
             log.info("ORT / PyTorch 数值对齐检查")
@@ -1585,17 +1647,24 @@ def export_v5(
                         "audio", ra.numpy(), ga, tol=5e-3, subgraph="vocoder_48k.onnx", precision=precision)
                 del voc_sess
 
-        # ---------------- custom GPT ONNX ----------------
-        if prepared_gpt is not None:
-            import onnx
-
-            enc_out = stage_dir / "gpt_encoder.onnx"
-            step_out = stage_dir / "gpt_step.onnx"
-            onnx.save(prepared_gpt["encoder_model"], str(enc_out))
-            onnx.save(prepared_gpt["step_model"], str(step_out))
-            log.info("已写入自定义 GPT 子图: %s, %s", enc_out.name, step_out.name)
+            if prepared_gpt is not None and gpt_enc_out is not None and gpt_step_out is not None:
+                _verify_custom_gpt_ort_parity(
+                    gpt_enc_out,
+                    gpt_step_out,
+                    prepared_gpt["gpt_sd"],
+                    reports,
+                    precision=precision,
+                )
 
         # ---------------- config.json ----------------
+        gpt_injection_stats = (
+            {
+                "gpt_encoder": prepared_gpt["encoder_stats"],
+                "gpt_step": prepared_gpt["step_stats"],
+            }
+            if prepared_gpt is not None
+            else None
+        )
         write_config(
             stage_dir,
             ckpt,
@@ -1609,6 +1678,7 @@ def export_v5(
             gpt_path=gpt_path,
             verify=verify,
             wrapper_reports=wrapper_reports,
+            gpt_injection_stats=gpt_injection_stats,
         )
 
         # ---------------- shared base models ----------------
@@ -1739,7 +1809,8 @@ V5_META = {
 def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: str,
                  vocoder_path: str, reports: dict, precision: str = "fp32",
                  fp16_summary: dict | None = None, gpt_path: str | None = None,
-                 verify: bool = True, wrapper_reports: dict | None = None) -> dict:
+                 verify: bool = True, wrapper_reports: dict | None = None,
+                 gpt_injection_stats: dict | None = None) -> dict:
     import hashlib
 
     def sha256(path, limit=None):
@@ -1796,6 +1867,21 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
                     "gpt_source": "custom",
                     "gpt": os.path.basename(gpt_path),
                     "gpt_sha256": sha256(gpt_path),
+                    **(
+                        {
+                            "gpt_injected_tensors": {
+                                comp: {
+                                    "matched": int(st.get("matched", 0)),
+                                    "total": int(st.get("total", 0)),
+                                    "anonymous_matched": int(st.get("anonymous_matched", 0)),
+                                }
+                                for comp, st in gpt_injection_stats.items()
+                                if isinstance(st, dict)
+                            }
+                        }
+                        if gpt_injection_stats
+                        else {}
+                    ),
                 }
                 if gpt_path
                 else {"gpt_source": "shared_template"}

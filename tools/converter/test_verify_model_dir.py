@@ -713,6 +713,94 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertIn("numeric_check.vocoder_60", joined)
         self.assertIn("numeric_check.encp_ge", joined)
 
+    def test_v5_custom_gpt_requires_gpt_parity_keys(self) -> None:
+        core_v5_nc = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+        }
+        custom_gpt_nc = {
+            **core_v5_nc,
+            "gpt_encoder_topk_values": 1.0e-5,
+            "gpt_encoder_k_cache": 1.2e-5,
+            "gpt_step_topk_values": 2.0e-5,
+            "gpt_step_k_new": 1.8e-5,
+        }
+
+        # 1. shared_template does NOT require gpt_encoder / gpt_step parity keys in strict mode.
+        cfg_shared = make_v5_config()
+        cfg_shared["export_options"]["verified"] = True
+        cfg_shared["export_options"]["weights"] = {"gpt_source": "shared_template"}
+        cfg_shared["export_options"]["numeric_check"] = dict(core_v5_nc)
+        shared_dir = make_model_dir(self.root / "v5_shared_gpt", "v5", config=cfg_shared)
+        shared_rep = self._verify(shared_dir, strict=True)
+        self.assertTrue(shared_rep["valid"], shared_rep["errors"])
+        self.assertEqual(shared_rep["files"]["config.json"]["warnings"], [])
+
+        # 2. custom GPT with valid gpt_encoder_* and gpt_step_* parity keys passes strict mode.
+        cfg_custom_ok = make_v5_config()
+        cfg_custom_ok["export_options"]["verified"] = True
+        cfg_custom_ok["export_options"]["weights"] = {"gpt_source": "custom", "gpt": "speaker.ckpt"}
+        cfg_custom_ok["export_options"]["numeric_check"] = dict(custom_gpt_nc)
+        custom_ok_dir = make_model_dir(self.root / "v5_custom_gpt_ok", "v5", config=cfg_custom_ok)
+        custom_ok_rep = self._verify(custom_ok_dir, strict=True)
+        self.assertTrue(custom_ok_rep["valid"], custom_ok_rep["errors"])
+        self.assertIn("gpt_encoder", custom_ok_rep["files"]["config.json"]["ort_parity_subgraphs"])
+        self.assertIn("gpt_step", custom_ok_rep["files"]["config.json"]["ort_parity_subgraphs"])
+
+        # 3. custom GPT missing gpt_encoder or gpt_step warns in non-strict and fails in strict mode.
+        for missing_name, keys_to_drop in (
+            ("gpt_encoder", ("gpt_encoder_topk_values", "gpt_encoder_k_cache")),
+            ("gpt_step", ("gpt_step_topk_values", "gpt_step_k_new")),
+        ):
+            cfg_miss = make_v5_config()
+            cfg_miss["export_options"]["verified"] = True
+            cfg_miss["export_options"]["weights"] = {"gpt_source": "custom", "gpt": "speaker.ckpt"}
+            cfg_miss["export_options"]["numeric_check"] = {
+                k: v for k, v in custom_gpt_nc.items() if k not in keys_to_drop
+            }
+            miss_dir = make_model_dir(self.root / f"v5_custom_gpt_missing_{missing_name}", "v5", config=cfg_miss)
+
+            non_strict_rep = self._verify(miss_dir, strict=False)
+            self.assertTrue(non_strict_rep["valid"], non_strict_rep["errors"])
+            self.assertTrue(
+                any(
+                    "missing V5 ONNX Runtime parity keys" in w and missing_name in w
+                    for w in non_strict_rep["warnings"]
+                ),
+                non_strict_rep["warnings"],
+            )
+
+            strict_rep = self._verify(miss_dir, strict=True)
+            self.assertFalse(strict_rep["valid"])
+            self.assertTrue(
+                any(
+                    "missing V5 ONNX Runtime parity keys" in e and missing_name in e
+                    for e in strict_rep["errors"]
+                ),
+                strict_rep["errors"],
+            )
+
+        # 4. custom GPT with out-of-tolerance (> 5e-3) GPT parity value fails even in non-strict mode.
+        cfg_bad_tol = make_v5_config()
+        cfg_bad_tol["export_options"]["verified"] = True
+        cfg_bad_tol["export_options"]["weights"] = {"gpt_source": "custom", "gpt": "speaker.ckpt"}
+        cfg_bad_tol["export_options"]["numeric_check"] = {
+            **custom_gpt_nc,
+            "gpt_encoder_topk_values": 0.02,
+        }
+        bad_tol_dir = make_model_dir(self.root / "v5_custom_gpt_bad_tol", "v5", config=cfg_bad_tol)
+        bad_tol_rep = self._verify(bad_tol_dir, strict=False)
+        self.assertFalse(bad_tol_rep["valid"])
+        self.assertTrue(
+            any("numeric_check.gpt_encoder_topk_values" in e for e in bad_tol_rep["errors"]),
+            bad_tol_rep["errors"],
+        )
+
     def test_allow_unverified_export_and_native_forwarding(self) -> None:
         import native_safetensors
 

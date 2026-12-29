@@ -642,6 +642,7 @@ namespace AstraTTS.Web.Tests
         public async Task Speech_ClientCancellationMidStream_TerminatesPredictStreamAndKillsFfmpegWithZeroLeakedSlots()
         {
             var firstOutputFlushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waitingForSecondChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var streamCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var abortCts = new CancellationTokenSource();
 
@@ -650,6 +651,7 @@ namespace AstraTTS.Web.Tests
                 yield return new float[128];
                 try
                 {
+                    waitingForSecondChunk.TrySetResult();
                     await Task.Delay(Timeout.Infinite, ct);
                 }
                 finally
@@ -734,8 +736,10 @@ namespace AstraTTS.Web.Tests
                 StreamFormat = "sse"
             });
 
-            // Wait until first SSE delta has already been flushed to the client
+            // Wait until first SSE delta has already been flushed to the client and the writer
+            // task has resumed PredictStreamAsync past chunk 1 into the second-chunk wait.
             await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await waitingForSecondChunk.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             // Read child PID
             int childPid = -1;
