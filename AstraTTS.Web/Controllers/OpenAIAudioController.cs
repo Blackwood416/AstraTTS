@@ -190,14 +190,22 @@ namespace AstraTTS.Web.Controllers
             {
                 try
                 {
+                    _ffmpegLimiter.ThrowIfQueueFull();
                     ffmpegPsi = _ffmpegProcessStartInfoFactory != null
                         ? _ffmpegProcessStartInfoFactory(StreamingResampler24k.TargetSampleRate, format)
                         : BuildFfmpegStartInfo(StreamingResampler24k.TargetSampleRate, format, FfmpegLocator);
+                }
+                catch (TtsQueueFullException ex)
+                {
+                    if (Response.HasStarted) return new EmptyResult();
+                    Response.Headers.RetryAfter = ex.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                    return OpenAIError(429, ex.Message, "rate_limit_error", null);
                 }
                 catch (FfmpegUnavailableException ex)
                 {
                     _logger.LogError(ex, "[OpenAI Audio] ffmpeg unavailable for format {Format}", format);
                     return OpenAIError(500, ex.Message, OpenAIErrorResponses.ServerError, "response_format");
+
                 }
             }
 
@@ -426,6 +434,7 @@ namespace AstraTTS.Web.Controllers
                     : OpenAIErrorResponses.GenericServerErrorMessage;
                 return OpenAIError(500, message, OpenAIErrorResponses.ServerError, null);
             }
+
         }
 
         internal static string? ResolveVoice(string? voice, AstraTTS.Core.Config.TTSConfig cfg)
