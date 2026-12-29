@@ -9,16 +9,20 @@ public sealed class VulkanRuntime : IDisposable
     public VulkanContext Context { get; }
     public VulkanPipelineCache PipelineCache { get; }
     public VulkanOperatorLibrary Ops { get; }
-    /// <summary>Serializes Vulkan model execution across shared engine instances (single command buffer/graph recorder).</summary>
+    /// <summary>Priority-aware execution scheduler serializing Vulkan model execution across shared engine instances.</summary>
+    public VulkanExecutionScheduler Scheduler { get; }
+    /// <summary>Legacy unprioritized lock retained for compatibility; model backends use <see cref="Scheduler"/>.</summary>
     public object ExecutionLock { get; } = new();
     private int _disposed;
     internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    public VulkanRuntime(VulkanContext context, VulkanPipelineCache cache, VulkanOperatorLibrary ops)
+    public VulkanRuntime(VulkanContext context, VulkanPipelineCache cache, VulkanOperatorLibrary ops,
+        int maxConsecutiveHigh = VulkanExecutionScheduler.DefaultMaxConsecutiveHigh)
     {
         Context = context;
         PipelineCache = cache;
         Ops = ops;
+        Scheduler = new VulkanExecutionScheduler(maxConsecutiveHigh);
     }
 
     public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false, bool allowSoftwareDevice = false)
@@ -41,12 +45,14 @@ public sealed class VulkanRuntime : IDisposable
         }
     }
 
-    internal static VulkanRuntime CreateForTest(VulkanDeviceInfo deviceInfo)
-        => new VulkanRuntime(VulkanContext.CreateForTest(deviceInfo), null!, null!);
+    internal static VulkanRuntime CreateForTest(VulkanDeviceInfo deviceInfo,
+        int maxConsecutiveHigh = VulkanExecutionScheduler.DefaultMaxConsecutiveHigh)
+        => new VulkanRuntime(VulkanContext.CreateForTest(deviceInfo), null!, null!, maxConsecutiveHigh);
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { Scheduler.Dispose(); } catch { }
         try { Ops?.Dispose(); } catch { }
         try { PipelineCache?.Dispose(); } catch { }
         try { Context?.Dispose(); } catch { }

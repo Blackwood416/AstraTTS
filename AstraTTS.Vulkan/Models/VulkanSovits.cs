@@ -81,6 +81,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private readonly VulkanRuntime _runtime;
     internal object ExecutionLock => _runtime.ExecutionLock;
     private readonly bool _ownsRuntime;
+    private readonly object _modelLock = new();
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
@@ -611,8 +612,10 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     // ---------------------------------------------------------------- RefEncode / ge
 
-    private float[] RefEncode(float[] referSpec, int frames)
+    private float[] RefEncode(float[] referSpec, int frames,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var specTM = new float[frames * 704];
         for (int t = 0; t < frames; t++)
         {
@@ -622,8 +625,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
         var featsCpu = new float[frames * 1024];
 
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             var ws = AllocWs(new ulong[]
             {
@@ -644,31 +646,37 @@ public sealed class VulkanSovits : ISovits, IDisposable
             var q = ws[3]; var k = ws[4]; var v = ws[5]; var attn = ws[6]; var proj = ws[7];
             var feats = ws[8]; var convTmp = ws[9]; var padded = ws[10]; var dummy = ws[11];
 
-            var rec = _recorder;
-            rec.Begin();
-            _staging.Begin();
-            _staging.Upload(rec, spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
-            uint uR = (uint)frames;
-            VulkanCfmOps.GemmF32(rec, spec, _refW0.Tap(0), convTmp, uR, 128, 704);
-            VulkanEncpOps.MishBias(rec, convTmp, _refW0.Bias, h, uR, 128);
-            VulkanCfmOps.GemmF32(rec, h, _refW3.Tap(0), convTmp, uR, 128, 128);
-            VulkanEncpOps.MishBias(rec, convTmp, _refW3.Bias, h, uR, 128);
+            _staging.Begin(Align256((ulong)specTM.Length * 4UL), Align256(checked((ulong)frames * 1024UL * 4UL)));
+            _staging.StageUpload(spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
 
-            RecordConv(rec, _refTemporal0, h, tmp, convTmp, padded, uR);
-            VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
-            RecordConv(rec, _refTemporal1, h, tmp, convTmp, padded, uR);
-            VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
+            {
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
+                uint uR = (uint)frames;
+                VulkanCfmOps.GemmF32(rec, spec, _refW0.Tap(0), convTmp, uR, 128, 704);
+                VulkanEncpOps.MishBias(rec, convTmp, _refW0.Bias, h, uR, 128);
+                VulkanCfmOps.GemmF32(rec, h, _refW3.Tap(0), convTmp, uR, 128, 128);
+                VulkanEncpOps.MishBias(rec, convTmp, _refW3.Bias, h, uR, 128);
 
-            RecordConv(rec, _refWq, h, q, convTmp, padded, uR);
-            RecordConv(rec, _refWk, h, k, convTmp, padded, uR);
-            RecordConv(rec, _refWv, h, v, convTmp, padded, uR);
-            VulkanEncpOps.Attention(rec, q, k, v, attn, dummy, dummy,
-                uR, uR, 64, 128, 2, 0, 1f / MathF.Sqrt(128f));
-            RecordConv(rec, _refWfc, attn, proj, convTmp, padded, uR);
-            VulkanVocoderOps.AddInPlace(rec, h, proj, checked(uR * 128));
-            RecordConv(rec, _refWout, h, feats, convTmp, padded, uR);
-            _staging.Download(rec, feats, frames * 1024 * 4);
-            rec.EndAndWait();
+                RecordConv(rec, _refTemporal0, h, tmp, convTmp, padded, uR);
+                VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
+                RecordConv(rec, _refTemporal1, h, tmp, convTmp, padded, uR);
+                VulkanEncpOps.GluAdd(rec, tmp, h, uR, 128);
+
+                RecordConv(rec, _refWq, h, q, convTmp, padded, uR);
+                RecordConv(rec, _refWk, h, k, convTmp, padded, uR);
+                RecordConv(rec, _refWv, h, v, convTmp, padded, uR);
+                VulkanEncpOps.Attention(rec, q, k, v, attn, dummy, dummy,
+                    uR, uR, 64, 128, 2, 0, 1f / MathF.Sqrt(128f));
+                RecordConv(rec, _refWfc, attn, proj, convTmp, padded, uR);
+                VulkanVocoderOps.AddInPlace(rec, h, proj, checked(uR * 128));
+                RecordConv(rec, _refWout, h, feats, convTmp, padded, uR);
+                _staging.Download(rec, feats, frames * 1024 * 4);
+                rec.EndAndWait();
+            }
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(featsCpu.AsSpan()));
         }
@@ -685,7 +693,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
         return ge;
     }
 
-    private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb)
+    private (float[] Ge, float[] Ge512) GetGe(float[] referSpec, int referSpecLen, float[]? svEmb,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
         int specElems = checked(704 * referSpecLen);
         lock (_cacheLock)
@@ -699,7 +708,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
             }
         }
 
-        var ge = RefEncode(referSpec, referSpecLen);
+        var ge = RefEncode(referSpec, referSpecLen, cancellationToken, priority);
         var sv = ComputeSvProjection(svEmb);
         for (int i = 0; i < Gin; i++) ge[i] += sv[i];
         for (int i = 0; i < Gin; i++)
@@ -720,7 +729,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     // ---------------------------------------------------------------- text encoder
 
-    private float[] GetTextEnc(long[] textSeq)
+    private float[] GetTextEnc(long[] textSeq,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
         lock (_cacheLock)
         {
@@ -729,6 +739,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 return _cachedTextEnc;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         int p = textSeq.Length;
         var textTM = new float[p * Hidden];
         for (int i = 0; i < p; i++)
@@ -741,8 +752,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
         var result = new float[p * Hidden];
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             var ws = AllocWs(new ulong[]
             {
@@ -761,13 +771,20 @@ public sealed class VulkanSovits : ISovits, IDisposable
             var x = ws[0]; var tq = ws[1]; var tk = ws[2]; var tv = ws[3]; var tAttn = ws[4];
             var ty = ws[5]; var tNorm = ws[6]; var tFf = ws[7]; var convTmp = ws[8]; var padded = ws[9]; var dummy = ws[10];
 
-            var rec = _recorder;
-            rec.Begin();
-            _staging.Begin();
-            _staging.Upload(rec, x, MemoryMarshal.AsBytes(textTM.AsSpan()));
-            RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
-            _staging.Download(rec, x, p * Hidden * 4);
-            rec.EndAndWait();
+            _staging.Begin(Align256((ulong)textTM.Length * 4UL), Align256(checked((ulong)p * Hidden * 4UL)));
+            _staging.StageUpload(x, MemoryMarshal.AsBytes(textTM.AsSpan()));
+
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
+            {
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
+                RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+                _staging.Download(rec, x, p * Hidden * 4);
+                rec.EndAndWait();
+            }
+
             _staging.ReadDownload(MemoryMarshal.AsBytes(result.AsSpan()));
         }
         lock (_cacheLock)
@@ -828,7 +845,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
         float[]? uploadText,
         float[]? uploadGe512,
         float[]? uploadGe1024,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int codeFrames = codes.Length;
@@ -930,8 +948,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
             cancellationToken.ThrowIfCancellationRequested();
             var ctx = _runtime.Context;
-            lock (_runtime.ExecutionLock)
-            lock (ctx.SyncRoot)
+            lock (_modelLock)
             {
                 var (pinned, scratch) = AllocAliasedRegions(pinnedElems, scratchGroups);
                 var z = pinned[0];
@@ -957,9 +974,6 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 var dConvTmp = d[4]; var resAlt = d[5]; var dPadded = d[6];
                 var dPostOut = d[7]; var cond = d[8];
 
-                var rec = _recorder;
-                rec.Begin();
-
                 ulong upReserve = Align256((ulong)qElems * 4UL);
                 if (uploadText != null) upReserve += Align256((ulong)uploadText.Length * 4UL);
                 if (uploadGe512 != null) upReserve += Align256((ulong)uploadGe512.Length * 4UL);
@@ -967,95 +981,103 @@ public sealed class VulkanSovits : ISovits, IDisposable
                 ulong dlReserve = Align256(checked((ulong)outFramesFinal * 4UL));
                 _staging.Begin(upReserve, dlReserve);
 
-                _staging.Upload(rec, q, MemoryMarshal.AsBytes(qTM.AsSpan(0, qElems)));
-                if (uploadText != null) _staging.Upload(rec, text, MemoryMarshal.AsBytes(uploadText.AsSpan()));
-                if (uploadGe512 != null) _staging.Upload(rec, ge512Slice, MemoryMarshal.AsBytes(uploadGe512.AsSpan()));
-                if (uploadGe1024 != null) _staging.Upload(rec, ge1024Slice, MemoryMarshal.AsBytes(uploadGe1024.AsSpan()));
+                _staging.StageUpload(q, MemoryMarshal.AsBytes(qTM.AsSpan(0, qElems)));
+                if (uploadText != null) _staging.StageUpload(text, MemoryMarshal.AsBytes(uploadText.AsSpan()));
+                if (uploadGe512 != null) _staging.StageUpload(ge512Slice, MemoryMarshal.AsBytes(uploadGe512.AsSpan()));
+                if (uploadGe1024 != null) _staging.StageUpload(ge1024Slice, MemoryMarshal.AsBytes(uploadGe1024.AsSpan()));
 
-                // Phase 1: enc_p + GPU Gaussian noise sampling -> z
-                uint uF = (uint)frames;
-                uint uP = (uint)p;
-                RecordConv(rec, _sslProj, q, y, convTmp, padded, uF);
-                RecordConformer(rec, _encoderSsl, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
-
-                RecordConv(rec, _cPre, y, cPre, convTmp, padded, uF);
-                RecordConv(rec, _textPre, text, textPre, convTmp, padded, uP);
-                RecordConv(rec, _crossQ, cPre, dq, convTmp, padded, uF);
-                RecordConv(rec, _crossK, textPre, dk, convTmp, padded, uP);
-                RecordConv(rec, _crossV, textPre, dv, convTmp, padded, uP);
-                VulkanEncpOps.Attention(rec, dq, dk, dv, dAttn, dummy, dummy,
-                    uF, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
-                RecordConv(rec, _crossO, dAttn, crossO, convTmp, padded, uF);
-                VulkanCfmOps.CfmResidualBias(rec, crossO, cPre, ge512Slice, mrte, checked(uF * 512), 512);
-                RecordConv(rec, _cPost, mrte, y, convTmp, padded, uF);
-                RecordConformer(rec, _encoder2, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
-                RecordConv(rec, _proj, y, stats, convTmp, padded, uF);
-                VulkanSovitsOps.SampleZ(rec, stats, z, uF, Hidden, noiseScale, perFrameNoise, (uint)frameOffset);
-
-                // Phase 2: 4-block reverse Flow (in-place on z)
-                for (int i = 3; i >= 0; i--)
+                using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+                lock (ctx.SyncRoot)
                 {
-                    var flow = _flows[i];
-                    VulkanSovitsOps.FlipChannels(rec, z, uF, Hidden);
-                    VulkanSovitsOps.SplitHalf(rec, z, x0, uF, Hidden, 96);
-                    RecordConv(rec, flow.Pre, x0, h, fConvTmp, fPadded, uF);
-                    RecordConv(rec, flow.Cond, ge1024Slice, gBuf, fConvTmp, fPadded, 1);
-                    VulkanEncpOps.Fill(rec, outBuf, checked(uF * Hidden), 0f);
-                    for (int l = 0; l < FlowLayers; l++)
+                    var rec = _recorder;
+                    rec.Begin();
+                    _staging.FlushUploads(rec);
+
+                    // Phase 1: enc_p + GPU Gaussian noise sampling -> z
+                    uint uF = (uint)frames;
+                    uint uP = (uint)p;
+                    RecordConv(rec, _sslProj, q, y, convTmp, padded, uF);
+                    RecordConformer(rec, _encoderSsl, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+
+                    RecordConv(rec, _cPre, y, cPre, convTmp, padded, uF);
+                    RecordConv(rec, _textPre, text, textPre, convTmp, padded, uP);
+                    RecordConv(rec, _crossQ, cPre, dq, convTmp, padded, uF);
+                    RecordConv(rec, _crossK, textPre, dk, convTmp, padded, uP);
+                    RecordConv(rec, _crossV, textPre, dv, convTmp, padded, uP);
+                    VulkanEncpOps.Attention(rec, dq, dk, dv, dAttn, dummy, dummy,
+                        uF, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
+                    RecordConv(rec, _crossO, dAttn, crossO, convTmp, padded, uF);
+                    VulkanCfmOps.CfmResidualBias(rec, crossO, cPre, ge512Slice, mrte, checked(uF * 512), 512);
+                    RecordConv(rec, _cPost, mrte, y, convTmp, padded, uF);
+                    RecordConformer(rec, _encoder2, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
+                    RecordConv(rec, _proj, y, stats, convTmp, padded, uF);
+                    VulkanSovitsOps.SampleZ(rec, stats, z, uF, Hidden, noiseScale, perFrameNoise, (uint)frameOffset);
+
+                    // Phase 2: 4-block reverse Flow (in-place on z)
+                    for (int i = 3; i >= 0; i--)
                     {
-                        RecordConv(rec, flow.InLayers[l], h, xIn, fConvTmp, fPadded, uF);
-                        var gt = Sub(gBuf, (ulong)(l * 2 * FlowHidden), FlowHidden);
-                        var gs = Sub(gBuf, (ulong)(l * 2 * FlowHidden + FlowHidden), FlowHidden);
-                        VulkanSovitsOps.WnGate(rec, xIn, gt, gs, acts, uF, FlowHidden);
-                        RecordConv(rec, flow.ResSkip[l], acts, rs, fConvTmp, fPadded, uF);
-                        if (l < FlowLayers - 1)
-                            VulkanSovitsOps.WnAddSplit(rec, h, outBuf, rs, uF, FlowHidden);
-                        else
-                            VulkanVocoderOps.AddInPlace(rec, outBuf, rs, checked(uF * FlowHidden));
+                        var flow = _flows[i];
+                        VulkanSovitsOps.FlipChannels(rec, z, uF, Hidden);
+                        VulkanSovitsOps.SplitHalf(rec, z, x0, uF, Hidden, 96);
+                        RecordConv(rec, flow.Pre, x0, h, fConvTmp, fPadded, uF);
+                        RecordConv(rec, flow.Cond, ge1024Slice, gBuf, fConvTmp, fPadded, 1);
+                        VulkanEncpOps.Fill(rec, outBuf, checked(uF * Hidden), 0f);
+                        for (int l = 0; l < FlowLayers; l++)
+                        {
+                            RecordConv(rec, flow.InLayers[l], h, xIn, fConvTmp, fPadded, uF);
+                            var gt = Sub(gBuf, (ulong)(l * 2 * FlowHidden), FlowHidden);
+                            var gs = Sub(gBuf, (ulong)(l * 2 * FlowHidden + FlowHidden), FlowHidden);
+                            VulkanSovitsOps.WnGate(rec, xIn, gt, gs, acts, uF, FlowHidden);
+                            RecordConv(rec, flow.ResSkip[l], acts, rs, fConvTmp, fPadded, uF);
+                            if (l < FlowLayers - 1)
+                                VulkanSovitsOps.WnAddSplit(rec, h, outBuf, rs, uF, FlowHidden);
+                            else
+                                VulkanVocoderOps.AddInPlace(rec, outBuf, rs, checked(uF * FlowHidden));
+                        }
+                        RecordConv(rec, flow.Post, outBuf, fPostOut, fConvTmp, fPadded, uF);
+                        VulkanSovitsOps.SubHalf(rec, z, fPostOut, uF, Hidden, 96);
                     }
-                    RecordConv(rec, flow.Post, outBuf, fPostOut, fConvTmp, fPadded, uF);
-                    VulkanSovitsOps.SubHalf(rec, z, fPostOut, uF, Hidden, 96);
+
+                    // Phase 3: Zero-copy GPU window slice (Hidden * 4 = 768 bytes = 3 * 256) + Decode
+                    var zWin = Sub(z, checked((ulong)winStartFrame * Hidden), checked((ulong)winFrames * Hidden));
+                    uint uWinF = (uint)winFrames;
+                    RecordConv(rec, _decPre, zWin, A, dConvTmp, dPadded, uWinF);
+                    RecordConv(rec, _decCond, ge1024Slice, cond, dConvTmp, dPadded, 1);
+                    VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
+
+                    int curF = winFrames;
+                    int curC = DecChannels;
+                    for (int stage = 0; stage < 5; stage++)
+                    {
+                        var up = _ups[stage];
+                        int outFrames = checked(curF * up.Rate);
+                        int outCh = up.OutC;
+                        uint outCount = checked((uint)outFrames * (uint)outCh);
+                        VulkanVocoderOps.ConvT(rec, A, up.Weight, up.Bias, U,
+                            (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
+                            (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+
+                        VulkanVocoderOps.Copy(rec, U, A, outCount);
+                        RecordResBlock(rec, _resblocks[stage * 3], A, temp, dConvTmp, resAlt, dPadded,
+                            (uint)outFrames, (uint)outCh);
+                        VulkanVocoderOps.Copy(rec, U, B1, outCount);
+                        RecordResBlock(rec, _resblocks[stage * 3 + 1], B1, temp, dConvTmp, resAlt, dPadded,
+                            (uint)outFrames, (uint)outCh);
+                        VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
+                        RecordResBlock(rec, _resblocks[stage * 3 + 2], U, temp, dConvTmp, resAlt, dPadded,
+                            (uint)outFrames, (uint)outCh);
+                        VulkanVocoderOps.AddScaleInPlace(rec, A, U, outCount, 1f / 3f);
+
+                        curF = outFrames;
+                        curC = outCh;
+                    }
+                    if (curF != outFramesFinal || curC != 24)
+                        throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
+                    RecordConv(rec, _decPost, A, dPostOut, dConvTmp, dPadded, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+
+                    _staging.Download(rec, dPostOut, outFramesFinal * 4);
+                    rec.EndAndWait();
                 }
-
-                // Phase 3: Zero-copy GPU window slice (Hidden * 4 = 768 bytes = 3 * 256) + Decode
-                var zWin = Sub(z, checked((ulong)winStartFrame * Hidden), checked((ulong)winFrames * Hidden));
-                uint uWinF = (uint)winFrames;
-                RecordConv(rec, _decPre, zWin, A, dConvTmp, dPadded, uWinF);
-                RecordConv(rec, _decCond, ge1024Slice, cond, dConvTmp, dPadded, 1);
-                VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
-
-                int curF = winFrames;
-                int curC = DecChannels;
-                for (int stage = 0; stage < 5; stage++)
-                {
-                    var up = _ups[stage];
-                    int outFrames = checked(curF * up.Rate);
-                    int outCh = up.OutC;
-                    uint outCount = checked((uint)outFrames * (uint)outCh);
-                    VulkanVocoderOps.ConvT(rec, A, up.Weight, up.Bias, U,
-                        (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
-                        (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
-
-                    VulkanVocoderOps.Copy(rec, U, A, outCount);
-                    RecordResBlock(rec, _resblocks[stage * 3], A, temp, dConvTmp, resAlt, dPadded,
-                        (uint)outFrames, (uint)outCh);
-                    VulkanVocoderOps.Copy(rec, U, B1, outCount);
-                    RecordResBlock(rec, _resblocks[stage * 3 + 1], B1, temp, dConvTmp, resAlt, dPadded,
-                        (uint)outFrames, (uint)outCh);
-                    VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
-                    RecordResBlock(rec, _resblocks[stage * 3 + 2], U, temp, dConvTmp, resAlt, dPadded,
-                        (uint)outFrames, (uint)outCh);
-                    VulkanVocoderOps.AddScaleInPlace(rec, A, U, outCount, 1f / 3f);
-
-                    curF = outFrames;
-                    curC = outCh;
-                }
-                if (curF != outFramesFinal || curC != 24)
-                    throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
-                RecordConv(rec, _decPost, A, dPostOut, dConvTmp, dPadded, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
-
-                _staging.Download(rec, dPostOut, outFramesFinal * 4);
-                rec.EndAndWait();
 
                 _staging.ReadDownload(MemoryMarshal.AsBytes(audioOut.Slice(0, outFramesFinal)));
             }
@@ -1070,8 +1092,14 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale)
+        => Synthesize(codes, textSeq, referSpec, referSpecLen, svEmb, noiseScale, default, BatchPriority.Normal);
+
+    public float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
+        cancellationToken.ThrowIfCancellationRequested();
         if (codes == null || codes.Length == 0) throw new ArgumentException("semantic codes empty", nameof(codes));
         if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
         if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive", nameof(referSpecLen));
@@ -1080,8 +1108,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
         if (svEmb != null && svEmb.Length != SvDim)
             throw new ArgumentException($"svEmb must have {SvDim} floats", nameof(svEmb));
 
-        var (ge, ge512) = GetGe(referSpec, referSpecLen, svEmb);
-        var textEnc = GetTextEnc(textSeq);
+        var (ge, ge512) = GetGe(referSpec, referSpecLen, svEmb, cancellationToken, priority);
+        var textEnc = GetTextEnc(textSeq, cancellationToken, priority);
         long t0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         int frames = checked(codes.Length * 2);
         var audio = new float[checked(codes.Length * SamplesPerCode)];
@@ -1099,7 +1127,9 @@ public sealed class VulkanSovits : ISovits, IDisposable
             persistentGe1024: null,
             uploadText: textEnc,
             uploadGe512: ge512,
-            uploadGe1024: ge);
+            uploadGe1024: ge,
+            cancellationToken,
+            priority);
         if (_timing)
         {
             double totalMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
@@ -1110,15 +1140,21 @@ public sealed class VulkanSovits : ISovits, IDisposable
 
     public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale)
+        => CreateStream(textSeq, referSpec, referSpecLen, svEmb, noiseScale, default, BatchPriority.Normal);
+
+    public IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanSovits));
+        cancellationToken.ThrowIfCancellationRequested();
         if (textSeq == null || textSeq.Length == 0) throw new ArgumentException("textSeq empty", nameof(textSeq));
         if (referSpecLen <= 0) throw new ArgumentException("referSpecLen must be positive", nameof(referSpecLen));
         if (referSpec == null || referSpec.Length < 1025 * referSpecLen)
             throw new ArgumentException("referSpec too short for 1025 channels", nameof(referSpec));
         if (svEmb != null && svEmb.Length != SvDim)
             throw new ArgumentException($"svEmb must have {SvDim} floats", nameof(svEmb));
-        return new SovitsStream(this, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+        return new SovitsStream(this, textSeq, referSpec, referSpecLen, svEmb, noiseScale, cancellationToken, priority);
     }
 
     /// <summary>Prewarms pipelines and workspace with tiny synthetic inputs.</summary>
@@ -1133,6 +1169,7 @@ public sealed class VulkanSovits : ISovits, IDisposable
     private sealed class SovitsStream : IThreadedVitsStream
     {
         private readonly VulkanSovits _owner;
+        private readonly BatchPriority _defaultPriority;
         private readonly int _phoneFrames;
         private readonly float _noiseScale;
         private readonly VulkanBuffer _condBuf;
@@ -1162,17 +1199,19 @@ public sealed class VulkanSovits : ISovits, IDisposable
         }
 
         public SovitsStream(VulkanSovits owner, long[] textSeq, float[] referSpec, int referSpecLen,
-            float[]? svEmb, float noiseScale)
+            float[]? svEmb, float noiseScale,
+            CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
         {
             _owner = owner;
+            _defaultPriority = priority;
             _noiseScale = noiseScale;
             _timing = Environment.GetEnvironmentVariable("ASTRATTS_SOVITS_TIMING") == "1";
             long ti0 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            var (ge, ge512) = owner.GetGe(referSpec, referSpecLen, svEmb);
+            var (ge, ge512) = owner.GetGe(referSpec, referSpecLen, svEmb, cancellationToken, priority);
             double tGe = _timing ? System.Diagnostics.Stopwatch.GetElapsedTime(ti0).TotalMilliseconds : 0;
             long ti1 = _timing ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             _phoneFrames = textSeq.Length;
-            var textEnc = owner.GetTextEnc(textSeq);
+            var textEnc = owner.GetTextEnc(textSeq, cancellationToken, priority);
             if (_timing)
                 Console.WriteLine($"[sovits-vk-stream-init] ge={tGe:F1}ms text={System.Diagnostics.Stopwatch.GetElapsedTime(ti1).TotalMilliseconds:F1}ms");
 
@@ -1212,9 +1251,12 @@ public sealed class VulkanSovits : ISovits, IDisposable
             return int.TryParse(s, out int v) ? Math.Clamp(v, min, max) : def;
         }
 
-        public float[] Push(long[] newCodes, bool isFinal) => Push(newCodes, isFinal, CancellationToken.None);
+        public float[] Push(long[] newCodes, bool isFinal) => Push(newCodes, isFinal, CancellationToken.None, _defaultPriority);
 
         public float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken)
+            => Push(newCodes, isFinal, cancellationToken, _defaultPriority);
+
+        public float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken, BatchPriority priority)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(SovitsStream));
             cancellationToken.ThrowIfCancellationRequested();
@@ -1267,7 +1309,8 @@ public sealed class VulkanSovits : ISovits, IDisposable
                     _condUploaded ? null : _pendingTextEnc,
                     _condUploaded ? null : _pendingGe512,
                     _condUploaded ? null : _pendingGe,
-                    cancellationToken);
+                    cancellationToken,
+                    priority);
                 if (!_condUploaded)
                 {
                     _condUploaded = true;

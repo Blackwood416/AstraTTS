@@ -12,4 +12,12 @@ public interface IV5Vocoder
 
     /// <summary>Synthesize a 48 kHz waveform from de-normalized V5 mel.</summary>
     float[] Synthesize(float[] deNormalizedMel, int frames);
+
+    /// <summary>Synthesize a 48 kHz waveform with optional cancellation and scheduling priority.</summary>
+    float[] Synthesize(float[] deNormalizedMel, int frames,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Synthesize(deNormalizedMel, frames);
+    }
 }

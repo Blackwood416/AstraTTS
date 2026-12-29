@@ -41,6 +41,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly object _modelLock = new();
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
@@ -242,7 +243,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
     public void Warmup(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        lock (_runtime.Context.SyncRoot) EnsureWorkspace(frames);
+        lock (_modelLock) EnsureWorkspace(frames);
     }
 
     private static void RecordConv(VulkanGraphRecorder rec, ConvW conv, VulkanBufferSlice input, VulkanBufferSlice output,
@@ -333,8 +334,13 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
     }
 
     public float[] Synthesize(float[] deNormalizedMel, int frames)
+        => Synthesize(deNormalizedMel, frames, default, BatchPriority.Normal);
+
+    public float[] Synthesize(float[] deNormalizedMel, int frames,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Vocoder));
+        cancellationToken.ThrowIfCancellationRequested();
         if (frames <= 0 || deNormalizedMel.Length != 100 * frames)
             throw new ArgumentException("V5 vocoder expects channel-major mel [100,frames]");
         int outLen = checked(frames * 480);
@@ -347,55 +353,60 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IDisposable
         var output = new float[outLen];
 
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             EnsureWorkspace(frames);
-            var rec = _recorder;
-            rec.Begin();
-            _staging.Begin();
-            _staging.Upload(rec, _melTM, MemoryMarshal.AsBytes(melTM.AsSpan()));
+            _staging.Begin((ulong)melTM.Length * 4UL, checked((ulong)outLen * 4UL));
+            _staging.StageUpload(_melTM, MemoryMarshal.AsBytes(melTM.AsSpan()));
 
-            // conv_pre: [frames,100] -> [frames,512]
-            RecordConv(rec, _pre, _melTM, _a, _convTmp, _padded, (uint)frames, 1f, VulkanActivation.None);
-
-            int curFrames = frames;
-            int curCh = 512;
-            for (int stage = 0; stage < Rates.Length; stage++)
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
             {
-                var up = _ups[stage];
-                int outFrames = checked(curFrames * up.Rate);
-                int outCh = up.OutC;
-                uint outCount = checked((uint)outFrames * (uint)outCh);
-                // LeakyReLU(0.1) is fused into the ConvTranspose input read.
-                VulkanVocoderOps.ConvT(rec, _a, up.Weight, up.Bias, _u,
-                    (uint)curFrames, (uint)outFrames, (uint)curCh, (uint)outCh,
-                    (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
 
-                // branch0 -> A (overwrites previous active A after ups consumed it)
-                VulkanVocoderOps.Copy(rec, _u, _a, outCount);
-                RecordResBlock(rec, _resblocks[stage * 3], _a, _temp, _convTmp, _resAlt, _padded,
-                    (uint)outFrames, (uint)outCh);
-                // branch1 -> B1
-                VulkanVocoderOps.Copy(rec, _u, _b1, outCount);
-                RecordResBlock(rec, _resblocks[stage * 3 + 1], _b1, _temp, _convTmp, _resAlt, _padded,
-                    (uint)outFrames, (uint)outCh);
-                VulkanVocoderOps.AddInPlace(rec, _a, _b1, outCount);
-                // branch2 in-place on U
-                RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _temp, _convTmp, _resAlt, _padded,
-                    (uint)outFrames, (uint)outCh);
-                VulkanVocoderOps.AddScaleInPlace(rec, _a, _u, outCount, 1f / 3f);
+                // conv_pre: [frames,100] -> [frames,512]
+                RecordConv(rec, _pre, _melTM, _a, _convTmp, _padded, (uint)frames, 1f, VulkanActivation.None);
 
-                curFrames = outFrames;
-                curCh = outCh;
+                int curFrames = frames;
+                int curCh = 512;
+                for (int stage = 0; stage < Rates.Length; stage++)
+                {
+                    var up = _ups[stage];
+                    int outFrames = checked(curFrames * up.Rate);
+                    int outCh = up.OutC;
+                    uint outCount = checked((uint)outFrames * (uint)outCh);
+                    // LeakyReLU(0.1) is fused into the ConvTranspose input read.
+                    VulkanVocoderOps.ConvT(rec, _a, up.Weight, up.Bias, _u,
+                        (uint)curFrames, (uint)outFrames, (uint)curCh, (uint)outCh,
+                        (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+
+                    // branch0 -> A (overwrites previous active A after ups consumed it)
+                    VulkanVocoderOps.Copy(rec, _u, _a, outCount);
+                    RecordResBlock(rec, _resblocks[stage * 3], _a, _temp, _convTmp, _resAlt, _padded,
+                        (uint)outFrames, (uint)outCh);
+                    // branch1 -> B1
+                    VulkanVocoderOps.Copy(rec, _u, _b1, outCount);
+                    RecordResBlock(rec, _resblocks[stage * 3 + 1], _b1, _temp, _convTmp, _resAlt, _padded,
+                        (uint)outFrames, (uint)outCh);
+                    VulkanVocoderOps.AddInPlace(rec, _a, _b1, outCount);
+                    // branch2 in-place on U
+                    RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _temp, _convTmp, _resAlt, _padded,
+                        (uint)outFrames, (uint)outCh);
+                    VulkanVocoderOps.AddScaleInPlace(rec, _a, _u, outCount, 1f / 3f);
+
+                    curFrames = outFrames;
+                    curCh = outCh;
+                }
+
+                if (curFrames != outLen || curCh != 16)
+                    throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
+                // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
+                RecordConv(rec, _post, _a, _postOut, _convTmp, _padded, (uint)outLen, 0.01f, VulkanActivation.Tanh);
+                _staging.Download(rec, _postOut, outLen * 4);
+                rec.EndAndWait();
             }
-
-            if (curFrames != outLen || curCh != 16)
-                throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
-            // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
-            RecordConv(rec, _post, _a, _postOut, _convTmp, _padded, (uint)outLen, 0.01f, VulkanActivation.Tanh);
-            _staging.Download(rec, _postOut, outLen * 4);
-            rec.EndAndWait();
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(output.AsSpan()));
         }

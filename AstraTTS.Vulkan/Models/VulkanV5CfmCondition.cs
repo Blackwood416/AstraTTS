@@ -34,6 +34,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly object _modelLock = new();
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
@@ -202,7 +203,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
     public void Warmup(int frames)
     {
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
-        lock (_runtime.Context.SyncRoot) EnsureWorkspace(frames);
+        lock (_modelLock) EnsureWorkspace(frames);
     }
 
     private static void DownloadFloats(VulkanBufferSlice slice, float[] destination)
@@ -212,8 +213,13 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
     }
 
     public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+        => Compute(promptX, frames, condition, default, BatchPriority.Normal);
+
+    public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition,
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5CfmCondition));
+        cancellationToken.ThrowIfCancellationRequested();
         if (frames <= 0) throw new ArgumentException("frames must be positive", nameof(frames));
         if (promptX.Length != MelChannels * frames)
             throw new ArgumentException($"promptX expects [{MelChannels},{frames}] = {MelChannels * frames} values, got {promptX.Length}");
@@ -230,44 +236,50 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IDisposable
         var staticOut = new float[frames * Hidden];
 
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             EnsureWorkspace(frames);
-
-            var rec = _recorder;
-            rec.Begin();
             ulong upReserve = Align((ulong)condition.Length * 4UL) + Align((ulong)melT.Length * 4UL);
             ulong dlReserve = Align(checked((ulong)frames * Hidden * 4UL)) * 2UL;
             _staging.Begin(upReserve, dlReserve);
-            _staging.Upload(rec, _condIn, MemoryMarshal.AsBytes(condition.AsSpan()));
-            _staging.Upload(rec, _melT, MemoryMarshal.AsBytes(melT.AsSpan()));
-            VulkanCfmOps.CfmPosAdd(rec, _condIn, _posEmbed, _x, (uint)frames);
-            var x = _x;
-            var xAlt = _xAlt;
-            for (int b = 0; b < Blocks; b++)
+            _staging.StageUpload(_condIn, MemoryMarshal.AsBytes(condition.AsSpan()));
+            _staging.StageUpload(_melT, MemoryMarshal.AsBytes(melT.AsSpan()));
+
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
             {
-                var block = _blocks[b];
-                VulkanCfmOps.CfmDwConv7(rec, x, block.DwWeight, block.DwBias, _dwOut, (uint)frames);
-                VulkanCfmOps.LayerNorm(rec, _dwOut, block.NormWeight, block.NormBias, _normed,
-                    (uint)frames, Channels, LayerNormEps);
-                VulkanCfmOps.GemmF32(rec, _normed, block.Pw1Weight, _pw1, (uint)frames, Hidden, Channels);
-                VulkanCfmOps.BiasAct(rec, _pw1, block.Pw1Bias, _pw1Act, (uint)frames, Hidden, VulkanActivation.GeluErf);
-                VulkanCfmOps.CfmColL2Norm(rec, _pw1Act, _norms, (uint)frames, Hidden);
-                VulkanCfmOps.CfmGrnApply(rec, _pw1Act, _norms, block.GrnGamma, block.GrnBeta, _grnOut,
-                    (uint)frames, Hidden);
-                VulkanCfmOps.GemmF32(rec, _grnOut, block.Pw2Weight, _pw2, (uint)frames, Channels, Hidden);
-                VulkanCfmOps.CfmResidualBias(rec, x, _pw2, block.Pw2Bias, xAlt,
-                    checked((uint)frames * Channels), Channels);
-                (x, xAlt) = (xAlt, x);
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
+                VulkanCfmOps.CfmPosAdd(rec, _condIn, _posEmbed, _x, (uint)frames);
+                var x = _x;
+                var xAlt = _xAlt;
+                for (int b = 0; b < Blocks; b++)
+                {
+                    var block = _blocks[b];
+                    VulkanCfmOps.CfmDwConv7(rec, x, block.DwWeight, block.DwBias, _dwOut, (uint)frames);
+                    VulkanCfmOps.LayerNorm(rec, _dwOut, block.NormWeight, block.NormBias, _normed,
+                        (uint)frames, Channels, LayerNormEps);
+                    VulkanCfmOps.GemmF32(rec, _normed, block.Pw1Weight, _pw1, (uint)frames, Hidden, Channels);
+                    VulkanCfmOps.BiasAct(rec, _pw1, block.Pw1Bias, _pw1Act, (uint)frames, Hidden, VulkanActivation.GeluErf);
+                    VulkanCfmOps.CfmColL2Norm(rec, _pw1Act, _norms, (uint)frames, Hidden);
+                    VulkanCfmOps.CfmGrnApply(rec, _pw1Act, _norms, block.GrnGamma, block.GrnBeta, _grnOut,
+                        (uint)frames, Hidden);
+                    VulkanCfmOps.GemmF32(rec, _grnOut, block.Pw2Weight, _pw2, (uint)frames, Channels, Hidden);
+                    VulkanCfmOps.CfmResidualBias(rec, x, _pw2, block.Pw2Bias, xAlt,
+                        checked((uint)frames * Channels), Channels);
+                    (x, xAlt) = (xAlt, x);
+                }
+                VulkanCfmOps.GemmF32(rec, x, _projWeightText, _negRaw, (uint)frames, Hidden, Channels);
+                VulkanCfmOps.GemmF32(rec, _melT, _projWeightMel, _staticMel, (uint)frames, Hidden, MelChannels);
+                VulkanCfmOps.CfmProjFinal(rec, _negRaw, _staticMel, _projBias, _negative, _staticOut,
+                    checked((uint)frames * Hidden), Hidden);
+                _staging.BeginDownloads();
+                _staging.Download(rec, _negative, frames * Hidden * 4);
+                _staging.Download(rec, _staticOut, frames * Hidden * 4);
+                _staging.FlushDownloads(rec);
+                rec.EndAndWait();
             }
-            VulkanCfmOps.GemmF32(rec, x, _projWeightText, _negRaw, (uint)frames, Hidden, Channels);
-            VulkanCfmOps.GemmF32(rec, _melT, _projWeightMel, _staticMel, (uint)frames, Hidden, MelChannels);
-            VulkanCfmOps.CfmProjFinal(rec, _negRaw, _staticMel, _projBias, _negative, _staticOut,
-                checked((uint)frames * Hidden), Hidden);
-            _staging.Download(rec, _negative, frames * Hidden * 4);
-            _staging.Download(rec, _staticOut, frames * Hidden * 4);
-            rec.EndAndWait();
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(negative.AsSpan()), 0);
             _staging.ReadDownload(MemoryMarshal.AsBytes(staticOut.AsSpan()), 1);

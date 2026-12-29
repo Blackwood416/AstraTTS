@@ -54,6 +54,7 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly object _modelLock = new();
     private readonly bool _useSubgroup32Attn;
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
@@ -280,12 +281,18 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         => new(s.Buffer, s.Offset + elemOffset * 4UL, elemCount * 4UL);
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature)
-        => Encode(phonemeIds, prompts, bertFeature, null, null);
+        => Encode(phonemeIds, prompts, bertFeature, null, null, default, BatchPriority.Normal);
 
     public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
         float[]? kCacheDest, float[]? vCacheDest)
+        => Encode(phonemeIds, prompts, bertFeature, kCacheDest, vCacheDest, default, BatchPriority.Normal);
+
+    public GptEncoderOutput Encode(long[] phonemeIds, long[] prompts, float[] bertFeature,
+        float[]? kCacheDest, float[]? vCacheDest,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanGptEncoder));
+        cancellationToken.ThrowIfCancellationRequested();
         if (phonemeIds == null) throw new ArgumentNullException(nameof(phonemeIds));
         if (prompts == null) throw new ArgumentNullException(nameof(prompts));
         if (bertFeature == null) throw new ArgumentNullException(nameof(bertFeature));
@@ -338,12 +345,11 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
         int validElems = l * Hidden;
         int padElems = (rows - l) * Hidden;
         int maxDop = Math.Min(8, Environment.ProcessorCount);
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             EnsureWorkspace(t, l);
 
-            // Populate persistently mapped upload staging buffer.
+            // Populate persistently mapped upload staging buffer outside shared GPU lock.
             ulong bertBytes = (ulong)bertFeature.Length * 4UL;
             ulong idsBytes = (ulong)l * 4UL;
             ulong idsOff = Align256(bertBytes);
@@ -356,87 +362,91 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IDisposable
             ulong kDlOff = Align256(logitsBytes);
             ulong vDlOff = kDlOff + Align256(compactBytes);
 
-            var rec = _recorder;
-            rec.Begin();
-            var cmd = ctx.CommandBuffer;
-
-            // Upload H2D copies into workspace inside the same command buffer.
-            ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
-                VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
-            var upBert = new VkBufferCopy { srcOffset = 0, dstOffset = _ws.BertIn.Offset, size = bertBytes };
-            var upIds = new VkBufferCopy { srcOffset = idsOff, dstOffset = _ws.Ids.Offset, size = idsBytes };
-            api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, _ws.BertIn.Buffer.Buffer, 1, &upBert);
-            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, _ws.Ids.Buffer.Buffer, 1, &upIds);
-            ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
-
-            // Exact-sized workspace slices for current (t, l).
-            var bertIn = Sub(_ws.BertIn, 0, (ulong)t * 1024);
-            var bertT = Sub(_ws.BertT, 0, (ulong)t * 1024);
-            var idsSlice = Sub(_ws.Ids, 0, uL);
-            var hidden = Sub(_ws.Hidden, 0, (ulong)l * Hidden);
-            var hiddenAlt = Sub(_ws.HiddenAlt, 0, (ulong)l * Hidden);
-            var qkv = Sub(_ws.Qkv, 0, (ulong)l * 3 * Hidden);
-            var attnOut = Sub(_ws.AttnOut, 0, (ulong)l * Hidden);
-            var interAct = Sub(_ws.InterAct, 0, (ulong)l * Ffn);
-
-            var pBert = Sub(_ws.Partial, 0, (ulong)t * bertKs * Hidden);
-            var pIn = Sub(_ws.Partial, 0, (ulong)l * inKs * 3 * Hidden);
-            var pOut = Sub(_ws.Partial, 0, (ulong)l * outKs * Hidden);
-            var pLin1 = Sub(_ws.Partial, 0, (ulong)l * lin1Ks * Ffn);
-            var pLin2 = Sub(_ws.Partial, 0, (ulong)l * lin2Ks * Hidden);
-
-            // 1. BERT projection: transpose [1024, T] -> [T, 1024], Split-K GEMM -> [bertKS, T, 512].
-            VulkanGptOps.Transpose2D(rec, bertIn, bertT, 1024, uT);
-            VulkanGptOps.GemmVec4SplitK(rec, bertT, _bertProjW, pBert, uT, Hidden, 1024, bertKs, tile64x64: true);
-
-            // 2. Input embeddings (fuses Split-K reduction over bertOut).
-            VulkanGptOps.Embed(rec, idsSlice, _textEmb, _audioEmb, _posTable, pBert, _bertProjB,
-                hidden, uT, uP, _textAlpha, _audioAlpha, bertKs);
-
-            // 3. 24 transformer layers (9 fused dispatches per layer).
-            for (int n = 0; n < Layers; n++)
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
             {
-                var w = _layers[n];
-                VulkanGptOps.GemmVec4SplitK(rec, hidden, w.InProjW, pIn, uL, 3 * Hidden, Hidden, inKs, tile64x64: tile64Small);
-                var kSlice = Sub(_ws.CacheK, (ulong)n * compactLayerElems, compactLayerElems);
-                var vSlice = Sub(_ws.CacheV, (ulong)n * compactLayerElems, compactLayerElems);
-                VulkanGptOps.ReduceBiasCache(rec, pIn, w.InProjB, qkv, kSlice, vSlice, uL, Hidden, inKs);
-                VulkanGptOps.Attention(rec, qkv, attnOut, uT, uL, Heads, HeadDim, 3 * Hidden, Hidden,
-                    QkScaleSq, _useSubgroup32Attn);
+                var rec = _recorder;
+                rec.Begin();
+                var cmd = ctx.CommandBuffer;
 
-                VulkanGptOps.GemmVec4SplitK(rec, attnOut, w.OutProjW, pOut, uL, Hidden, Hidden, outKs, tile64x64: !tile64Small);
-                VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pOut, w.OutProjB, w.Norm1G, w.Norm1B,
-                    hiddenAlt, uL, outKs, LayerNormEps);
-                (hidden, hiddenAlt) = (hiddenAlt, hidden);
+                // Upload H2D copies into workspace inside the same command buffer.
+                ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                    VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                var upBert = new VkBufferCopy { srcOffset = 0, dstOffset = _ws.BertIn.Offset, size = bertBytes };
+                var upIds = new VkBufferCopy { srcOffset = idsOff, dstOffset = _ws.Ids.Offset, size = idsBytes };
+                api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, _ws.BertIn.Buffer.Buffer, 1, &upBert);
+                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, _ws.Ids.Buffer.Buffer, 1, &upIds);
+                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                    VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
 
-                VulkanGptOps.GemmVec4SplitK(rec, hidden, w.Lin1W, pLin1, uL, Ffn, Hidden, lin1Ks, tile64x64: false);
-                VulkanGptOps.ReduceBiasRelu(rec, pLin1, w.Lin1B, interAct, uL, Ffn, lin1Ks);
-                VulkanGptOps.GemmVec4SplitK(rec, interAct, w.Lin2W, pLin2, uL, Hidden, Ffn, lin2Ks, tile64x64: tile64Small);
-                VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pLin2, w.Lin2B, w.Norm2G, w.Norm2B,
-                    hiddenAlt, uL, lin2Ks, LayerNormEps);
-                (hidden, hiddenAlt) = (hiddenAlt, hidden);
+                // Exact-sized workspace slices for current (t, l).
+                var bertIn = Sub(_ws.BertIn, 0, (ulong)t * 1024);
+                var bertT = Sub(_ws.BertT, 0, (ulong)t * 1024);
+                var idsSlice = Sub(_ws.Ids, 0, uL);
+                var hidden = Sub(_ws.Hidden, 0, (ulong)l * Hidden);
+                var hiddenAlt = Sub(_ws.HiddenAlt, 0, (ulong)l * Hidden);
+                var qkv = Sub(_ws.Qkv, 0, (ulong)l * 3 * Hidden);
+                var attnOut = Sub(_ws.AttnOut, 0, (ulong)l * Hidden);
+                var interAct = Sub(_ws.InterAct, 0, (ulong)l * Ffn);
+
+                var pBert = Sub(_ws.Partial, 0, (ulong)t * bertKs * Hidden);
+                var pIn = Sub(_ws.Partial, 0, (ulong)l * inKs * 3 * Hidden);
+                var pOut = Sub(_ws.Partial, 0, (ulong)l * outKs * Hidden);
+                var pLin1 = Sub(_ws.Partial, 0, (ulong)l * lin1Ks * Ffn);
+                var pLin2 = Sub(_ws.Partial, 0, (ulong)l * lin2Ks * Hidden);
+
+                // 1. BERT projection: transpose [1024, T] -> [T, 1024], Split-K GEMM -> [bertKS, T, 512].
+                VulkanGptOps.Transpose2D(rec, bertIn, bertT, 1024, uT);
+                VulkanGptOps.GemmVec4SplitK(rec, bertT, _bertProjW, pBert, uT, Hidden, 1024, bertKs, tile64x64: true);
+
+                // 2. Input embeddings (fuses Split-K reduction over bertOut).
+                VulkanGptOps.Embed(rec, idsSlice, _textEmb, _audioEmb, _posTable, pBert, _bertProjB,
+                    hidden, uT, uP, _textAlpha, _audioAlpha, bertKs);
+
+                // 3. 24 transformer layers (9 fused dispatches per layer).
+                for (int n = 0; n < Layers; n++)
+                {
+                    var w = _layers[n];
+                    VulkanGptOps.GemmVec4SplitK(rec, hidden, w.InProjW, pIn, uL, 3 * Hidden, Hidden, inKs, tile64x64: tile64Small);
+                    var kSlice = Sub(_ws.CacheK, (ulong)n * compactLayerElems, compactLayerElems);
+                    var vSlice = Sub(_ws.CacheV, (ulong)n * compactLayerElems, compactLayerElems);
+                    VulkanGptOps.ReduceBiasCache(rec, pIn, w.InProjB, qkv, kSlice, vSlice, uL, Hidden, inKs);
+                    VulkanGptOps.Attention(rec, qkv, attnOut, uT, uL, Heads, HeadDim, 3 * Hidden, Hidden,
+                        QkScaleSq, _useSubgroup32Attn);
+
+                    VulkanGptOps.GemmVec4SplitK(rec, attnOut, w.OutProjW, pOut, uL, Hidden, Hidden, outKs, tile64x64: !tile64Small);
+                    VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pOut, w.OutProjB, w.Norm1G, w.Norm1B,
+                        hiddenAlt, uL, outKs, LayerNormEps);
+                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+                    VulkanGptOps.GemmVec4SplitK(rec, hidden, w.Lin1W, pLin1, uL, Ffn, Hidden, lin1Ks, tile64x64: false);
+                    VulkanGptOps.ReduceBiasRelu(rec, pLin1, w.Lin1B, interAct, uL, Ffn, lin1Ks);
+                    VulkanGptOps.GemmVec4SplitK(rec, interAct, w.Lin2W, pLin2, uL, Hidden, Ffn, lin2Ks, tile64x64: tile64Small);
+                    VulkanGptOps.ReduceResBiasLayerNorm(rec, hidden, pLin2, w.Lin2B, w.Norm2G, w.Norm2B,
+                        hiddenAlt, uL, lin2Ks, LayerNormEps);
+                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
+                }
+
+                // 4. Predict next-token logits from the last hidden row via pre-transposed matvec.
+                var lastRow = Sub(hidden, (ulong)(l - 1) * Hidden, Hidden);
+                VulkanGptOps.MatVec(rec, _predictWT, lastRow, _ws.Logits, PredictVocab, Hidden, barrierAfter: false);
+
+                // Download D2H copies (logits + compact [24, L, 512] K/V caches) in the same command buffer.
+                ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                    VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                var dlLogits = new VkBufferCopy { srcOffset = _ws.Logits.Offset, dstOffset = 0, size = logitsBytes };
+                var dlK = new VkBufferCopy { srcOffset = _ws.CacheK.Offset, dstOffset = kDlOff, size = compactBytes };
+                var dlV = new VkBufferCopy { srcOffset = _ws.CacheV.Offset, dstOffset = vDlOff, size = compactBytes };
+                api.vkCmdCopyBuffer(cmd, _ws.Logits.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlLogits);
+                api.vkCmdCopyBuffer(cmd, _ws.CacheK.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlK);
+                api.vkCmdCopyBuffer(cmd, _ws.CacheV.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlV);
+                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                    VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+
+                rec.EndAndWait();
             }
 
-            // 4. Predict next-token logits from the last hidden row via pre-transposed matvec.
-            var lastRow = Sub(hidden, (ulong)(l - 1) * Hidden, Hidden);
-            VulkanGptOps.MatVec(rec, _predictWT, lastRow, _ws.Logits, PredictVocab, Hidden, barrierAfter: false);
-
-            // Download D2H copies (logits + compact [24, L, 512] K/V caches) in the same command buffer.
-            ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
-                VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
-            var dlLogits = new VkBufferCopy { srcOffset = _ws.Logits.Offset, dstOffset = 0, size = logitsBytes };
-            var dlK = new VkBufferCopy { srcOffset = _ws.CacheK.Offset, dstOffset = kDlOff, size = compactBytes };
-            var dlV = new VkBufferCopy { srcOffset = _ws.CacheV.Offset, dstOffset = vDlOff, size = compactBytes };
-            api.vkCmdCopyBuffer(cmd, _ws.Logits.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlLogits);
-            api.vkCmdCopyBuffer(cmd, _ws.CacheK.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlK);
-            api.vkCmdCopyBuffer(cmd, _ws.CacheV.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlV);
-            ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
-
-            rec.EndAndWait();
-
-            // Copy logits + valid [24, L, 512] slices out of persistent download staging while locked.
+            // Copy logits + valid [24, L, 512] slices out of persistent download staging outside shared GPU lock.
             new ReadOnlySpan<float>(_downloadPtr, PredictVocab).CopyTo(logits);
             nint kSrcBase = (nint)((byte*)_downloadPtr + kDlOff);
             nint vSrcBase = (nint)((byte*)_downloadPtr + vDlOff);

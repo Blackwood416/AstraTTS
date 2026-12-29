@@ -53,6 +53,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
 
     private readonly VulkanRuntime _runtime;
     private readonly bool _ownsRuntime;
+    private readonly object _modelLock = new();
     private readonly VulkanArena _weights;
     private readonly VulkanArena _workspace;
     private readonly VulkanGraphRecorder _recorder;
@@ -364,8 +365,10 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         }
     }
 
-    private float[] RefEncode(float[] referSpec, int frames, int maxCodes, int maxPhones)
+    private float[] RefEncode(float[] referSpec, int frames, int maxCodes, int maxPhones,
+        CancellationToken cancellationToken, BatchPriority priority)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var specTM = new float[frames * 704];
         for (int t = 0; t < frames; t++)
             for (int c = 0; c < 704; c++)
@@ -373,38 +376,43 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         var feats = new float[frames * 512];
 
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             EnsureWorkspace(frames, maxCodes, maxPhones);
-            var rec = _recorder;
-            rec.Begin();
-            _staging.Begin();
-            _staging.Upload(rec, _ws.RSpec, MemoryMarshal.AsBytes(specTM.AsSpan()));
-            uint uT = (uint)frames;
-            // spectral MLP: 704 -> 128 + Mish, 128 -> 128 + Mish
-            VulkanCfmOps.GemmF32(rec, _ws.RSpec, _refW0.Tap(0), _ws.DConvTmp, uT, 128, 704);
-            VulkanEncpOps.MishBias(rec, _ws.DConvTmp, _refW0.Bias, _ws.RH, uT, 128);
-            VulkanCfmOps.GemmF32(rec, _ws.RH, _refW3.Tap(0), _ws.DConvTmp, uT, 128, 128);
-            VulkanEncpOps.MishBias(rec, _ws.DConvTmp, _refW3.Bias, _ws.RH, uT, 128);
-            // temporal Conv1dGLU x2 (k5 pad2)
-            RecordConv(rec, _refTemporal0, _ws.RH, _ws.RTmp, _ws.DConvTmp, _ws.DPadded, uT);
-            VulkanEncpOps.GluAdd(rec, _ws.RTmp, _ws.RH, uT, 128);
-            RecordConv(rec, _refTemporal1, _ws.RH, _ws.RTmp, _ws.DConvTmp, _ws.DPadded, uT);
-            VulkanEncpOps.GluAdd(rec, _ws.RTmp, _ws.RH, uT, 128);
-            // self-attention: 2 heads x 64, temperature sqrt(128)
-            RecordConv(rec, _refWq, _ws.RH, _ws.RQ, _ws.DConvTmp, _ws.DPadded, uT);
-            RecordConv(rec, _refWk, _ws.RH, _ws.RK, _ws.DConvTmp, _ws.DPadded, uT);
-            RecordConv(rec, _refWv, _ws.RH, _ws.RV, _ws.DConvTmp, _ws.DPadded, uT);
-            VulkanEncpOps.Attention(rec, _ws.RQ, _ws.RK, _ws.RV, _ws.RAttn, _ws.DGe, _ws.DGe,
-                uT, uT, 64, 128, 2, 0, 1f / MathF.Sqrt(128f));
-            RecordConv(rec, _refWfc, _ws.RAttn, _ws.RProj, _ws.DConvTmp, _ws.DPadded, uT);
-            VulkanVocoderOps.AddInPlace(rec, _ws.RH, _ws.RProj, checked(uT * 128));
-            // fc 128 -> 512 and temporal average pool
-            VulkanCfmOps.GemmF32(rec, _ws.RH, _refWout.Tap(0), _ws.DConvTmp, uT, 512, 128);
-            VulkanCfmOps.BiasAct(rec, _ws.DConvTmp, _refWout.Bias, _ws.RFeats, uT, 512);
-            _staging.Download(rec, _ws.RFeats, frames * 512 * 4);
-            rec.EndAndWait();
+            _staging.Begin(Align256((ulong)specTM.Length * 4UL), Align256(checked((ulong)frames * 512UL * 4UL)));
+            _staging.StageUpload(_ws.RSpec, MemoryMarshal.AsBytes(specTM.AsSpan()));
+
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
+            {
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
+                uint uT = (uint)frames;
+                // spectral MLP: 704 -> 128 + Mish, 128 -> 128 + Mish
+                VulkanCfmOps.GemmF32(rec, _ws.RSpec, _refW0.Tap(0), _ws.DConvTmp, uT, 128, 704);
+                VulkanEncpOps.MishBias(rec, _ws.DConvTmp, _refW0.Bias, _ws.RH, uT, 128);
+                VulkanCfmOps.GemmF32(rec, _ws.RH, _refW3.Tap(0), _ws.DConvTmp, uT, 128, 128);
+                VulkanEncpOps.MishBias(rec, _ws.DConvTmp, _refW3.Bias, _ws.RH, uT, 128);
+                // temporal Conv1dGLU x2 (k5 pad2)
+                RecordConv(rec, _refTemporal0, _ws.RH, _ws.RTmp, _ws.DConvTmp, _ws.DPadded, uT);
+                VulkanEncpOps.GluAdd(rec, _ws.RTmp, _ws.RH, uT, 128);
+                RecordConv(rec, _refTemporal1, _ws.RH, _ws.RTmp, _ws.DConvTmp, _ws.DPadded, uT);
+                VulkanEncpOps.GluAdd(rec, _ws.RTmp, _ws.RH, uT, 128);
+                // self-attention: 2 heads x 64, temperature sqrt(128)
+                RecordConv(rec, _refWq, _ws.RH, _ws.RQ, _ws.DConvTmp, _ws.DPadded, uT);
+                RecordConv(rec, _refWk, _ws.RH, _ws.RK, _ws.DConvTmp, _ws.DPadded, uT);
+                RecordConv(rec, _refWv, _ws.RH, _ws.RV, _ws.DConvTmp, _ws.DPadded, uT);
+                VulkanEncpOps.Attention(rec, _ws.RQ, _ws.RK, _ws.RV, _ws.RAttn, _ws.DGe, _ws.DGe,
+                    uT, uT, 64, 128, 2, 0, 1f / MathF.Sqrt(128f));
+                RecordConv(rec, _refWfc, _ws.RAttn, _ws.RProj, _ws.DConvTmp, _ws.DPadded, uT);
+                VulkanVocoderOps.AddInPlace(rec, _ws.RH, _ws.RProj, checked(uT * 128));
+                // fc 128 -> 512 and temporal average pool
+                VulkanCfmOps.GemmF32(rec, _ws.RH, _refWout.Tap(0), _ws.DConvTmp, uT, 512, 128);
+                VulkanCfmOps.BiasAct(rec, _ws.DConvTmp, _refWout.Bias, _ws.RFeats, uT, 512);
+                _staging.Download(rec, _ws.RFeats, frames * 512 * 4);
+                rec.EndAndWait();
+            }
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(feats.AsSpan()));
         }
@@ -421,8 +429,10 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         return ge;
     }
 
-    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, int refFrames, int maxCodes, int maxPhones)
+    private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, int refFrames, int maxCodes, int maxPhones,
+        CancellationToken cancellationToken, BatchPriority priority)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         int codeFrames = codes.Length;
         int frames2 = checked(codeFrames * 2);
         int outFrames = checked(codeFrames * 4);
@@ -450,67 +460,72 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         var tm = new float[outFrames * 512];
 
         var ctx = _runtime.Context;
-        lock (_runtime.ExecutionLock)
-        lock (ctx.SyncRoot)
+        lock (_modelLock)
         {
             EnsureWorkspace(refFrames, maxCodes, maxPhones);
-            var rec = _recorder;
-            rec.Begin();
             ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textTM.Length * 4UL) + Align256((ulong)ge.Length * 4UL);
             ulong dlReserve = Align256(checked((ulong)outFrames * 512UL * 4UL));
             _staging.Begin(upReserve, dlReserve);
-            _staging.Upload(rec, _ws.DY, MemoryMarshal.AsBytes(qTM.AsSpan()));
-            _staging.Upload(rec, _ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
-            _staging.Upload(rec, _ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
-            uint uF2 = (uint)frames2;
-            uint uP = (uint)phoneFrames;
-            uint uOut = (uint)outFrames;
+            _staging.StageUpload(_ws.DY, MemoryMarshal.AsBytes(qTM.AsSpan()));
+            _staging.StageUpload(_ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
+            _staging.StageUpload(_ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
 
-            // WaveNet conditioning g = cond_layer(ge): [1,512] -> [8192]
-            VulkanCfmOps.GemmF32(rec, _ws.DGe, _wnCond.Tap(0), _ws.DGRaw, 1, 8192, 512);
-            VulkanCfmOps.BiasAct(rec, _ws.DGRaw, _wnCond.Bias, _ws.DG, 1, 8192);
-
-            // ssl_proj: 768 -> 192
-            RecordConv(rec, _sslProj, _ws.DY, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
-            RecordConformer(rec, _encSsl, _ws.DH, uF2);
-            RecordConformer(rec, _encText, _ws.DText, uP);
-
-            // MRTE: c_pre, text_pre, cross-attention Q/K/V, attention, O + c_pre + ge, c_post
-            RecordConv(rec, _cPre, _ws.DH, _ws.DCPre, _ws.DConvTmp, _ws.DPadded, uF2);
-            RecordConv(rec, _textPre, _ws.DText, _ws.DTextPre, _ws.DConvTmp, _ws.DPadded, uP);
-            RecordConv(rec, _crossQ, _ws.DCPre, _ws.DQ, _ws.DConvTmp, _ws.DPadded, uF2);
-            RecordConv(rec, _crossK, _ws.DTextPre, _ws.DK, _ws.DConvTmp, _ws.DPadded, uP);
-            RecordConv(rec, _crossV, _ws.DTextPre, _ws.DV, _ws.DConvTmp, _ws.DPadded, uP);
-            VulkanEncpOps.Attention(rec, _ws.DQ, _ws.DK, _ws.DV, _ws.DAttn, _ws.DGe, _ws.DGe,
-                uF2, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
-            RecordConv(rec, _crossO, _ws.DAttn, _ws.DBridge, _ws.DConvTmp, _ws.DPadded, uF2);
-            VulkanCfmOps.CfmResidualBias(rec, _ws.DBridge, _ws.DCPre, _ws.DGe, _ws.DMrte, uF2 * 512, 512);
-            RecordConv(rec, _cPost, _ws.DMrte, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
-            RecordConformer(rec, _enc2, _ws.DH, uF2);
-
-            // bridge 192 -> 512 + LeakyReLU(0.01), nearest x2 upsample
-            RecordConv(rec, _bridge, _ws.DH, _ws.DBridge, _ws.DConvTmp, _ws.DPadded, uF2,
-                1f, VulkanActivation.LeakyRelu, 0.01f);
-            VulkanEncpOps.Upsample2(rec, _ws.DBridge, _ws.DUp, uF2, 512);
-
-            // WaveNet wns1: pre, 8 x (in_layers k5 -> gated activation -> res_skip), proj
-            RecordConv(rec, _wnPre, _ws.DUp, _ws.DX, _ws.DConvTmp, _ws.DPadded, uOut);
-            VulkanEncpOps.Fill(rec, _ws.DOut, checked(uOut * 512), 0f);
-            for (int i = 0; i < WnLayers; i++)
+            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
+            lock (ctx.SyncRoot)
             {
-                RecordConv(rec, _wnIn[i], _ws.DX, _ws.DXIn, _ws.DConvTmp, _ws.DPadded, uOut);
-                var gt = Sub(_ws.DG, (ulong)(i * 1024), 512);
-                var gs = Sub(_ws.DG, (ulong)(i * 1024 + 512), 512);
-                VulkanEncpOps.WnGate(rec, _ws.DXIn, gt, gs, _ws.DActs, uOut);
-                RecordConv(rec, _wnResSkip[i], _ws.DActs, _ws.DRs, _ws.DConvTmp, _ws.DPadded, uOut);
-                if (i < WnLayers - 1)
-                    VulkanEncpOps.WnAddSplit(rec, _ws.DX, _ws.DOut, _ws.DRs, checked(uOut * 512));
-                else
-                    VulkanVocoderOps.AddInPlace(rec, _ws.DOut, _ws.DRs, checked(uOut * 512));
+                var rec = _recorder;
+                rec.Begin();
+                _staging.FlushUploads(rec);
+                uint uF2 = (uint)frames2;
+                uint uP = (uint)phoneFrames;
+                uint uOut = (uint)outFrames;
+
+                // WaveNet conditioning g = cond_layer(ge): [1,512] -> [8192]
+                VulkanCfmOps.GemmF32(rec, _ws.DGe, _wnCond.Tap(0), _ws.DGRaw, 1, 8192, 512);
+                VulkanCfmOps.BiasAct(rec, _ws.DGRaw, _wnCond.Bias, _ws.DG, 1, 8192);
+
+                // ssl_proj: 768 -> 192
+                RecordConv(rec, _sslProj, _ws.DY, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
+                RecordConformer(rec, _encSsl, _ws.DH, uF2);
+                RecordConformer(rec, _encText, _ws.DText, uP);
+
+                // MRTE: c_pre, text_pre, cross-attention Q/K/V, attention, O + c_pre + ge, c_post
+                RecordConv(rec, _cPre, _ws.DH, _ws.DCPre, _ws.DConvTmp, _ws.DPadded, uF2);
+                RecordConv(rec, _textPre, _ws.DText, _ws.DTextPre, _ws.DConvTmp, _ws.DPadded, uP);
+                RecordConv(rec, _crossQ, _ws.DCPre, _ws.DQ, _ws.DConvTmp, _ws.DPadded, uF2);
+                RecordConv(rec, _crossK, _ws.DTextPre, _ws.DK, _ws.DConvTmp, _ws.DPadded, uP);
+                RecordConv(rec, _crossV, _ws.DTextPre, _ws.DV, _ws.DConvTmp, _ws.DPadded, uP);
+                VulkanEncpOps.Attention(rec, _ws.DQ, _ws.DK, _ws.DV, _ws.DAttn, _ws.DGe, _ws.DGe,
+                    uF2, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
+                RecordConv(rec, _crossO, _ws.DAttn, _ws.DBridge, _ws.DConvTmp, _ws.DPadded, uF2);
+                VulkanCfmOps.CfmResidualBias(rec, _ws.DBridge, _ws.DCPre, _ws.DGe, _ws.DMrte, uF2 * 512, 512);
+                RecordConv(rec, _cPost, _ws.DMrte, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
+                RecordConformer(rec, _enc2, _ws.DH, uF2);
+
+                // bridge 192 -> 512 + LeakyReLU(0.01), nearest x2 upsample
+                RecordConv(rec, _bridge, _ws.DH, _ws.DBridge, _ws.DConvTmp, _ws.DPadded, uF2,
+                    1f, VulkanActivation.LeakyRelu, 0.01f);
+                VulkanEncpOps.Upsample2(rec, _ws.DBridge, _ws.DUp, uF2, 512);
+
+                // WaveNet wns1: pre, 8 x (in_layers k5 -> gated activation -> res_skip), proj
+                RecordConv(rec, _wnPre, _ws.DUp, _ws.DX, _ws.DConvTmp, _ws.DPadded, uOut);
+                VulkanEncpOps.Fill(rec, _ws.DOut, checked(uOut * 512), 0f);
+                for (int i = 0; i < WnLayers; i++)
+                {
+                    RecordConv(rec, _wnIn[i], _ws.DX, _ws.DXIn, _ws.DConvTmp, _ws.DPadded, uOut);
+                    var gt = Sub(_ws.DG, (ulong)(i * 1024), 512);
+                    var gs = Sub(_ws.DG, (ulong)(i * 1024 + 512), 512);
+                    VulkanEncpOps.WnGate(rec, _ws.DXIn, gt, gs, _ws.DActs, uOut);
+                    RecordConv(rec, _wnResSkip[i], _ws.DActs, _ws.DRs, _ws.DConvTmp, _ws.DPadded, uOut);
+                    if (i < WnLayers - 1)
+                        VulkanEncpOps.WnAddSplit(rec, _ws.DX, _ws.DOut, _ws.DRs, checked(uOut * 512));
+                    else
+                        VulkanVocoderOps.AddInPlace(rec, _ws.DOut, _ws.DRs, checked(uOut * 512));
+                }
+                RecordConv(rec, _wnProj, _ws.DOut, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uOut);
+                _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
+                rec.EndAndWait();
             }
-            RecordConv(rec, _wnProj, _ws.DOut, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uOut);
-            _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
-            rec.EndAndWait();
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
         }
@@ -528,14 +543,24 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen)
-        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null);
+        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey: null, default, BatchPriority.Normal);
 
     public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen,
         V5PromptKey? cacheKey)
+        => Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey, default, BatchPriority.Normal);
+
+    public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
 
         int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
@@ -545,15 +570,15 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         _cache.TryGetPrompt(promptKey, out var ge, out var feaRef);
         bool refHit = ge != null;
         bool feaRefHit = feaRef != null;
-        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
-        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones);
+        if (ge == null) ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
+        if (feaRef == null) feaRef = DecodeEncp(promptSemantic, promptPhones, ge, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
         if (!refHit || !feaRefHit)
             _cache.SetPrompt(promptKey, ge, feaRef);
 
         bool targetMatchesPrompt = TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones);
         var feaTodo = targetMatchesPrompt
             ? (float[])feaRef.Clone()
-            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
+            : DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
         return ((float[])feaRef.Clone(), promptSemantic.Length * 4, feaTodo, targetSemantic.Length * 4, (float[])ge.Clone());
     }
 
@@ -562,7 +587,17 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         long[] targetSemantic, long[] targetPhones,
         float[] referSpec, int referSpecLen,
         V5PromptKey? cacheKey = null)
+        => ComputeTarget(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey, default, BatchPriority.Normal);
+
+    public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey,
+        CancellationToken cancellationToken,
+        BatchPriority priority = BatchPriority.Normal)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
 
         int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
@@ -571,7 +606,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
         V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
         if (!_cache.TryGetGe(refKey, out var ge) || ge == null)
         {
-            ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones);
+            ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
             _cache.SetGe(refKey, ge);
         }
 
@@ -582,7 +617,7 @@ public sealed class VulkanV5Encp : IV5Encp, IDisposable
                 return ((float[])cachedFeaRef.Clone(), targetSemantic.Length * 4);
         }
 
-        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones);
+        var feaTodo = DecodeEncp(targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
         return (feaTodo, targetSemantic.Length * 4);
     }
 

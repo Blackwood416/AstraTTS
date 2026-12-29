@@ -19,6 +19,14 @@ public interface ISovits
     float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale);
 
+    float[] Synthesize(long[] codes, long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Synthesize(codes, textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+    }
+
     /// <summary>
     /// Creates an incremental streaming session.  Speaker conditioning (ref_enc + sv_emb + PReLU)
     /// and text encoding are computed once; <see cref="IVitsStream.Push"/> then decodes only newly
@@ -26,6 +34,14 @@ public interface ISovits
     /// </summary>
     IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
         float[]? svEmb, float noiseScale);
+
+    IVitsStream CreateStream(long[] textSeq, float[] referSpec, int referSpecLen,
+        float[]? svEmb, float noiseScale,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return CreateStream(textSeq, referSpec, referSpecLen, svEmb, noiseScale);
+    }
 }
 
 /// <summary>Incremental 32 kHz SoVITS decoder session.</summary>
@@ -45,6 +61,16 @@ public interface IVitsStream : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Push(newCodes, isFinal);
+    }
+
+    /// <summary>
+    /// Append newly generated semantic codes and return newly available 32 kHz PCM,
+    /// observing cooperative cancellation and GPU scheduling priority.
+    /// </summary>
+    float[] Push(long[] newCodes, bool isFinal, CancellationToken cancellationToken, BatchPriority priority)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Push(newCodes, isFinal, cancellationToken);
     }
 }
 

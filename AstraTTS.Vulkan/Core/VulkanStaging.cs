@@ -11,7 +11,42 @@ namespace AstraTTS.Vulkan;
 /// </summary>
 public sealed unsafe class VulkanStaging : IDisposable
 {
-    private readonly VulkanContext _ctx;
+    private readonly struct PendingCopy
+    {
+        public readonly VkBuffer SrcBuffer;
+        public readonly ulong SrcOffset;
+        public readonly VkBuffer DstBuffer;
+        public readonly ulong DstOffset;
+        public readonly ulong Size;
+
+        public PendingCopy(VkBuffer srcBuffer, ulong srcOffset, VkBuffer dstBuffer, ulong dstOffset, ulong size)
+        {
+            SrcBuffer = srcBuffer;
+            SrcOffset = srcOffset;
+            DstBuffer = dstBuffer;
+            DstOffset = dstOffset;
+            Size = size;
+        }
+    }
+
+    internal delegate void BarrierRecordCallback(
+        VkPipelineStageFlags srcStage,
+        VkAccessFlags srcAccess,
+        VkPipelineStageFlags dstStage,
+        VkAccessFlags dstAccess);
+
+    internal delegate void CopyRecordCallback(
+        VkBuffer srcBuffer,
+        ulong srcOffset,
+        VkBuffer dstBuffer,
+        ulong dstOffset,
+        ulong size);
+
+    private readonly VulkanContext? _ctx;
+    private readonly BarrierRecordCallback? _onBarrier;
+    private readonly CopyRecordCallback? _onCopy;
+    private readonly byte[]? _testUpBuf;
+    private readonly byte[]? _testDownBuf;
     private VulkanBuffer? _up;
     private VulkanBuffer? _down;
     private void* _upPtr;
@@ -22,13 +57,38 @@ public sealed unsafe class VulkanStaging : IDisposable
     private ulong _downUsed;
     private bool _upBound;
     private bool _downBound;
+    private bool _batchingUploads;
+    private bool _batchingDownloads;
+    private readonly List<PendingCopy> _pendingUploads = new();
+    private readonly List<PendingCopy> _pendingDownloads = new();
     private readonly List<(IntPtr BasePtr, ulong Offset, int Size)> _downloads = new();
     private readonly List<(VulkanBuffer Buffer, IntPtr Ptr)> _retired = new();
     private bool _disposed;
 
+    public int UploadBarrierCount { get; private set; }
+    public int UploadCopyCount { get; private set; }
+    public int DownloadBarrierCount { get; private set; }
+    public int DownloadCopyCount { get; private set; }
+
     public VulkanStaging(VulkanContext context)
     {
-        _ctx = context;
+        _ctx = context ?? throw new ArgumentNullException(nameof(context));
+    }
+
+    /// <summary>Internal test constructor for verifying barrier coalescing without a physical Vulkan device.</summary>
+    internal VulkanStaging(
+        BarrierRecordCallback onBarrier,
+        CopyRecordCallback onCopy,
+        int uploadCapacityBytes = 1 << 20,
+        int downloadCapacityBytes = 1 << 20)
+    {
+        _ctx = null;
+        _onBarrier = onBarrier ?? throw new ArgumentNullException(nameof(onBarrier));
+        _onCopy = onCopy ?? throw new ArgumentNullException(nameof(onCopy));
+        _testUpBuf = new byte[uploadCapacityBytes];
+        _testDownBuf = new byte[downloadCapacityBytes];
+        _upCap = (ulong)uploadCapacityBytes;
+        _downCap = (ulong)downloadCapacityBytes;
     }
 
     private static ulong Align256(ulong v) => checked(v + 255UL) & ~255UL;
@@ -58,9 +118,37 @@ public sealed unsafe class VulkanStaging : IDisposable
         _downUsed = 0;
         _upBound = false;
         _downBound = false;
+        _batchingUploads = false;
+        _batchingDownloads = false;
+        _pendingUploads.Clear();
+        _pendingDownloads.Clear();
         _downloads.Clear();
+        UploadBarrierCount = 0;
+        UploadCopyCount = 0;
+        DownloadBarrierCount = 0;
+        DownloadCopyCount = 0;
         if (reserveUploadBytes > 0) EnsureUpload(reserveUploadBytes);
         if (reserveDownloadBytes > 0) EnsureDownload(reserveDownloadBytes);
+    }
+
+    /// <summary>
+    /// Enters batched upload mode so subsequent <see cref="Upload"/> calls defer barrier and
+    /// copy recording until <see cref="FlushUploads"/> is called.
+    /// </summary>
+    public void BeginUploads()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
+        _batchingUploads = true;
+    }
+
+    /// <summary>
+    /// Enters batched download mode so subsequent <see cref="Download"/> calls defer barrier and
+    /// copy recording until <see cref="FlushDownloads"/> is called.
+    /// </summary>
+    public void BeginDownloads()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
+        _batchingDownloads = true;
     }
 
     private static ulong NextCapacity(ulong prevCap, ulong needed)
@@ -72,6 +160,12 @@ public sealed unsafe class VulkanStaging : IDisposable
 
     private void EnsureUpload(ulong needed)
     {
+        if (_ctx == null)
+        {
+            if (needed > _upCap)
+                throw new InvalidOperationException($"Test staging upload capacity exceeded: {needed} > {_upCap}");
+            return;
+        }
         if (_up != null && _upCap >= needed) return;
         ulong cap = NextCapacity(_upCap, needed);
         var newBuf = _ctx.CreateBuffer(cap, VkBufferUsageFlags.TransferSrc,
@@ -101,6 +195,12 @@ public sealed unsafe class VulkanStaging : IDisposable
 
     private void EnsureDownload(ulong needed)
     {
+        if (_ctx == null)
+        {
+            if (needed > _downCap)
+                throw new InvalidOperationException($"Test staging download capacity exceeded: {needed} > {_downCap}");
+            return;
+        }
         if (_down != null && _downCap >= needed) return;
         ulong cap = NextCapacity(_downCap, needed);
         var newBuf = _ctx.CreateBuffer(cap, VkBufferUsageFlags.TransferDst,
@@ -128,7 +228,13 @@ public sealed unsafe class VulkanStaging : IDisposable
         _downBound = false;
     }
 
-    public void Upload(VulkanGraphRecorder rec, VulkanBufferSlice dst, ReadOnlySpan<byte> data)
+    /// <summary>
+    /// Copies <paramref name="data"/> into mapped host upload staging memory and queues a copy
+    /// into <paramref name="dst"/>. Does not require holding <see cref="VulkanContext.SyncRoot"/>;
+    /// call <see cref="FlushUploads"/> inside the command-buffer recording scope to emit one
+    /// <c>Host -> Transfer</c> barrier, all queued copies, and one <c>Transfer -> ComputeShader</c> barrier.
+    /// </summary>
+    public void StageUpload(VulkanBufferSlice dst, ReadOnlySpan<byte> data)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
         if (data.Length == 0) return;
@@ -136,38 +242,60 @@ public sealed unsafe class VulkanStaging : IDisposable
         if (len > dst.Size)
             throw new ArgumentOutOfRangeException(nameof(data), "upload exceeds destination slice");
         ulong off = Align256(_upUsed);
-        if (_up == null || off > _upCap || len > _upCap - off)
+        if ((_ctx != null && _up == null) || off > _upCap || len > _upCap - off)
         {
             ulong target = off <= ulong.MaxValue - len ? off + len : len;
             EnsureUpload(Math.Max(len, target));
             off = 0;
         }
-        data.CopyTo(new Span<byte>((byte*)_upPtr + off, data.Length));
+        if (_testUpBuf != null)
+            data.CopyTo(_testUpBuf.AsSpan((int)off, data.Length));
+        else
+            data.CopyTo(new Span<byte>((byte*)_upPtr + off, data.Length));
         _upUsed = off + len;
         _upBound = true;
 
-        var cmd = rec.Context.CommandBuffer;
-        var barrier = new VkMemoryBarrier
-        {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.HostWrite,
-            dstAccessMask = VkAccessFlags.TransferRead,
-        };
-        rec.Context.DeviceApi.vkCmdPipelineBarrier(cmd, VkPipelineStageFlags.Host, VkPipelineStageFlags.Transfer,
-            0, 1, &barrier, 0, null, 0, null);
-        var copy = new VkBufferCopy { srcOffset = off, dstOffset = dst.Offset, size = len };
-        rec.Context.DeviceApi.vkCmdCopyBuffer(cmd, _up!.Buffer, dst.Buffer.Buffer, 1, &copy);
-        var endBarrier = new VkMemoryBarrier
-        {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.TransferWrite,
-            dstAccessMask = VkAccessFlags.ShaderRead,
-        };
-        rec.Context.DeviceApi.vkCmdPipelineBarrier(cmd, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.ComputeShader,
-            0, 1, &endBarrier, 0, null, 0, null);
+        VkBuffer srcBuf = _up != null ? _up.Buffer : default;
+        VkBuffer dstBuf = dst.Buffer != null ? dst.Buffer.Buffer : default;
+        _pendingUploads.Add(new PendingCopy(srcBuf, off, dstBuf, dst.Offset, len));
     }
 
-    public void Download(VulkanGraphRecorder rec, VulkanBufferSlice src, int byteCount)
+    /// <summary>
+    /// Records one <c>Host -> Transfer</c> barrier, all pending <c>vkCmdCopyBuffer</c> upload
+    /// commands, and one <c>Transfer -> ComputeShader</c> barrier, then clears the pending upload list.
+    /// </summary>
+    public void FlushUploads(VulkanGraphRecorder? rec)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
+        _batchingUploads = false;
+        if (_pendingUploads.Count == 0) return;
+
+        RecordBarrier(rec, VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+            VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+        UploadBarrierCount++;
+
+        for (int i = 0; i < _pendingUploads.Count; i++)
+        {
+            var item = _pendingUploads[i];
+            RecordCopy(rec, item);
+            UploadCopyCount++;
+        }
+
+        RecordBarrier(rec, VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+            VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
+        UploadBarrierCount++;
+
+        _pendingUploads.Clear();
+    }
+
+    public void Upload(VulkanGraphRecorder rec, VulkanBufferSlice dst, ReadOnlySpan<byte> data)
+    {
+        StageUpload(dst, data);
+        if (!_batchingUploads)
+            FlushUploads(rec);
+    }
+
+    public void Download(VulkanGraphRecorder? rec, VulkanBufferSlice src, int byteCount)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
         if (byteCount <= 0) return;
@@ -175,7 +303,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         if (len > src.Size)
             throw new ArgumentOutOfRangeException(nameof(byteCount), "download exceeds source slice");
         ulong off = Align256(_downUsed);
-        if (_down == null || off > _downCap || len > _downCap - off)
+        if ((_ctx != null && _down == null) || off > _downCap || len > _downCap - off)
         {
             ulong target = off <= ulong.MaxValue - len ? off + len : len;
             EnsureDownload(Math.Max(len, target));
@@ -185,25 +313,75 @@ public sealed unsafe class VulkanStaging : IDisposable
         _downBound = true;
         _downloads.Add(((IntPtr)_downPtr, off, byteCount));
 
-        var cmd = rec.Context.CommandBuffer;
+        VkBuffer srcBuf = src.Buffer != null ? src.Buffer.Buffer : default;
+        VkBuffer dstBuf = _down != null ? _down.Buffer : default;
+        _pendingDownloads.Add(new PendingCopy(srcBuf, src.Offset, dstBuf, off, len));
+
+        if (!_batchingDownloads)
+            FlushDownloads(rec);
+    }
+
+    /// <summary>
+    /// Records one <c>ComputeShader -> Transfer</c> barrier, all pending <c>vkCmdCopyBuffer</c>
+    /// download commands, and one <c>Transfer -> Host</c> barrier, then clears the pending download list.
+    /// </summary>
+    public void FlushDownloads(VulkanGraphRecorder? rec)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
+        _batchingDownloads = false;
+        if (_pendingDownloads.Count == 0) return;
+
+        RecordBarrier(rec, VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+            VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+        DownloadBarrierCount++;
+
+        for (int i = 0; i < _pendingDownloads.Count; i++)
+        {
+            var item = _pendingDownloads[i];
+            RecordCopy(rec, item);
+            DownloadCopyCount++;
+        }
+
+        RecordBarrier(rec, VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+            VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+        DownloadBarrierCount++;
+
+        _pendingDownloads.Clear();
+    }
+
+    private void RecordBarrier(
+        VulkanGraphRecorder? rec,
+        VkPipelineStageFlags srcStage,
+        VkAccessFlags srcAccess,
+        VkPipelineStageFlags dstStage,
+        VkAccessFlags dstAccess)
+    {
+        if (_onBarrier != null)
+        {
+            _onBarrier(srcStage, srcAccess, dstStage, dstAccess);
+            return;
+        }
+        var ctx = rec!.Context;
         var barrier = new VkMemoryBarrier
         {
             sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.ShaderWrite,
-            dstAccessMask = VkAccessFlags.TransferRead,
+            srcAccessMask = srcAccess,
+            dstAccessMask = dstAccess,
         };
-        rec.Context.DeviceApi.vkCmdPipelineBarrier(cmd, VkPipelineStageFlags.ComputeShader, VkPipelineStageFlags.Transfer,
+        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, srcStage, dstStage,
             0, 1, &barrier, 0, null, 0, null);
-        var copy = new VkBufferCopy { srcOffset = src.Offset, dstOffset = off, size = len };
-        rec.Context.DeviceApi.vkCmdCopyBuffer(cmd, src.Buffer.Buffer, _down!.Buffer, 1, &copy);
-        var endBarrier = new VkMemoryBarrier
+    }
+
+    private void RecordCopy(VulkanGraphRecorder? rec, in PendingCopy item)
+    {
+        if (_onCopy != null)
         {
-            sType = VkStructureType.MemoryBarrier,
-            srcAccessMask = VkAccessFlags.TransferWrite,
-            dstAccessMask = VkAccessFlags.HostRead,
-        };
-        rec.Context.DeviceApi.vkCmdPipelineBarrier(cmd, VkPipelineStageFlags.Transfer, VkPipelineStageFlags.Host,
-            0, 1, &endBarrier, 0, null, 0, null);
+            _onCopy(item.SrcBuffer, item.SrcOffset, item.DstBuffer, item.DstOffset, item.Size);
+            return;
+        }
+        var ctx = rec!.Context;
+        var copy = new VkBufferCopy { srcOffset = item.SrcOffset, dstOffset = item.DstOffset, size = item.Size };
+        ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, item.SrcBuffer, item.DstBuffer, 1, &copy);
     }
 
     public void ReadDownload(Span<byte> destination, int index = 0)
@@ -212,10 +390,15 @@ public sealed unsafe class VulkanStaging : IDisposable
         if (index < 0 || index >= _downloads.Count)
             throw new ArgumentOutOfRangeException(nameof(index), $"download index {index} out of range (count={_downloads.Count})");
         var (basePtr, off, size) = _downloads[index];
-        if (basePtr == 0)
-            throw new InvalidOperationException($"download index {index} has no backing staging buffer");
         if (destination.Length < size)
             throw new ArgumentException($"destination too small: {destination.Length} < {size}", nameof(destination));
+        if (_testDownBuf != null)
+        {
+            _testDownBuf.AsSpan((int)off, size).CopyTo(destination);
+            return;
+        }
+        if (basePtr == 0)
+            throw new InvalidOperationException($"download index {index} has no backing staging buffer");
         new ReadOnlySpan<byte>((byte*)basePtr + off, size).CopyTo(destination);
     }
 
@@ -225,6 +408,10 @@ public sealed unsafe class VulkanStaging : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _batchingUploads = false;
+        _batchingDownloads = false;
+        _pendingUploads.Clear();
+        _pendingDownloads.Clear();
         ReleaseRetired();
         _downloads.Clear();
         DisposeBuffer(_up, (IntPtr)_upPtr);

@@ -108,7 +108,9 @@ namespace AstraTTS.Core.Core
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 _prompt.ReferSpec, _prompt.ReferSpecLen,
-                _prompt.EncpCacheKey);
+                _prompt.EncpCacheKey,
+                cancellationToken: default,
+                priority: BatchPriority.High);
 
             int referMelFrames = _prompt.ReferMelFrames;
             int refFrames = Math.Min(feaRefFrames, referMelFrames);
@@ -244,7 +246,9 @@ namespace AstraTTS.Core.Core
                 _prompt.PromptSemantic, _prompt.PromptPhones,
                 targetTokens, _targetPhones,
                 _prompt.ReferSpec, _prompt.ReferSpecLen,
-                _prompt.EncpCacheKey);
+                _prompt.EncpCacheKey,
+                cancellationToken,
+                BatchPriority.High);
 
             int total = feaTodoFrames;
             int safeEnd = finished ? total : Math.Max(0, total - _futureFrames - _holdbackFrames);
@@ -303,7 +307,7 @@ namespace AstraTTS.Core.Core
                     _historyFrames - leftLen, leftLen);
                 var vocMel = InferenceEngineV2.ConcatFrames(left, leftLen, generated, segFrames);
                 cancellationToken.ThrowIfCancellationRequested();
-                var audio = RunVocoder(vocMel, leftLen + segFrames);
+                var audio = RunVocoder(vocMel, leftLen + segFrames, cancellationToken);
 
                 int offset = leftLen * _vocoderUpsample;
                 int want = (end - _cursor) * _vocoderUpsample;
@@ -401,7 +405,7 @@ namespace AstraTTS.Core.Core
             return emitted;
         }
 
-        private float[] RunVocoder(float[] mel, int frames)
+        private float[] RunVocoder(float[] mel, int frames, CancellationToken cancellationToken)
         {
             var v5 = _engine.V5Config;
             float span = v5.SpecMax - v5.SpecMin;
@@ -411,7 +415,8 @@ namespace AstraTTS.Core.Core
 
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var audio = _engine.RunV5Vocoder(denorm, _melCh, frames,
-                                             _cursor == 0 ? _vocFixedFrames : _vocFixedFramesMax);
+                                             _cursor == 0 ? _vocFixedFrames : _vocFixedFramesMax,
+                                             cancellationToken, BatchPriority.High);
             _engine.Stats.VocoderCalls++;
             _engine.Stats.VocoderMs += System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             return audio;

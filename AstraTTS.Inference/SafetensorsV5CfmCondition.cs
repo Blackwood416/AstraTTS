@@ -18,6 +18,13 @@ public interface IV5CfmCondition
     /// Returns two frame-major [frames, 1024] buffers.
     /// </summary>
     (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition);
+
+    (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition,
+        CancellationToken cancellationToken, BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Compute(promptX, frames, condition);
+    }
 }
 
 /// <summary>
