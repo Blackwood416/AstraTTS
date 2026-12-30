@@ -95,6 +95,14 @@ namespace AstraTTS.Web.Services
                 }
             }
 
+            if (AstraTTS.Core.Utils.AudioHelper.ValidateReferenceSslPaddingSettings(
+                config.ReferenceSslTrailingSilenceMs,
+                config.ReferenceSslSilenceThresholdDb) is { } sslPaddingError)
+            {
+                error = sslPaddingError;
+                return false;
+            }
+
             var inference = config.Inference ?? new TTSConfig.InferenceConfig();
             if (inference.QualityGuardMaxSilenceMs < 0 || inference.QualityGuardMaxSilenceMs > 30000)
             {

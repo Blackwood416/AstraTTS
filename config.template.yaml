@@ -150,6 +150,8 @@ CfmStepBatchSize: 4
 Speed: 1.0                       # 语速控制 (0.5 - 2.0)
 SentencePauseMs: 200             # 句间静音停顿时长（毫秒，0-5000；设为 0 关闭停顿）
 BoundaryFadeMs: 10               # 句间淡入淡出及超长单句切分交叉淡入淡出窗口（毫秒，0-200；设为 0 关闭平滑）
+ReferenceSslTrailingSilenceMs: 600 # 参考音频 SSL (HuBERT) 尾部静音保底时长（毫秒，0-5000；设为 0 关闭补齐）
+ReferenceSslSilenceThresholdDb: -45 # 参考音频尾部静音检测 RMS 阈值（dBFS，-120 到 0）
 StreamingMode: true              # CLI是否默认开启流式播放反馈
 StreamingChunkSize: 22           # 流式合成的 Token 分块大小（越小延迟越低，但 CPU 压力越大）
                                  # 注意：v5 的流式窗口由模型 config.json 的 v5.stream_* 控制，此项只影响 v1/v2

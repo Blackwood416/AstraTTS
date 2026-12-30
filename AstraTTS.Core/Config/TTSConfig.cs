@@ -602,6 +602,18 @@ namespace AstraTTS.Core.Config
         /// </summary>
         public int BoundaryFadeMs { get; set; } = Core.AudioBoundaryStitcher.DefaultBoundaryFadeMs;
 
+        /// <summary>
+        /// 参考音频送入 SSL (HuBERT) 编码前的目标尾部静音保底时长（毫秒，合法范围 0-5000，默认 600ms）。
+        /// 按 10ms 窗口从尾部测量已有静音并仅补齐差值；设为 0 可关闭自适应尾部静音补齐。
+        /// </summary>
+        public int ReferenceSslTrailingSilenceMs { get; set; } = Utils.AudioHelper.DefaultReferenceSslTrailingSilenceMs;
+
+        /// <summary>
+        /// 参考音频尾部静音检测的 RMS 阈值（dBFS，合法范围 -120 到 0，默认 -45 dBFS）。
+        /// RMS 低于该阈值的连续尾部窗口视为已有静音。
+        /// </summary>
+        public float ReferenceSslSilenceThresholdDb { get; set; } = Utils.AudioHelper.DefaultReferenceSslSilenceThresholdDb;
+
         // ============================================================
         // 流式配置
         // ============================================================
@@ -1021,6 +1033,8 @@ namespace AstraTTS.Core.Config
             config.ApplyEnvironmentOverrides();
             if (Core.AudioBoundaryStitcher.ValidateSettings(config.SentencePauseMs, config.BoundaryFadeMs) is { } boundaryError)
                 throw new InvalidDataException($"Invalid audio boundary settings in config: {boundaryError}");
+            if (Utils.AudioHelper.ValidateReferenceSslPaddingSettings(config.ReferenceSslTrailingSilenceMs, config.ReferenceSslSilenceThresholdDb) is { } sslPaddingError)
+                throw new InvalidDataException($"Invalid reference SSL padding settings in config: {sslPaddingError}");
 
             var quality = config.Inference ?? new InferenceConfig();
             if (quality.QualityGuardMaxSilenceMs < 0 || quality.QualityGuardMaxSilenceMs > 30000)
@@ -1323,6 +1337,8 @@ namespace AstraTTS.Core.Config
                 TopP = TopP,
                 SentencePauseMs = SentencePauseMs,
                 BoundaryFadeMs = BoundaryFadeMs,
+                ReferenceSslTrailingSilenceMs = ReferenceSslTrailingSilenceMs,
+                ReferenceSslSilenceThresholdDb = ReferenceSslSilenceThresholdDb,
 
                 StreamingChunkSize = StreamingChunkSize,
                 StreamingPreBufferChunks = StreamingPreBufferChunks,
