@@ -92,6 +92,36 @@ namespace AstraTTS.Core.Frontend.G2P
             {
                 if (string.IsNullOrEmpty(textSeg.Text)) continue;
 
+                if (textSeg.Type == TextSegmentType.Native)
+                {
+                    // 原生音素模式：直接委派给 ChineseG2P 展开，保持 Word2Ph 与 ZeroBert PhoneSpans 对齐，
+                    // 避免经过 EnglishG2P / JapaneseG2P 拼读字母或插入多余的跨语种 SP 停顿。
+                    var nativeResult = _chineseG2P.Process(textSeg.Text, priorityMode);
+                    if (nativeResult.Phones.Count == 0) continue;
+
+                    PhoneLanguage nativePhoneLang = ResolveNativePhoneLanguage(nativeResult.Phones, prevLang);
+
+                    int startIdx = allPhones.Count;
+                    allPhones.AddRange(nativeResult.Phones);
+                    allWord2Ph.AddRange(nativeResult.Word2Ph);
+                    for (int i = 0; i < nativeResult.Phones.Count; i++)
+                    {
+                        languageTags.Add(nativePhoneLang);
+                    }
+                    normalizedBuilder.Append(nativeResult.NormalizedText);
+
+                    segmentList.Add(new LanguageSegment
+                    {
+                        Text = nativeResult.NormalizedText,
+                        Language = nativePhoneLang,
+                        StartPhoneIndex = startIdx,
+                        PhoneCount = nativeResult.Phones.Count,
+                        Word2Ph = nativeResult.Word2Ph,
+                        PhoneSpans = nativeResult.PhoneSpans
+                    });
+                    continue;
+                }
+
                 // 2. 根据片段属性决定如何处理
                 var subSegments = new List<(string segment, Language lang)>();
 
@@ -105,15 +135,6 @@ namespace AstraTTS.Core.Frontend.G2P
                     else if (langCode == "en") l = Language.English;
 
                     // 既然是强制指定的，直接添加，不再进行二次分割
-                    subSegments.Add((textSeg.Text, l));
-                }
-                else if (textSeg.Type == TextSegmentType.Native)
-                {
-                    // 原生音素模式
-                    Language l = Language.Chinese;
-                    if (Regex.IsMatch(textSeg.Text, @"[0-9]")) l = Language.Chinese;
-                    else if (prevLang.HasValue) l = prevLang.Value;
-
                     subSegments.Add((textSeg.Text, l));
                 }
                 else
@@ -333,6 +354,32 @@ namespace AstraTTS.Core.Frontend.G2P
         private static bool IsDashLike(char c)
         {
             return c is '—' or '–' or '-' or '_' or '〜' or '～' or '－';
+        }
+
+        private static PhoneLanguage ResolveNativePhoneLanguage(IReadOnlyList<string> phones, Language? prevLang)
+        {
+            bool hasChineseTone = false;
+            bool hasArpabet = false;
+            foreach (var p in phones)
+            {
+                if (string.IsNullOrEmpty(p) || p == "SP" || p == "SP2" || p == "SP3" || p == "UNK") continue;
+                char last = p[^1];
+                if (char.IsAsciiLetterLower(p[0]) && last >= '1' && last <= '5')
+                {
+                    hasChineseTone = true;
+                }
+                else if (p is not ("E1" or "E2" or "E3" or "E4" or "E5") &&
+                         p.All(c => char.IsAsciiLetterUpper(c) || (c >= '0' && c <= '2')))
+                {
+                    hasArpabet = true;
+                }
+            }
+
+            if (hasChineseTone) return PhoneLanguage.Chinese;
+            if (hasArpabet) return PhoneLanguage.English;
+            if (prevLang == Language.English) return PhoneLanguage.English;
+            if (prevLang == Language.Japanese) return PhoneLanguage.Japanese;
+            return PhoneLanguage.Chinese;
         }
 
         private static bool ShouldInsertCrossLanguageSp(List<string> allPhones)

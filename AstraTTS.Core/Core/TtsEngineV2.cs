@@ -629,7 +629,7 @@ namespace AstraTTS.Core.Core
             if (depth != 0)
                 return false;
 
-            // 解析 2-3 位 ASCII 语言代码 + 空白 + 非空内容（与 TaggedTextParser.UnifiedTagRegex 一致）
+            // 解析白名单内的 2-3 位 ASCII 语言代码 + 空白 + 非空内容（与 TaggedTextParser 一致）
             int langEnd = 1;
             while (langEnd < trimmed.Length - 1 && char.IsAsciiLetter(trimmed[langEnd]))
                 langEnd++;
@@ -638,7 +638,14 @@ namespace AstraTTS.Core.Core
             if (langLen < 2 || langLen > 3)
                 return false;
 
+            string candidateLang = trimmed[1..langEnd];
+            if (!TaggedTextParser.IsSupportedLanguageTag(candidateLang))
+                return false;
+
             if (langEnd >= trimmed.Length - 1 || !char.IsWhiteSpace(trimmed[langEnd]))
+                return false;
+
+            if (candidateLang == "zh" && TaggedTextParser.IsZhInitialPhonemeSequence(trimmed[1..^1]))
                 return false;
 
             int contentStart = langEnd;
@@ -649,7 +656,7 @@ namespace AstraTTS.Core.Core
             if (extracted.Length < 2)
                 return false;
 
-            lang = trimmed[1..langEnd];
+            lang = candidateLang;
             content = extracted;
             return true;
         }

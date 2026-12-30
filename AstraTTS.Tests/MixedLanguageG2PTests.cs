@@ -973,5 +973,75 @@ namespace AstraTTS.Tests
             Assert.Equal(unspaced.PhoneIds, spaced.PhoneIds);
             Assert.DoesNotContain(spaced.Segments!, s => s.Text.StartsWith(" ") || s.Text.EndsWith(" "));
         }
+
+        [Fact]
+        public void TaggedTextParser_WhitelistsLanguageTagsAndParsesNativePhonemeBlocks()
+        {
+            var zhTag = TaggedTextParser.Parse("{zh 5.3}");
+            Assert.Single(zhTag);
+            Assert.Equal(("5.3", "zh", TextSegmentType.Normal), (zhTag[0].Text, zhTag[0].Language, zhTag[0].Type));
+
+            var enTag = TaggedTextParser.Parse("{en 123}");
+            Assert.Single(enTag);
+            Assert.Equal(("123", "en", TextSegmentType.Normal), (enTag[0].Text, enTag[0].Language, enTag[0].Type));
+
+            var jaTag = TaggedTextParser.Parse("{ja さくら}");
+            Assert.Single(jaTag);
+            Assert.Equal(("さくら", "ja", TextSegmentType.Normal), (jaTag[0].Text, jaTag[0].Language, jaTag[0].Type));
+
+            foreach (string nativeBlock in new[] { "{zh ong4}", "{ch ong2}", "{sh i4}", "{hh ah0 l ow1}", "{n i3 h ao3}" })
+            {
+                var parsed = TaggedTextParser.Parse(nativeBlock);
+                Assert.Single(parsed);
+                Assert.Equal((nativeBlock, (string?)null, TextSegmentType.Native), (parsed[0].Text, parsed[0].Language, parsed[0].Type));
+            }
+        }
+
+        [SkippableFact]
+        public void Process_SpaceSeparatedAndDigitlessNativeTags_PreservePhonemesAndZeroBertAlignment()
+        {
+            EnsureResources();
+            long unkId = Symbols.GetId("UNK");
+
+            // Digitless native phoneme after English text must emit SH directly with ZeroBert spans
+            var helloSh = Mixed.Process("Hello {SH}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(helloSh);
+            var shSeg = Assert.Single(helloSh.Segments!, s => s.Text == "{SH}");
+            Assert.Equal(1, shSeg.PhoneCount);
+            Assert.Equal("SH", helloSh.Phones[shSeg.StartPhoneIndex]);
+            Assert.NotNull(shSeg.PhoneSpans);
+            Assert.All(shSeg.PhoneSpans!, span => Assert.True(span.ZeroBert));
+            Assert.DoesNotContain(unkId, helloSh.PhoneIds);
+            Assert.DoesNotContain("SP", helloSh.Phones);
+
+            // Space-separated native phoneme blocks with 2-letter initials and lowercase ARPAbet
+            var zhOng = Mixed.Process("{zh ong4}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(zhOng);
+            Assert.Equal(new[] { "zh", "ong4", "." }, zhOng.Phones);
+            Assert.DoesNotContain(unkId, zhOng.PhoneIds);
+
+            var chOng = Mixed.Process("{ch ong2}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(chOng);
+            Assert.Equal(new[] { "ch", "ong2", "." }, chOng.Phones);
+            Assert.DoesNotContain(unkId, chOng.PhoneIds);
+
+            var shI4 = Mixed.Process("{sh i4}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(shI4);
+            Assert.Equal(new[] { "sh", "i4", "." }, shI4.Phones);
+            Assert.DoesNotContain(unkId, shI4.PhoneIds);
+
+            var lowerArpa = Mixed.Process("{hh ah0 l ow1}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(lowerArpa);
+            Assert.Equal(new[] { "HH", "AH0", "l", "OW1", "." }, lowerArpa.Phones);
+            Assert.DoesNotContain(unkId, lowerArpa.PhoneIds);
+
+            var pinyinSpaced = Mixed.Process("{n i3 h ao3}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            AssertNoAdjacentSpAndAligned(pinyinSpaced);
+            Assert.Contains("n", pinyinSpaced.Phones);
+            Assert.Contains("i3", pinyinSpaced.Phones);
+            Assert.Contains("h", pinyinSpaced.Phones);
+            Assert.Contains("ao3", pinyinSpaced.Phones);
+            Assert.DoesNotContain(unkId, pinyinSpaced.PhoneIds);
+        }
     }
 }
