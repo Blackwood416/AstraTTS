@@ -239,7 +239,7 @@ namespace AstraTTS.Core.Core
             IsShared = true;
         }
 
-        public float[] GetHubertContent(float[] audio16k)
+        public virtual float[] GetHubertContent(float[] audio16k)
         {
             if (_hubert == null) throw new InvalidOperationException("Hubert model not loaded.");
 
@@ -296,7 +296,7 @@ namespace AstraTTS.Core.Core
             return transposed;
         }
 
-        public float[] GetSpeakerEmbedding(float[] audio16k)
+        public virtual float[] GetSpeakerEmbedding(float[] audio16k)
         {
             if (_svModel == null) throw new InvalidOperationException("SV model not loaded.");
 
@@ -308,7 +308,7 @@ namespace AstraTTS.Core.Core
             return results.First().AsTensor<float>().ToArray();
         }
 
-        public (float[] ge, float[] ge_advanced) GetPromptEmbedding(float[] audio32k, float[] svEmb)
+        public virtual (float[] ge, float[] ge_advanced) GetPromptEmbedding(float[] audio32k, float[] svEmb)
         {
             if (_promptEncoder == null) throw new InvalidOperationException("Prompt Encoder not loaded.");
 

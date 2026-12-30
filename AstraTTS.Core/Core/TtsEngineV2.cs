@@ -735,9 +735,14 @@ namespace AstraTTS.Core.Core
             string refPath = ResolveReferenceAudioPath(config, avatar, reference);
 
             float[] audio16k = AudioHelper.ReadWav(refPath, 16000);
+            float[] sslAudio16k = AudioHelper.PadTrailingSilenceAdaptive(
+                audio16k,
+                sampleRate: 16000,
+                targetSilenceMs: config.ReferenceSslTrailingSilenceMs,
+                silenceThresholdDb: config.ReferenceSslSilenceThresholdDb);
 
             // 提取特征
-            var sslContent = _engine.ExtractSSL(audio16k);
+            var sslContent = _engine.ExtractSSL(sslAudio16k);
             long[] promptCodes = _engine.EncodeVQ(sslContent);
 
             float[,] referSpec = new float[0, 0];

@@ -1213,6 +1213,8 @@ namespace AstraTTS.Core.Core
                 TopP = source.TopP,
                 SentencePauseMs = source.SentencePauseMs,
                 BoundaryFadeMs = source.BoundaryFadeMs,
+                ReferenceSslTrailingSilenceMs = source.ReferenceSslTrailingSilenceMs,
+                ReferenceSslSilenceThresholdDb = source.ReferenceSslSilenceThresholdDb,
 
                 StreamingChunkSize = source.StreamingChunkSize,
                 StreamingPreBufferChunks = source.StreamingPreBufferChunks,

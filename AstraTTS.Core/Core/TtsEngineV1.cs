@@ -209,7 +209,13 @@ namespace AstraTTS.Core.Core
             _refAudio16k = AudioHelper.ReadWav(refPath, 16000);
             _refAudio32k = AudioHelper.ReadWav(refPath, 32000);
 
-            _sslContent = _engine.GetHubertContent(_refAudio16k);
+            float[] sslAudio16k = AudioHelper.PadTrailingSilenceAdaptive(
+                _refAudio16k,
+                sampleRate: 16000,
+                targetSilenceMs: _config.ReferenceSslTrailingSilenceMs,
+                silenceThresholdDb: _config.ReferenceSslSilenceThresholdDb);
+
+            _sslContent = _engine.GetHubertContent(sslAudio16k);
             _svEmb = _engine.GetSpeakerEmbedding(_refAudio16k);
             var (ge, geAdvanced) = _engine.GetPromptEmbedding(_refAudio32k, _svEmb);
             _ge = ge;
