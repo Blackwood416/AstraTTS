@@ -119,6 +119,64 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void TestProcess_SelfContained_CompoundNumeralsAndOrdinalDates_PreserveYi1()
+        {
+            using var fixture = new MinimalChineseG2PFixture(
+                extraVocab: new[]
+                {
+                    "shi\tsh ir",
+                    "dian\td ian",
+                    "sui\ts ui",
+                    "lou\tl ou",
+                    "yue\ty ve",
+                    "ri\tr ir",
+                    "hao\th ao",
+                    "ci\tc i0",
+                    "ling\tl ing",
+                    "nian\tn ian",
+                    "qi\tq i",
+                    "ding\td ing",
+                    "tian\tt ian",
+                },
+                extraDict: new[]
+                {
+                    "十\tshi2",
+                    "点\tdian3",
+                    "岁\tsui4",
+                    "楼\tlou2",
+                    "月\tyue4",
+                    "日\tri4",
+                    "号\thao4",
+                    "次\tci4",
+                    "零\tling2",
+                    "年\tnian2",
+                    "起\tqi3",
+                    "定\tding4",
+                    "天\ttian1",
+                });
+
+            var g2p = fixture.CreateG2P();
+
+            // End-to-end normalization + Jieba segmentation + PreMergeForModify + YiSandhi
+            Assert.Equal(new[] { "sh", "ir2", "y", "i1", "d", "ian3" }, g2p.Process("11点").Phones);
+            Assert.Equal(new[] { "er4", "sh", "ir2", "y", "i1", "s", "ui4" }, g2p.Process("21岁").Phones);
+            Assert.Equal(new[] { "sh", "ir2", "y", "i1", "l", "ou2" }, g2p.Process("11楼").Phones);
+            Assert.Equal(new[] { "sh", "ir2", "y", "i1", "g", "e5" }, g2p.Process("十一个").Phones);
+            Assert.Equal(new[] { "y", "i1", "y", "ve4", "y", "i1", "r", "ir4" }, g2p.Process("1月1日").Phones);
+            Assert.Equal(new[] { "y", "i1", "h", "ao4" }, g2p.Process("一号").Phones);
+            Assert.Equal(new[] { "er4", "sh", "ir2", "y", "i1", "c", "i04" }, g2p.Process("二十一次").Phones);
+            Assert.Equal(new[] { "y", "i4", "b", "ai3", "l", "ing2", "y", "i1", "s", "ui4" }, g2p.Process("一百零一岁").Phones);
+            Assert.Equal(new[] { "er4", "l", "ing2", "er4", "y", "i1", "n", "ian2" }, g2p.Process("二零二一年").Phones);
+
+            // Non-exempt words still undergo standard YiSandhi
+            Assert.Equal(new[] { "y", "i4", "n", "ian2" }, g2p.Process("一年").Phones);
+            Assert.Equal(new[] { "y", "i4", "t", "ian1" }, g2p.Process("一天").Phones);
+            Assert.Equal(new[] { "y", "i2", "g", "e5" }, g2p.Process("一个").Phones);
+            Assert.Equal(new[] { "y", "i4", "q", "i3" }, g2p.Process("一起").Phones);
+            Assert.Equal(new[] { "y", "i2", "d", "ing4" }, g2p.Process("一定").Phones);
+        }
+
+        [Fact]
         public void TestProcess_SelfContained_MultiCharacterPunctuationMapping()
         {
             using var fixture = new MinimalChineseG2PFixture();

@@ -59,6 +59,23 @@ namespace AstraTTS.Tests
         [InlineData("二十一日", "t", "er4 shi2 yi1 ri4", "er4 shi2 yi1 ri4")]
         [InlineData("二十一号", "t", "er4 shi2 yi1 hao4", "er4 shi2 yi1 hao4")]
         [InlineData("一年", "m", "yi1 nian2", "yi4 nian2")]
+        // Compound numerals before non-date units keep yi1 (while place-value multipliers still undergo YiSandhi)
+        [InlineData("十一点", "t", "shi2 yi1 dian3", "shi2 yi1 dian3")]
+        [InlineData("二十一岁", "m", "er4 shi2 yi1 sui4", "er4 shi2 yi1 sui4")]
+        [InlineData("十一楼", "n", "shi2 yi1 lou2", "shi2 yi1 lou2")]
+        [InlineData("十一个", "m", "shi2 yi1 ge4", "shi2 yi1 ge5")]
+        [InlineData("二十一世纪", "t", "er4 shi2 yi1 shi4 ji4", "er4 shi2 yi1 shi4 ji4")]
+        [InlineData("二十一次", "m", "er4 shi2 yi1 ci4", "er4 shi2 yi1 ci4")]
+        [InlineData("一百零一岁", "m", "yi1 bai3 ling2 yi1 sui4", "yi4 bai3 ling2 yi1 sui4")]
+        [InlineData("一百零一个", "m", "yi1 bai3 ling2 yi1 ge4", "yi4 bai3 ling2 yi1 ge5")]
+        [InlineData("一万零一百", "m", "yi1 wan4 ling2 yi1 bai3", "yi2 wan4 ling2 yi4 bai3")]
+        // Ordinal month/day tokens keep yi1, while non-ordinal words still undergo YiSandhi
+        [InlineData("一月", "t", "yi1 yue4", "yi1 yue4")]
+        [InlineData("一月份", "t", "yi1 yue4 fen4", "yi1 yue4 fen4")]
+        [InlineData("一日", "t", "yi1 ri4", "yi1 ri4")]
+        [InlineData("一号", "t", "yi1 hao4", "yi1 hao4")]
+        [InlineData("一起", "d", "yi1 qi3", "yi4 qi3")]
+        [InlineData("一定", "d", "yi1 ding4", "yi2 ding4")]
         // 4-char idioms with middle (1, 2) third-tone pair and 4-char all-third-tone
         [InlineData("一举两得", "i", "yi1 ju3 liang3 de2", "yi4 ju2 liang3 de2")]
         [InlineData("不可理喻", "i", "bu4 ke3 li3 yu4", "bu4 ke2 li3 yu4")]
@@ -217,6 +234,116 @@ namespace AstraTTS.Tests
             Assert.Equal("天", merged[1].Word);
             Assert.Equal(new[] { "di4", "yi1" }, _sandhi.ModifyTones(merged[0].Word, merged[0].Pos, merged[0].Pinyins));
             Assert.Equal(new[] { "tian1" }, _sandhi.ModifyTones(merged[1].Word, merged[1].Pos, merged[1].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_SplitCompoundNumeralsAndSerialYear_MergesLeftwardAndPreservesYi1()
+        {
+            // 二十 | 一次 -> 二十一次 (er4 shi2 yi1 ci4)
+            var twentyOneTimes = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("二十", "m", new List<string> { "er4", "shi2" }),
+                new ToneSandhiSegment("一次", "m", new List<string> { "yi1", "ci4" }),
+            });
+            Assert.Single(twentyOneTimes);
+            Assert.Equal("二十一次", twentyOneTimes[0].Word);
+            Assert.Equal(
+                new[] { "er4", "shi2", "yi1", "ci4" },
+                _sandhi.ModifyTones(twentyOneTimes[0].Word, twentyOneTimes[0].Pos, twentyOneTimes[0].Pinyins));
+
+            // 一百 | 零 | 一岁 -> 一百 + 零一岁 (yi4 bai3, ling2 yi1 sui4)
+            var hundredOneYearsOld = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("一百", "m", new List<string> { "yi1", "bai3" }),
+                new ToneSandhiSegment("零", "m", new List<string> { "ling2" }),
+                new ToneSandhiSegment("一岁", "m", new List<string> { "yi1", "sui4" }),
+            });
+            Assert.Equal(2, hundredOneYearsOld.Count);
+            Assert.Equal("一百", hundredOneYearsOld[0].Word);
+            Assert.Equal("零一岁", hundredOneYearsOld[1].Word);
+            Assert.Equal(
+                new[] { "yi4", "bai3" },
+                _sandhi.ModifyTones(hundredOneYearsOld[0].Word, hundredOneYearsOld[0].Pos, hundredOneYearsOld[0].Pinyins));
+            Assert.Equal(
+                new[] { "ling2", "yi1", "sui4" },
+                _sandhi.ModifyTones(hundredOneYearsOld[1].Word, hundredOneYearsOld[1].Pos, hundredOneYearsOld[1].Pinyins));
+
+            // 一百 | 零 | 一个 -> 一百 + 零一个 (yi4 bai3, ling2 yi1 ge5)
+            var hundredOneGe = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("一百", "m", new List<string> { "yi1", "bai3" }),
+                new ToneSandhiSegment("零", "m", new List<string> { "ling2" }),
+                new ToneSandhiSegment("一个", "m", new List<string> { "yi1", "ge4" }),
+            });
+            Assert.Equal(2, hundredOneGe.Count);
+            Assert.Equal("一百", hundredOneGe[0].Word);
+            Assert.Equal("零一个", hundredOneGe[1].Word);
+            Assert.Equal(
+                new[] { "yi4", "bai3" },
+                _sandhi.ModifyTones(hundredOneGe[0].Word, hundredOneGe[0].Pos, hundredOneGe[0].Pinyins));
+            Assert.Equal(
+                new[] { "ling2", "yi1", "ge5" },
+                _sandhi.ModifyTones(hundredOneGe[1].Word, hundredOneGe[1].Pos, hundredOneGe[1].Pinyins));
+
+            // 二零二 | 一年 -> 二零二一年 (er4 ling2 er4 yi1 nian2)
+            var year2021 = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("二零二", "m", new List<string> { "er4", "ling2", "er4" }),
+                new ToneSandhiSegment("一年", "t", new List<string> { "yi1", "nian2" }),
+            });
+            Assert.Single(year2021);
+            Assert.Equal("二零二一年", year2021[0].Word);
+            Assert.Equal(
+                new[] { "er4", "ling2", "er4", "yi1", "nian2" },
+                _sandhi.ModifyTones(year2021[0].Word, year2021[0].Pos, year2021[0].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_DoesNotMergeNonNumeralOrPlaceValueOrBoundaryBeforeYi()
+        {
+            // Non-numeral ending in digit: 星期二 | 一起 must stay split
+            var tuesdayTogether = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("星期二", "t", new List<string> { "xing1", "qi1", "er4" }),
+                new ToneSandhiSegment("一起", "d", new List<string> { "yi1", "qi3" }),
+            });
+            Assert.Equal(2, tuesdayTogether.Count);
+            Assert.Equal("星期二", tuesdayTogether[0].Word);
+            Assert.Equal("一起", tuesdayTogether[1].Word);
+            Assert.Equal(
+                new[] { "yi4", "qi3" },
+                _sandhi.ModifyTones(tuesdayTogether[1].Word, tuesdayTogether[1].Pos, tuesdayTogether[1].Pinyins));
+
+            // Place-value multipliers: 一百 | 一千 and 一万 | 一千 must stay split
+            var placeValues = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("一百", "m", new List<string> { "yi1", "bai3" }),
+                new ToneSandhiSegment("一千", "m", new List<string> { "yi1", "qian1" }),
+                new ToneSandhiSegment("一万", "m", new List<string> { "yi1", "wan4" }),
+                new ToneSandhiSegment("一千", "m", new List<string> { "yi1", "qian1" }),
+            });
+            Assert.Equal(4, placeValues.Count);
+            Assert.Equal(new[] { "yi4", "bai3" }, _sandhi.ModifyTones(placeValues[0].Word, placeValues[0].Pos, placeValues[0].Pinyins));
+            Assert.Equal(new[] { "yi4", "qian1" }, _sandhi.ModifyTones(placeValues[1].Word, placeValues[1].Pos, placeValues[1].Pinyins));
+            Assert.Equal(new[] { "yi2", "wan4" }, _sandhi.ModifyTones(placeValues[2].Word, placeValues[2].Pos, placeValues[2].Pinyins));
+            Assert.Equal(new[] { "yi4", "qian1" }, _sandhi.ModifyTones(placeValues[3].Word, placeValues[3].Pos, placeValues[3].Pinyins));
+
+            // Punctuation and custom dictionary boundaries prevent merging
+            var boundaries = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("二十", "m", new List<string> { "er4", "shi2" }),
+                new ToneSandhiSegment(",", "x", new List<string>(), isPunctuation: true),
+                new ToneSandhiSegment("一次", "m", new List<string> { "yi1", "ci4" }),
+                new ToneSandhiSegment("二十", "m", new List<string> { "er4", "shi2" }, isCustom: true),
+                new ToneSandhiSegment("一次", "m", new List<string> { "yi1", "ci4" }),
+            });
+            Assert.Equal(5, boundaries.Count);
+            Assert.Equal("二十", boundaries[0].Word);
+            Assert.Equal(",", boundaries[1].Word);
+            Assert.Equal("一次", boundaries[2].Word);
+            Assert.Equal("二十", boundaries[3].Word);
+            Assert.True(boundaries[3].IsCustom);
+            Assert.Equal("一次", boundaries[4].Word);
         }
     }
 }

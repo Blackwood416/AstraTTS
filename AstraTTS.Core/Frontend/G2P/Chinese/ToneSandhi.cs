@@ -229,13 +229,21 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 finals[1] = ReplaceTone(finals[1], '1');
                 return finals;
             }
+            // 3b. 序数日期中的 "一" 不变调 (一月、一月份、一日、一号)，保留 一年/一天/一个/一起/一定 变调
+            if (word is "一月" or "一月份" or "一日" or "一号")
+            {
+                return finals;
+            }
 
             for (int i = 0; i < word.Length; i++)
             {
                 if (word[i] == '一' && i + 1 < word.Length)
                 {
-                    // 复合日期数词中的 "一" 不变调 (如 十一月、二十一日、三十一号、十一年)
-                    if (i > 0 && word[i - 1] == '十' && "月日号年".Contains(word[i + 1]))
+                    // 复合数词/序数末尾的 "一" 不变调 (如 十一点、二十一岁、十一楼、十一个、一百零一岁)
+                    // 保留位值量词变调 (如 一万零一百 中的 一百)
+                    if (i > 0 &&
+                        (word[i - 1] == '十' || word[i - 1] == '零' || word[i - 1] == '〇' || IsChineseSerialDigit(word[i - 1])) &&
+                        !"百千万亿".Contains(word[i + 1]))
                     {
                         continue;
                     }
@@ -385,6 +393,28 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             return result;
         }
 
+        private static bool CanMergeNumeralPrefixWithYi(ToneSandhiSegment prefix, ToneSandhiSegment yiSegment)
+        {
+            if (IsMergeBoundary(prefix) || IsMergeBoundary(yiSegment))
+                return false;
+            if (string.IsNullOrEmpty(prefix.Word) || string.IsNullOrEmpty(yiSegment.Word) || yiSegment.Word[0] != '一')
+                return false;
+            if (yiSegment.Word.Length >= 2 && "百千万亿".Contains(yiSegment.Word[1]))
+                return false;
+
+            if (prefix.Word.All(IsChineseNumeral))
+            {
+                char last = prefix.Word[^1];
+                if (last == '十' || last == '零' || last == '〇')
+                    return true;
+            }
+
+            if (yiSegment.Word == "一年" && prefix.Word.All(IsChineseSerialDigit))
+                return true;
+
+            return false;
+        }
+
         private List<ToneSandhiSegment> MergeYi(List<ToneSandhiSegment> segments)
         {
             var result = new List<ToneSandhiSegment>();
@@ -412,16 +442,27 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     result[^1] = CombineSegments(last, segments[i], segments[i + 1], last.Pos);
                     i++;
                 }
-                // 一 + X -> 一X (e.g. 一些, 一个)
-                else if (segments[i].Word == "一" && i + 1 < segments.Count &&
-                    !IsMergeBoundary(segments[i]) && !IsMergeBoundary(segments[i + 1]))
-                {
-                    result.Add(CombineSegments(segments[i], segments[i + 1], segments[i + 1].Pos));
-                    i++;
-                }
                 else
                 {
-                    result.Add(segments[i]);
+                    var curr = segments[i];
+                    // 一 + X -> 一X (e.g. 一些, 一个)
+                    if (curr.Word == "一" && i + 1 < segments.Count &&
+                        !IsMergeBoundary(curr) && !IsMergeBoundary(segments[i + 1]))
+                    {
+                        curr = CombineSegments(curr, segments[i + 1], segments[i + 1].Pos);
+                        i++;
+                    }
+
+                    // 复合数词/年份前缀 + 一 / 一X -> 合并，保留 "一" 的复合数词/年份上下文
+                    if (result.Count > 0 && CanMergeNumeralPrefixWithYi(result[^1], curr))
+                    {
+                        var last = result[^1];
+                        result[^1] = CombineSegments(last, curr, curr.Pos);
+                    }
+                    else
+                    {
+                        result.Add(curr);
+                    }
                 }
             }
             return result;
