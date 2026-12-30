@@ -519,6 +519,7 @@ namespace AstraTTS.Tests
         {
             public string ComputeBackend => "fake";
             public List<long> ReceivedTokens { get; } = new();
+            public List<bool> ReceivedComputeTopK { get; } = new();
             public Func<int, long, float[]> StepLogitsProvider { get; set; }
             private int _callIndex;
 
@@ -528,18 +529,22 @@ namespace AstraTTS.Tests
             }
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx)
-                => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, default, BatchPriority.Normal);
+                => Step(token, kCache, vCache, xLen, yLen, idx, null, null, null, default, BatchPriority.Normal, true);
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
                 float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
-                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+                bool computeTopK = true)
             {
                 int call = Interlocked.Increment(ref _callIndex);
                 ReceivedTokens.Add(token);
+                ReceivedComputeTopK.Add(computeTopK);
                 var raw = StepLogitsProvider(call, token);
                 var logits = logitsDest ?? new float[raw.Length];
                 Array.Copy(raw, logits, raw.Length);
-                var (vals, idxs) = ExtractTop50(raw);
+                var (vals, idxs) = computeTopK
+                    ? ExtractTop50(raw)
+                    : (Array.Empty<float>(), Array.Empty<long>());
                 return new GptStepOutput
                 {
                     TopkValues = vals,
@@ -840,7 +845,194 @@ namespace AstraTTS.Tests
 
             // Repetition penalty breaks the greedy loop cleanly through [20..27] before hitting EOS (1024).
             Assert.Equal(new long[] { 20, 21, 22, 23, 24, 25, 26, 27 }, step.ReceivedTokens);
+            Assert.NotEmpty(step.ReceivedComputeTopK);
+            Assert.All(step.ReceivedComputeTopK, flag => Assert.False(flag));
             Assert.Equal(2, pool.Count);
+        }
+
+        [Fact]
+        public void InferTokens_PassesComputeTopKFlag_AccordingToPenaltyAndTopP()
+        {
+            static float[] MakeSequenceLogits(int call)
+            {
+                var l = Enumerable.Repeat(-10f, 1025).ToArray();
+                if (call >= 8)
+                    l[1024] = 20f;
+                else
+                    l[30 + call] = 20f;
+                return l;
+            }
+
+            List<bool> RunWithOptions(TtsOptions opts)
+            {
+                using var pool = new InferenceEngineV2.KvCacheBufferPool(maxRetained: 4, arrayLength: KvCacheLen);
+                using var engine = new InferenceEngineV2();
+                var encoder = new FullLogitsGptEncoder(() => MakeSequenceLogits(0));
+                var step = new FullLogitsGptStep((call, _) => MakeSequenceLogits(call));
+
+                SetPrivateField(engine, "_gptEncoderBackend", (IGptEncoder)encoder);
+                SetPrivateField(engine, "_gptStepBackend", (IGptStep)step);
+                SetPrivateField(engine, "_kvCachePool", pool);
+                SetPrivateField(engine, "_config", new TTSConfig());
+
+                var refPhones = new long[] { 1, 2 };
+                var tgtPhones = new long[] { 3, 4, 5 };
+                var refBert = new float[1024, 2];
+                var tgtBert = new float[1024, 3];
+                var prompts = new long[] { 5, 6 };
+
+                var tokens = engine.InferTokens(refPhones, refBert, tgtPhones, tgtBert, prompts, options: opts, topK: 1, temperature: 1.0f);
+                Assert.Equal(8, tokens.Length);
+                return step.ReceivedComputeTopK;
+            }
+
+            // Default repetition penalty (> 1.0f) skips Top-50 extraction on every gpt_step call.
+            var penaltyFlags = RunWithOptions(new TtsOptions { MaxRetries = 1, MinTokenMultiplierChinese = 1.0f, RepetitionPenalty = 1.35f, TopP = 1.0f });
+            Assert.NotEmpty(penaltyFlags);
+            Assert.All(penaltyFlags, f => Assert.False(f));
+
+            // Top-P in (0, 1) without repetition penalty also skips Top-50 extraction.
+            var topPFlags = RunWithOptions(new TtsOptions { MaxRetries = 1, MinTokenMultiplierChinese = 1.0f, RepetitionPenalty = 1.0f, TopP = 0.9f });
+            Assert.NotEmpty(topPFlags);
+            Assert.All(topPFlags, f => Assert.False(f));
+
+            // Neither penalty nor Top-P active: preserves Top-50 fast path.
+            var fastPathFlags = RunWithOptions(new TtsOptions { MaxRetries = 1, MinTokenMultiplierChinese = 1.0f, RepetitionPenalty = 1.0f, TopP = 1.0f });
+            Assert.NotEmpty(fastPathFlags);
+            Assert.All(fastPathFlags, f => Assert.True(f));
+        }
+
+        [Fact]
+        public void ApplySoftEosNudge_EmptyTopK_ChecksFullLogitsTop50WithExactTieBreaking()
+        {
+            // EOS at rank 49 (49 tokens strictly greater) -> nudged.
+            var rank49 = Enumerable.Repeat(-10f, 1025).ToArray();
+            for (int i = 0; i < 49; i++) rank49[i] = 5.0f;
+            rank49[1024] = 1.0f;
+            InferenceEngineV2.ApplySoftEosNudge(Array.Empty<float>(), Array.Empty<long>(),
+                generatedCount: 160, minExpectedTokens: 20, softMaxTokens: 150, fullLogits: rank49);
+            Assert.Equal(1.0f + 1.1f, rank49[1024], precision: 5);
+
+            // EOS at rank 50 (49 tokens strictly greater + 1 equal token at lower index 49) -> NOT nudged.
+            var rank50Tie = Enumerable.Repeat(-10f, 1025).ToArray();
+            for (int i = 0; i < 49; i++) rank50Tie[i] = 5.0f;
+            rank50Tie[49] = 1.0f;
+            rank50Tie[1024] = 1.0f;
+            InferenceEngineV2.ApplySoftEosNudge(Array.Empty<float>(), Array.Empty<long>(),
+                generatedCount: 160, minExpectedTokens: 20, softMaxTokens: 150, fullLogits: rank50Tie);
+            Assert.Equal(1.0f, rank50Tie[1024]);
+
+            // EOS is NaN -> NOT nudged.
+            var nanEos = Enumerable.Repeat(-10f, 1025).ToArray();
+            nanEos[1024] = float.NaN;
+            InferenceEngineV2.ApplySoftEosNudge(Array.Empty<float>(), Array.Empty<long>(),
+                generatedCount: 160, minExpectedTokens: 20, softMaxTokens: 150, fullLogits: nanEos);
+            Assert.True(float.IsNaN(nanEos[1024]));
+
+            // Before softMaxTokens -> NOT nudged.
+            var early = Enumerable.Repeat(-10f, 1025).ToArray();
+            early[1024] = 10.0f;
+            InferenceEngineV2.ApplySoftEosNudge(Array.Empty<float>(), Array.Empty<long>(),
+                generatedCount: 149, minExpectedTokens: 20, softMaxTokens: 150, fullLogits: early);
+            Assert.Equal(10.0f, early[1024]);
+        }
+
+        [Fact]
+        public void SampleTopK_PureTopP_LargeK_MatchesExactTieBreakingAndHandlesNaN()
+        {
+            // 1. Equal logits with topK <= 0 and tiny topP must always pick the lowest token ID (ascending tie-break).
+            using (var tieEngine = new InferenceEngineV2())
+            {
+                SetPrivateField(tieEngine, "_random", new Random(77));
+                var tieLogits = Enumerable.Repeat(-50f, 1025).ToArray();
+                tieLogits[300] = 5.0f;
+                tieLogits[100] = 5.0f;
+                tieLogits[200] = 5.0f;
+                tieLogits[50] = float.NaN; // NaN must sort after finite values and not throw.
+
+                for (int trial = 0; trial < 50; trial++)
+                {
+                    long tok = tieEngine.SampleTopK(Array.Empty<float>(), Array.Empty<long>(),
+                        temperature: 1.0f, topK: 0, previousTokens: null, repetitionPenalty: 1.0f,
+                        fullLogits: tieLogits, topP: 0.01f);
+                    Assert.Equal(100L, tok);
+                }
+            }
+
+            // 2. Compare full-vocabulary Top-P (topK = 0 -> k = 1025 > 64) against a reference O(V^2) scan
+            //    with ties across 200 trials using identical RNG seeds.
+            static long ReferenceFullVocabTopP(float[] fullLogits, float temperature, float topP, Random rng)
+            {
+                int vocab = fullLogits.Length;
+                var vals = new float[vocab];
+                var idxs = new long[vocab];
+                var used = new bool[vocab];
+                for (int i = 0; i < vocab; i++)
+                {
+                    float best = float.NegativeInfinity;
+                    int bestIdx = -1;
+                    for (int j = 0; j < vocab; j++)
+                    {
+                        if (used[j]) continue;
+                        float v = fullLogits[j];
+                        if (bestIdx < 0 || v > best)
+                        {
+                            best = v;
+                            bestIdx = j;
+                        }
+                    }
+                    used[bestIdx] = true;
+                    vals[i] = best;
+                    idxs[i] = bestIdx;
+                }
+
+                if (Math.Abs(temperature - 1.0f) > 0.001f)
+                    for (int i = 0; i < vocab; i++) vals[i] /= temperature;
+                float maxVal = vals[0];
+                for (int i = 1; i < vocab; i++)
+                    if (vals[i] > maxVal) maxVal = vals[i];
+                float sum = 0f;
+                for (int i = 0; i < vocab; i++)
+                {
+                    vals[i] = MathF.Exp(vals[i] - maxVal);
+                    sum += vals[i];
+                }
+                for (int i = 0; i < vocab; i++) vals[i] /= sum;
+
+                float cum = 0f;
+                int sampleCount = 0;
+                for (int i = 0; i < vocab; i++)
+                {
+                    cum += vals[i];
+                    sampleCount = i + 1;
+                    if (cum >= topP) break;
+                }
+                float r = (float)rng.NextDouble() * cum;
+                float running = 0f;
+                for (int i = 0; i < sampleCount; i++)
+                {
+                    running += vals[i];
+                    if (r <= running) return idxs[i];
+                }
+                return idxs[sampleCount - 1];
+            }
+
+            var logits = new float[1025];
+            for (int i = 0; i < 1025; i++)
+                logits[i] = ((i * 37) % 19) * 0.25f - 2.0f; // Intentional repeated values for tie-breaking
+
+            using var engine = new InferenceEngineV2();
+            SetPrivateField(engine, "_random", new Random(202604));
+            var refRng = new Random(202604);
+
+            for (int trial = 0; trial < 200; trial++)
+            {
+                long actual = engine.SampleTopK(Array.Empty<float>(), Array.Empty<long>(),
+                    temperature: 0.85f, topK: 0, previousTokens: null, repetitionPenalty: 1.0f,
+                    fullLogits: logits, topP: 0.85f);
+                long expected = ReferenceFullVocabTopP(logits, temperature: 0.85f, topP: 0.85f, refRng);
+                Assert.Equal(expected, actual);
+            }
         }
 
         private sealed class SilentRetrySovits : ISovits

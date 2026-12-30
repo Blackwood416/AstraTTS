@@ -651,5 +651,77 @@ namespace AstraTTS.Tests
             if (observedBatchSizes.IsEmpty)
                 Assert.Equal(expectedCoalesced, batched.LastStepThreads);
         }
+
+        [Fact]
+        public void Synthetic_ComputeTopKFalse_ReturnsEmptyTopK_WithIdenticalLogits_SingleAndBatch()
+        {
+            var tensors = BuildSyntheticQuantizedTensors();
+            using var single = new SafetensorsGptStep(tensors, 1);
+            using var batched = new SafetensorsGptStep(tensors, 4);
+
+            var inputs = new[]
+            {
+                MakeInput(0, 7),
+                MakeInput(1, 33),
+                MakeInput(2, 64),
+                MakeInput(3, 135),
+            };
+
+            var baseline = new GptStepOutput[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                baseline[i] = single.Step(inputs[i].Token, inputs[i].KCache, inputs[i].VCache,
+                    inputs[i].XLen, inputs[i].YLen, inputs[i].Idx);
+                Assert.Equal(50, baseline[i].TopkValues.Length);
+                Assert.Equal(50, baseline[i].TopkIndices.Length);
+                Assert.NotNull(baseline[i].Logits);
+            }
+
+            // Single-step computeTopK: false
+            var singleNoTopK = single.Step(inputs[0].Token, inputs[0].KCache, inputs[0].VCache,
+                inputs[0].XLen, inputs[0].YLen, inputs[0].Idx,
+                kNewDest: null, vNewDest: null, logitsDest: null, computeTopK: false);
+            Assert.Empty(singleNoTopK.TopkValues);
+            Assert.Empty(singleNoTopK.TopkIndices);
+            Assert.Equal(baseline[0].Logits, singleNoTopK.Logits);
+            Assert.Equal(baseline[0].KNew, singleNoTopK.KNew);
+            Assert.Equal(baseline[0].VNew, singleNoTopK.VNew);
+            Assert.Equal(baseline[0].WriteIdx, singleNoTopK.WriteIdx);
+
+            // StepBatch with B=1 and ComputeTopK=false
+            var batch1 = batched.StepBatch(new[] { inputs[0] with { ComputeTopK = false } });
+            Assert.Single(batch1);
+            Assert.Empty(batch1[0].TopkValues);
+            Assert.Empty(batch1[0].TopkIndices);
+            Assert.Equal(baseline[0].Logits, batch1[0].Logits);
+
+            // StepBatch with mixed ComputeTopK slots (false, true, false, true)
+            var mixedInputs = new[]
+            {
+                inputs[0] with { ComputeTopK = false },
+                inputs[1] with { ComputeTopK = true },
+                inputs[2] with { ComputeTopK = false },
+                inputs[3] with { ComputeTopK = true },
+            };
+            var mixedOut = batched.StepBatch(mixedInputs);
+            Assert.Equal(4, mixedOut.Length);
+            for (int i = 0; i < 4; i++)
+            {
+                if (mixedInputs[i].ComputeTopK)
+                {
+                    Assert.Equal(baseline[i].TopkValues, mixedOut[i].TopkValues);
+                    Assert.Equal(baseline[i].TopkIndices, mixedOut[i].TopkIndices);
+                }
+                else
+                {
+                    Assert.Empty(mixedOut[i].TopkValues);
+                    Assert.Empty(mixedOut[i].TopkIndices);
+                }
+                Assert.Equal(baseline[i].Logits, mixedOut[i].Logits);
+                Assert.Equal(baseline[i].KNew, mixedOut[i].KNew);
+                Assert.Equal(baseline[i].VNew, mixedOut[i].VNew);
+                Assert.Equal(baseline[i].WriteIdx, mixedOut[i].WriteIdx);
+            }
+        }
     }
 }
