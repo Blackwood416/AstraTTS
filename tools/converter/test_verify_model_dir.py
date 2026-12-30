@@ -1611,6 +1611,70 @@ class VerifyModelDirTests(unittest.TestCase):
         self.assertEqual(overrides["vocoder"], external_pth.resolve())
         self.assertEqual(set(overrides.keys()), set(native_safetensors.V5_PARTS))
 
+    def test_default_checks_colocated_sources_accepts_native_only_and_supports_skip_flag(self) -> None:
+        # 1. Native-only V2 and V5 directories (no ONNX files) pass default verification cleanly with zero warnings.
+        v2_dir = make_model_dir(self.root / "default_native_v2", "v2", include_bert=True)
+        v5_dir = make_model_dir(self.root / "default_native_v5", "v5", include_bert=True)
+
+        v2_report = self._verify(v2_dir)
+        self.assertTrue(v2_report["valid"], v2_report["errors"])
+        self.assertEqual(v2_report["warnings"], [])
+
+        v5_report = self._verify(v5_dir)
+        self.assertTrue(v5_report["valid"], v5_report["errors"])
+        self.assertFalse(any("source" in w for w in v5_report["warnings"]), v5_report["warnings"])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verifier.main([str(v5_dir), "--format", "v5", "--json"])
+        self.assertEqual(rc, 0)
+        cli_v5 = json.loads(buf.getvalue())
+        self.assertTrue(cli_v5["valid"])
+        self.assertFalse(any("source" in w for w in cli_v5["warnings"]), cli_v5["warnings"])
+
+        # 2. Co-located mismatched ONNX fails default verification (API and CLI) as INVALID.
+        (v2_dir / "vq_encoder.onnx").write_bytes(b"stale-or-reexported-v2-vq-onnx")
+        (v5_dir / "cfm_step.onnx").write_bytes(b"stale-or-reexported-v5-cfm-onnx")
+
+        bad_v2 = self._verify(v2_dir)
+        self.assertFalse(bad_v2["valid"])
+        self.assertEqual(bad_v2["sources"]["vq_encoder.safetensors"]["status"], "mismatch")
+        self.assertTrue(any("source_sha256 mismatch" in err for err in bad_v2["errors"]), bad_v2["errors"])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verifier.main([str(v5_dir), "--format", "v5", "--json"])
+        self.assertEqual(rc, 1)
+        bad_v5 = json.loads(buf.getvalue())
+        self.assertFalse(bad_v5["valid"])
+        self.assertEqual(bad_v5["sources"]["cfm_step.safetensors"]["status"], "mismatch")
+
+        # 3. --skip-check-sources / check_sources=False skips source hashing even with mismatched ONNX.
+        skipped_api = self._verify(v2_dir, check_sources=False)
+        self.assertTrue(skipped_api["valid"], skipped_api["errors"])
+        self.assertEqual(skipped_api["sources"], {})
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verifier.main([str(v5_dir), "--format", "v5", "--skip-check-sources", "--json"])
+        self.assertEqual(rc, 0)
+        skipped_cli = json.loads(buf.getvalue())
+        self.assertTrue(skipped_cli["valid"], skipped_cli["errors"])
+        self.assertEqual(skipped_cli["sources"], {})
+
+        # 4. Explicit --check-sources still warns on missing sources for native-only directories.
+        native_only_v5 = make_model_dir(self.root / "explicit_check_sources_v5", "v5", include_bert=True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verifier.main([str(native_only_v5), "--format", "v5", "--check-sources", "--json"])
+        self.assertEqual(rc, 0)
+        explicit_cli = json.loads(buf.getvalue())
+        self.assertTrue(explicit_cli["valid"])
+        self.assertTrue(
+            any("source file not found" in w for w in explicit_cli["warnings"]),
+            explicit_cli["warnings"],
+        )
+
 
 class _FakeDtype:
     def __init__(self, name: str) -> None:

@@ -13,8 +13,11 @@ the bundled Windows converter runtime, which may not ship ``torch`` or
   export options and the V5 block);
 * the ``sv_emb.npy`` NumPy header (float32, 20480 elements) when present.
 
-Optional ``--check-sources`` additionally verifies ``__metadata__.source_sha256``
-against the matching ``*.onnx`` / ``vocoder.pth`` file when it is available.
+By default, ``__metadata__.source_sha256`` is verified against any matching
+co-located ``*.onnx`` / ``vocoder.pth`` files when present (native-only
+directories without ONNX files remain cleanly ``VALID``).  Pass
+``--check-sources`` to also warn when source files are missing, or
+``--skip-check-sources`` to disable source hashing.
 
 Exit codes: ``0`` when the directory is valid (warnings allowed), ``1`` on errors.
 """
@@ -1434,6 +1437,8 @@ def _check_sources_impl(
     model_dir: Path,
     shared_bert_path: Path | None,
     source_overrides: dict[str, Path] | None = None,
+    *,
+    warn_missing: bool = True,
 ) -> None:
     cache: dict[Path, str] = {}
     for filename, entry in report["files"].items():
@@ -1446,8 +1451,9 @@ def _check_sources_impl(
         metadata = entry.get("metadata") or {}
         source_sha = metadata.get("source_sha256")
         if not isinstance(source_sha, str) or not source_sha.strip():
-            _warn(report, filename, "--check-sources: metadata has no source_sha256; skipped")
-            report["sources"][filename] = {"status": "no-metadata"}
+            if warn_missing:
+                _warn(report, filename, "--check-sources: metadata has no source_sha256; skipped")
+                report["sources"][filename] = {"status": "no-metadata"}
             continue
 
         names = SOURCE_FILES.get(component, ())
@@ -1487,11 +1493,12 @@ def _check_sources_impl(
                 source_path = candidate.resolve()
                 break
         if source_path is None:
-            _warn(
-                report,
-                filename,
-                f"--check-sources: source file not found ({', '.join(names) or 'unknown'}); skipped",
-            )
+            if warn_missing:
+                _warn(
+                    report,
+                    filename,
+                    f"--check-sources: source file not found ({', '.join(names) or 'unknown'}); skipped",
+                )
             report["sources"][filename] = {"status": "missing", "expected": list(names)}
             continue
 
@@ -1524,7 +1531,7 @@ def verify_model_dir(
     model_dir: str | Path,
     fmt: str = "auto",
     shared_bert: str | Path | None = None,
-    check_sources: bool = False,
+    check_sources: bool | None = None,
     check_values: bool = False,
     strict: bool = False,
     source_overrides: dict[str, Path] | None = None,
@@ -1629,8 +1636,14 @@ def verify_model_dir(
     if resolved_format == "v2":
         _validate_v2_provenance(config_data, model_path, report, strict=strict)
 
-    if check_sources:
-        _check_sources_impl(report, model_path, shared_bert_path, source_overrides=source_overrides)
+    if check_sources is not False:
+        _check_sources_impl(
+            report,
+            model_path,
+            shared_bert_path,
+            source_overrides=source_overrides,
+            warn_missing=bool(check_sources),
+        )
 
     report["valid"] = len(report["errors"]) == 0
     return report
@@ -1692,11 +1705,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("model_dir", type=Path, help="native model directory to verify")
     parser.add_argument("--format", choices=["auto", "v2", "v5"], default="auto")
     parser.add_argument("--json", action="store_true", help="emit the verification report as JSON")
-    parser.add_argument(
+    sources_group = parser.add_mutually_exclusive_group()
+    sources_group.add_argument(
         "--check-sources",
-        action="store_true",
-        help="verify __metadata__.source_sha256 against available source ONNX/checkpoint files",
+        dest="check_sources",
+        action="store_const",
+        const=True,
+        help="verify __metadata__.source_sha256 against available source ONNX/checkpoint files and warn when missing",
     )
+    sources_group.add_argument(
+        "--skip-check-sources",
+        dest="check_sources",
+        action="store_const",
+        const=False,
+        help="skip verifying __metadata__.source_sha256 against co-located ONNX/checkpoint files",
+    )
+    parser.set_defaults(check_sources=None)
     parser.add_argument(
         "--check-values",
         action="store_true",

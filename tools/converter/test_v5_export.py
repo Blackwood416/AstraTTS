@@ -770,6 +770,124 @@ class ExportV5IntegrationTests(unittest.TestCase):
             ):
                 self.assertIn(required_key, nc, f"missing numeric_check key: {required_key}")
 
+    def test_reexport_v5_removes_stale_safetensors_and_obsolete_v2_onnx(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5_stale_cleanup_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "populated_v2_model"
+            out_dir.mkdir()
+
+            stale_files = [
+                "sovits.onnx",
+                "sovits.safetensors",
+                "vq_encoder.safetensors",
+                "gpt_encoder.safetensors",
+                "gpt_step.safetensors",
+                "cfm_step.safetensors",
+                "vocoder.safetensors",
+            ]
+            for name in stale_files:
+                (out_dir / name).write_bytes(b"stale-" + name.encode("ascii"))
+            (out_dir / "config.json").write_text('{"model": {"version": "v2ProPlus"}}\n', encoding="utf-8")
+
+            user_files = {
+                "user_ref.wav": b"RIFF-keep-audio",
+                "custom.safetensors": b"keep-custom-st",
+                "extra_user.onnx": b"keep-custom-onnx",
+            }
+            for name, payload in user_files.items():
+                (out_dir / name).write_bytes(payload)
+
+            self._run_synthetic_export(
+                tmp_path,
+                precision="fp16-weights",
+                cancel_perturbation=False,
+                verify=False,
+                out_dir=out_dir,
+            )
+
+            for name in stale_files:
+                self.assertFalse((out_dir / name).exists(), f"stale file should be removed: {name}")
+
+            for v5_file in (
+                "v5_frontend.onnx",
+                "vq_encoder.onnx",
+                "v5_encp.onnx",
+                "cfm_cond.onnx",
+                "cfm_step.onnx",
+                "cfm_step_masked.onnx",
+                "vocoder_48k.onnx",
+                "config.json",
+            ):
+                self.assertTrue((out_dir / v5_file).is_file(), f"missing V5 file: {v5_file}")
+
+            for name, payload in user_files.items():
+                self.assertEqual((out_dir / name).read_bytes(), payload, f"user file modified: {name}")
+
+            self.assertEqual([p for p in tmp_path.iterdir() if ".staging_" in p.name], [])
+
+
+class PublishStagedFilesTests(unittest.TestCase):
+    def test_stale_managed_artifacts_deleted_before_config_json_replaced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="publish_stale_order_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "model"
+            out_dir.mkdir()
+            stage_dir = tmp_path / ".model.staging_test"
+            stage_dir.mkdir()
+
+            stale_files = list(V.MANAGED_SAFETENSORS_FILES) + ["sovits.onnx"]
+            for name in stale_files:
+                (out_dir / name).write_bytes(b"old-managed")
+            (out_dir / "config.json").write_text('{"old": true}\n', encoding="utf-8")
+
+            user_files = {
+                "notes.txt": b"user note",
+                "custom.safetensors": b"user safetensors",
+                "custom_graph.onnx": b"user onnx",
+            }
+            for name, payload in user_files.items():
+                (out_dir / name).write_bytes(payload)
+
+            for name in (
+                "v5_frontend.onnx",
+                "vq_encoder.onnx",
+                "v5_encp.onnx",
+                "cfm_cond.onnx",
+                "cfm_step.onnx",
+                "cfm_step_masked.onnx",
+                "vocoder_48k.onnx",
+            ):
+                (stage_dir / name).write_bytes(b"new-" + name.encode("ascii"))
+            (stage_dir / "config.json").write_text('{"new": true}\n', encoding="utf-8")
+
+            real_replace = os.replace
+            replaced_order: list[str] = []
+            stale_present_at_config_replace: list[str] = []
+
+            def spy_replace(src, dst):
+                dst_path = Path(dst)
+                replaced_order.append(dst_path.name)
+                if dst_path.name == "config.json":
+                    for stale_name in stale_files:
+                        if (out_dir / stale_name).exists():
+                            stale_present_at_config_replace.append(stale_name)
+                return real_replace(src, dst)
+
+            with mock.patch.object(os, "replace", side_effect=spy_replace):
+                V._publish_staged_files(stage_dir, out_dir)
+
+            self.assertEqual(replaced_order[-1], "config.json")
+            self.assertEqual(
+                stale_present_at_config_replace,
+                [],
+                f"stale artifacts were still present when config.json was replaced: {stale_present_at_config_replace}",
+            )
+            for name in stale_files:
+                self.assertFalse((out_dir / name).exists(), f"stale artifact still exists: {name}")
+            for name, payload in user_files.items():
+                self.assertEqual((out_dir / name).read_bytes(), payload, f"user file altered: {name}")
+            self.assertEqual(json.loads((out_dir / "config.json").read_text(encoding="utf-8")), {"new": True})
+
 
 def _make_v5_ckpt(declared_version: str | None = None) -> dict:
     """Create a minimal V5 checkpoint dict compatible with V.detect_version."""

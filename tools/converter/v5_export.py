@@ -1448,15 +1448,73 @@ def _create_sibling_stage_dir(out_dir: Path) -> tuple[Path, list[Path]]:
     return stage_dir, created_parents
 
 
+# Known managed V2 and V5 artifacts eligible for stale-file cleanup on re-export.
+# Unrelated user files in out_dir (reference audio, notes, custom files, etc.) are never removed.
+MANAGED_SAFETENSORS_FILES: frozenset[str] = frozenset(
+    {
+        "ssl.safetensors",
+        "bert.safetensors",
+        "vq_encoder.safetensors",
+        "gpt_encoder.safetensors",
+        "gpt_step.safetensors",
+        "sovits.safetensors",
+        "v5_frontend.safetensors",
+        "cfm_cond.safetensors",
+        "cfm_step.safetensors",
+        "v5_encp.safetensors",
+        "vocoder.safetensors",
+    }
+)
+
+MANAGED_CROSS_FORMAT_ONNX_FILES: frozenset[str] = frozenset(
+    {
+        # V2-specific ONNX
+        "sovits.onnx",
+        # V5-specific ONNX
+        "v5_frontend.onnx",
+        "v5_encp.onnx",
+        "cfm_cond.onnx",
+        "cfm_step.onnx",
+        "cfm_step_masked.onnx",
+        "vocoder_48k.onnx",
+    }
+)
+
+_STALE_MANAGED_ARTIFACTS: frozenset[str] = MANAGED_SAFETENSORS_FILES | MANAGED_CROSS_FORMAT_ONNX_FILES
+
+
 def _publish_staged_files(stage_dir: Path, out_dir: Path) -> None:
-    """Publish all staged files into ``out_dir`` using ``os.replace``."""
+    """Publish all staged files into ``out_dir`` using ``os.replace``.
+
+    Before replacing ``config.json``, removes any pre-existing managed ``.safetensors``
+    files and obsolete cross-format ONNX files in ``out_dir`` that are not part of
+    the new staged set. Unrelated user files are never touched.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
+    staged_files = [src for src in stage_dir.iterdir() if src.is_file()]
+    staged_names = {src.name for src in staged_files}
+
+    config_src: Path | None = None
+    non_config_files: list[Path] = []
+    for src in staged_files:
+        if src.name == "config.json":
+            config_src = src
+        else:
+            non_config_files.append(src)
+    non_config_files.sort(key=lambda p: p.name)
+
+    for src in non_config_files:
+        os.replace(src, out_dir / src.name)
+
+    for stale_name in sorted(_STALE_MANAGED_ARTIFACTS - staged_names):
+        stale_path = out_dir / stale_name
+        if stale_path.is_symlink() or stale_path.is_file():
+            stale_path.unlink(missing_ok=True)
+
     # Publish config.json last as the commit point so a mid-publish failure never leaves a
     # config.json describing a partially-updated model directory.
-    staged_files = [src for src in stage_dir.iterdir() if src.is_file()]
-    staged_files.sort(key=lambda p: (p.name == "config.json", p.name))
-    for src in staged_files:
-        os.replace(src, out_dir / src.name)
+    if config_src is not None:
+        os.replace(config_src, out_dir / config_src.name)
 
 
 # ---------------------------------------------------------------------------
