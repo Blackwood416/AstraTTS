@@ -269,6 +269,15 @@ SOURCE_FILES: dict[str, tuple[str, ...]] = {
 SV_EMB_ELEMENTS = 20480
 SUPPORTED_EXPORT_PRECISIONS = ("fp32", "fp16-weights")
 NUMERIC_CHECK_MAX_TOL = 5e-3
+NUMERIC_CHECK_INT8_MAX_TOL = 0.25
+NUMERIC_CHECK_INT8_MIN_COSINE_SIM = 0.98
+NUMERIC_CHECK_INT8_MIN_TOPK_OVERLAP = 0.70
+GPT_STEP_INT8_COSINE_KEYS: tuple[str, ...] = (
+    "gpt_step_topk_values_cosine",
+    "gpt_step_k_new_cosine",
+    "gpt_step_v_new_cosine",
+)
+GPT_STEP_INT8_OVERLAP_KEY = "gpt_step_topk_indices_overlap"
 V5_REQUIRED_ORT_PARITY_SUBGRAPHS: tuple[tuple[str, str], ...] = (
     ("v5_frontend", "v5_frontend_"),
     ("vq_encoder", "vq_encoder_"),
@@ -585,6 +594,117 @@ def _match_v5_ort_parity_subgraph(key: str) -> str | None:
     return None
 
 
+def _is_quantized_custom_gpt_step(
+    export_options: dict[str, Any],
+    fmt: str,
+    report: dict[str, Any],
+) -> bool:
+    if fmt != "v5":
+        return False
+    weights = export_options.get("weights")
+    if not isinstance(weights, dict) or weights.get("gpt_source") != "custom":
+        return False
+    injected = weights.get("gpt_injected_tensors")
+    if not isinstance(injected, dict):
+        return False
+    step_stats = injected.get("gpt_step")
+    if not isinstance(step_stats, dict) or "quantized_matched" not in step_stats:
+        return False
+    qm = step_stats.get("quantized_matched")
+    if not _is_int(qm) or qm < 0:
+        _err(
+            report,
+            "config.json",
+            "export_options.weights.gpt_injected_tensors.gpt_step.quantized_matched "
+            f"must be a non-negative integer, got {qm!r}",
+        )
+        return False
+    return qm > 0
+
+
+def _validate_gpt_step_int8_similarity(
+    export_options: dict[str, Any],
+    report: dict[str, Any],
+    entry: dict[str, Any],
+) -> bool:
+    sim = export_options.get("gpt_step_int8_similarity")
+    if not isinstance(sim, dict):
+        _err(
+            report,
+            "config.json",
+            "export_options.gpt_step_int8_similarity is required as an object when "
+            "gpt_injected_tensors.gpt_step.quantized_matched > 0",
+        )
+        return False
+
+    all_ok = True
+    validated: dict[str, float] = {}
+
+    for key in GPT_STEP_INT8_COSINE_KEYS:
+        if key not in sim:
+            _err(
+                report,
+                "config.json",
+                f"export_options.gpt_step_int8_similarity.{key} is missing",
+            )
+            all_ok = False
+            continue
+        val = sim[key]
+        if not _is_number(val) or not math.isfinite(float(val)):
+            _err(
+                report,
+                "config.json",
+                f"export_options.gpt_step_int8_similarity.{key} must be a finite number, got {val!r}",
+            )
+            all_ok = False
+            continue
+        fval = float(val)
+        if fval < NUMERIC_CHECK_INT8_MIN_COSINE_SIM or fval > 1.0 + 1e-6:
+            _err(
+                report,
+                "config.json",
+                f"export_options.gpt_step_int8_similarity.{key} out of range "
+                f"[{NUMERIC_CHECK_INT8_MIN_COSINE_SIM:g}, 1]: {fval!r}",
+            )
+            all_ok = False
+            continue
+        validated[key] = fval
+
+    if GPT_STEP_INT8_OVERLAP_KEY not in sim:
+        _err(
+            report,
+            "config.json",
+            f"export_options.gpt_step_int8_similarity.{GPT_STEP_INT8_OVERLAP_KEY} is missing",
+        )
+        all_ok = False
+    else:
+        val = sim[GPT_STEP_INT8_OVERLAP_KEY]
+        if not _is_number(val) or not math.isfinite(float(val)):
+            _err(
+                report,
+                "config.json",
+                f"export_options.gpt_step_int8_similarity.{GPT_STEP_INT8_OVERLAP_KEY} "
+                f"must be a finite number, got {val!r}",
+            )
+            all_ok = False
+        else:
+            fval = float(val)
+            if fval < NUMERIC_CHECK_INT8_MIN_TOPK_OVERLAP or fval > 1.0:
+                _err(
+                    report,
+                    "config.json",
+                    f"export_options.gpt_step_int8_similarity.{GPT_STEP_INT8_OVERLAP_KEY} out of range "
+                    f"[{NUMERIC_CHECK_INT8_MIN_TOPK_OVERLAP:g}, 1]: {fval!r}",
+                )
+                all_ok = False
+            else:
+                validated[GPT_STEP_INT8_OVERLAP_KEY] = fval
+
+    if validated:
+        entry["gpt_step_int8_similarity"] = validated
+    return all_ok
+
+
 def _validate_numeric_check(
     export_options: dict[str, Any],
     fmt: str,
@@ -638,6 +758,11 @@ def _validate_numeric_check(
             _err(report, "config.json", msg)
         return
 
+    is_quantized_gpt_step = _is_quantized_custom_gpt_step(export_options, fmt, report)
+    int8_similarity_valid = False
+    if is_quantized_gpt_step:
+        int8_similarity_valid = _validate_gpt_step_int8_similarity(export_options, report, entry)
+
     max_err = 0.0
     valid_count = 0
     for check_name, value in numeric_check.items():
@@ -649,11 +774,18 @@ def _validate_numeric_check(
             )
             continue
         fval = float(value)
-        if fval < 0.0 or fval > NUMERIC_CHECK_MAX_TOL:
+        use_int8_tol = (
+            is_quantized_gpt_step
+            and int8_similarity_valid
+            and isinstance(check_name, str)
+            and check_name.startswith("gpt_step_")
+        )
+        max_tol = NUMERIC_CHECK_INT8_MAX_TOL if use_int8_tol else NUMERIC_CHECK_MAX_TOL
+        if fval < 0.0 or fval > max_tol:
             _err(
                 report,
                 "config.json",
-                f"export_options.numeric_check.{check_name} out of range [0, {NUMERIC_CHECK_MAX_TOL:g}]: {fval!r}",
+                f"export_options.numeric_check.{check_name} out of range [0, {max_tol:g}]: {fval!r}",
             )
             continue
         valid_count += 1

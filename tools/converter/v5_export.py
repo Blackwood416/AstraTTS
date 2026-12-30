@@ -746,6 +746,14 @@ GPT_HEADS = 16
 GPT_HEAD_DIM = 32
 GPT_TOP_K = 50
 GPT_PARITY_TOL = 5e-3
+# INT8 dynamic per-channel quantized gpt_step.onnx (MatMulInteger + DynamicQuantizeLinear)
+# compared against the FP32 PyTorch reference exhibits up to ~1.51e-1 max relative error
+# across 24 layers while preserving >=0.998 cosine similarity and >=0.96 top-k index overlap.
+# Pair a calibrated relative-error ceiling with cosine-similarity and top-k overlap gates so
+# valid INT8 templates pass while broken injections or divergent checkpoints are rejected.
+GPT_INT8_PARITY_TOL = 0.25
+GPT_INT8_MIN_COSINE_SIM = 0.98
+GPT_INT8_MIN_TOPK_OVERLAP = 0.70
 
 
 def _load_gpt_checkpoint(path: str, *, allow_unsafe_pickle: bool = False) -> dict:
@@ -1083,6 +1091,82 @@ def _gpt_pytorch_reference_step(gpt_sd: dict, samples, k_cache, v_cache, x_len: 
     return topk_vals, topk_idx, k_new_all, v_new_all
 
 
+def _onnx_graph_has_matmul_integer(model_path: Path | str) -> bool:
+    """Return True if the ONNX graph contains at least one MatMulInteger operator."""
+    import onnx
+
+    model = onnx.load(str(model_path), load_external_data=False)
+    return any(node.op_type == "MatMulInteger" for node in model.graph.node)
+
+
+def _check_cosine_similarity(
+    name: str,
+    ref,
+    got,
+    *,
+    min_sim: float = GPT_INT8_MIN_COSINE_SIM,
+    subgraph: str | None = None,
+) -> float:
+    import numpy as np
+
+    if ref.shape != got.shape:
+        target = f"{subgraph} ({name})" if subgraph else name
+        raise AssertionError(f"{target}: 形状不匹配 torch{ref.shape} vs ort{got.shape}")
+    a = np.asarray(ref, dtype=np.float64).reshape(-1)
+    b = np.asarray(got, dtype=np.float64).reshape(-1)
+    norm_a = float(np.linalg.norm(a))
+    norm_b = float(np.linalg.norm(b))
+    if norm_a == 0.0 and norm_b == 0.0:
+        sim = 1.0
+    elif norm_a == 0.0 or norm_b == 0.0:
+        sim = 0.0
+    else:
+        sim = float(np.dot(a, b) / (norm_a * norm_b))
+    log.info("  %-14s shape=%-18s cosine=%.6f (min=%.3f)", name, str(ref.shape), sim, min_sim)
+    if not np.isfinite(sim) or sim < min_sim:
+        target = f"{subgraph} ({name})" if subgraph else name
+        raise AssertionError(
+            f"{target}: INT8 余弦相似度不足 cosine={sim:.6f} < {min_sim:.3f}"
+        )
+    return sim
+
+
+def _check_topk_index_overlap(
+    name: str,
+    ref_idx,
+    got_idx,
+    *,
+    min_overlap: float = GPT_INT8_MIN_TOPK_OVERLAP,
+    subgraph: str | None = None,
+) -> float:
+    import numpy as np
+
+    ref_flat = np.asarray(ref_idx, dtype=np.int64).reshape(-1)
+    got_flat = np.asarray(got_idx, dtype=np.int64).reshape(-1)
+    if ref_flat.size == 0 or ref_flat.size != got_flat.size:
+        target = f"{subgraph} ({name})" if subgraph else name
+        raise AssertionError(
+            f"{target}: top-k 索引尺寸不匹配 torch{tuple(np.asarray(ref_idx).shape)} "
+            f"vs ort{tuple(np.asarray(got_idx).shape)}"
+        )
+    ref_set = set(ref_flat.tolist())
+    got_set = set(got_flat.tolist())
+    overlap = len(ref_set & got_set) / float(len(ref_set))
+    log.info(
+        "  %-14s k=%-18d topk_overlap=%.4f (min=%.3f)",
+        name,
+        len(ref_set),
+        overlap,
+        min_overlap,
+    )
+    if not np.isfinite(overlap) or overlap < min_overlap:
+        target = f"{subgraph} ({name})" if subgraph else name
+        raise AssertionError(
+            f"{target}: INT8 top-k 索引重合度不足 overlap={overlap:.4f} < {min_overlap:.3f}"
+        )
+    return overlap
+
+
 def _verify_custom_gpt_ort_parity(
     enc_path: Path | str,
     step_path: Path | str,
@@ -1090,12 +1174,23 @@ def _verify_custom_gpt_ort_parity(
     reports: dict,
     *,
     precision: str = "fp32",
-) -> None:
+    step_stats: dict | None = None,
+    similarity_reports: dict | None = None,
+) -> dict[str, float]:
     """Run ONNX Runtime parity checks on custom gpt_encoder.onnx and gpt_step.onnx against PyTorch."""
     import numpy as np
     import torch
 
-    log.info("自定义 GPT (gpt_encoder.onnx / gpt_step.onnx) ORT / PyTorch 数值对齐检查")
+    has_matmul_integer = _onnx_graph_has_matmul_integer(step_path)
+    step_is_quantized = has_matmul_integer and (
+        step_stats is None or int(step_stats.get("quantized_matched", 0)) > 0
+    )
+    if step_is_quantized:
+        log.info(
+            "自定义 GPT (gpt_encoder.onnx [FP32] / gpt_step.onnx [INT8 MatMulInteger]) ORT / PyTorch 数值对齐检查"
+        )
+    else:
+        log.info("自定义 GPT (gpt_encoder.onnx / gpt_step.onnx) ORT / PyTorch 数值对齐检查")
     rng = np.random.default_rng(1234)
     t_len = 6
     p_len = 4
@@ -1194,7 +1289,7 @@ def _verify_custom_gpt_ort_parity(
         raise AssertionError("gpt_step.onnx 缺少必需输出: 'topk_values'")
 
     with torch.inference_mode():
-        ref_step_topk, _ref_step_idx, ref_k_new, ref_v_new = _gpt_pytorch_reference_step(
+        ref_step_topk, ref_step_idx, ref_k_new, ref_v_new = _gpt_pytorch_reference_step(
             gpt_sd,
             torch.from_numpy(samples_np),
             torch.from_numpy(k_in),
@@ -1204,6 +1299,8 @@ def _verify_custom_gpt_ort_parity(
             0,
         )
 
+    step_tol = GPT_INT8_PARITY_TOL if step_is_quantized else GPT_PARITY_TOL
+
     got_step_topk = np.asarray(step_out["topk_values"], dtype=np.float32)
     ref_step_topk_np = ref_step_topk.numpy()
     if ref_step_topk_np.size == got_step_topk.size and ref_step_topk_np.shape != got_step_topk.shape:
@@ -1212,7 +1309,7 @@ def _verify_custom_gpt_ort_parity(
         "gpt_step_topk",
         ref_step_topk_np,
         got_step_topk,
-        tol=GPT_PARITY_TOL,
+        tol=step_tol,
         subgraph="gpt_step.onnx",
         precision=precision,
     )
@@ -1226,22 +1323,61 @@ def _verify_custom_gpt_ort_parity(
     else:
         raise AssertionError("gpt_step.onnx 缺少必需的 K/V 输出（k_new/v_new 或 k_cache_new/v_cache_new）")
 
+    ref_k_new_np = ref_k_new.numpy()
+    ref_v_new_np = ref_v_new.numpy()
     reports["gpt_step_k_new"] = _check(
         "gpt_step_k",
-        ref_k_new.numpy(),
+        ref_k_new_np,
         got_k_new,
-        tol=GPT_PARITY_TOL,
+        tol=step_tol,
         subgraph="gpt_step.onnx",
         precision=precision,
     )
     reports["gpt_step_v_new"] = _check(
         "gpt_step_v",
-        ref_v_new.numpy(),
+        ref_v_new_np,
         got_v_new,
-        tol=GPT_PARITY_TOL,
+        tol=step_tol,
         subgraph="gpt_step.onnx",
         precision=precision,
     )
+
+    sim_metrics: dict[str, float] = {}
+    if step_is_quantized:
+        if "topk_indices" not in step_out:
+            raise AssertionError("量化 gpt_step.onnx 缺少必需输出: 'topk_indices'")
+        sim_metrics["gpt_step_topk_values_cosine"] = _check_cosine_similarity(
+            "gpt_step_topk",
+            ref_step_topk_np,
+            got_step_topk,
+            min_sim=GPT_INT8_MIN_COSINE_SIM,
+            subgraph="gpt_step.onnx",
+        )
+        sim_metrics["gpt_step_k_new_cosine"] = _check_cosine_similarity(
+            "gpt_step_k",
+            ref_k_new_np,
+            got_k_new,
+            min_sim=GPT_INT8_MIN_COSINE_SIM,
+            subgraph="gpt_step.onnx",
+        )
+        sim_metrics["gpt_step_v_new_cosine"] = _check_cosine_similarity(
+            "gpt_step_v",
+            ref_v_new_np,
+            got_v_new,
+            min_sim=GPT_INT8_MIN_COSINE_SIM,
+            subgraph="gpt_step.onnx",
+        )
+        sim_metrics["gpt_step_topk_indices_overlap"] = _check_topk_index_overlap(
+            "gpt_step_idx",
+            ref_step_idx.numpy(),
+            step_out["topk_indices"],
+            min_overlap=GPT_INT8_MIN_TOPK_OVERLAP,
+            subgraph="gpt_step.onnx",
+        )
+        if similarity_reports is not None:
+            similarity_reports.update(sim_metrics)
+
+    return sim_metrics
 
 
 # ---------------------------------------------------------------------------
@@ -1543,6 +1679,7 @@ def export_v5(
             log.info("已写入自定义 GPT 子图: %s, %s", gpt_enc_out.name, gpt_step_out.name)
 
         # ---------------- numeric verification against PyTorch ----------------
+        gpt_step_int8_similarity: dict[str, float] = {}
         if verify:
             log.info("ORT / PyTorch 数值对齐检查")
             with torch.inference_mode():
@@ -1654,6 +1791,8 @@ def export_v5(
                     prepared_gpt["gpt_sd"],
                     reports,
                     precision=precision,
+                    step_stats=prepared_gpt["step_stats"],
+                    similarity_reports=gpt_step_int8_similarity,
                 )
 
         # ---------------- config.json ----------------
@@ -1679,6 +1818,7 @@ def export_v5(
             verify=verify,
             wrapper_reports=wrapper_reports,
             gpt_injection_stats=gpt_injection_stats,
+            gpt_step_int8_similarity=gpt_step_int8_similarity or None,
         )
 
         # ---------------- shared base models ----------------
@@ -1810,7 +1950,8 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
                  vocoder_path: str, reports: dict, precision: str = "fp32",
                  fp16_summary: dict | None = None, gpt_path: str | None = None,
                  verify: bool = True, wrapper_reports: dict | None = None,
-                 gpt_injection_stats: dict | None = None) -> dict:
+                 gpt_injection_stats: dict | None = None,
+                 gpt_step_int8_similarity: dict | None = None) -> dict:
     import hashlib
 
     def sha256(path, limit=None):
@@ -1874,6 +2015,11 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
                                     "matched": int(st.get("matched", 0)),
                                     "total": int(st.get("total", 0)),
                                     "anonymous_matched": int(st.get("anonymous_matched", 0)),
+                                    **(
+                                        {"quantized_matched": int(st["quantized_matched"])}
+                                        if "quantized_matched" in st
+                                        else {}
+                                    ),
                                 }
                                 for comp, st in gpt_injection_stats.items()
                                 if isinstance(st, dict)
@@ -1890,6 +2036,10 @@ def write_config(out: Path, ckpt: dict, hps: dict, version: str, sovits_path: st
         "verified": bool(verify),
         "numeric_check": {k: float(v) for k, v in reports.items()},
     }
+    if gpt_step_int8_similarity:
+        cfg["export_options"]["gpt_step_int8_similarity"] = {
+            k: float(v) for k, v in gpt_step_int8_similarity.items()
+        }
     if wrapper_reports is not None:
         cfg["export_options"]["wrapper_check"] = {k: float(v) for k, v in wrapper_reports.items()}
     if fp16_summary:

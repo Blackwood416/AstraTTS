@@ -545,6 +545,26 @@ def _build_runnable_gpt_step_template(path: Path, *, cache_len: int = 32) -> Non
     onnx.save(model, str(path))
 
 
+def _build_runnable_int8_gpt_step_template(path: Path, *, cache_len: int = 32) -> None:
+    """Build a real, ORT-executable 24-layer INT8 MatMulInteger + DynamicQuantizeLinear gpt_step.onnx."""
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    fp32_tmp = path.with_name(path.stem + "_fp32_src.onnx")
+    _build_runnable_gpt_step_template(fp32_tmp, cache_len=cache_len)
+    try:
+        quantize_dynamic(
+            model_input=str(fp32_tmp),
+            model_output=str(path),
+            op_types_to_quantize=["MatMul"],
+            per_channel=True,
+            reduce_range=False,
+            weight_type=QuantType.QInt8,
+        )
+    finally:
+        if fp32_tmp.exists():
+            fp32_tmp.unlink()
+
+
 def _build_template_dir(
     tmpl_dir: Path,
     *,
@@ -567,7 +587,10 @@ def _build_template_dir(
     step_path = tmpl_dir / "gpt_step.onnx"
     if runnable:
         _build_runnable_gpt_encoder_template(enc_path)
-        _build_runnable_gpt_step_template(step_path)
+        if quantized_step:
+            _build_runnable_int8_gpt_step_template(step_path)
+        else:
+            _build_runnable_gpt_step_template(step_path)
     else:
         _build_gpt_encoder_template(
             enc_path,
@@ -853,6 +876,141 @@ class V5CustomGptTests(unittest.TestCase):
                 other_sd,
                 {},
                 precision="fp32",
+            )
+
+        # FP32 gpt_step.onnx must NOT relax tolerance even if step_stats falsely claims quantized_matched > 0
+        other_gpt = self._save_gpt_ckpt(self.root / "other_fp32.ckpt", other_sd)
+        other_prepared = v5_export.prepare_custom_gpt(str(other_gpt), str(tmpl_dir))
+        bad_step_out = out_dir / "gpt_step_other_fp32.onnx"
+        onnx.save(other_prepared["step_model"], str(bad_step_out))
+        with self.assertRaisesRegex(AssertionError, r"gpt_step\.onnx.*5e-03"):
+            v5_export._verify_custom_gpt_ort_parity(
+                enc_out,
+                bad_step_out,
+                prepared["gpt_sd"],
+                {},
+                precision="fp32",
+                step_stats={"quantized_matched": 97},
+            )
+
+    def test_verify_custom_gpt_ort_parity_int8_step_passes_and_catches_divergence(self) -> None:
+        tmpl_dir = self.root / "templates_runnable_int8"
+        _build_template_dir(tmpl_dir, runnable=True, quantized_step=True)
+
+        prepared = v5_export.prepare_custom_gpt(str(self.base_gpt_file), str(tmpl_dir))
+        self.assertEqual(prepared["step_stats"]["quantized_matched"], 97)
+        self.assertEqual(prepared["encoder_stats"]["quantized_matched"], 0)
+
+        out_dir = self.root / "out_runnable_int8"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        enc_out = out_dir / "gpt_encoder.onnx"
+        step_out = out_dir / "gpt_step.onnx"
+        onnx.save(prepared["encoder_model"], str(enc_out))
+        onnx.save(prepared["step_model"], str(step_out))
+
+        reports: dict[str, float] = {}
+        sim_reports: dict[str, float] = {}
+        returned_sim = v5_export._verify_custom_gpt_ort_parity(
+            enc_out,
+            step_out,
+            prepared["gpt_sd"],
+            reports,
+            precision="fp32",
+            step_stats=prepared["step_stats"],
+            similarity_reports=sim_reports,
+        )
+        self.assertEqual(returned_sim, sim_reports)
+
+        # Encoder stays strictly within FP32 5e-3 tolerance.
+        for key in ("gpt_encoder_topk_values", "gpt_encoder_k_cache", "gpt_encoder_v_cache"):
+            self.assertIn(key, reports)
+            self.assertLess(reports[key], v5_export.GPT_PARITY_TOL)
+
+        # Quantized step stays within INT8 relative-error ceiling and exceeds FP32 5e-3 on real INT8 drift.
+        for key in ("gpt_step_topk_values", "gpt_step_k_new", "gpt_step_v_new"):
+            self.assertIn(key, reports)
+            self.assertLessEqual(reports[key], v5_export.GPT_INT8_PARITY_TOL)
+
+        # All INT8 similarity metrics are recorded and satisfy thresholds.
+        for cos_key in (
+            "gpt_step_topk_values_cosine",
+            "gpt_step_k_new_cosine",
+            "gpt_step_v_new_cosine",
+        ):
+            self.assertIn(cos_key, sim_reports)
+            self.assertGreaterEqual(sim_reports[cos_key], v5_export.GPT_INT8_MIN_COSINE_SIM)
+        self.assertIn("gpt_step_topk_indices_overlap", sim_reports)
+        self.assertGreaterEqual(
+            sim_reports["gpt_step_topk_indices_overlap"],
+            v5_export.GPT_INT8_MIN_TOPK_OVERLAP,
+        )
+
+        # write_config records quantized_matched and gpt_step_int8_similarity in config.json.
+        sovits = self.root / "s2Gv5turbo_int8.pth"
+        vocoder = self.root / "vocoder_int8.pth"
+        sovits.write_bytes(b"sovits-bytes")
+        vocoder.write_bytes(b"vocoder-bytes")
+        cfg = v5_export.write_config(
+            out_dir,
+            {},
+            {},
+            "v5turbo",
+            str(sovits),
+            str(vocoder),
+            reports,
+            precision="fp16-weights",
+            gpt_path=str(self.base_gpt_file),
+            gpt_injection_stats={
+                "gpt_encoder": prepared["encoder_stats"],
+                "gpt_step": prepared["step_stats"],
+            },
+            gpt_step_int8_similarity=sim_reports,
+        )
+        step_meta = cfg["export_options"]["weights"]["gpt_injected_tensors"]["gpt_step"]
+        self.assertEqual(step_meta["quantized_matched"], 97)
+        self.assertEqual(cfg["export_options"]["gpt_step_int8_similarity"], sim_reports)
+
+        # Divergent checkpoint injected into gpt_step.onnx (with matching gpt_encoder.onnx)
+        # must be rejected by the INT8 gpt_step parity gate.
+        other_sd = _build_gpt_state_dict(seed=99)
+        other_gpt = self._save_gpt_ckpt(self.root / "other_int8.ckpt", other_sd)
+        other_prepared = v5_export.prepare_custom_gpt(str(other_gpt), str(tmpl_dir))
+        bad_step_out = out_dir / "gpt_step_divergent_int8.onnx"
+        onnx.save(other_prepared["step_model"], str(bad_step_out))
+        with self.assertRaises(AssertionError):
+            v5_export._verify_custom_gpt_ort_parity(
+                enc_out,
+                bad_step_out,
+                prepared["gpt_sd"],
+                {},
+                precision="fp32",
+                step_stats=other_prepared["step_stats"],
+            )
+
+        # Each of the 3 INT8 gates independently raises AssertionError when violated.
+        with self.assertRaisesRegex(AssertionError, r"gpt_step\.onnx.*偏差过大"):
+            v5_export._check(
+                "gpt_step_k",
+                np.ones((2, 4), dtype=np.float32),
+                np.full((2, 4), 1.0 + v5_export.GPT_INT8_PARITY_TOL + 0.05, dtype=np.float32),
+                tol=v5_export.GPT_INT8_PARITY_TOL,
+                subgraph="gpt_step.onnx",
+            )
+        with self.assertRaisesRegex(AssertionError, r"gpt_step\.onnx.*余弦相似度不足"):
+            v5_export._check_cosine_similarity(
+                "gpt_step_k",
+                np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+                min_sim=v5_export.GPT_INT8_MIN_COSINE_SIM,
+                subgraph="gpt_step.onnx",
+            )
+        with self.assertRaisesRegex(AssertionError, r"gpt_step\.onnx.*top-k 索引重合度不足"):
+            v5_export._check_topk_index_overlap(
+                "gpt_step_idx",
+                np.arange(50, dtype=np.int64).reshape(1, 50),
+                np.arange(50, 100, dtype=np.int64).reshape(1, 50),
+                min_overlap=v5_export.GPT_INT8_MIN_TOPK_OVERLAP,
+                subgraph="gpt_step.onnx",
             )
 
     def test_export_v5_fails_fast_on_corrupt_gpt_without_copying_templates(self) -> None:
