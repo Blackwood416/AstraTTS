@@ -236,3 +236,10 @@ Text
 - `LanguageDetector.SplitSentences` 将 ASCII 字母/数字之间的点号视为词内点号，保留 URL（`https://example.com/a.b.c`）、域名、邮箱、文件名（`config.yaml`、`test.wav`）与带点标识符（`Node.js`、`ASP.NET`、`AstraTTS.Core`）。
 - 多字母带点缩写（`U.S.A.`、`U.K.`、`Ph.D.`、`M.Sc.`）末尾点号在句中不切分；后接空白 + 大写英文（或先闭合引号/括号）时按句末处理。
 - `NormalizePunctuation` 将 `。` 转为 `.` 且不加空格时，`example.com.Next`、`Hello.World`、`1.Next` 仍按句末切分，避免两句话被合并成同一音频段而丢失句间停顿。
+
+## 9. 规范化与混合标点补充修复
+
+- **英文词内连字符**：`EnglishG2P.NormalizePunctuation` 仅保留两侧均为 ASCII 字母的 `-`，使 `Wi-Fi`、`co-op`、`e-mail` 等整词进入 POS 标注与词典查询；未命中的复合词在 `QueryWord` 中按 `-` 拆分子词递归查询并直接拼接音素（不插入 SP），`Wi-Fi's` 等所有格保持整词优先。
+- **多字符标点簇**：`MixedLanguageG2P.MapPunctuationSegment` 与 `ChineseG2P.MapPunctuation` 共享优先级映射（`?` > `!` > `…` > `.` > `,`）；三个及以上句点与重复 `…` 归一为单个 `…`，重复破折号映射为 `,`，括号/引号簇忽略后按优先级取一个音素，避免 `UNK` 与 `ZeroBert` 错位。
+- **中文日期/时间/单位范围**：`ChineseTextNormalizer` 在日期/时间转换后展开已转为中文的日期、时间与单位范围（如 `10:30-12:00`、`2024年1月-2024年3月`、`3月1日-5日`、`十元-20元`）；Step 4 中文单位范围支持省略左侧单位（`10 - 20天`、`1-2个`），Step 13 负数规则同时豁免中文数字+单位，保持 `10月-20日`、`今天-5度`、`10 - 3 = 7` 等原语义。
+- **英文/日文数字与单位**：`EnglishTextNormalizer` 单位匹配大小写不敏感并补齐 `ml/mm/mg/GHz/MHz/Hz/kW`，`-1984` 按基数词读，`1900s` 读作 `nineteen hundreds`；`JapaneseTextNormalizer` 支持 ISO `YYYY-MM-DD`/`YYYY-MM` 日期，展开 `km/h` 与全部路由 ASCII 单位（区分 `m`/`M`、`L`/`l`），并保留 `...` 为 `…`。
