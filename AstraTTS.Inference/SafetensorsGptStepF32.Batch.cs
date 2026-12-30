@@ -175,6 +175,9 @@ public sealed partial class SafetensorsGptStepF32
         }
     }
 
+    public bool IsActive => Volatile.Read(ref _activeStepCalls) > 0 || _pool.IsActive;
+    public int WorkerThreads => _pool.ThreadCount;
+
     private void InitBatch(int? batchSize)
     {
         int env = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_BATCH_SIZE"), out int eb) ? eb : 0;
@@ -556,6 +559,7 @@ public sealed partial class SafetensorsGptStepF32
         int B = inputs.Count;
         var results = new GptStepOutput[B];
 
+        using var batchWeightScope = NativeBlas.BeginBatchWeightScope(B);
         lock (_stepLock)
         {
             var ws = _batchWorkspace ??= new BatchWorkspace();

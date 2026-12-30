@@ -580,5 +580,76 @@ namespace AstraTTS.Tests
             batched.EndDecodeSession();
             Assert.Equal(0, batched.ActiveSessions);
         }
+
+        [Fact]
+        public void Synthetic_StepBatch_UnderDynamicLeaseCap_UsesBatchWeightedThreads_AndRespectsFixedCap()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+
+            var tensors = BuildSyntheticQuantizedTensors();
+            using var batched = new SafetensorsGptStep(tensors, 4);
+
+            var inputs = new[]
+            {
+                MakeInput(0, 16),
+                MakeInput(1, 20),
+                MakeInput(2, 12),
+                MakeInput(3, 24),
+            };
+
+            const int divisor = 4;
+            var budgetCell = new NativeBlas.ThreadBudgetCell { Divisor = divisor };
+            using (NativeBlas.BeginDynamicThreadCap(budgetCell))
+            {
+                for (int b = 1; b <= 4; b++)
+                {
+                    batched.StepBatch(inputs.Take(b).ToArray());
+                    int expected = Math.Clamp(Math.Clamp(configured * b / divisor, 1, configured), 1, batched.WorkerThreads);
+                    Assert.Equal(expected, batched.LastStepThreads);
+                }
+
+                // Explicit fixed BeginThreadCap remains authoritative even for B = 4.
+                using (NativeBlas.BeginThreadCap(1))
+                {
+                    batched.StepBatch(inputs);
+                    Assert.Equal(1, batched.LastStepThreads);
+                }
+            }
+
+            // Concurrent coalesced Step callers under the same dynamic budget cell recover batch-weighted threads.
+            var observedBatchSizes = new ConcurrentQueue<int>();
+            batched.OnBatchExecutingForTest = batch => observedBatchSizes.Enqueue(batch.Count);
+
+            for (int i = 0; i < 4; i++) batched.BeginDecodeSession();
+            try
+            {
+                using var barrier = new Barrier(4);
+                var workers = new Thread[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    int idx = i;
+                    workers[i] = new Thread(() =>
+                    {
+                        using var cap = NativeBlas.BeginDynamicThreadCap(budgetCell);
+                        barrier.SignalAndWait(TimeSpan.FromSeconds(15));
+                        batched.Step(inputs[idx].Token, inputs[idx].KCache, inputs[idx].VCache,
+                            inputs[idx].XLen, inputs[idx].YLen, inputs[idx].Idx);
+                    });
+                    workers[i].Start();
+                }
+                foreach (var w in workers) Assert.True(w.Join(30000));
+            }
+            finally
+            {
+                for (int i = 0; i < 4; i++) batched.EndDecodeSession();
+            }
+
+            Assert.True(observedBatchSizes.TryDequeue(out int coalescedB));
+            Assert.True(coalescedB >= 2, $"Expected coalesced batch >= 2, got {coalescedB}");
+            int expectedCoalesced = Math.Clamp(Math.Clamp(configured * coalescedB / divisor, 1, configured), 1, batched.WorkerThreads);
+            if (observedBatchSizes.IsEmpty)
+                Assert.Equal(expectedCoalesced, batched.LastStepThreads);
+        }
     }
 }

@@ -61,6 +61,7 @@ namespace AstraTTS.Core.Core
 
         public int SamplingRate => _engine.SamplingRate;
         public bool IsVulkanActive => _engine.HasActiveVulkanBackend;
+        public bool HasCpuInferenceStages => true;
         public string ActiveDevice => _engine.ActiveDevice;
         public EngineMemoryUsage GetMemoryUsage() => _engine.GetMemoryUsage();
         public bool TrimIdleResources() => _engine.TrimIdleResources();
@@ -1221,9 +1222,9 @@ namespace AstraTTS.Core.Core
             }
         }
 
-private int ResolveBertMaxThreads()
+        internal int ResolveBertMaxThreads()
         {
-            if (!_engine.IsV5 || !_engine.IsGptStepActive)
+            if (!_engine.IsGptStepActive)
                 return 0;
             int procs = Math.Max(1, Environment.ProcessorCount);
             int gptThreads = _engine.GptStepWorkerThreads;

@@ -38,6 +38,12 @@ namespace AstraTTS.Core.Core
         bool IsVulkanActive => false;
 
         /// <summary>
+        /// 当前引擎是否包含 CPU 推理阶段（例如 BERT、CNHubert、gpt_step 或 CPU 声学回退模块），
+        /// 用于决定并发租约是否参与动态 CPU 线程预算分配。
+        /// </summary>
+        bool HasCpuInferenceStages => true;
+
+        /// <summary>
         /// 当前实际生效的执行设备名称（如 "Vulkan/CPU"、"CPU"、"ONNX Runtime"）。
         /// </summary>
         string ActiveDevice => "CPU";

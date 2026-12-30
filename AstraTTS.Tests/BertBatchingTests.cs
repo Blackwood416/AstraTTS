@@ -588,5 +588,85 @@ namespace AstraTTS.Tests
             Assert.Equal(inp1.Repeats.Sum() * 1024, results[0].Length);
             Assert.Equal(inp2.Repeats.Sum() * 1024, results[1].Length);
         }
+
+        [Fact]
+        public async Task BertBatch_UnderDynamicLeaseCap_UsesBatchWeightedThreads_AndRespectsFixedCap()
+        {
+            NativeBlas.Initialize();
+            int configured = NativeBlas.ConfiguredThreads;
+            var encoder = SyntheticEncoder.Value;
+
+            var encodeInputs = new[]
+            {
+                MakeEncodeInput(8, 201),
+                MakeEncodeInput(10, 202),
+                MakeEncodeInput(6, 203),
+                MakeEncodeInput(12, 204),
+            };
+
+            const int divisor = 4;
+            var budgetCell = new NativeBlas.ThreadBudgetCell { Divisor = divisor };
+            using (NativeBlas.BeginDynamicThreadCap(budgetCell))
+            {
+                for (int b = 1; b <= 4; b++)
+                {
+                    encoder.EncodeBatch(encodeInputs.Take(b).ToArray());
+                    int expected = Math.Clamp(configured * b / divisor, 1, configured);
+                    Assert.Equal(expected, encoder.LastEncodeThreads);
+                }
+
+                // Explicit maxThreads parameter remains authoritative.
+                encoder.EncodeBatch(encodeInputs, maxThreads: 1);
+                Assert.Equal(1, encoder.LastEncodeThreads);
+
+                // Explicit fixed BeginThreadCap remains authoritative.
+                using (NativeBlas.BeginThreadCap(1))
+                {
+                    encoder.EncodeBatch(encodeInputs);
+                    Assert.Equal(1, encoder.LastEncodeThreads);
+                }
+            }
+
+            // Coalesced BertBatcher execution under a dynamic lease cap also scales threads by coalesced batch size.
+            using var batcher = new BertBatcher(encoder, maxBatchSize: 4, batchWaitMs: 50.0, maxBatchTokens: 256);
+            var inp1 = MakePhoneInput(8, 210);
+            var inp2 = MakePhoneInput(10, 211);
+            using var bothEntered = new Barrier(2);
+
+            var t1 = StartDedicatedTask(() =>
+            {
+                using var cap = NativeBlas.BeginDynamicThreadCap(budgetCell);
+                batcher.EnterFrontendScope();
+                try
+                {
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(15));
+                    return batcher.EncodePhoneFeatures(inp1.InputIds, inp1.AttentionMask, inp1.Repeats);
+                }
+                finally
+                {
+                    batcher.ExitFrontendScope();
+                }
+            });
+
+            var t2 = StartDedicatedTask(() =>
+            {
+                using var cap = NativeBlas.BeginDynamicThreadCap(budgetCell);
+                batcher.EnterFrontendScope();
+                try
+                {
+                    bothEntered.SignalAndWait(TimeSpan.FromSeconds(15));
+                    return batcher.EncodePhoneFeatures(inp2.InputIds, inp2.AttentionMask, inp2.Repeats);
+                }
+                finally
+                {
+                    batcher.ExitFrontendScope();
+                }
+            });
+
+            var results = await Task.WhenAll(t1, t2);
+            Assert.Equal(inp1.Repeats.Sum() * 1024, results[0].Length);
+            Assert.Equal(inp2.Repeats.Sum() * 1024, results[1].Length);
+            Assert.Equal(Math.Clamp(configured * 2 / divisor, 1, configured), encoder.LastEncodeThreads);
+        }
     }
 }
