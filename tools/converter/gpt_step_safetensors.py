@@ -66,6 +66,7 @@ def _verify_linear_consumer(
     expected_bias: str | None,
     consumers: dict[str, list],
     graph_outputs: set[str],
+    cast_source: dict[str, str] | None = None,
 ) -> None:
     if not node.output:
         raise ValueError(f"{node.name}: node has no output")
@@ -78,6 +79,7 @@ def _verify_linear_consumer(
 
     if not direct:
         raise ValueError(f"{node.name}: output {out_name!r} has no consuming nodes")
+    expected_biases = {expected_bias, f"{expected_bias}__fp16"}
     frontier = list(direct)
     visited: set[int] = set()
     for _ in range(6):
@@ -87,7 +89,10 @@ def _verify_linear_consumer(
             if cid in visited:
                 continue
             visited.add(cid)
-            if consumer.op_type == "Add" and expected_bias in consumer.input:
+            if consumer.op_type == "Add" and any(
+                inp in expected_biases or (cast_source is not None and cast_source.get(inp) in expected_biases)
+                for inp in consumer.input
+            ):
                 return
             if consumer.op_type in _PASSTHROUGH_OPS:
                 for out in consumer.output:
@@ -194,6 +199,11 @@ def main() -> int:
     model = onnx.load(str(source), load_external_data=False)
     graph = model.graph
     initializers = {tensor.name: tensor for tensor in graph.initializer}
+    cast_source = {
+        node.output[0]: node.input[0]
+        for node in graph.node
+        if node.op_type == "Cast" and node.input and node.output and node.input[0] in initializers
+    }
 
     consumers = _build_consumers(graph.node)
     graph_outputs = {out.name for out in graph.output}
@@ -201,19 +211,30 @@ def main() -> int:
     tensors: dict[str, np.ndarray] = {}
     used: set[str] = set()
 
+    def resolve_init(name: str) -> str | None:
+        if name in initializers:
+            return name
+        if name in cast_source:
+            return cast_source[name]
+        fp16_name = name + "__fp16"
+        if fp16_name in initializers:
+            return fp16_name
+        return None
+
     def to_f32(name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
-        if name not in initializers:
+        resolved = resolve_init(name)
+        if resolved is None:
             raise ValueError(f"missing initializer {name}")
-        tensor = initializers[name]
+        tensor = initializers[resolved]
         if tuple(tensor.dims) != expected_shape:
-            raise ValueError(f"{name}: expected {expected_shape}, got {tuple(tensor.dims)}")
+            raise ValueError(f"{resolved}: expected {expected_shape}, got {tuple(tensor.dims)}")
         arr = numpy_helper.to_array(tensor)
-        if arr.dtype != np.float32:
-            raise ValueError(f"{name}: expected FP32, got {arr.dtype}")
-        arr = np.ascontiguousarray(arr)
+        if arr.dtype not in (np.float16, np.float32):
+            raise ValueError(f"{resolved}: expected FP16/FP32, got {arr.dtype}")
+        arr = np.ascontiguousarray(arr.astype(np.float32, copy=False))
         if not np.isfinite(arr).all():
-            raise ValueError(f"{name}: non-finite values")
-        used.add(name)
+            raise ValueError(f"{resolved}: non-finite values")
+        used.add(resolved)
         return arr
 
     def take_f32(name: str, out_name: str, expected_shape: tuple[int, ...]) -> None:
@@ -229,7 +250,7 @@ def main() -> int:
         node = next((n for n in graph.node if n.op_type == "MatMulInteger" and n.name == node_name), None)
         if node is None:
             raise ValueError(f"MatMulInteger node not found: {node_name}")
-        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs)
+        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs, cast_source)
         q_name = node.input[1]
         if not q_name.endswith("_quantized"):
             raise ValueError(f"{node_name}: unexpected quantized weight name {q_name}")
@@ -263,13 +284,15 @@ def main() -> int:
         node = next((n for n in graph.node if n.op_type == "MatMul" and n.name == node_name), None)
         if node is None:
             raise ValueError(f"MatMul node not found: {node_name}")
-        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs)
-        w_name = node.input[1]
-        if w_name not in initializers:
-            raise ValueError(f"{node_name}: weight {w_name} is not an initializer")
+        _verify_linear_consumer(node, expected_bias, consumers, graph_outputs, cast_source)
+        raw_w_name = node.input[1] if len(node.input) >= 2 else ""
+        w_name = raw_w_name if raw_w_name in initializers else cast_source.get(raw_w_name)
+        if w_name is None:
+            raise ValueError(f"{node_name}: weight {raw_w_name} is not an initializer")
         w = numpy_helper.to_array(initializers[w_name])
-        if w.dtype != np.float32 or w.shape != (expected_in, expected_out):
-            raise ValueError(f"{w_name}: expected F32 {(expected_in, expected_out)}, got {w.dtype} {w.shape}")
+        if w.dtype not in (np.float16, np.float32) or w.shape != (expected_in, expected_out):
+            raise ValueError(f"{w_name}: expected FP16/FP32 {(expected_in, expected_out)}, got {w.dtype} {w.shape}")
+        w = np.ascontiguousarray(w.astype(np.float32, copy=False))
         if not np.isfinite(w).all():
             raise ValueError(f"{w_name}: non-finite values")
         used.add(w_name)

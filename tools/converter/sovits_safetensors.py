@@ -125,7 +125,11 @@ def _take_initializer(initializers, name, tensors, used, out_name=None):
 def _fold_weight_norm(initializers, base, tensors, used):
     """Fold weight_v / weight_g -> weight (ONNX ReduceL2 over dims 1,2)."""
     g_name = base + ".weight_g"
+    if g_name not in initializers and (g_name + "__fp16") in initializers:
+        g_name = g_name + "__fp16"
     v_name = base + ".weight_v"
+    if v_name not in initializers and (v_name + "__fp16") in initializers:
+        v_name = v_name + "__fp16"
     if g_name not in initializers or v_name not in initializers:
         raise ValueError(f"missing weight_norm tensors for {base}")
     g = _load_f32_initializer(initializers[g_name], g_name)
@@ -152,6 +156,11 @@ def convert(source: Path, output: Path, force: bool = False, provenance_json: Pa
     model = onnx.load_model_from_string(raw)
     graph = model.graph
     initializers = {t.name: t for t in graph.initializer}
+    cast_source = {
+        node.output[0]: node.input[0]
+        for node in graph.node
+        if node.op_type == "Cast" and node.input and node.output and node.input[0] in initializers
+    }
     used: set[str] = set()
     tensors: dict[str, np.ndarray] = {}
 
@@ -160,6 +169,8 @@ def convert(source: Path, output: Path, force: bool = False, provenance_json: Pa
     for name in initializers:
         if name.endswith(".weight_v"):
             wn_bases.add(name[: -len(".weight_v")])
+        elif name.endswith(".weight_v__fp16"):
+            wn_bases.add(name[: -len(".weight_v__fp16")])
     for base in sorted(wn_bases):
         if not base.startswith("vq_model."):
             raise ValueError(f"unexpected weight_norm prefix: {base}")
@@ -171,24 +182,29 @@ def convert(source: Path, output: Path, force: bool = False, provenance_json: Pa
             continue
         if t.name.startswith("onnx::"):
             continue
-        if t.name in ("vq_model.flow.flows.1.pre.weight",):
+        canonical_name = t.name[:-len("__fp16")] if t.name.endswith("__fp16") else t.name
+        if canonical_name in ("vq_model.flow.flows.1.pre.weight",):
             # Flip nodes have no weights; nothing to copy.
             continue
-        if not t.name.startswith("vq_model."):
+        if not canonical_name.startswith("vq_model."):
             raise ValueError(f"unexpected named initializer: {t.name}")
-        out_name = t.name[len("vq_model."):]
+        out_name = canonical_name[len("vq_model."):]
         _take_initializer(initializers, t.name, tensors, used, out_name)
 
     # 3. Anonymous weights consumed by MatMul / PRelu.
     for node in graph.node:
         if node.op_type == "MatMul" and node.name in _MATMUL_MAP:
-            w_name = node.input[1]
-            if w_name not in initializers:
-                raise ValueError(f"{node.name}: weight {w_name} is not an initializer")
+            raw_w_name = node.input[1] if len(node.input) >= 2 else ""
+            w_name = raw_w_name if raw_w_name in initializers else cast_source.get(raw_w_name)
+            if w_name is None:
+                raise ValueError(f"{node.name}: weight {raw_w_name} is not an initializer")
             out_name = _MATMUL_MAP[node.name]
             _take_initializer(initializers, w_name, tensors, used, out_name)
         elif node.op_type == "PRelu" and node.name == PRELU_NODE_NAME:
-            w_name = node.input[1]
+            raw_w_name = node.input[1] if len(node.input) >= 2 else ""
+            w_name = raw_w_name if raw_w_name in initializers else cast_source.get(raw_w_name)
+            if w_name is None:
+                raise ValueError(f"{node.name}: weight {raw_w_name} is not an initializer")
             out_name = PRELU_WEIGHT_KEY
             _take_initializer(initializers, w_name, tensors, used, out_name)
 
