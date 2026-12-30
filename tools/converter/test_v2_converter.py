@@ -888,6 +888,174 @@ class V2ConverterStrictTests(unittest.TestCase):
         self.assertEqual(report["errors"], [], f"Unexpected provenance errors: {report['errors']}")
         self.assertTrue(report["provenance"]["verified"])
 
+    def test_convert_v2_onnx_save_failure_preserves_existing_dir_and_cleans_stage(self) -> None:
+        import v2_converter
+
+        # 1. Existing populated out_dir must remain byte-identical on onnx.save failure
+        out_dir = self.root / "out_existing_save_fail"
+        out_dir.mkdir()
+        preexisting = {
+            "sovits.onnx": b"old-sovits-onnx",
+            "vq_encoder.onnx": b"old-vq-onnx",
+            "gpt_encoder.onnx": b"old-gpt-enc-onnx",
+            "gpt_step.onnx": b"old-gpt-step-onnx",
+            "sovits.safetensors": b"old-sovits-st",
+            "sv_emb.npy": b"old-sv-emb",
+            "config.json": b'{"model": {"version": "v2ProPlus"}, "sentinel": "keep"}\n',
+            "user_ref.wav": b"RIFF-user-audio",
+        }
+        for name, payload in preexisting.items():
+            (out_dir / name).write_bytes(payload)
+
+        real_save = onnx.save
+        calls = 0
+
+        def flaky_save(model, path, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated disk full during onnx.save")
+            return real_save(model, path, *args, **kwargs)
+
+        with mock.patch.object(onnx, "save", side_effect=flaky_save):
+            with self.assertRaisesRegex(OSError, "simulated disk full"):
+                v2_converter.convert_v2(
+                    str(self.gpt_ckpt),
+                    str(self.sovits_ckpt),
+                    str(out_dir),
+                    str(self.templates),
+                    ref_audio=str(self.ref_wav),
+                )
+
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), sorted(preexisting.keys()))
+        for name, expected in preexisting.items():
+            self.assertEqual((out_dir / name).read_bytes(), expected, f"{name} was modified on failure")
+        self.assertEqual([p for p in self.root.iterdir() if ".staging_" in p.name], [])
+
+        # 2. Non-existent nested out_dir must not leave empty parent or staging dir on failure
+        nested_out = self.root / "nested_v2_parent" / "fresh_v2_model"
+        calls = 0
+        with mock.patch.object(onnx, "save", side_effect=flaky_save):
+            with self.assertRaisesRegex(OSError, "simulated disk full"):
+                v2_converter.convert_v2(
+                    str(self.gpt_ckpt),
+                    str(self.sovits_ckpt),
+                    str(nested_out),
+                    str(self.templates),
+                    ref_audio=str(self.ref_wav),
+                )
+
+        self.assertFalse(nested_out.exists(), "out_dir must not be created on onnx.save failure")
+        self.assertFalse(nested_out.parent.exists(), "newly created empty ancestor must be pruned")
+        self.assertEqual([p for p in self.root.rglob("*.staging_*")], [])
+
+    def test_convert_v2_copy_base_models_failure_preserves_existing_dir_and_cleans_stage(self) -> None:
+        import v2_converter
+
+        out_dir = self.root / "out_existing_copy_fail"
+        out_dir.mkdir()
+        preexisting = {
+            "sovits.onnx": b"old-sovits-onnx",
+            "config.json": b'{"model": {"version": "v2ProPlus"}, "sentinel": "keep-copy"}\n',
+            "sv_emb.npy": b"old-sv-emb",
+        }
+        for name, payload in preexisting.items():
+            (out_dir / name).write_bytes(payload)
+
+        with mock.patch.object(
+            v2_converter,
+            "copy_or_link_base_models",
+            side_effect=OSError("simulated copy failure"),
+        ):
+            with self.assertRaisesRegex(OSError, "simulated copy failure"):
+                v2_converter.convert_v2(
+                    str(self.gpt_ckpt),
+                    str(self.sovits_ckpt),
+                    str(out_dir),
+                    str(self.templates),
+                    ref_audio=str(self.ref_wav),
+                )
+
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), sorted(preexisting.keys()))
+        for name, expected in preexisting.items():
+            self.assertEqual((out_dir / name).read_bytes(), expected, f"{name} was modified on copy failure")
+        self.assertEqual([p for p in self.root.iterdir() if ".staging_" in p.name], [])
+
+    def test_convert_v2_no_native_reexport_cleans_stale_safetensors_and_v5_onnx(self) -> None:
+        import v2_converter
+
+        out_dir = self.root / "out_reexport_no_native"
+        out_dir.mkdir()
+        stale_files = [
+            "sovits.safetensors",
+            "vq_encoder.safetensors",
+            "gpt_encoder.safetensors",
+            "gpt_step.safetensors",
+            "ssl.safetensors",
+            "bert.safetensors",
+            "cfm_step.safetensors",
+            "vocoder.safetensors",
+            "v5_frontend.onnx",
+            "v5_encp.onnx",
+            "cfm_cond.onnx",
+            "cfm_step.onnx",
+            "cfm_step_masked.onnx",
+            "vocoder_48k.onnx",
+        ]
+        for name in stale_files:
+            (out_dir / name).write_bytes(b"stale-" + name.encode("ascii"))
+        (out_dir / "config.json").write_text('{"model": {"version": "v5turbo"}}\n', encoding="utf-8")
+
+        user_files = {
+            "notes.txt": b"keep user note",
+            "custom.safetensors": b"keep user safetensors",
+            "user_extra.onnx": b"keep user onnx",
+        }
+        for name, payload in user_files.items():
+            (out_dir / name).write_bytes(payload)
+
+        import v5_export
+
+        with mock.patch.object(v5_export, "load_checkpoint", side_effect=_load_mock_checkpoint):
+            v2_converter.main(
+                [
+                    "--gpt",
+                    str(self.gpt_ckpt),
+                    "--sovits",
+                    str(self.sovits_ckpt),
+                    "--out",
+                    str(out_dir),
+                    "--templates",
+                    str(self.templates),
+                    "--ref_audio",
+                    str(self.ref_wav),
+                    "--no_native",
+                ]
+            )
+
+        for name in stale_files:
+            self.assertFalse((out_dir / name).exists(), f"stale managed file should be removed: {name}")
+
+        for expected_v2 in (
+            "sovits.onnx",
+            "vq_encoder.onnx",
+            "gpt_encoder.onnx",
+            "gpt_step.onnx",
+            "bert.onnx",
+            "ssl.onnx",
+            "sv_emb.npy",
+            "config.json",
+        ):
+            self.assertTrue((out_dir / expected_v2).is_file(), f"missing published V2 file: {expected_v2}")
+
+        cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["model"]["version"], "v2ProPlus")
+
+        for name, payload in user_files.items():
+            self.assertEqual((out_dir / name).read_bytes(), payload, f"unrelated user file altered: {name}")
+
+        self.assertEqual([p for p in self.root.iterdir() if ".staging_" in p.name], [])
+
 
 @unittest.skipUnless(HAS_NUMPY, "requires numpy")
 class V2AudioFBankAndProvenanceTests(unittest.TestCase):

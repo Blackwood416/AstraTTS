@@ -750,44 +750,59 @@ def convert_v2(
         injected_models.append((filename, model, stats))
         injected_stats[kind] = stats
 
-    # 4. All validations and injections succeeded; now materialize out_dir atomically.
-    out.mkdir(parents=True, exist_ok=True)
+    # 4. All validations and injections succeeded; stage all outputs in a sibling
+    #    directory on the same filesystem, then publish atomically (config.json last).
+    from v5_export import _create_sibling_stage_dir, _publish_staged_files
 
-    sv_emb_out = out / "sv_emb.npy"
-    np.save(str(sv_emb_out), sv_emb_array)
-    sv_emb_meta["sha256"] = sha256_file(sv_emb_out)
+    stage_dir, created_parents = _create_sibling_stage_dir(out)
+    published = False
+    try:
+        sv_emb_out = stage_dir / "sv_emb.npy"
+        np.save(str(sv_emb_out), sv_emb_array)
+        sv_emb_meta["sha256"] = sha256_file(sv_emb_out)
 
-    provenance: dict[str, Any] = {
-        "schema": PROVENANCE_SCHEMA,
-        "converter": "v2_converter.py",
-        "model_version": "v2ProPlus",
-        "checkpoints": {
-            "gpt": {
-                "filename": os.path.basename(gpt_path),
-                "sha256": gpt_sha256,
+        provenance: dict[str, Any] = {
+            "schema": PROVENANCE_SCHEMA,
+            "converter": "v2_converter.py",
+            "model_version": "v2ProPlus",
+            "checkpoints": {
+                "gpt": {
+                    "filename": os.path.basename(gpt_path),
+                    "sha256": gpt_sha256,
+                },
+                "sovits": {
+                    "filename": os.path.basename(sovits_path),
+                    "sha256": sovits_sha256,
+                },
             },
-            "sovits": {
-                "filename": os.path.basename(sovits_path),
-                "sha256": sovits_sha256,
-            },
-        },
-        "injected_tensors": injected_stats,
-        "sv_emb": sv_emb_meta,
-    }
+            "injected_tensors": injected_stats,
+            "sv_emb": sv_emb_meta,
+        }
 
-    generate_config_json(
-        sovits_raw,
-        gpt_raw,
-        str(tmpl / "config.json"),
-        str(out / "config.json"),
-        provenance=provenance,
-    )
+        generate_config_json(
+            sovits_raw,
+            gpt_raw,
+            str(tmpl / "config.json"),
+            str(stage_dir / "config.json"),
+            provenance=provenance,
+        )
 
-    for filename, model, _stats in injected_models:
-        onnx.save(model, str(out / filename))
+        for filename, model, _stats in injected_models:
+            onnx.save(model, str(stage_dir / filename))
 
-    # 5. Copy base shared models (bert.onnx, ssl.onnx only; never legacy sv.onnx).
-    copy_or_link_base_models(tmpl, out)
+        # 5. Copy base shared models (bert.onnx, ssl.onnx only; never legacy sv.onnx).
+        copy_or_link_base_models(tmpl, stage_dir)
+
+        _publish_staged_files(stage_dir, out)
+        published = True
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not published:
+            for parent in created_parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
 
     logger.info(f"\n✅ V2 conversion complete! Models saved to: {out.resolve()}")
     return provenance
