@@ -206,19 +206,8 @@ namespace AstraTTS.Core.Frontend.G2P
                     }
                     else if (lang == Language.Punctuation || lang == Language.Symbol)
                     {
-                        string punc = segment;
-                        // 映射常见标点到静态音素表支持的符号
-                        string mapped = punc switch
-                        {
-                            "，" or "、" or "；" or "：" or "," or ";" or ":" => ",",
-                            "。" or "." => ".",
-                            "！" or "!" => "!",
-                            "？" or "?" => "?",
-                            "…" => "…",
-                            "—" or "–" or "-" or "_" or "〜" => ",",
-                            "《" or "》" or "【" or "】" or "（" or "）" or "(" or ")" or "[" or "]" or "\"" or "'" => "",
-                            _ => ""
-                        };
+                        // 映射常见标点（含跨语种合并的多字符标点簇）到静态音素表支持的符号
+                        string mapped = MapPunctuationSegment(segment);
 
                         if (!string.IsNullOrEmpty(mapped) && Symbols.Punctuation.Contains(mapped))
                         {
@@ -304,6 +293,47 @@ namespace AstraTTS.Core.Frontend.G2P
         }
 
         internal enum Language { Chinese, English, Japanese, Han, Numeric, Punctuation, Symbol, Other }
+
+        internal static string MapPunctuationSegment(string segment)
+        {
+            if (string.IsNullOrEmpty(segment)) return "";
+
+            var filtered = new StringBuilder(segment.Length);
+            foreach (char c in segment)
+            {
+                if (IsPunctuationWrapper(c)) continue;
+                filtered.Append(c);
+            }
+
+            string s = filtered.ToString();
+            if (s.Length == 0) return "";
+
+            // 三个及以上句点或重复省略号归一为单个省略号；两个句点不误判为省略号。
+            if (s.All(c => c == '…')) return "…";
+            if (s.All(c => c == '.')) return s.Length >= 3 ? "…" : ".";
+
+            // 重复破折号映射为逗号停顿（主音素表不含 —）。
+            if (s.All(IsDashLike)) return ",";
+
+            // 混合/重复标点簇按优先级取一个音素：? > ! > … > . > ,
+            if (s.IndexOfAny(new[] { '?', '？' }) >= 0) return "?";
+            if (s.IndexOfAny(new[] { '!', '！' }) >= 0) return "!";
+            if (s.Contains('…')) return "…";
+            if (s.IndexOfAny(new[] { '.', '。' }) >= 0) return ".";
+            if (s.IndexOfAny(new[] { ',', '，', '、', '；', '：', ';', ':' }) >= 0) return ",";
+            return "";
+        }
+
+        private static bool IsPunctuationWrapper(char c)
+        {
+            return c is '《' or '》' or '【' or '】' or '（' or '）' or '(' or ')' or '[' or ']'
+                or '"' or '\'' or '“' or '”' or '‘' or '’' or '「' or '」' or '『' or '』';
+        }
+
+        private static bool IsDashLike(char c)
+        {
+            return c is '—' or '–' or '-' or '_' or '〜' or '～' or '－';
+        }
 
         private static bool ShouldInsertCrossLanguageSp(List<string> allPhones)
         {

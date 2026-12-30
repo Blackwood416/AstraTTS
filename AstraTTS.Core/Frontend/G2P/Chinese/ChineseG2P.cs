@@ -324,6 +324,9 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
         private static string NormalizePunctuation(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
+            // 三个及以上 ASCII 句点与重复省略号归一为单个省略号，保留两个句点。
+            text = Regex.Replace(text, @"\.{3,}", "…");
+            text = Regex.Replace(text, @"…{2,}", "…");
             var sb = new System.Text.StringBuilder(text.Length);
             foreach (char c in text)
             {
@@ -362,12 +365,8 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
         private static string MapPunctuation(string word)
         {
             if (string.IsNullOrWhiteSpace(word)) return "SP";
-            if (word == "…") return "…";
-            if (word == "!") return "!";
-            if (word == "?") return "?";
-            if (word == ".") return ".";
-            if (word == ",") return ",";
-            return "SP";
+            string mapped = MixedLanguageG2P.MapPunctuationSegment(word);
+            return string.IsNullOrEmpty(mapped) ? "SP" : mapped;
         }
 
         private G2PResult ProcessNativeMode(string text)

@@ -813,6 +813,44 @@ namespace AstraTTS.Tests
             Assert.NotEqual(".", shortRes.Phones[^2]);
         }
 
+        [Theory]
+        [InlineData("...", "…")]
+        [InlineData("……", "…")]
+        [InlineData("..", ".")]
+        [InlineData("——", ",")]
+        [InlineData("--", ",")]
+        [InlineData("––", ",")]
+        [InlineData("?!", "?")]
+        [InlineData("!?", "?")]
+        [InlineData("？！", "?")]
+        [InlineData("!!", "!")]
+        [InlineData("??", "?")]
+        [InlineData("（？！）", "?")]
+        [InlineData("（）", "")]
+        [InlineData("《》", "")]
+        [InlineData("\"\"", "")]
+        public void MapPunctuationSegment_MultiCharacterClusters_MapByPriority(string input, string expected)
+        {
+            Assert.Equal(expected, MixedLanguageG2P.MapPunctuationSegment(input));
+        }
+
+        [SkippableFact]
+        public void Process_MultiCharacterPunctuation_PreservesProsodyAndAlignment()
+        {
+            EnsureResources();
+
+            foreach (string input in new[] { "Wait?! 你好", "你好?! OK", "你好... Hello", "你好——Hello" })
+            {
+                var res = Mixed.Process(input);
+                AssertNoAdjacentSpAndAligned(res);
+                Assert.DoesNotContain("UNK", res.Phones);
+            }
+
+            Assert.Contains("?", Mixed.Process("Wait?! 你好").Phones);
+            Assert.Contains("…", Mixed.Process("你好... Hello").Phones);
+            Assert.Contains(",", Mixed.Process("你好——Hello").Phones);
+        }
+
         [Fact]
         public void SplitByLanguage_BoundaryAndPunctuationOnlyTokensRemainStandalone()
         {

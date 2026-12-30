@@ -119,6 +119,29 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void TestProcess_SelfContained_MultiCharacterPunctuationMapping()
+        {
+            using var fixture = new MinimalChineseG2PFixture();
+            var g2p = fixture.CreateG2P();
+
+            foreach (var (input, expected) in new[] { ("你好...", "…"), ("你好……", "…") })
+            {
+                var res = g2p.Process(input);
+                Assert.Equal(expected, res.Phones[^1]);
+                Assert.Equal(res.Phones.Count, res.Word2Ph.Sum());
+                Assert.NotNull(res.PhoneSpans);
+                Assert.False(res.PhoneSpans![^1].ZeroBert);
+            }
+
+            var question = g2p.Process("你好?!");
+            Assert.DoesNotContain("UNK", question.Phones);
+            Assert.Contains("?", question.Phones);
+            Assert.Equal(question.Phones.Count, question.Word2Ph.Sum());
+            Assert.NotNull(question.PhoneSpans);
+            Assert.False(question.PhoneSpans![^1].ZeroBert);
+        }
+
+        [Fact]
         public void TestCustomDict_MultiCharPlaceNames_RegistersWithJiebaAndOverridesSplitReadings()
         {
             using var fixture = new MinimalChineseG2PFixture(
