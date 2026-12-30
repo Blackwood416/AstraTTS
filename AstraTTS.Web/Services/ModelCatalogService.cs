@@ -79,6 +79,10 @@ namespace AstraTTS.Web.Services
     /// </summary>
     public sealed class ModelCatalogCache
     {
+        private readonly object _versionLock = new();
+        private long _globalVersion;
+        private readonly Dictionary<string, long> _modelVersions = new(StringComparer.Ordinal);
+
         internal ConcurrentDictionary<string, CacheEntry> Entries { get; }
         internal ConcurrentDictionary<string, SemaphoreSlim> ModelLocks { get; }
         internal SemaphoreSlim ConcurrencyGate { get; }
@@ -101,25 +105,62 @@ namespace AstraTTS.Web.Services
         }
 
         /// <summary>清空模型目录校验缓存条目。</summary>
-        public void Clear() => Entries.Clear();
+        public void Clear()
+        {
+            lock (_versionLock)
+            {
+                _globalVersion++;
+                _modelVersions.Clear();
+                Entries.Clear();
+            }
+        }
 
         /// <summary>清除指定模型的缓存条目；modelId 为空时清空全部。</summary>
         public void Invalidate(string? modelId)
         {
             if (string.IsNullOrWhiteSpace(modelId))
             {
-                Entries.Clear();
+                Clear();
                 return;
             }
 
-            foreach (var pair in Entries)
+            lock (_versionLock)
             {
-                if (string.Equals(pair.Value.Entry.Id, modelId, StringComparison.Ordinal))
+                _modelVersions[modelId] = _modelVersions.GetValueOrDefault(modelId) + 1;
+                foreach (var pair in Entries)
                 {
-                    Entries.TryRemove(pair.Key, out _);
+                    if (string.Equals(pair.Value.Entry.Id, modelId, StringComparison.Ordinal))
+                    {
+                        Entries.TryRemove(pair.Key, out _);
+                    }
                 }
             }
         }
+
+        internal CacheVersion CaptureVersion(string modelId)
+        {
+            lock (_versionLock)
+            {
+                return new CacheVersion(_globalVersion, _modelVersions.GetValueOrDefault(modelId));
+            }
+        }
+
+        internal bool TryStore(string key, string modelId, CacheVersion expectedVersion, CacheEntry entry)
+        {
+            lock (_versionLock)
+            {
+                if (_globalVersion != expectedVersion.GlobalVersion
+                    || _modelVersions.GetValueOrDefault(modelId) != expectedVersion.ModelVersion)
+                {
+                    return false;
+                }
+
+                Entries[key] = entry;
+                return true;
+            }
+        }
+
+        internal readonly record struct CacheVersion(long GlobalVersion, long ModelVersion);
 
         internal sealed record CacheEntry(ModelCatalogEntry Entry, DateTimeOffset ExpiresAt);
     }
@@ -412,10 +453,13 @@ namespace AstraTTS.Web.Services
                     return cached.Entry;
                 }
 
+                var version = _cache.CaptureVersion(modelId);
                 var entry = await ValidateModelAsync(modelId, modelDir, source, options, cancellationToken).ConfigureAwait(false);
-                _cache.Entries[key] = new ModelCatalogCache.CacheEntry(
-                    entry,
-                    _timeProvider.GetUtcNow() + _cacheTtl);
+                _cache.TryStore(
+                    key,
+                    modelId,
+                    version,
+                    new ModelCatalogCache.CacheEntry(entry, _timeProvider.GetUtcNow() + _cacheTtl));
                 return entry;
             }
             finally
