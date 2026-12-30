@@ -14,6 +14,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Collection("Vulkan")]
     public class SharedRuntimeAndBertRegistryTests
     {
         private sealed class TempV2Workspace : IDisposable

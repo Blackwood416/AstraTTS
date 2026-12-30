@@ -972,7 +972,7 @@ jobs:
           docker run --rm --entrypoint sh astratts-server:vulkan -ec '
             PATH="/sbin:/usr/sbin:$PATH" ldconfig -p | grep -F "libvulkan.so.1"
             ls /usr/share/vulkan/icd.d/*.json >/dev/null
-            test -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+            test -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json || test -f /usr/share/vulkan/icd.d/lvp_icd.json
             echo "ASTRATTS_VK_CACHE_DIR=${ASTRATTS_VK_CACHE_DIR:-}"
             test "${ASTRATTS_VK_CACHE_DIR:-}" = "/app/vk_cache"
             cache_owner="$(stat -c "%u:%g" /app/vk_cache)"
