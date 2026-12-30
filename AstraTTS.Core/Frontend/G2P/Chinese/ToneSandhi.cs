@@ -105,6 +105,9 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
         private static bool IsStructuralParticlePos(string pos) =>
             !string.IsNullOrEmpty(pos) && pos.StartsWith("u");
 
+        private static bool IsVerbOrAdjectivePos(string pos) =>
+            !string.IsNullOrEmpty(pos) && (pos.StartsWith("v") || pos.StartsWith("a"));
+
         private static bool IsReduplication(string word) =>
             word.Length == 2 && word[0] == word[1];
 
@@ -379,7 +382,17 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
             var result = new List<ToneSandhiSegment>();
             for (int i = 0; i < segments.Count; i++)
             {
-                if (segments[i].Word == "不" && i + 1 < segments.Count &&
+                // X + 不 + X -> X不X (e.g. 吃不吃, 好不好)
+                if (result.Count > 0 && segments[i].Word == "不" && i + 1 < segments.Count &&
+                    !IsMergeBoundary(result[^1]) && !IsMergeBoundary(segments[i]) && !IsMergeBoundary(segments[i + 1]) &&
+                    result[^1].Word.Length == 1 && result[^1].Word == segments[i + 1].Word &&
+                    result[^1].Word != "不" && IsVerbOrAdjectivePos(result[^1].Pos))
+                {
+                    var last = result[^1];
+                    result[^1] = CombineSegments(last, segments[i], segments[i + 1], last.Pos);
+                    i++;
+                }
+                else if (segments[i].Word == "不" && i + 1 < segments.Count &&
                     !IsMergeBoundary(segments[i]) && !IsMergeBoundary(segments[i + 1]))
                 {
                     result.Add(CombineSegments(segments[i], segments[i + 1], segments[i + 1].Pos));
