@@ -49,6 +49,52 @@ public sealed class SafetensorsV5Encp : IV5Encp
     // Bounded LRU cache for reference style (ge) and prompt features (feaRef).
     // Streaming and concurrent multi-reference calls hit by compact digest key without 2 MB scans.
     private readonly V5EncpCache _cache = new();
+    private readonly int _wnHaloFrames;
+    private long _textEncoderInvocations;
+
+    internal long TextEncoderInvocations => Interlocked.Read(ref _textEncoderInvocations);
+
+    private sealed class SafetensorsTargetContext : IV5EncpTargetContext
+    {
+        public readonly SafetensorsV5Encp Owner;
+        public readonly V5RefSpecKey RefKey;
+        public int PhoneFrames { get; }
+        public float[]? Ge;
+        public float[]? MrteKt;
+        public float[]? MrteVt;
+        public float[]? WnG;
+        private volatile bool _disposed;
+
+        public SafetensorsTargetContext(
+            SafetensorsV5Encp owner,
+            V5RefSpecKey refKey,
+            int phoneFrames,
+            float[] ge,
+            float[] mrteKt,
+            float[] mrteVt,
+            float[] wnG)
+        {
+            Owner = owner;
+            RefKey = refKey;
+            PhoneFrames = phoneFrames;
+            Ge = ge;
+            MrteKt = mrteKt;
+            MrteVt = mrteVt;
+            WnG = wnG;
+        }
+
+        public bool IsDisposed => _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Ge = null;
+            MrteKt = null;
+            MrteVt = null;
+            WnG = null;
+        }
+    }
 
     public string ComputeBackend => NativeBlas.BackendName;
 
@@ -97,11 +143,14 @@ public sealed class SafetensorsV5Encp : IV5Encp
         _bridge = new Conv1d(tensors, "bridge.0");
         _wnPre = new Conv1d(tensors, "wns1.pre");
         _wnCond = new Conv1d(tensors, "wns1.enc.cond_layer");
+        int wnHalo = 0;
         for (int i = 0; i < WnLayers; i++)
         {
             _wnIn[i] = new Conv1d(tensors, $"wns1.enc.in_layers.{i}");
             _wnResSkip[i] = new Conv1d(tensors, $"wns1.enc.res_skip_layers.{i}");
+            wnHalo += _wnIn[i].Padding;
         }
+        _wnHaloFrames = wnHalo;
         _wnProj = new Conv1d(tensors, "wns1.proj");
     }
 
@@ -236,6 +285,106 @@ public sealed class SafetensorsV5Encp : IV5Encp
         if (sw != null)
             Console.WriteLine($"[encp:target] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms{(aliasHit ? "(alias)" : "")}");
         return (feaTodo, targetSemantic.Length * 4);
+    }
+
+    public IV5EncpTargetContext? PrepareTargetContext(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateInputs(promptSemantic, promptPhones, promptSemantic, targetPhones, referSpec, referSpecLen);
+
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        if (!_cache.TryGetGe(refKey, out var ge) || ge == null)
+        {
+            ge = RefEncode(referSpec, referSpecLen, po);
+            _cache.SetGe(refKey, ge);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        int phoneFrames = targetPhones.Length;
+        var textEnc = EncodeTargetText(targetPhones, po);
+        var textPre = _textPre.Forward(textEnc, phoneFrames); // [512, P]
+        var k = _crossK.Forward(textPre, phoneFrames);        // [512, P]
+        var v = _crossV.Forward(textPre, phoneFrames);        // [512, P]
+        var kt = new float[checked(phoneFrames * MrteHidden)];
+        var vt = new float[checked(phoneFrames * MrteHidden)];
+        TransposeCToT(k, MrteHidden, phoneFrames, kt);
+        TransposeCToT(v, MrteHidden, phoneFrames, vt);
+        var wnG = _wnCond.Forward(ge, 1);                     // [8192]
+
+        return new SafetensorsTargetContext(this, refKey, phoneFrames, ge, kt, vt, wnG);
+    }
+
+    public (float[] FeaTodoSlice, int SliceFrames, int TotalFrames) ComputeTargetSlice(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        int sliceStart, int sliceFrames,
+        V5PromptKey? cacheKey = null,
+        IV5EncpTargetContext? targetContext = null,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+        int totalFrames = checked(targetSemantic.Length * 4);
+        V5EncpSlicing.ValidateSlice(totalFrames, sliceStart, sliceFrames);
+
+        SafetensorsTargetContext? ctx = null;
+        if (targetContext != null)
+        {
+            if (targetContext is SafetensorsTargetContext typed && ReferenceEquals(typed.Owner, this))
+            {
+                if (typed.IsDisposed)
+                    throw new ObjectDisposedException(nameof(IV5EncpTargetContext));
+                if (typed.PhoneFrames == targetPhones.Length)
+                    ctx = typed;
+            }
+        }
+
+        int threads = Math.Max(1, NativeBlas.Threads);
+        var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
+        var sw = timing ? Stopwatch.StartNew() : null;
+
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        float[]? ge = ctx != null && ctx.RefKey == refKey ? ctx.Ge : null;
+        bool refHit = ge != null;
+        if (ge == null)
+        {
+            refHit = _cache.TryGetGe(refKey, out ge);
+            if (ge == null)
+            {
+                ge = RefEncode(referSpec, referSpecLen, po);
+                _cache.SetGe(refKey, ge);
+            }
+            // Do not reuse WnG from a context prepared for a different reference style.
+            if (ctx != null && ctx.RefKey != refKey)
+                ctx = null;
+        }
+        double tRef = sw?.Elapsed.TotalMilliseconds ?? 0;
+        sw?.Restart();
+
+        bool targetMatchesPrompt = TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones);
+        if (targetMatchesPrompt)
+        {
+            V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen, refKey);
+            if (_cache.TryGetFeaRef(promptKey, out var cachedFeaRef) && cachedFeaRef != null)
+                return V5EncpSlicing.SliceFeaTodo(cachedFeaRef, totalFrames, sliceStart, sliceFrames, cloneFullSlice: true);
+        }
+
+        var feaSlice = DecodeEncpSlice(targetSemantic, targetPhones, ge, po, sliceStart, sliceFrames, ctx, timing, "todo-slice");
+        if (sw != null)
+            Console.WriteLine($"[encp:target-slice] Tp={promptSemantic.Length} Tt={targetSemantic.Length} Tr={referSpecLen} slice=[{sliceStart}..{sliceStart + sliceFrames})/{totalFrames} ref={tRef:F1}ms{(refHit ? "(hit)" : "")} ctx={(ctx != null ? "hit" : "miss")} todoDec={sw.Elapsed.TotalMilliseconds:F1}ms");
+        return (feaSlice, sliceFrames, totalFrames);
     }
 
     private static void ValidateInputs(
@@ -492,7 +641,28 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
     // ---------------------------------------------------------------- decode_encp
 
+    private float[] EncodeTargetText(long[] phones, ParallelOptions po)
+    {
+        int phoneFrames = phones.Length;
+        var text = new float[Hidden * phoneFrames];
+        for (int p = 0; p < phoneFrames; p++)
+        {
+            long id = phones[p];
+            if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
+            int src = (int)id * Hidden;
+            for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
+        }
+        Interlocked.Increment(ref _textEncoderInvocations);
+        return _encoderText.Forward(text, phoneFrames, po);
+    }
+
     private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, ParallelOptions po, bool timing = false, string tag = "")
+        => DecodeEncpSlice(codes, phones, ge, po, sliceStart: 0, sliceFrames: checked(codes.Length * 4), targetCtx: null, timing, tag);
+
+    private float[] DecodeEncpSlice(
+        long[] codes, long[] phones, float[] ge, ParallelOptions po,
+        int sliceStart, int sliceFrames, SafetensorsTargetContext? targetCtx,
+        bool timing = false, string tag = "")
     {
         var sw = timing ? Stopwatch.StartNew() : null;
         double tQuant = 0, tSsl = 0, tEncSsl = 0, tText = 0, tMrte = 0, tEnc2 = 0, tBridge = 0, tWn = 0;
@@ -517,18 +687,14 @@ public sealed class SafetensorsV5Encp : IV5Encp
         Mark(ref tEncSsl);
 
         int phoneFrames = phones.Length;
-        var text = new float[Hidden * phoneFrames];
-        for (int p = 0; p < phoneFrames; p++)
-        {
-            long id = phones[p];
-            if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
-            int src = (int)id * Hidden;
-            for (int c = 0; c < Hidden; c++) text[c * phoneFrames + p] = _textEmbedding[src + c];
-        }
-        text = _encoderText.Forward(text, phoneFrames, po);
+        float[]? cachedKt = targetCtx?.MrteKt;
+        float[]? cachedVt = targetCtx?.MrteVt;
+        float[]? textEnc = null;
+        if (cachedKt == null || cachedVt == null)
+            textEnc = EncodeTargetText(phones, po);
         Mark(ref tText);
 
-        y = Mrte(y, frames, text, phoneFrames, ge, po);
+        y = Mrte(y, frames, textEnc, phoneFrames, ge, po, cachedKt, cachedVt);
         Mark(ref tMrte);
         y = _encoder2.Forward(y, frames, po);
         Mark(ref tEnc2);
@@ -536,35 +702,51 @@ public sealed class SafetensorsV5Encp : IV5Encp
         y = _bridge.Forward(y, frames);        // [512, 2*T]
         for (int i = 0; i < y.Length; i++) if (y[i] < 0f) y[i] *= 0.01f; // LeakyReLU(0.01)
 
-        y = Upsample2(y, 512, frames);         // [512, 4*T]
         int outFrames = frames * 2;
         Mark(ref tBridge);
 
-        y = WnForwardAll(y, outFrames, ge, po);
+        y = WnForwardSlice(y, frames, outFrames, sliceStart, sliceFrames, ge, targetCtx?.WnG, po);
         Mark(ref tWn);
         if (sw != null)
-            Console.WriteLine($"[encp:{tag}] frames={outFrames} quant={tQuant:F1} sslProj={tSsl:F1} encSsl={tEncSsl:F1} encText={tText:F1} mrte={tMrte:F1} enc2={tEnc2:F1} bridge={tBridge:F1} wn={tWn:F1}");
+            Console.WriteLine($"[encp:{tag}] frames={sliceFrames}/{outFrames} quant={tQuant:F1} sslProj={tSsl:F1} encSsl={tEncSsl:F1} encText={tText:F1} mrte={tMrte:F1} enc2={tEnc2:F1} bridge={tBridge:F1} wn={tWn:F1}");
         return y;
     }
 
-    private unsafe float[] Mrte(float[] sslEnc, int tFrames, float[] textEnc, int pFrames, float[] ge, ParallelOptions po)
+    private unsafe float[] Mrte(
+        float[] sslEnc, int tFrames, float[]? textEnc, int pFrames, float[] ge, ParallelOptions po,
+        float[]? cachedKt = null, float[]? cachedVt = null)
     {
         var cPre = _cPre.Forward(sslEnc, tFrames);        // [512, T]
-        var textPre = _textPre.Forward(textEnc, pFrames); // [512, P]
         var q = _crossQ.Forward(cPre, tFrames);           // [512, T]
-        var k = _crossK.Forward(textPre, pFrames);        // [512, P]
-        var v = _crossV.Forward(textPre, pFrames);        // [512, P]
 
         var qt = ArrayPool<float>.Shared.Rent(tFrames * MrteHidden);
-        var kt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
-        var vt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
+        float[]? rentedKt = null;
+        float[]? rentedVt = null;
+        float[] kt;
+        float[] vt;
+        if (cachedKt != null && cachedVt != null)
+        {
+            kt = cachedKt;
+            vt = cachedVt;
+        }
+        else
+        {
+            var textPre = _textPre.Forward(textEnc!, pFrames); // [512, P]
+            var k = _crossK.Forward(textPre, pFrames);         // [512, P]
+            var v = _crossV.Forward(textPre, pFrames);         // [512, P]
+            rentedKt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
+            rentedVt = ArrayPool<float>.Shared.Rent(pFrames * MrteHidden);
+            TransposeCToT(k, MrteHidden, pFrames, rentedKt);
+            TransposeCToT(v, MrteHidden, pFrames, rentedVt);
+            kt = rentedKt;
+            vt = rentedVt;
+        }
+
         var attnT = ArrayPool<float>.Shared.Rent(tFrames * MrteHidden);
         var attn = new float[MrteHidden * tFrames];
         try
         {
             TransposeCToT(q, MrteHidden, tFrames, qt);
-            TransposeCToT(k, MrteHidden, pFrames, kt);
-            TransposeCToT(v, MrteHidden, pFrames, vt);
 
             float scale = 1f / MathF.Sqrt(MrteHeadDim);
             bool avx = MathOps.HasAvx2Fma;
@@ -662,8 +844,8 @@ public sealed class SafetensorsV5Encp : IV5Encp
         finally
         {
             ArrayPool<float>.Shared.Return(qt);
-            ArrayPool<float>.Shared.Return(kt);
-            ArrayPool<float>.Shared.Return(vt);
+            if (rentedKt != null) ArrayPool<float>.Shared.Return(rentedKt);
+            if (rentedVt != null) ArrayPool<float>.Shared.Return(rentedVt);
             ArrayPool<float>.Shared.Return(attnT);
         }
         var o = _crossO.Forward(attn, tFrames); // [512, T]
@@ -690,14 +872,21 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return _cPost.Forward(o, tFrames); // [192, T]
     }
 
-    private unsafe float[] WnForwardAll(float[] yChannelMajor, int frames, float[] ge, ParallelOptions po)
+    private unsafe float[] WnForwardSlice(
+        float[] bridgeChannelMajor, int bridgeFrames, int outFrames,
+        int sliceStart, int sliceFrames, float[] ge, float[]? cachedG, ParallelOptions po)
     {
         bool timing = Environment.GetEnvironmentVariable("ASTRATTS_ENCP_TIMING") == "1";
         long tIn = 0, tGate = 0, tSkip = 0;
-        var g = _wnCond.Forward(ge, 1); // [8192, 1] -> flattened [8192]
+        var g = cachedG ?? _wnCond.Forward(ge, 1); // [8192, 1] -> flattened [8192]
+
+        int wnStart = Math.Max(0, sliceStart - _wnHaloFrames);
+        int wnEnd = Math.Min(outFrames, sliceStart + sliceFrames + _wnHaloFrames);
+        int frames = wnEnd - wnStart;
+        int projOffset = sliceStart - wnStart;
+
         int half = checked(WnHidden * frames);
         int full = checked(2 * WnHidden * frames);
-        var output = new float[half];
 
         bool useTM = _wnPre.SupportsTimeMajor && _wnProj.SupportsTimeMajor;
         for (int i = 0; i < WnLayers && useTM; i++)
@@ -705,6 +894,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
         if (useTM)
         {
+            var output = new float[checked(WnHidden * sliceFrames)];
             var xRawTM = ArrayPool<float>.Shared.Rent(half);
             var xTM = ArrayPool<float>.Shared.Rent(half);
             var outTM = ArrayPool<float>.Shared.Rent(half);
@@ -713,7 +903,17 @@ public sealed class SafetensorsV5Encp : IV5Encp
             var rsTM = ArrayPool<float>.Shared.Rent(full);
             try
             {
-                TransposeCToT(yChannelMajor, WnHidden, frames, xRawTM);
+                // Upsample2 + transpose directly into [frames, 512] for [wnStart .. wnEnd).
+                fixed (float* sp = bridgeChannelMajor, dp = xRawTM)
+                {
+                    for (int t = 0; t < frames; t++)
+                    {
+                        int srcFrame = (wnStart + t) >> 1;
+                        float* dRow = dp + (long)t * WnHidden;
+                        for (int c = 0; c < WnHidden; c++)
+                            dRow[c] = sp[(long)c * bridgeFrames + srcFrame];
+                    }
+                }
                 _wnPre.ForwardTimeMajor(xRawTM, frames, xTM);
                 Array.Clear(outTM, 0, half);
                 bool avx = MathOps.HasAvx2Fma;
@@ -802,8 +1002,10 @@ public sealed class SafetensorsV5Encp : IV5Encp
                         }
                     }
                 }
-                _wnProj.ForwardTimeMajor(outTM, frames, xRawTM);
-                TransposeTToC(xRawTM, WnHidden, frames, output);
+                if (projOffset > 0)
+                    Array.Copy(outTM, projOffset * WnHidden, outTM, 0, sliceFrames * WnHidden);
+                _wnProj.ForwardTimeMajor(outTM, sliceFrames, xRawTM);
+                TransposeTToC(xRawTM, WnHidden, sliceFrames, output);
             }
             finally
             {
@@ -815,12 +1017,21 @@ public sealed class SafetensorsV5Encp : IV5Encp
                 ArrayPool<float>.Shared.Return(rsTM);
             }
             if (timing)
-                Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
+                Console.WriteLine($"[wn] frames={frames} slice={sliceFrames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
             return output;
         }
 
         // Fallback channel-major path.
-        var x = _wnPre.Forward(yChannelMajor, frames);
+        var ySlice = new float[half];
+        for (int c = 0; c < WnHidden; c++)
+        {
+            int srcBase = c * bridgeFrames;
+            int dstBase = c * frames;
+            for (int t = 0; t < frames; t++)
+                ySlice[dstBase + t] = bridgeChannelMajor[srcBase + ((wnStart + t) >> 1)];
+        }
+        var wnOutput = new float[half];
+        var x = _wnPre.Forward(ySlice, frames);
         var acts = ArrayPool<float>.Shared.Rent(half);
         try
         {
@@ -883,7 +1094,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
                 if (timing) tSkip += Stopwatch.GetTimestamp() - t0;
                 if (i < WnLayers - 1)
                 {
-                    fixed (float* xp = x, op = output, rp = rs)
+                    fixed (float* xp = x, op = wnOutput, rp = rs)
                     {
                         int t = 0;
                         if (MathOps.HasAvx2Fma)
@@ -903,7 +1114,7 @@ public sealed class SafetensorsV5Encp : IV5Encp
                 }
                 else
                 {
-                    AddInPlace(output, rs);
+                    AddInPlace(wnOutput, rs);
                 }
             }
         }
@@ -912,8 +1123,13 @@ public sealed class SafetensorsV5Encp : IV5Encp
             ArrayPool<float>.Shared.Return(acts);
         }
         if (timing)
-            Console.WriteLine($"[wn] frames={frames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
-        return _wnProj.Forward(output, frames);
+            Console.WriteLine($"[wn] frames={frames} slice={sliceFrames} in={tIn * 1000.0 / Stopwatch.Frequency:F1} gate={tGate * 1000.0 / Stopwatch.Frequency:F1} skip={tSkip * 1000.0 / Stopwatch.Frequency:F1}");
+        if (projOffset == 0 && sliceFrames == frames)
+            return _wnProj.Forward(wnOutput, frames);
+        var projIn = new float[checked(WnHidden * sliceFrames)];
+        for (int c = 0; c < WnHidden; c++)
+            Array.Copy(wnOutput, c * frames + projOffset, projIn, c * sliceFrames, sliceFrames);
+        return _wnProj.Forward(projIn, sliceFrames);
     }
 
     private static float[] Upsample2(float[] x, int channels, int frames)

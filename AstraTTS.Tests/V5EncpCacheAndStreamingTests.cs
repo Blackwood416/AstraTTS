@@ -635,5 +635,517 @@ namespace AstraTTS.Tests
                 Assert.Equal(syncAudio.Length, pipeAudio.Length);
                 Assert.Equal(syncAudio, pipeAudio);
         }
+
+        // ============================================================
+        // 7. Per-utterance target context caching & exact WaveNet slicing (CPU & Vulkan)
+        // ============================================================
+
+        private static (double MaxAbs, double RelL2, double Cos) CompareTensors(float[] expected, float[] actual)
+        {
+            Assert.Equal(expected.Length, actual.Length);
+            double maxAbs = 0, sumDiff = 0, sumRef = 0, sumAct = 0, dot = 0;
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.False(float.IsNaN(actual[i]) || float.IsInfinity(actual[i]), $"non-finite at {i}");
+                double e = expected[i], a = actual[i], d = a - e;
+                maxAbs = Math.Max(maxAbs, Math.Abs(d));
+                sumDiff += d * d;
+                sumRef += e * e;
+                sumAct += a * a;
+                dot += e * a;
+            }
+            double rel = Math.Sqrt(sumDiff / Math.Max(1e-30, sumRef));
+            double cos = dot / Math.Max(1e-30, Math.Sqrt(sumRef * sumAct));
+            return (maxAbs, rel, cos);
+        }
+
+        private static VulkanRuntime? TryCreateVulkanRuntime()
+        {
+            try
+            {
+                bool validation = Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION") == "1";
+                return VulkanRuntime.Create(0, validation);
+            }
+            catch (Exception ex) when (ex is VulkanException || ex is DllNotFoundException || ex is TypeInitializationException)
+            {
+                Skip.If(true, "Vulkan runtime unavailable: " + ex.Message);
+                return null;
+            }
+        }
+
+        [Fact]
+        [Trait("Category", "PortableCpu")]
+        public void SafetensorsV5Encp_MultiWindowTargetContext_RunsTextEncoderOnceAndMatchesFullPrefixExactly()
+        {
+            string path = SyntheticSafetensorsBuilder.WriteV5Encp(_tempDir, seed: 707);
+            var encp = SafetensorsV5Encp.Load(path, blasThreads: 2);
+            var baseline = SafetensorsV5Encp.Load(path, blasThreads: 2);
+
+            var rng = new Random(7071);
+            const int tr = 8;
+            var spec = MakeSpec(tr, seed: 7072);
+            var promptSem = new long[] { 3, 19, 44, 81 };
+            var promptPh = new long[] { 5, 11, 23, 37, 51 };
+            var targetPh = new long[] { 2, 7, 13, 29, 41, 59, 71, 89, 103, 127 };
+            var promptKey = V5PromptKey.Compute(spec, tr, promptSem, promptPh);
+
+            // Prepare per-utterance target context once.
+            using var targetCtx = encp.PrepareTargetContext(promptSem, promptPh, targetPh, spec, tr, promptKey);
+            Assert.NotNull(targetCtx);
+            Assert.Equal(targetPh.Length, targetCtx!.PhoneFrames);
+            Assert.Equal(1, encp.TextEncoderInvocations);
+
+            // Simulate 4 streaming windows with growing semantic prefixes + boundary slice cases.
+            var fullTokens = new long[32];
+            for (int i = 0; i < fullTokens.Length; i++) fullTokens[i] = rng.Next(1024);
+
+            var windows = new (int TokenCount, int SliceStart, int SliceFrames)[]
+            {
+                (8, 0, 24),      // Window 1: start=0, right halo hits boundary
+                (16, 12, 36),    // Window 2: sliceStart < 16 (clamped left halo), interior right halo
+                (24, 16, 48),    // Window 3: sliceStart == 16 (exact halo boundary)
+                (24, 40, 40),    // Interior slice: both left and right halos strictly inside [0..96)
+                (32, 80, 48),    // Tail window: sliceEnd == totalFrames (128)
+                (32, 63, 1),     // Single-frame slice strictly inside
+            };
+
+            var baselineCache = new Dictionary<int, (float[] Fea, int Total)>();
+            foreach (var (tokenCount, sliceStart, sliceFrames) in windows)
+            {
+                var prefix = fullTokens.AsSpan(0, tokenCount).ToArray();
+                int expectedTotal = tokenCount * 4;
+
+                var (actualSlice, actualFrames, actualTotal) = encp.ComputeTargetSlice(
+                    promptSem, promptPh, prefix, targetPh, spec, tr,
+                    sliceStart, sliceFrames, promptKey, targetCtx);
+
+                Assert.Equal(sliceFrames, actualFrames);
+                Assert.Equal(expectedTotal, actualTotal);
+                Assert.Equal(1, encp.TextEncoderInvocations);
+
+                if (!baselineCache.TryGetValue(tokenCount, out var full))
+                {
+                    full = baseline.ComputeTarget(promptSem, promptPh, prefix, targetPh, spec, tr, promptKey);
+                    baselineCache[tokenCount] = full;
+                }
+                var (expectedSlice, _, _) = V5EncpSlicing.SliceFeaTodo(full.Fea, full.Total, sliceStart, sliceFrames);
+
+                var cmp = CompareTensors(expectedSlice, actualSlice);
+                Assert.True(cmp.MaxAbs < 1e-4 && cmp.RelL2 < 1e-5 && cmp.Cos > 0.999999,
+                    $"CPU slice [{sliceStart}..{sliceStart + sliceFrames})/{expectedTotal} mismatch: max={cmp.MaxAbs:E3} rel={cmp.RelL2:E3} cos={cmp.Cos:F8}");
+            }
+
+            // Disposed target context must throw ObjectDisposedException if reused.
+            targetCtx.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => encp.ComputeTargetSlice(
+                promptSem, promptPh, fullTokens.AsSpan(0, 8).ToArray(), targetPh, spec, tr,
+                0, 16, promptKey, targetCtx));
+        }
+
+        [Fact]
+        public async Task SafetensorsV5Encp_ConcurrentUtterances_IsolatedTargetContextsMatchFullPrefix()
+        {
+            string path = SyntheticSafetensorsBuilder.WriteV5Encp(_tempDir, seed: 808);
+            var sharedEncp = SafetensorsV5Encp.Load(path, blasThreads: 2);
+            var baseline = SafetensorsV5Encp.Load(path, blasThreads: 2);
+
+            const int sessions = 3;
+            const int tr = 6;
+            var tasks = new Task[sessions];
+            for (int s = 0; s < sessions; s++)
+            {
+                int sid = s;
+                tasks[s] = Task.Run(() =>
+                {
+                    var spec = MakeSpec(tr, seed: 8100 + sid);
+                    var pSem = new long[] { 1 + sid, 5 + sid, 9 + sid };
+                    var pPh = new long[] { 2 + sid, 4 + sid, 6 + sid };
+                    var tPh = Enumerable.Range(0, 6 + sid * 2).Select(i => (long)((i * 7 + sid * 13) % 700)).ToArray();
+                    var pKey = V5PromptKey.Compute(spec, tr, pSem, pPh);
+
+                    using var ctx = sharedEncp.PrepareTargetContext(pSem, pPh, tPh, spec, tr, pKey);
+                    Assert.NotNull(ctx);
+
+                    for (int w = 0; w < 3; w++)
+                    {
+                        int tokCount = 10 + w * 6;
+                        var tSem = Enumerable.Range(0, tokCount).Select(i => (long)((i * 11 + sid * 31) % 1024)).ToArray();
+                        int sliceStart = w == 0 ? 0 : (w * 16);
+                        int sliceFrames = Math.Min(24, tokCount * 4 - sliceStart);
+
+                        var (actual, outFrames, totalFrames) = sharedEncp.ComputeTargetSlice(
+                            pSem, pPh, tSem, tPh, spec, tr, sliceStart, sliceFrames, pKey, ctx);
+                        Assert.Equal(sliceFrames, outFrames);
+                        Assert.Equal(tokCount * 4, totalFrames);
+
+                        var (full, fullFrames) = baseline.ComputeTarget(pSem, pPh, tSem, tPh, spec, tr, pKey);
+                        var (expected, _, _) = V5EncpSlicing.SliceFeaTodo(full, fullFrames, sliceStart, sliceFrames);
+                        var cmp = CompareTensors(expected, actual);
+                        Assert.True(cmp.MaxAbs < 1e-4 && cmp.RelL2 < 1e-5,
+                            $"Session {sid} window {w} mismatch: max={cmp.MaxAbs:E3} rel={cmp.RelL2:E3}");
+                    }
+                });
+            }
+
+            await Task.WhenAll(tasks);
+            // Exactly 1 text encoder run per concurrent session.
+            Assert.Equal(sessions, sharedEncp.TextEncoderInvocations);
+        }
+
+        [SkippableFact]
+        public void VulkanV5Encp_MultiWindowTargetContext_RunsTextEncoderOnceSlicesReadbackAndMatchesFullPrefix()
+        {
+            using var runtime = TryCreateVulkanRuntime();
+            if (runtime == null) return;
+
+            string path = SyntheticSafetensorsBuilder.WriteV5Encp(_tempDir, seed: 909);
+            var cpu = SafetensorsV5Encp.Load(path, blasThreads: 2);
+            using var vk = VulkanV5Encp.Load(path, runtime);
+
+            var rng = new Random(9091);
+            const int tr = 8;
+            var spec = MakeSpec(tr, seed: 9092);
+            var promptSem = new long[] { 7, 15, 29, 63 };
+            var promptPh = new long[] { 4, 8, 16, 32 };
+            var targetPh = new long[] { 3, 9, 17, 25, 33, 49, 65, 81 };
+            var promptKey = V5PromptKey.Compute(spec, tr, promptSem, promptPh);
+
+            using var targetCtx = vk.PrepareTargetContext(promptSem, promptPh, targetPh, spec, tr, promptKey);
+            Assert.NotNull(targetCtx);
+            Assert.Equal(targetPh.Length, targetCtx!.PhoneFrames);
+            Assert.Equal(1, vk.TextEncoderInvocations);
+
+            var fullTokens = new long[28];
+            for (int i = 0; i < fullTokens.Length; i++) fullTokens[i] = rng.Next(1024);
+
+            var windows = new (int TokenCount, int SliceStart, int SliceFrames)[]
+            {
+                (12, 0, 24),   // Window 1: 24 / 48 frames
+                (20, 16, 36),  // Window 2: 36 / 80 frames (exact left halo boundary)
+                (28, 48, 44),  // Window 3: 44 / 112 frames (interior slice)
+                (28, 64, 48),  // Window 4: 48 / 112 frames (tail slice)
+            };
+
+            var cachedSlices = new float[windows.Length][];
+            for (int w = 0; w < windows.Length; w++)
+            {
+                var (tokenCount, sliceStart, sliceFrames) = windows[w];
+                var prefix = fullTokens.AsSpan(0, tokenCount).ToArray();
+                int totalFrames = tokenCount * 4;
+                long expectedDownloadBytes = (long)sliceFrames * 512L * 4L;
+                long fullDownloadBytes = (long)totalFrames * 512L * 4L;
+
+                var (actualSlice, actualFrames, actualTotal) = vk.ComputeTargetSlice(
+                    promptSem, promptPh, prefix, targetPh, spec, tr,
+                    sliceStart, sliceFrames, promptKey, targetCtx);
+
+                Assert.Equal(sliceFrames, actualFrames);
+                Assert.Equal(totalFrames, actualTotal);
+                Assert.Equal(1, vk.TextEncoderInvocations);
+                Assert.Equal(expectedDownloadBytes, vk.LastDecodeDownloadBytes);
+                Assert.True(vk.LastDecodeDownloadBytes < fullDownloadBytes,
+                    $"Expected sliced download {vk.LastDecodeDownloadBytes} < full {fullDownloadBytes}");
+                cachedSlices[w] = actualSlice;
+            }
+
+            // Compare each cached sliced result against full-prefix Vulkan ComputeTarget and CPU SafetensorsV5Encp.
+            for (int w = 0; w < windows.Length; w++)
+            {
+                var (tokenCount, sliceStart, sliceFrames) = windows[w];
+                var prefix = fullTokens.AsSpan(0, tokenCount).ToArray();
+                int totalFrames = tokenCount * 4;
+                var actualSlice = cachedSlices[w];
+
+                var (vkFull, vkFullFrames) = vk.ComputeTarget(promptSem, promptPh, prefix, targetPh, spec, tr, promptKey);
+                var (vkExpectedSlice, _, _) = V5EncpSlicing.SliceFeaTodo(vkFull, vkFullFrames, sliceStart, sliceFrames);
+                var vkCmp = CompareTensors(vkExpectedSlice, actualSlice);
+                Assert.True(vkCmp.MaxAbs < 1e-4 && vkCmp.RelL2 < 1e-4 && vkCmp.Cos > 0.999999,
+                    $"Vulkan cached slice vs full-prefix mismatch [{sliceStart}..{sliceStart + sliceFrames})/{totalFrames}: max={vkCmp.MaxAbs:E3} rel={vkCmp.RelL2:E3} cos={vkCmp.Cos:F8}");
+
+                var (cpuFull, cpuFullFrames) = cpu.ComputeTarget(promptSem, promptPh, prefix, targetPh, spec, tr, promptKey);
+                var (cpuExpectedSlice, _, _) = V5EncpSlicing.SliceFeaTodo(cpuFull, cpuFullFrames, sliceStart, sliceFrames);
+                var cpuCmp = CompareTensors(cpuExpectedSlice, actualSlice);
+                Assert.True(cpuCmp.RelL2 < 2e-3 && cpuCmp.Cos > 0.99999,
+                    $"Vulkan slice vs CPU mismatch [{sliceStart}..{sliceStart + sliceFrames})/{totalFrames}: rel={cpuCmp.RelL2:E3} cos={cpuCmp.Cos:F8}");
+            }
+
+            // Concurrent isolated target contexts on the same VulkanV5Encp instance.
+            var specB = MakeSpec(tr, seed: 9099);
+            var targetPhB = new long[] { 10, 20, 30, 40, 50 };
+            var keyB = V5PromptKey.Compute(specB, tr, promptSem, promptPh);
+            using var targetCtxB = vk.PrepareTargetContext(promptSem, promptPh, targetPhB, specB, tr, keyB);
+            Assert.NotNull(targetCtxB);
+
+            var prefixShort = fullTokens.AsSpan(0, 12).ToArray();
+            var (sliceA, _, _) = vk.ComputeTargetSlice(promptSem, promptPh, prefixShort, targetPh, spec, tr, 8, 20, promptKey, targetCtx);
+            var (sliceB, _, _) = vk.ComputeTargetSlice(promptSem, promptPh, prefixShort, targetPhB, specB, tr, 8, 20, keyB, targetCtxB);
+            var (fullB, fullFramesB) = cpu.ComputeTarget(promptSem, promptPh, prefixShort, targetPhB, specB, tr, keyB);
+            var (expB, _, _) = V5EncpSlicing.SliceFeaTodo(fullB, fullFramesB, 8, 20);
+            var cmpB = CompareTensors(expB, sliceB);
+            Assert.True(cmpB.RelL2 < 2e-3 && cmpB.Cos > 0.99999, $"Session B parity failed: rel={cmpB.RelL2:E3} cos={cmpB.Cos:F8}");
+            Assert.NotEqual(sliceA, sliceB);
+
+            // Disposing context must prevent reuse.
+            targetCtx.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => vk.ComputeTargetSlice(
+                promptSem, promptPh, prefixShort, targetPh, spec, tr, 0, 16, promptKey, targetCtx));
+        }
+
+        private sealed class TrackedTargetContext : IV5EncpTargetContext
+        {
+            public int PhoneFrames { get; }
+            public int DisposeCount { get; private set; }
+            public TrackedTargetContext(int phoneFrames) => PhoneFrames = phoneFrames;
+            public void Dispose() => DisposeCount++;
+        }
+
+        private sealed class SliceTrackingV5Encp : IV5Encp
+        {
+            public string ComputeBackend => "SliceTrackingFake";
+            public int PrepareCalls { get; private set; }
+            public List<TrackedTargetContext> CreatedContexts { get; } = new();
+            public List<(int SliceStart, int SliceFrames, int TotalFrames, IV5EncpTargetContext? Context)> SliceCalls { get; } = new();
+
+            public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen)
+            {
+                int refFrames = promptSemantic.Length * 4;
+                int todoFrames = targetSemantic.Length * 4;
+                return (new float[512 * refFrames], refFrames, new float[512 * todoFrames], todoFrames, new float[512]);
+            }
+
+            public IV5EncpTargetContext? PrepareTargetContext(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetPhones,
+                float[] referSpec, int referSpecLen,
+                V5PromptKey? cacheKey = null,
+                CancellationToken cancellationToken = default,
+                BatchPriority priority = BatchPriority.Normal)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PrepareCalls++;
+                var ctx = new TrackedTargetContext(targetPhones.Length);
+                CreatedContexts.Add(ctx);
+                return ctx;
+            }
+
+            public (float[] FeaTodoSlice, int SliceFrames, int TotalFrames) ComputeTargetSlice(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen,
+                int sliceStart, int sliceFrames,
+                V5PromptKey? cacheKey = null,
+                IV5EncpTargetContext? targetContext = null,
+                CancellationToken cancellationToken = default,
+                BatchPriority priority = BatchPriority.Normal)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int totalFrames = targetSemantic.Length * 4;
+                V5EncpSlicing.ValidateSlice(totalFrames, sliceStart, sliceFrames);
+                SliceCalls.Add((sliceStart, sliceFrames, totalFrames, targetContext));
+                return (new float[512 * sliceFrames], sliceFrames, totalFrames);
+            }
+        }
+
+        [Fact]
+        public void V5StreamingSynthesizer_PassesActiveSliceAndPerUtteranceContext_AndDisposesDeterministically()
+        {
+            var engine = new InferenceEngineV2();
+            var encp = new SliceTrackingV5Encp();
+            SetPrivateField(engine, "_isV5", true);
+            SetPrivateField(engine, "_v5EncpBackend", encp);
+            SetPrivateField(engine, "_cfmCondBackend", new FakeV5CfmCondition());
+            SetPrivateField(engine, "_v5CfmStepBackend", new FakeV5CfmStep());
+            SetPrivateField(engine, "_v5VocoderBackend", new DeterministicV5Vocoder(engine.V5Config.VocoderUpsample));
+            engine.NoiseSource = len => new float[len];
+
+            // Configure rolling tail = 4 so later windows request [_cursor - 4 .. segEnd).
+            engine.V5Config.RollingTailFrames = 4;
+
+            const int promptTokens = 4;
+            int refFrames = promptTokens * 4;
+            var prompt = new V5PromptState(
+                new long[] { 1, 2, 3, 4 },
+                new long[] { 10, 11, 12, 13 },
+                MakeSpec(4, seed: 5555),
+                4,
+                new float[engine.V5Config.MelChannels * refFrames],
+                refFrames);
+
+            var options = new V5StreamOptions
+            {
+                CoreFrames = 8,
+                MaxCoreFrames = 8,
+                LookaheadFrames = 4,
+                HoldbackFrames = 0,
+                OverlapFrames = 2,
+                LeftContextFrames = 4,
+                SampleSteps = 4,
+                CfgRate = 0f,
+            };
+
+            try
+            {
+                // Utterance 1: finishes normally via finished=true.
+                var synth1 = engine.CreateV5Streaming(new long[] { 20, 21, 22 }, options, prompt);
+                Assert.Equal(0, encp.PrepareCalls);
+
+                // Window 1: 3 tokens = 12 frames -> cursor 0->8, segEnd=12 -> slice [0..12)
+                Assert.NotEmpty(synth1.Push(new long[] { 1, 2, 3 }, finished: false));
+                Assert.Equal(1, encp.PrepareCalls);
+                var ctx1 = encp.CreatedContexts[0];
+                Assert.Equal(0, ctx1.DisposeCount);
+
+                // Window 2: 5 tokens = 20 frames -> cursor 8->16, tail=4 -> slice [4..20) (16 frames < 20 total)
+                Assert.NotEmpty(synth1.Push(new long[] { 1, 2, 3, 4, 5 }, finished: false));
+                Assert.Equal(1, encp.PrepareCalls);
+
+                // Window 3 (EOS): 7 tokens = 28 frames -> cursor 16->28, tail=4 -> slice [12..28) (16 frames < 28 total)
+                Assert.NotEmpty(synth1.Push(new long[] { 1, 2, 3, 4, 5, 6, 7 }, finished: true));
+                Assert.Equal(1, encp.PrepareCalls);
+                Assert.Equal(1, ctx1.DisposeCount);
+
+                Assert.Equal(3, encp.SliceCalls.Count);
+                Assert.Equal((0, 12, 12), (encp.SliceCalls[0].SliceStart, encp.SliceCalls[0].SliceFrames, encp.SliceCalls[0].TotalFrames));
+                Assert.Same(ctx1, encp.SliceCalls[0].Context);
+                Assert.Equal((4, 16, 20), (encp.SliceCalls[1].SliceStart, encp.SliceCalls[1].SliceFrames, encp.SliceCalls[1].TotalFrames));
+                Assert.Same(ctx1, encp.SliceCalls[1].Context);
+                Assert.Equal((12, 16, 28), (encp.SliceCalls[2].SliceStart, encp.SliceCalls[2].SliceFrames, encp.SliceCalls[2].TotalFrames));
+                Assert.Same(ctx1, encp.SliceCalls[2].Context);
+
+                // Utterance 2: aborted mid-stream -> Dispose() releases its context deterministically.
+                using (var synth2 = engine.CreateV5Streaming(new long[] { 30, 31, 32, 33 }, options, prompt))
+                {
+                    Assert.NotEmpty(synth2.Push(new long[] { 1, 2, 3 }, finished: false));
+                    Assert.Equal(2, encp.PrepareCalls);
+                    Assert.Equal(0, encp.CreatedContexts[1].DisposeCount);
+                }
+                Assert.Equal(1, encp.CreatedContexts[1].DisposeCount);
+            }
+            finally
+            {
+                engine.Dispose();
+            }
+        }
+
+        private sealed class FullPrefixOnlyV5Encp : IV5Encp
+        {
+            private readonly IV5Encp _inner;
+            public FullPrefixOnlyV5Encp(IV5Encp inner) => _inner = inner;
+            public string ComputeBackend => _inner.ComputeBackend;
+
+            public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen)
+                => _inner.Compute(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+
+            public (float[] FeaRef, int FeaRefFrames) ComputeReference(
+                long[] promptSemantic, long[] promptPhones,
+                float[] referSpec, int referSpecLen,
+                V5PromptKey? cacheKey = null)
+                => _inner.ComputeReference(promptSemantic, promptPhones, referSpec, referSpecLen, cacheKey);
+
+            public (float[] FeaTodo, int FeaTodoFrames) ComputeTarget(
+                long[] promptSemantic, long[] promptPhones,
+                long[] targetSemantic, long[] targetPhones,
+                float[] referSpec, int referSpecLen,
+                V5PromptKey? cacheKey = null)
+                => _inner.ComputeTarget(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen, cacheKey);
+        }
+
+        private sealed class FeatureRecordingCfmCondition : IV5CfmCondition
+        {
+            public string ComputeBackend => "FeatureRecordingFake";
+            public List<float[]> SeenConditions { get; } = new();
+
+            public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
+            {
+                SeenConditions.Add((float[])condition.Clone());
+                return (new float[frames * 1024], new float[frames * 1024]);
+            }
+        }
+
+        [Fact]
+        public void V5StreamingSynthesizer_WithSyntheticSafetensorsV5Encp_MatchesFullPrefixConditionFrames()
+        {
+            string path = SyntheticSafetensorsBuilder.WriteV5Encp(_tempDir, seed: 606);
+            var cachedEncp = SafetensorsV5Encp.Load(path, blasThreads: 2);
+            var fullEncp = SafetensorsV5Encp.Load(path, blasThreads: 2);
+
+            (InferenceEngineV2 Engine, FeatureRecordingCfmCondition Cond) BuildEngine(IV5Encp encp)
+            {
+                var eng = new InferenceEngineV2();
+                var cond = new FeatureRecordingCfmCondition();
+                SetPrivateField(eng, "_isV5", true);
+                SetPrivateField(eng, "_v5EncpBackend", encp);
+                SetPrivateField(eng, "_cfmCondBackend", cond);
+                SetPrivateField(eng, "_v5CfmStepBackend", new FakeV5CfmStep());
+                SetPrivateField(eng, "_v5VocoderBackend", new DeterministicV5Vocoder(eng.V5Config.VocoderUpsample));
+                eng.NoiseSource = len => new float[len];
+                return (eng, cond);
+            }
+
+            var (engCached, condCached) = BuildEngine(cachedEncp);
+            var (engFull, condFull) = BuildEngine(new FullPrefixOnlyV5Encp(fullEncp));
+            try
+            {
+                const int promptTokens = 4;
+                int refFrames = promptTokens * 4;
+                var prompt = new V5PromptState(
+                    new long[] { 1, 2, 3, 4 },
+                    new long[] { 10, 11, 12, 13 },
+                    MakeSpec(4, seed: 6061),
+                    4,
+                    new float[engCached.V5Config.MelChannels * refFrames],
+                    refFrames);
+
+                var options = new V5StreamOptions
+                {
+                    CoreFrames = 8,
+                    MaxCoreFrames = 8,
+                    LookaheadFrames = 4,
+                    HoldbackFrames = 0,
+                    OverlapFrames = 2,
+                    LeftContextFrames = 4,
+                    SampleSteps = 4,
+                    CfgRate = 0f,
+                };
+
+                var targetPhones = new long[] { 5, 15, 25, 35, 45, 55 };
+                using var synthCached = engCached.CreateV5Streaming(targetPhones, options, prompt);
+                using var synthFull = engFull.CreateV5Streaming(targetPhones, options, prompt);
+
+                var tokenStream = new long[] { 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24 };
+                int[] pushLens = { 3, 5, 7, 9, 12 };
+                for (int i = 0; i < pushLens.Length; i++)
+                {
+                    var slice = tokenStream.AsSpan(0, pushLens[i]).ToArray();
+                    bool finished = i == pushLens.Length - 1;
+                    synthCached.Push(slice, finished);
+                    synthFull.Push(slice, finished);
+                }
+
+                // 1 text encoder invocation for ComputeReference + 1 for PrepareTargetContext across all 5 windows.
+                Assert.Equal(2, cachedEncp.TextEncoderInvocations);
+                Assert.Equal(1 + pushLens.Length, fullEncp.TextEncoderInvocations);
+
+                Assert.Equal(condFull.SeenConditions.Count, condCached.SeenConditions.Count);
+                Assert.True(condCached.SeenConditions.Count >= 4);
+                for (int w = 0; w < condFull.SeenConditions.Count; w++)
+                {
+                    var cmp = CompareTensors(condFull.SeenConditions[w], condCached.SeenConditions[w]);
+                    Assert.True(cmp.MaxAbs < 1e-4 && cmp.RelL2 < 1e-5,
+                        $"Window {w} CFM condition mismatch: max={cmp.MaxAbs:E3} rel={cmp.RelL2:E3}");
+                }
+            }
+            finally
+            {
+                engCached.Dispose();
+                engFull.Dispose();
+            }
+        }
     }
 }

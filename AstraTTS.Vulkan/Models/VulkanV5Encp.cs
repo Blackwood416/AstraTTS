@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using AstraTTS.Inference;
+using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
 
@@ -79,9 +80,70 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
 
     // Shared bounded LRU cache matching the CPU backend (refer spec -> ge; prompt tokens -> feaRef).
     private readonly V5EncpCache _cache = new();
+    private readonly int _wnHaloFrames;
+    private readonly HashSet<VulkanTargetContext> _activeTargetContexts = new();
+    private long _textEncoderInvocations;
+    private long _lastDecodeDownloadBytes;
     private VulkanArenaUploadBatch? _uploadBatch;
 
     private bool _disposed;
+
+    internal long TextEncoderInvocations => Interlocked.Read(ref _textEncoderInvocations);
+    internal long LastDecodeDownloadBytes => Volatile.Read(ref _lastDecodeDownloadBytes);
+
+    private sealed class VulkanTargetContext : IV5EncpTargetContext
+    {
+        public readonly VulkanV5Encp Owner;
+        public readonly V5RefSpecKey RefKey;
+        public int PhoneFrames { get; }
+        public readonly VulkanBufferSlice DGe;
+        public readonly VulkanBufferSlice DG;
+        public readonly VulkanBufferSlice DK;
+        public readonly VulkanBufferSlice DV;
+        private VulkanBuffer? _buffer;
+        private volatile bool _disposed;
+
+        public VulkanTargetContext(
+            VulkanV5Encp owner,
+            V5RefSpecKey refKey,
+            int phoneFrames,
+            VulkanBuffer buffer,
+            VulkanBufferSlice dGe,
+            VulkanBufferSlice dG,
+            VulkanBufferSlice dK,
+            VulkanBufferSlice dV)
+        {
+            Owner = owner;
+            RefKey = refKey;
+            PhoneFrames = phoneFrames;
+            _buffer = buffer;
+            DGe = dGe;
+            DG = dG;
+            DK = dK;
+            DV = dV;
+        }
+
+        public bool IsDisposed => _disposed;
+
+        internal void DisposeLocked()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _buffer?.Dispose(); } catch { }
+            _buffer = null;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            lock (Owner._modelLock)
+            {
+                if (_disposed) return;
+                Owner._activeTargetContexts.Remove(this);
+                DisposeLocked();
+            }
+        }
+    }
 
     internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
     internal ulong WorkspaceTrimTargetBytes { get; set; } = 48UL << 20;
@@ -256,11 +318,14 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
                 _bridge = UploadConv(tensors, "bridge.0");
                 _wnPre = UploadConv(tensors, "wns1.pre");
                 _wnCond = UploadConv(tensors, "wns1.enc.cond_layer");
+                int wnHalo = 0;
                 for (int i = 0; i < WnLayers; i++)
                 {
                     _wnIn[i] = UploadConv(tensors, $"wns1.enc.in_layers.{i}");
                     _wnResSkip[i] = UploadConv(tensors, $"wns1.enc.res_skip_layers.{i}");
+                    wnHalo += _wnIn[i].Pad;
                 }
+                _wnHaloFrames = wnHalo;
                 _wnProj = UploadConv(tensors, "wns1.proj");
                 uploadBatch.Flush();
             }
@@ -447,12 +512,26 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
 
     private float[] DecodeEncp(long[] codes, long[] phones, float[] ge, int refFrames, int maxCodes, int maxPhones,
         CancellationToken cancellationToken, BatchPriority priority)
+        => DecodeEncpSlice(codes, phones, ge, refFrames, maxCodes, maxPhones,
+            sliceStart: 0, sliceFrames: checked(codes.Length * 4), targetCtx: null,
+            cancellationToken, priority);
+
+    private float[] DecodeEncpSlice(
+        long[] codes, long[] phones, float[]? ge, int refFrames, int maxCodes, int maxPhones,
+        int sliceStart, int sliceFrames, VulkanTargetContext? targetCtx,
+        CancellationToken cancellationToken, BatchPriority priority)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int codeFrames = codes.Length;
         int frames2 = checked(codeFrames * 2);
         int outFrames = checked(codeFrames * 4);
         int phoneFrames = phones.Length;
+        V5EncpSlicing.ValidateSlice(outFrames, sliceStart, sliceFrames);
+
+        int wnStart = Math.Max(0, sliceStart - _wnHaloFrames);
+        int wnEnd = Math.Min(outFrames, sliceStart + sliceFrames + _wnHaloFrames);
+        int wnFrames = wnEnd - wnStart;
+        int projOffset = sliceStart - wnStart;
 
         // Quantizer decode (codebook gather + nearest x2) on CPU; tiny (codes ~ tens..hundreds).
         var qTM = new float[frames2 * 768];
@@ -466,52 +545,89 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
             Array.Copy(_codebook, src, qTM, row0, 768);
             Array.Copy(_codebook, src, qTM, row1, 768);
         }
-        var textTM = new float[phoneFrames * Hidden];
-        for (int p = 0; p < phoneFrames; p++)
+        float[]? textTM = null;
+        if (targetCtx == null)
         {
-            long id = phones[p];
-            if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
-            Array.Copy(_textEmbedding, (int)id * Hidden, textTM, p * Hidden, Hidden);
+            textTM = new float[phoneFrames * Hidden];
+            for (int p = 0; p < phoneFrames; p++)
+            {
+                long id = phones[p];
+                if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
+                Array.Copy(_textEmbedding, (int)id * Hidden, textTM, p * Hidden, Hidden);
+            }
         }
-        var tm = new float[outFrames * 512];
+        var tm = new float[checked(sliceFrames * 512)];
+        int downloadBytes = checked(sliceFrames * 512 * 4);
 
-        var ctx = _runtime.Context;
         lock (_modelLock)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Encp));
+            if (targetCtx != null && targetCtx.IsDisposed)
+                throw new ObjectDisposedException(nameof(IV5EncpTargetContext));
+
             EnsureWorkspace(refFrames, maxCodes, maxPhones);
-            ulong upReserve = Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textTM.Length * 4UL) + Align256((ulong)ge.Length * 4UL);
-            ulong dlReserve = Align256(checked((ulong)outFrames * 512UL * 4UL));
+            ulong upReserve = targetCtx != null
+                ? Align256((ulong)qTM.Length * 4UL)
+                : Align256((ulong)qTM.Length * 4UL) + Align256((ulong)textTM!.Length * 4UL) + Align256((ulong)ge!.Length * 4UL);
+            ulong dlReserve = Align256((ulong)downloadBytes);
             _staging.Begin(upReserve, dlReserve);
             _staging.StageUpload(_ws.DY, MemoryMarshal.AsBytes(qTM.AsSpan()));
-            _staging.StageUpload(_ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
-            _staging.StageUpload(_ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
+            if (targetCtx == null)
+            {
+                _staging.StageUpload(_ws.DText, MemoryMarshal.AsBytes(textTM!.AsSpan()));
+                _staging.StageUpload(_ws.DGe, MemoryMarshal.AsBytes(ge!.AsSpan()));
+            }
 
             _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
                 _staging.FlushUploads(rec);
                 uint uF2 = (uint)frames2;
                 uint uP = (uint)phoneFrames;
-                uint uOut = (uint)outFrames;
+                uint uWn = (uint)wnFrames;
+                uint uSlice = (uint)sliceFrames;
 
-                // WaveNet conditioning g = cond_layer(ge): [1,512] -> [8192]
-                VulkanCfmOps.GemmF32(rec, _ws.DGe, _wnCond.Tap(0), _ws.DGRaw, 1, 8192, 512);
-                VulkanCfmOps.BiasAct(rec, _ws.DGRaw, _wnCond.Bias, _ws.DG, 1, 8192);
+                VulkanBufferSlice dGe, dG, dK, dV;
+                if (targetCtx != null)
+                {
+                    dGe = targetCtx.DGe;
+                    dG = targetCtx.DG;
+                    dK = targetCtx.DK;
+                    dV = targetCtx.DV;
+                }
+                else
+                {
+                    dGe = _ws.DGe;
+                    dG = _ws.DG;
+                    dK = _ws.DK;
+                    dV = _ws.DV;
+
+                    // WaveNet conditioning g = cond_layer(ge): [1,512] -> [8192]
+                    VulkanCfmOps.GemmF32(rec, dGe, _wnCond.Tap(0), _ws.DGRaw, 1, 8192, 512);
+                    VulkanCfmOps.BiasAct(rec, _ws.DGRaw, _wnCond.Bias, dG, 1, 8192);
+                }
 
                 // ssl_proj: 768 -> 192
                 RecordConv(rec, _sslProj, _ws.DY, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
                 RecordConformer(rec, _encSsl, _ws.DH, uF2);
-                RecordConformer(rec, _encText, _ws.DText, uP);
+                if (targetCtx == null)
+                {
+                    RecordConformer(rec, _encText, _ws.DText, uP);
+                    Interlocked.Increment(ref _textEncoderInvocations);
+                }
 
-                // MRTE: c_pre, text_pre, cross-attention Q/K/V, attention, O + c_pre + ge, c_post
+                // MRTE: c_pre, (cached or computed text_pre/K/V), cross-attention Q/K/V, attention, O + c_pre + ge, c_post
                 RecordConv(rec, _cPre, _ws.DH, _ws.DCPre, _ws.DConvTmp, _ws.DPadded, uF2);
-                RecordConv(rec, _textPre, _ws.DText, _ws.DTextPre, _ws.DConvTmp, _ws.DPadded, uP);
                 RecordConv(rec, _crossQ, _ws.DCPre, _ws.DQ, _ws.DConvTmp, _ws.DPadded, uF2);
-                RecordConv(rec, _crossK, _ws.DTextPre, _ws.DK, _ws.DConvTmp, _ws.DPadded, uP);
-                RecordConv(rec, _crossV, _ws.DTextPre, _ws.DV, _ws.DConvTmp, _ws.DPadded, uP);
-                VulkanEncpOps.Attention(rec, _ws.DQ, _ws.DK, _ws.DV, _ws.DAttn, _ws.DGe, _ws.DGe,
+                if (targetCtx == null)
+                {
+                    RecordConv(rec, _textPre, _ws.DText, _ws.DTextPre, _ws.DConvTmp, _ws.DPadded, uP);
+                    RecordConv(rec, _crossK, _ws.DTextPre, dK, _ws.DConvTmp, _ws.DPadded, uP);
+                    RecordConv(rec, _crossV, _ws.DTextPre, dV, _ws.DConvTmp, _ws.DPadded, uP);
+                }
+                VulkanEncpOps.Attention(rec, _ws.DQ, dK, dV, _ws.DAttn, dGe, dGe,
                     uF2, uP, MrteHeadDim, MrteHidden, MrteHeads, 0, 1f / MathF.Sqrt(MrteHeadDim));
                 RecordConv(rec, _crossO, _ws.DAttn, _ws.DBridge, _ws.DConvTmp, _ws.DPadded, uF2);
-                VulkanCfmOps.CfmResidualBias(rec, _ws.DBridge, _ws.DCPre, _ws.DGe, _ws.DMrte, uF2 * 512, 512);
+                VulkanCfmOps.CfmResidualBias(rec, _ws.DBridge, _ws.DCPre, dGe, _ws.DMrte, uF2 * 512, 512);
                 RecordConv(rec, _cPost, _ws.DMrte, _ws.DH, _ws.DConvTmp, _ws.DPadded, uF2);
                 RecordConformer(rec, _enc2, _ws.DH, uF2);
 
@@ -520,23 +636,27 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
                     1f, VulkanActivation.LeakyRelu, 0.01f);
                 VulkanEncpOps.Upsample2(rec, _ws.DBridge, _ws.DUp, uF2, 512);
 
-                // WaveNet wns1: pre, 8 x (in_layers k5 -> gated activation -> res_skip), proj
-                RecordConv(rec, _wnPre, _ws.DUp, _ws.DX, _ws.DConvTmp, _ws.DPadded, uOut);
-                VulkanEncpOps.Fill(rec, _ws.DOut, checked(uOut * 512), 0f);
+                // WaveNet wns1 over exact [wnStart .. wnEnd) slice (16-frame halo on each side),
+                // then project & download only [sliceStart .. sliceStart + sliceFrames).
+                var wnIn = Sub(_ws.DUp, (ulong)wnStart * 512UL, (ulong)wnFrames * 512UL);
+                RecordConv(rec, _wnPre, wnIn, _ws.DX, _ws.DConvTmp, _ws.DPadded, uWn);
+                VulkanEncpOps.Fill(rec, _ws.DOut, checked(uWn * 512u), 0f);
                 for (int i = 0; i < WnLayers; i++)
                 {
-                    RecordConv(rec, _wnIn[i], _ws.DX, _ws.DXIn, _ws.DConvTmp, _ws.DPadded, uOut);
-                    var gt = Sub(_ws.DG, (ulong)(i * 1024), 512);
-                    var gs = Sub(_ws.DG, (ulong)(i * 1024 + 512), 512);
-                    VulkanEncpOps.WnGate(rec, _ws.DXIn, gt, gs, _ws.DActs, uOut);
-                    RecordConv(rec, _wnResSkip[i], _ws.DActs, _ws.DRs, _ws.DConvTmp, _ws.DPadded, uOut);
+                    RecordConv(rec, _wnIn[i], _ws.DX, _ws.DXIn, _ws.DConvTmp, _ws.DPadded, uWn);
+                    var gt = Sub(dG, (ulong)(i * 1024), 512);
+                    var gs = Sub(dG, (ulong)(i * 1024 + 512), 512);
+                    VulkanEncpOps.WnGate(rec, _ws.DXIn, gt, gs, _ws.DActs, uWn);
+                    RecordConv(rec, _wnResSkip[i], _ws.DActs, _ws.DRs, _ws.DConvTmp, _ws.DPadded, uWn);
                     if (i < WnLayers - 1)
-                        VulkanEncpOps.WnAddSplit(rec, _ws.DX, _ws.DOut, _ws.DRs, checked(uOut * 512));
+                        VulkanEncpOps.WnAddSplit(rec, _ws.DX, _ws.DOut, _ws.DRs, checked(uWn * 512u));
                     else
-                        VulkanVocoderOps.AddInPlace(rec, _ws.DOut, _ws.DRs, checked(uOut * 512));
+                        VulkanVocoderOps.AddInPlace(rec, _ws.DOut, _ws.DRs, checked(uWn * 512u));
                 }
-                RecordConv(rec, _wnProj, _ws.DOut, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uOut);
-                _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
+                var projIn = Sub(_ws.DOut, (ulong)projOffset * 512UL, (ulong)sliceFrames * 512UL);
+                RecordConv(rec, _wnProj, projIn, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uSlice);
+                _staging.Download(rec, _ws.DUp, downloadBytes);
+                Volatile.Write(ref _lastDecodeDownloadBytes, downloadBytes);
             });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
@@ -544,11 +664,11 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
                 _wsKey = default;
         }
 
-        var result = new float[512 * outFrames];
-        for (int t = 0; t < outFrames; t++)
+        var result = new float[checked(512 * sliceFrames)];
+        for (int t = 0; t < sliceFrames; t++)
         {
             int src = t * 512;
-            for (int c = 0; c < 512; c++) result[c * outFrames + t] = tm[src + c];
+            for (int c = 0; c < 512; c++) result[c * sliceFrames + t] = tm[src + c];
         }
         return result;
     }
@@ -666,6 +786,158 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
         return (feaTodo, targetSemantic.Length * 4);
     }
 
+    public IV5EncpTargetContext? PrepareTargetContext(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        V5PromptKey? cacheKey = null,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateInputs(promptSemantic, promptPhones, promptSemantic, targetPhones, referSpec, referSpecLen);
+
+        int phoneFrames = targetPhones.Length;
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        if (!_cache.TryGetGe(refKey, out var ge) || ge == null)
+        {
+            ge = RefEncode(referSpec, referSpecLen, promptSemantic.Length, Math.Max(promptPhones.Length, phoneFrames),
+                cancellationToken, priority);
+            _cache.SetGe(refKey, ge);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var textTM = new float[checked(phoneFrames * Hidden)];
+        for (int p = 0; p < phoneFrames; p++)
+        {
+            long id = targetPhones[p];
+            if (id < 0 || id >= 732) throw new ArgumentException($"phone id out of range: {id}");
+            Array.Copy(_textEmbedding, (int)id * Hidden, textTM, p * Hidden, Hidden);
+        }
+
+        ulong sizeGe = Align256(512UL * 4UL);
+        ulong sizeG = Align256(8192UL * 4UL);
+        ulong sizeKV = Align256(checked((ulong)phoneFrames * (ulong)MrteHidden * 4UL));
+        ulong totalBytes = checked(sizeGe + sizeG + sizeKV * 2UL);
+
+        var buffer = _runtime.Context.CreateBuffer(
+            totalBytes,
+            VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst | VkBufferUsageFlags.TransferSrc,
+            VkMemoryPropertyFlags.DeviceLocal);
+
+        try
+        {
+            var dGe = new VulkanBufferSlice(buffer, 0UL, 512UL * 4UL);
+            var dG = new VulkanBufferSlice(buffer, sizeGe, 8192UL * 4UL);
+            var dK = new VulkanBufferSlice(buffer, sizeGe + sizeG, checked((ulong)phoneFrames * (ulong)MrteHidden * 4UL));
+            var dV = new VulkanBufferSlice(buffer, sizeGe + sizeG + sizeKV, checked((ulong)phoneFrames * (ulong)MrteHidden * 4UL));
+
+            lock (_modelLock)
+            {
+                if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5Encp));
+
+                int wsRef = Math.Max(referSpecLen, _wsKey.RefFrames);
+                int wsCodes = Math.Max(promptSemantic.Length, _wsKey.MaxCodes);
+                int wsPhones = Math.Max(phoneFrames, _wsKey.MaxPhones);
+                EnsureWorkspace(wsRef, wsCodes, wsPhones);
+
+                ulong upReserve = Align256((ulong)textTM.Length * 4UL) + Align256((ulong)ge.Length * 4UL);
+                _staging.Begin(upReserve, 0UL);
+                _staging.StageUpload(_ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
+                _staging.StageUpload(dGe, MemoryMarshal.AsBytes(ge.AsSpan()));
+
+                _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
+                {
+                    _staging.FlushUploads(rec);
+                    uint uP = (uint)phoneFrames;
+
+                    // Precompute WaveNet conditioning g = cond_layer(ge) -> dG
+                    VulkanCfmOps.GemmF32(rec, dGe, _wnCond.Tap(0), _ws.DGRaw, 1, 8192, 512);
+                    VulkanCfmOps.BiasAct(rec, _ws.DGRaw, _wnCond.Bias, dG, 1, 8192);
+
+                    // Precompute 6-layer text encoder + MRTE text_pre + K/V -> GPU-resident dK, dV
+                    RecordConformer(rec, _encText, _ws.DText, uP);
+                    Interlocked.Increment(ref _textEncoderInvocations);
+                    RecordConv(rec, _textPre, _ws.DText, _ws.DTextPre, _ws.DConvTmp, _ws.DPadded, uP);
+                    RecordConv(rec, _crossK, _ws.DTextPre, dK, _ws.DConvTmp, _ws.DPadded, uP);
+                    RecordConv(rec, _crossV, _ws.DTextPre, dV, _ws.DConvTmp, _ws.DPadded, uP);
+                });
+
+                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                    _wsKey = default;
+
+                var ctx = new VulkanTargetContext(this, refKey, phoneFrames, buffer, dGe, dG, dK, dV);
+                _activeTargetContexts.Add(ctx);
+                return ctx;
+            }
+        }
+        catch
+        {
+            try { buffer.Dispose(); } catch { }
+            throw;
+        }
+    }
+
+    public (float[] FeaTodoSlice, int SliceFrames, int TotalFrames) ComputeTargetSlice(
+        long[] promptSemantic, long[] promptPhones,
+        long[] targetSemantic, long[] targetPhones,
+        float[] referSpec, int referSpecLen,
+        int sliceStart, int sliceFrames,
+        V5PromptKey? cacheKey = null,
+        IV5EncpTargetContext? targetContext = null,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateInputs(promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen);
+        int totalFrames = checked(targetSemantic.Length * 4);
+        V5EncpSlicing.ValidateSlice(totalFrames, sliceStart, sliceFrames);
+
+        VulkanTargetContext? ctx = null;
+        if (targetContext != null)
+        {
+            if (targetContext is VulkanTargetContext typed && ReferenceEquals(typed.Owner, this))
+            {
+                if (typed.IsDisposed)
+                    throw new ObjectDisposedException(nameof(IV5EncpTargetContext));
+                if (typed.PhoneFrames == targetPhones.Length)
+                    ctx = typed;
+            }
+        }
+
+        int maxCodes = Math.Max(promptSemantic.Length, targetSemantic.Length);
+        int maxPhones = Math.Max(promptPhones.Length, targetPhones.Length);
+
+        V5RefSpecKey refKey = ResolveRefSpecKey(cacheKey, referSpec, referSpecLen);
+        float[]? ge = null;
+        if (ctx != null && ctx.RefKey != refKey)
+            ctx = null;
+
+        if (ctx == null)
+        {
+            if (!_cache.TryGetGe(refKey, out ge) || ge == null)
+            {
+                ge = RefEncode(referSpec, referSpecLen, maxCodes, maxPhones, cancellationToken, priority);
+                _cache.SetGe(refKey, ge);
+            }
+        }
+
+        if (TargetMatchesPrompt(targetSemantic, targetPhones, promptSemantic, promptPhones))
+        {
+            V5PromptKey promptKey = ResolvePromptKey(cacheKey, promptSemantic, promptPhones, referSpec, referSpecLen, refKey);
+            if (_cache.TryGetFeaRef(promptKey, out var cachedFeaRef) && cachedFeaRef != null)
+            {
+                Volatile.Write(ref _lastDecodeDownloadBytes, 0);
+                return V5EncpSlicing.SliceFeaTodo(cachedFeaRef, totalFrames, sliceStart, sliceFrames, cloneFullSlice: true);
+            }
+        }
+
+        var feaSlice = DecodeEncpSlice(
+            targetSemantic, targetPhones, ge, referSpecLen, maxCodes, maxPhones,
+            sliceStart, sliceFrames, ctx, cancellationToken, priority);
+        return (feaSlice, sliceFrames, totalFrames);
+    }
+
     private void ValidateInputs(
         long[] promptSemantic, long[] promptPhones,
         long[] targetSemantic, long[] targetPhones,
@@ -757,7 +1029,17 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        lock (_modelLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_activeTargetContexts != null)
+            {
+                foreach (var ctx in _activeTargetContexts)
+                    ctx.DisposeLocked();
+                _activeTargetContexts.Clear();
+            }
+        }
         try { _staging.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }
         try { _weights.Dispose(); } catch { }
