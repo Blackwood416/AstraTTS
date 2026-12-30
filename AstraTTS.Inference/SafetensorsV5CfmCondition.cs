@@ -148,11 +148,18 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         return tensor.Data;
     }
 
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Get(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
+    }
+
     private SafetensorsV5CfmCondition(Dictionary<string, SafeTensor> tensors)
     {
         if (tensors.Count != 43)
             throw new InvalidDataException($"Expected 43 cfm_cond tensors, found {tensors.Count}");
-        var projW = Get(tensors, "input_embed.proj.weight", Hidden, 712);
+        var projW = Take(tensors, "input_embed.proj.weight", Hidden, 712);
         _projBias = Get(tensors, "input_embed.proj.bias", Hidden);
         _posEmbed = Get(tensors, "pos_embed", PosMax, Channels);
         var projWeightMelRaw = new float[MelChannels * Hidden];
@@ -172,7 +179,7 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
         for (int b = 0; b < Blocks; b++)
         {
             string prefix = $"text_blocks.{b}.";
-            var dwRaw = Get(tensors, prefix + "dwconv.weight", Channels, 1, Kernel);
+            var dwRaw = Take(tensors, prefix + "dwconv.weight", Channels, 1, Kernel);
             var dw = new float[Kernel * Channels];
             for (int c = 0; c < Channels; c++)
                 for (int k = 0; k < Kernel; k++)
@@ -185,11 +192,11 @@ public sealed class SafetensorsV5CfmCondition : IV5CfmCondition
                 DwBias = Get(tensors, prefix + "dwconv.bias", Channels),
                 NormWeight = Get(tensors, prefix + "norm.weight", Channels),
                 NormBias = Get(tensors, prefix + "norm.bias", Channels),
-                Pw1Weight = NativeBlas.PackWeightB(Get(tensors, prefix + "pwconv1.weight", Channels, Hidden), Channels, Hidden),
+                Pw1Weight = NativeBlas.PackWeightB(Take(tensors, prefix + "pwconv1.weight", Channels, Hidden), Channels, Hidden),
                 Pw1Bias = Get(tensors, prefix + "pwconv1.bias", Hidden),
                 GrnGamma = gamma,
                 GrnBeta = beta,
-                Pw2Weight = NativeBlas.PackWeightB(Get(tensors, prefix + "pwconv2.weight", Hidden, Channels), Hidden, Channels),
+                Pw2Weight = NativeBlas.PackWeightB(Take(tensors, prefix + "pwconv2.weight", Hidden, Channels), Hidden, Channels),
                 Pw2Bias = Get(tensors, prefix + "pwconv2.bias", Channels),
             };
         }

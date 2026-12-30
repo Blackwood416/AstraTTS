@@ -347,26 +347,140 @@ internal static class NativeBlas
     }
 
     /// <summary>
+    /// Returns the element count of a matrix packed by <see cref="PackWeightB"/> or
+    /// <see cref="PackWeightBInto"/>.
+    /// </summary>
+    public static int PackedWeightBLength(int k, int n)
+    {
+        if (k < 0) throw new ArgumentOutOfRangeException(nameof(k));
+        if (n < 0) throw new ArgumentOutOfRangeException(nameof(n));
+        int nPanels = (n + NR - 1) / NR;
+        return checked(nPanels * k * NR);
+    }
+
+    /// <summary>
     /// Packs a row-major [k, n] weight matrix into the [n/16][k][16] panel layout used by
     /// <see cref="SgemmPackedB"/>.  The packed array has the same element count (rounded up to
     /// a multiple of 16 columns) and can replace the original weight after loading.
     /// </summary>
     public static float[] PackWeightB(float[] w, int k, int n)
     {
+        var packed = new float[PackedWeightBLength(k, n)];
+        PackWeightBInto(w, k, n, packed, 0);
+        return packed;
+    }
+
+    /// <summary>
+    /// Packs a row-major [k, n] weight matrix directly into <paramref name="destination"/>
+    /// starting at <paramref name="destinationOffset"/> in the [n/16][k][16] panel layout
+    /// used by <see cref="SgemmPackedB"/>.
+    /// </summary>
+    public static void PackWeightBInto(float[] w, int k, int n, float[] destination, int destinationOffset)
+    {
+        int required = PackedWeightBLength(k, n);
+        if (destinationOffset < 0 || destination.Length - destinationOffset < required)
+            throw new ArgumentException("destination buffer too small for packed weight", nameof(destination));
         int nPanels = (n + NR - 1) / NR;
-        var packed = new float[checked(nPanels * k * NR)];
         for (int jp = 0; jp < nPanels; jp++)
         {
             int c0 = jp * NR;
             int cols = Math.Min(NR, n - c0);
-            long dstBase = (long)jp * k * NR;
+            long dstBase = (long)destinationOffset + (long)jp * k * NR;
             for (int kk = 0; kk < k; kk++)
             {
                 long dst = dstBase + (long)kk * NR;
                 int src = kk * n + c0;
                 int j = 0;
-                for (; j < cols; j++) packed[dst + j] = w[src + j];
-                for (; j < NR; j++) packed[dst + j] = 0f;
+                for (; j < cols; j++) destination[dst + j] = w[src + j];
+                for (; j < NR; j++) destination[dst + j] = 0f;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Directly transposes and packs one tap of a Conv1d weight tensor shaped
+    /// [outChannels, inChannels, kernel] into the [outChannels/16][inChannels][16]
+    /// panel layout used by <see cref="SgemmPackedB"/> without allocating a transient
+    /// transposed [inChannels, outChannels] buffer.
+    /// </summary>
+    public static float[] PackConv1dTapWeightB(float[] weight, int outChannels, int inChannels, int kernel, int tap)
+    {
+        if (kernel <= 0) throw new ArgumentOutOfRangeException(nameof(kernel));
+        if ((uint)tap >= (uint)kernel) throw new ArgumentOutOfRangeException(nameof(tap));
+        int nPanels = (outChannels + NR - 1) / NR;
+        var packed = new float[checked(nPanels * inChannels * NR)];
+        for (int jp = 0; jp < nPanels; jp++)
+        {
+            int o0 = jp * NR;
+            int cols = Math.Min(NR, outChannels - o0);
+            long dstBase = (long)jp * inChannels * NR;
+            for (int c = 0; c < inChannels; c++)
+            {
+                long dst = dstBase + (long)c * NR;
+                int j = 0;
+                for (; j < cols; j++)
+                    packed[dst + j] = weight[((o0 + j) * inChannels + c) * kernel + tap];
+                for (; j < NR; j++)
+                    packed[dst + j] = 0f;
+            }
+        }
+        return packed;
+    }
+
+    /// <summary>
+    /// Directly transposes and packs a ConvTranspose1d weight tensor shaped
+    /// [inChannels, outChannels, kernel] (where <paramref name="kernel"/> is a multiple of
+    /// <paramref name="stride"/>) into the [totalN/16][inChannels][16] panel layout used by
+    /// <see cref="SgemmPackedB"/> without allocating a transient transposed buffer.
+    /// </summary>
+    public static float[] PackConvTranspose1dWeightB(
+        float[] weight, int inChannels, int outChannels, int kernel, int stride, int padding)
+    {
+        if (inChannels <= 0) throw new ArgumentOutOfRangeException(nameof(inChannels));
+        if (outChannels <= 0) throw new ArgumentOutOfRangeException(nameof(outChannels));
+        if (stride <= 0) throw new ArgumentOutOfRangeException(nameof(stride));
+        if (kernel < stride || kernel % stride != 0)
+            throw new ArgumentException("kernel must be a positive multiple of stride", nameof(kernel));
+
+        int tapsPerPhase = kernel / stride;
+        int totalN = checked(tapsPerPhase * stride * outChannels);
+        int nPanels = (totalN + NR - 1) / NR;
+        var packed = new float[checked(nPanels * inChannels * NR)];
+
+        Span<int> k0ByPhase = stride <= 64 ? stackalloc int[stride] : new int[stride];
+        for (int phase = 0; phase < stride; phase++)
+        {
+            int r = (phase + padding) % stride;
+            k0ByPhase[phase] = r < 0 ? r + stride : r;
+        }
+
+        int inChannelStride = checked(outChannels * kernel);
+        Span<int> laneOffset = stackalloc int[NR];
+        for (int jp = 0; jp < nPanels; jp++)
+        {
+            int col0 = jp * NR;
+            int cols = Math.Min(NR, totalN - col0);
+            for (int l = 0; l < cols; l++)
+            {
+                int col = col0 + l;
+                int slot = col / outChannels;
+                int o = col - slot * outChannels;
+                int j = slot / stride;
+                int phase = slot - j * stride;
+                int k = k0ByPhase[phase] + j * stride;
+                laneOffset[l] = o * kernel + k;
+            }
+
+            long dstBase = (long)jp * inChannels * NR;
+            for (int c = 0; c < inChannels; c++)
+            {
+                long dst = dstBase + (long)c * NR;
+                int wCBase = c * inChannelStride;
+                int l = 0;
+                for (; l < cols; l++)
+                    packed[dst + l] = weight[wCBase + laneOffset[l]];
+                for (; l < NR; l++)
+                    packed[dst + l] = 0f;
             }
         }
         return packed;

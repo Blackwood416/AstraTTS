@@ -25,7 +25,6 @@ public sealed class SafetensorsV5Encp : IV5Encp
 
     [ThreadStatic] private static float[]? _threadScores;
 
-    private readonly Dictionary<string, SafeTensor> _t;
     private readonly float[] _codebook;          // [1024, 768]
     private readonly float[] _textEmbedding;     // [732, 192]
     private readonly Conv1d _sslProj;            // 768 -> 192
@@ -60,44 +59,27 @@ public sealed class SafetensorsV5Encp : IV5Encp
         return new SafetensorsV5Encp(tensors);
     }
 
-    private SafetensorsV5Encp(Dictionary<string, SafeTensor> tensors)
+    internal SafetensorsV5Encp(Dictionary<string, SafeTensor> tensors)
     {
-        _t = tensors;
-        Require("quantizer.vq.layers.0._codebook.embed", 1024, 768);
-        _codebook = tensors["quantizer.vq.layers.0._codebook.embed"].Data;
-        Require("enc_p.text_embedding.weight", 732, Hidden);
-        _textEmbedding = tensors["enc_p.text_embedding.weight"].Data;
+        _codebook = Require(tensors, "quantizer.vq.layers.0._codebook.embed", 1024, 768);
+        _textEmbedding = Require(tensors, "enc_p.text_embedding.weight", 732, Hidden);
 
-        Require("ref_enc.spectral.0.fc.weight", 704, 128);
-        Require("ref_enc.spectral.0.fc.bias", 128);
-        _refW0 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.0.fc.weight"].Data, 704, 128);
-        _refB0 = tensors["ref_enc.spectral.0.fc.bias"].Data;
-        Require("ref_enc.spectral.3.fc.weight", 128, 128);
-        Require("ref_enc.spectral.3.fc.bias", 128);
-        _refW3 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.3.fc.weight"].Data, 128, 128);
-        _refB3 = tensors["ref_enc.spectral.3.fc.bias"].Data;
+        _refW0 = NativeBlas.PackWeightB(Take(tensors, "ref_enc.spectral.0.fc.weight", 704, 128), 704, 128);
+        _refB0 = Require(tensors, "ref_enc.spectral.0.fc.bias", 128);
+        _refW3 = NativeBlas.PackWeightB(Take(tensors, "ref_enc.spectral.3.fc.weight", 128, 128), 128, 128);
+        _refB3 = Require(tensors, "ref_enc.spectral.3.fc.bias", 128);
         _refTemporal0 = new Conv1d(tensors, "ref_enc.temporal.0.conv1.conv");
         _refTemporal1 = new Conv1d(tensors, "ref_enc.temporal.1.conv1.conv");
-        Require("ref_enc.slf_attn.w_qs.weight", 128, 128);
-        Require("ref_enc.slf_attn.w_qs.bias", 128);
-        Require("ref_enc.slf_attn.w_ks.weight", 128, 128);
-        Require("ref_enc.slf_attn.w_ks.bias", 128);
-        Require("ref_enc.slf_attn.w_vs.weight", 128, 128);
-        Require("ref_enc.slf_attn.w_vs.bias", 128);
-        Require("ref_enc.slf_attn.fc.weight", 128, 128);
-        Require("ref_enc.slf_attn.fc.bias", 128);
-        _refWq = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_qs.weight"].Data, 128, 128);
-        _refBq = tensors["ref_enc.slf_attn.w_qs.bias"].Data;
-        _refWk = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_ks.weight"].Data, 128, 128);
-        _refBk = tensors["ref_enc.slf_attn.w_ks.bias"].Data;
-        _refWv = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_vs.weight"].Data, 128, 128);
-        _refBv = tensors["ref_enc.slf_attn.w_vs.bias"].Data;
-        _refWfc = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.fc.weight"].Data, 128, 128);
-        _refBfc = tensors["ref_enc.slf_attn.fc.bias"].Data;
-        Require("ref_enc.fc.fc.weight", 128, 512);
-        Require("ref_enc.fc.fc.bias", 512);
-        _refWout = NativeBlas.PackWeightB(tensors["ref_enc.fc.fc.weight"].Data, 128, 512);
-        _refBout = tensors["ref_enc.fc.fc.bias"].Data;
+        _refWq = NativeBlas.PackWeightB(Take(tensors, "ref_enc.slf_attn.w_qs.weight", 128, 128), 128, 128);
+        _refBq = Require(tensors, "ref_enc.slf_attn.w_qs.bias", 128);
+        _refWk = NativeBlas.PackWeightB(Take(tensors, "ref_enc.slf_attn.w_ks.weight", 128, 128), 128, 128);
+        _refBk = Require(tensors, "ref_enc.slf_attn.w_ks.bias", 128);
+        _refWv = NativeBlas.PackWeightB(Take(tensors, "ref_enc.slf_attn.w_vs.weight", 128, 128), 128, 128);
+        _refBv = Require(tensors, "ref_enc.slf_attn.w_vs.bias", 128);
+        _refWfc = NativeBlas.PackWeightB(Take(tensors, "ref_enc.slf_attn.fc.weight", 128, 128), 128, 128);
+        _refBfc = Require(tensors, "ref_enc.slf_attn.fc.bias", 128);
+        _refWout = NativeBlas.PackWeightB(Take(tensors, "ref_enc.fc.fc.weight", 128, 512), 128, 512);
+        _refBout = Require(tensors, "ref_enc.fc.fc.bias", 512);
 
         _sslProj = new Conv1d(tensors, "enc_p.ssl_proj");
         _encoderSsl = new ConformerEncoder(tensors, "enc_p.encoder_ssl", 3);
@@ -123,15 +105,23 @@ public sealed class SafetensorsV5Encp : IV5Encp
         _wnProj = new Conv1d(tensors, "wns1.proj");
     }
 
-    private void Require(string name, params int[] shape)
+    private static float[] Require(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
     {
-        if (!_t.TryGetValue(name, out var st))
+        if (!tensors.TryGetValue(name, out var st))
             throw new InvalidDataException($"v5_encp bundle missing tensor {name}");
         if (st.Shape.Length != shape.Length)
             throw new InvalidDataException($"{name}: rank {st.Shape.Length} != {shape.Length}");
         for (int i = 0; i < shape.Length; i++)
             if (st.Shape[i] != shape[i])
                 throw new InvalidDataException($"{name}: shape [{string.Join(",", st.Shape)}] != [{string.Join(",", shape)}]");
+        return st.Data;
+    }
+
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Require(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
     }
 
     public (float[] FeaRef, int FeaRefFrames, float[] FeaTodo, int FeaTodoFrames, float[] Ge) Compute(

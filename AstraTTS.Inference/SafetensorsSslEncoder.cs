@@ -97,6 +97,13 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
         return tensor.Data;
     }
 
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Get(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
+    }
+
     private SafetensorsSslEncoder(Dictionary<string, SafeTensor> tensors)
     {
         if (tensors.Count != 210)
@@ -107,9 +114,9 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
         {
             int inChannels = i == 0 ? 1 : FeatureDim;
             int kernel = ConvKernels[i];
-            var raw = Get(tensors, $"feature_extractor.conv.{i}.weight", FeatureDim, inChannels, kernel);
             if (i == 0)
             {
+                var raw = Get(tensors, $"feature_extractor.conv.{i}.weight", FeatureDim, inChannels, kernel);
                 _convs[i] = new ConvLayer
                 {
                     PackedWT = Array.Empty<float[]>(),
@@ -122,16 +129,10 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
             }
             else
             {
+                var raw = Take(tensors, $"feature_extractor.conv.{i}.weight", FeatureDim, inChannels, kernel);
                 var packedWT = new float[kernel][];
                 for (int k = 0; k < kernel; k++)
-                {
-                    // Y^T[T, Out] = X^T[T, In] * W^T[In, Out], W^T[c, o] = raw[(o * In + c) * K + k]
-                    var wt = new float[inChannels * FeatureDim];
-                    for (int o = 0; o < FeatureDim; o++)
-                        for (int c = 0; c < inChannels; c++)
-                            wt[c * FeatureDim + o] = raw[(o * inChannels + c) * kernel + k];
-                    packedWT[k] = NativeBlas.PackWeightB(wt, inChannels, FeatureDim);
-                }
+                    packedWT[k] = NativeBlas.PackConv1dTapWeightB(raw, FeatureDim, inChannels, kernel, k);
                 _convs[i] = new ConvLayer
                 {
                     PackedWT = packedWT,
@@ -148,12 +149,12 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
 
         _fpNormWeight = Get(tensors, "feature_projection.layer_norm.weight", FeatureDim);
         _fpNormBias = Get(tensors, "feature_projection.layer_norm.bias", FeatureDim);
-        _fpProjWeight = NativeBlas.PackWeightB(Get(tensors, "feature_projection.projection.weight", FeatureDim, Hidden), FeatureDim, Hidden);
+        _fpProjWeight = NativeBlas.PackWeightB(Take(tensors, "feature_projection.projection.weight", FeatureDim, Hidden), FeatureDim, Hidden);
         _fpProjBias = Get(tensors, "feature_projection.projection.bias", Hidden);
 
         _posBias = Get(tensors, "encoder.pos_conv.bias", Hidden);
-        var orig0 = Get(tensors, "encoder.pos_conv.orig0", 1, 1, PosKernel);
-        var orig1 = Get(tensors, "encoder.pos_conv.orig1", Hidden, PosGroupChannels, PosKernel);
+        var orig0 = Take(tensors, "encoder.pos_conv.orig0", 1, 1, PosKernel);
+        var orig1 = Take(tensors, "encoder.pos_conv.orig1", Hidden, PosGroupChannels, PosKernel);
         var norms = new double[PosKernel];
         for (int k = 0; k < PosKernel; k++)
         {
@@ -190,21 +191,19 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
 
         _encoderNormWeight = Get(tensors, "encoder.layer_norm.weight", Hidden);
         _encoderNormBias = Get(tensors, "encoder.layer_norm.bias", Hidden);
+        int qkvPanelLen = NativeBlas.PackedWeightBLength(Hidden, Hidden);
         _layers = new EncoderLayer[Layers];
         for (int n = 0; n < Layers; n++)
         {
             string p = $"encoder.layers.{n}.";
-            var qPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.q_proj.weight", Hidden, Hidden), Hidden, Hidden);
-            var kPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.k_proj.weight", Hidden, Hidden), Hidden, Hidden);
-            var vPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.v_proj.weight", Hidden, Hidden), Hidden, Hidden);
-            var qkvPacked = new float[qPacked.Length + kPacked.Length + vPacked.Length];
-            Buffer.BlockCopy(qPacked, 0, qkvPacked, 0, qPacked.Length * sizeof(float));
-            Buffer.BlockCopy(kPacked, 0, qkvPacked, qPacked.Length * sizeof(float), kPacked.Length * sizeof(float));
-            Buffer.BlockCopy(vPacked, 0, qkvPacked, (qPacked.Length + kPacked.Length) * sizeof(float), vPacked.Length * sizeof(float));
+            var qkvPacked = new float[checked(3 * qkvPanelLen)];
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.q_proj.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 0);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.k_proj.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, qkvPanelLen);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.v_proj.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 2 * qkvPanelLen);
 
-            var qb = Get(tensors, p + "attention.q_proj.bias", Hidden);
-            var kb = Get(tensors, p + "attention.k_proj.bias", Hidden);
-            var vb = Get(tensors, p + "attention.v_proj.bias", Hidden);
+            var qb = Take(tensors, p + "attention.q_proj.bias", Hidden);
+            var kb = Take(tensors, p + "attention.k_proj.bias", Hidden);
+            var vb = Take(tensors, p + "attention.v_proj.bias", Hidden);
             var qkvBias = new float[3 * Hidden];
             Array.Copy(qb, 0, qkvBias, 0, Hidden);
             Array.Copy(kb, 0, qkvBias, Hidden, Hidden);
@@ -214,13 +213,13 @@ public sealed class SafetensorsSslEncoder : ISslEncoder
             {
                 QkvWeight = qkvPacked,
                 QkvBias = qkvBias,
-                OutWeight = NativeBlas.PackWeightB(Get(tensors, p + "attention.out_proj.weight", Hidden, Hidden), Hidden, Hidden),
+                OutWeight = NativeBlas.PackWeightB(Take(tensors, p + "attention.out_proj.weight", Hidden, Hidden), Hidden, Hidden),
                 OutBias = Get(tensors, p + "attention.out_proj.bias", Hidden),
                 LayerNormWeight = Get(tensors, p + "layer_norm.weight", Hidden),
                 LayerNormBias = Get(tensors, p + "layer_norm.bias", Hidden),
-                Ff1Weight = NativeBlas.PackWeightB(Get(tensors, p + "feed_forward.intermediate.weight", Hidden, Ffn), Hidden, Ffn),
+                Ff1Weight = NativeBlas.PackWeightB(Take(tensors, p + "feed_forward.intermediate.weight", Hidden, Ffn), Hidden, Ffn),
                 Ff1Bias = Get(tensors, p + "feed_forward.intermediate.bias", Ffn),
-                Ff2Weight = NativeBlas.PackWeightB(Get(tensors, p + "feed_forward.output.weight", Ffn, Hidden), Ffn, Hidden),
+                Ff2Weight = NativeBlas.PackWeightB(Take(tensors, p + "feed_forward.output.weight", Ffn, Hidden), Ffn, Hidden),
                 Ff2Bias = Get(tensors, p + "feed_forward.output.bias", Hidden),
                 FinalLayerNormWeight = Get(tensors, p + "final_layer_norm.weight", Hidden),
                 FinalLayerNormBias = Get(tensors, p + "final_layer_norm.bias", Hidden),

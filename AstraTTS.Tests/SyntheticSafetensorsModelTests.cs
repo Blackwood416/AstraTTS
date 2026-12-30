@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using AstraTTS.Inference;
 using Xunit;
@@ -314,6 +317,52 @@ namespace AstraTTS.Tests
                 Assert.Equal(first.FeaRef, second.FeaRef);
                 Assert.Equal(first.Ge, second.Ge);
                 AssertAllFinite(second.FeaTodo, "encp FeaTodo (second)");
+            }
+            finally
+            {
+                try { File.Delete(path); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static (SafetensorsV5Encp Model, WeakReference DictRef, WeakReference ConsumedWeightRef)
+            CreateV5EncpWithWeakRefs(string path)
+        {
+            var tensors = SafeTensorFile.LoadV5Encp(path);
+            var dictRef = new WeakReference(tensors);
+            var consumedWeightRef = new WeakReference(tensors["wns1.enc.cond_layer.weight"].Data);
+            var model = new SafetensorsV5Encp(tensors);
+            Assert.False(tensors.ContainsKey("wns1.enc.cond_layer.weight"));
+            Assert.False(tensors.ContainsKey("ref_enc.spectral.0.fc.weight"));
+            Assert.True(tensors.ContainsKey("quantizer.vq.layers.0._codebook.embed"));
+            return (model, dictRef, consumedWeightRef);
+        }
+
+        [Fact]
+        public void SafetensorsV5Encp_DoesNotRetainRawTensorDictionary_AndReleasesConsumedWeights()
+        {
+            var tensorDictFields = typeof(SafetensorsV5Encp)
+                .GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                .Where(f => f.FieldType == typeof(Dictionary<string, SafeTensor>) ||
+                            f.FieldType == typeof(SafeTensor))
+                .ToArray();
+            Assert.Empty(tensorDictFields);
+
+            string path = SyntheticSafetensorsBuilder.WriteV5Encp(_tempDir, seed: 255);
+            try
+            {
+                var (model, dictRef, consumedWeightRef) = CreateV5EncpWithWeakRefs(path);
+
+                for (int i = 0; i < 3 && (dictRef.IsAlive || consumedWeightRef.IsAlive); i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+
+                Assert.False(dictRef.IsAlive, "SafetensorsV5Encp must not retain a reference to the raw tensor dictionary.");
+                Assert.False(consumedWeightRef.IsAlive, "Consumed packed raw weights must be eligible for GC after construction.");
+                GC.KeepAlive(model);
             }
             finally
             {
