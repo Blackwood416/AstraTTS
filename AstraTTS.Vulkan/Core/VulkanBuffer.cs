@@ -12,7 +12,7 @@ public sealed unsafe class VulkanBuffer : IDisposable
     public ulong AllocationSize { get; }
     public VkMemoryPropertyFlags MemoryProperties { get; }
     public bool IsHostVisible => (MemoryProperties & VkMemoryPropertyFlags.HostVisible) != 0;
-    private bool _disposed;
+    private int _disposed;
 
     internal VulkanBuffer(VulkanContext context, VkBuffer buffer, VkDeviceMemory memory, ulong size, ulong allocationSize, VkMemoryPropertyFlags properties)
     {
@@ -111,8 +111,7 @@ public sealed unsafe class VulkanBuffer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try
         {
             if (Buffer.IsNotNull) Context.DeviceApi.vkDestroyBuffer(Buffer);

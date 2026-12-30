@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using AstraTTS.Vulkan;
 using Xunit;
 
@@ -220,6 +223,35 @@ namespace AstraTTS.Tests
             finally
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [SkippableFact]
+        public void VulkanBuffer_Dispose_ConcurrentCalls_AreAtomicAndIdempotent()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            var ctx = runtime.Context;
+            for (int iter = 0; iter < 32; iter++)
+            {
+                var buffer = ctx.CreateBuffer(
+                    4096,
+                    Vortice.Vulkan.VkBufferUsageFlags.StorageBuffer | Vortice.Vulkan.VkBufferUsageFlags.TransferDst,
+                    Vortice.Vulkan.VkMemoryPropertyFlags.DeviceLocal);
+
+                using var startBarrier = new ManualResetEventSlim(false);
+                var workers = Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() =>
+                {
+                    startBarrier.Wait();
+                    buffer.Dispose();
+                }, TaskCreationOptions.LongRunning)).ToArray();
+
+                startBarrier.Set();
+                Task.WaitAll(workers);
+
+                // Subsequent dispose must also remain a safe no-op.
+                buffer.Dispose();
             }
         }
     }
