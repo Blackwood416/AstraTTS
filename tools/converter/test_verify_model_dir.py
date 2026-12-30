@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -800,6 +801,134 @@ class VerifyModelDirTests(unittest.TestCase):
             any("numeric_check.gpt_encoder_topk_values" in e for e in bad_tol_rep["errors"]),
             bad_tol_rep["errors"],
         )
+
+    def test_v5_custom_gpt_int8_step_tolerance_and_similarity_contract(self) -> None:
+        base_nc = {
+            "v5_frontend_32000": 1.0e-5,
+            "vq_encoder_200": 0.0,
+            "encp_fearef_ref_len50": 2.0e-5,
+            "cfm_cond_80": 3.0e-5,
+            "cfm_step_80": 1.2e-5,
+            "cfm_step_masked_ones_80": 1.5e-5,
+            "vocoder_60": 3.0e-3,
+            "gpt_encoder_topk_values": 1.0e-5,
+            "gpt_encoder_k_cache": 1.2e-5,
+            "gpt_encoder_v_cache": 1.3e-5,
+            "gpt_step_topk_values": 4.5e-2,
+            "gpt_step_k_new": 1.51e-1,
+            "gpt_step_v_new": 1.32e-1,
+        }
+        valid_sim = {
+            "gpt_step_topk_values_cosine": 0.9999,
+            "gpt_step_k_new_cosine": 0.9987,
+            "gpt_step_v_new_cosine": 0.9986,
+            "gpt_step_topk_indices_overlap": 0.96,
+        }
+        quantized_weights = {
+            "gpt_source": "custom",
+            "gpt": "speaker.ckpt",
+            "gpt_injected_tensors": {
+                "gpt_encoder": {"matched": 295, "total": 295, "anonymous_matched": 98, "quantized_matched": 0},
+                "gpt_step": {"matched": 485, "total": 485, "anonymous_matched": 97, "quantized_matched": 97},
+            },
+        }
+
+        # 1. Valid INT8 custom GPT export passes in strict mode.
+        cfg_ok = make_v5_config()
+        cfg_ok["export_options"]["verified"] = True
+        cfg_ok["export_options"]["weights"] = copy.deepcopy(quantized_weights)
+        cfg_ok["export_options"]["numeric_check"] = dict(base_nc)
+        cfg_ok["export_options"]["gpt_step_int8_similarity"] = dict(valid_sim)
+        ok_dir = make_model_dir(self.root / "v5_int8_gpt_ok", "v5", config=cfg_ok)
+        ok_rep = self._verify(ok_dir, strict=True)
+        self.assertTrue(ok_rep["valid"], ok_rep["errors"])
+        self.assertEqual(ok_rep["files"]["config.json"]["gpt_step_int8_similarity"], valid_sim)
+
+        # 2. Missing gpt_step_int8_similarity fails even when quantized_matched > 0.
+        cfg_no_sim = copy.deepcopy(cfg_ok)
+        del cfg_no_sim["export_options"]["gpt_step_int8_similarity"]
+        no_sim_dir = make_model_dir(self.root / "v5_int8_gpt_no_sim", "v5", config=cfg_no_sim)
+        no_sim_rep = self._verify(no_sim_dir, strict=True)
+        self.assertFalse(no_sim_rep["valid"])
+        self.assertTrue(
+            any("gpt_step_int8_similarity" in e for e in no_sim_rep["errors"]),
+            no_sim_rep["errors"],
+        )
+
+        # 3. Low cosine similarity or low top-k overlap rejects the INT8 directory.
+        for bad_key, bad_val in (
+            ("gpt_step_topk_values_cosine", 0.90),
+            ("gpt_step_k_new_cosine", 0.95),
+            ("gpt_step_v_new_cosine", 0.80),
+            ("gpt_step_topk_indices_overlap", 0.50),
+        ):
+            cfg_bad_sim = copy.deepcopy(cfg_ok)
+            cfg_bad_sim["export_options"]["gpt_step_int8_similarity"][bad_key] = bad_val
+            bad_sim_dir = make_model_dir(self.root / f"v5_int8_bad_sim_{bad_key}", "v5", config=cfg_bad_sim)
+            bad_sim_rep = self._verify(bad_sim_dir, strict=True)
+            self.assertFalse(bad_sim_rep["valid"], f"Expected failure for {bad_key}={bad_val}")
+            self.assertTrue(
+                any(bad_key in e for e in bad_sim_rep["errors"]),
+                bad_sim_rep["errors"],
+            )
+
+        # 4. gpt_step_* exceeding NUMERIC_CHECK_INT8_MAX_TOL (0.25) is rejected.
+        cfg_step_over = copy.deepcopy(cfg_ok)
+        cfg_step_over["export_options"]["numeric_check"]["gpt_step_k_new"] = 0.30
+        step_over_dir = make_model_dir(self.root / "v5_int8_step_over", "v5", config=cfg_step_over)
+        step_over_rep = self._verify(step_over_dir, strict=True)
+        self.assertFalse(step_over_rep["valid"])
+        self.assertTrue(
+            any("numeric_check.gpt_step_k_new" in e for e in step_over_rep["errors"]),
+            step_over_rep["errors"],
+        )
+
+        # 5. Any FP32 key exceeding 5e-3 is ALWAYS rejected even when quantized_matched > 0 and similarity passes.
+        for fp32_key in (
+            "gpt_encoder_topk_values",
+            "v5_frontend_32000",
+            "vq_encoder_200",
+            "encp_fearef_ref_len50",
+            "cfm_cond_80",
+            "cfm_step_80",
+            "cfm_step_masked_ones_80",
+            "vocoder_60",
+        ):
+            cfg_fp32_over = copy.deepcopy(cfg_ok)
+            cfg_fp32_over["export_options"]["numeric_check"][fp32_key] = 0.02
+            fp32_over_dir = make_model_dir(self.root / f"v5_int8_fp32_over_{fp32_key}", "v5", config=cfg_fp32_over)
+            fp32_over_rep = self._verify(fp32_over_dir, strict=True)
+            self.assertFalse(fp32_over_rep["valid"], f"FP32 key {fp32_key} above 5e-3 must fail")
+            self.assertTrue(
+                any(f"numeric_check.{fp32_key}" in e for e in fp32_over_rep["errors"]),
+                fp32_over_rep["errors"],
+            )
+
+        # 6. Unquantized gpt_step_* above 5e-3 is rejected when quantized_matched == 0, absent, bool, or shared_template.
+        unquantized_cases = [
+            ("qm_zero", {**quantized_weights, "gpt_injected_tensors": {
+                "gpt_encoder": {"matched": 295, "total": 295, "anonymous_matched": 98, "quantized_matched": 0},
+                "gpt_step": {"matched": 291, "total": 291, "anonymous_matched": 97, "quantized_matched": 0},
+            }}),
+            ("qm_absent", {**quantized_weights, "gpt_injected_tensors": {
+                "gpt_encoder": {"matched": 295, "total": 295, "anonymous_matched": 98},
+                "gpt_step": {"matched": 291, "total": 291, "anonymous_matched": 97},
+            }}),
+            ("qm_bool", {**quantized_weights, "gpt_injected_tensors": {
+                "gpt_step": {"matched": 291, "total": 291, "anonymous_matched": 97, "quantized_matched": True},
+            }}),
+            ("shared_template", {"gpt_source": "shared_template"}),
+        ]
+        for label, w_block in unquantized_cases:
+            cfg_unq = copy.deepcopy(cfg_ok)
+            cfg_unq["export_options"]["weights"] = w_block
+            unq_dir = make_model_dir(self.root / f"v5_unquantized_{label}", "v5", config=cfg_unq)
+            unq_rep = self._verify(unq_dir, strict=True)
+            self.assertFalse(unq_rep["valid"], f"Expected failure for unquantized case {label}")
+            self.assertTrue(
+                any("numeric_check.gpt_step_" in e for e in unq_rep["errors"]),
+                unq_rep["errors"],
+            )
 
     def test_allow_unverified_export_and_native_forwarding(self) -> None:
         import native_safetensors
