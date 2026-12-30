@@ -48,10 +48,10 @@ namespace AstraTTS.Core.Core
         private int _activeCpuLeases;
         private int _consecutiveHighGrants;
         private long _leaseGeneration;
-        private readonly NativeBlas.ThreadBudgetCell _cpuBudgetCell = new();
+        private readonly NativeBlas.ThreadBudgetCell _cpuBudgetCell;
 
         public TtsEnginePool(TTSConfig config)
-            : this(config, null, null)
+            : this(config, null, null, null)
         {
         }
 
@@ -59,16 +59,21 @@ namespace AstraTTS.Core.Core
         /// 可注入引擎工厂（供单元测试使用）。
         /// </summary>
         public TtsEnginePool(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory)
-            : this(config, engineFactory, null)
+            : this(config, engineFactory, null, null)
         {
         }
 
-        internal TtsEnginePool(TTSConfig config, Func<TTSConfig, ITtsEngine>? engineFactory, Action? onLeaseReturned)
+        internal TtsEnginePool(
+            TTSConfig config,
+            Func<TTSConfig, ITtsEngine>? engineFactory,
+            Action? onLeaseReturned,
+            NativeBlas.ThreadBudgetCell? sharedCpuBudgetCell = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _engineFactory = engineFactory ?? CreateEngine;
             _onLeaseReturned = onLeaseReturned;
             _capacity = Math.Max(1, config.PoolCapacity);
+            _cpuBudgetCell = sharedCpuBudgetCell ?? new NativeBlas.ThreadBudgetCell();
         }
 
         /// <summary>池容量。</summary>
@@ -83,15 +88,25 @@ namespace AstraTTS.Core.Core
             get { lock (_stateLock) return _activeLeases; }
         }
 
-        /// <summary>当前已租出的 CPU 引擎数量（不含已启用 Vulkan 的引擎）。</summary>
+        /// <summary>当前已租出的包含 CPU 推理阶段的引擎数量。</summary>
         public int ActiveCpuLeases
         {
             get { lock (_stateLock) return _activeCpuLeases; }
         }
 
-        private void UpdateCpuBudgetLocked()
+        private void IncrementCpuLeaseLocked()
         {
-            _cpuBudgetCell.Divisor = _activeCpuLeases;
+            _activeCpuLeases++;
+            _cpuBudgetCell.IncrementDivisor();
+        }
+
+        private void DecrementCpuLeaseLocked()
+        {
+            if (_activeCpuLeases > 0)
+            {
+                _activeCpuLeases--;
+                _cpuBudgetCell.DecrementDivisor();
+            }
         }
 
         /// <summary>当前空闲引擎数量。</summary>
@@ -258,11 +273,10 @@ namespace AstraTTS.Core.Core
                         immediateEngine = _pool.Pop();
                         _activeLeases++;
                         _leaseGeneration++;
-                        immediateIsCpu = !immediateEngine.IsVulkanActive;
+                        immediateIsCpu = immediateEngine.HasCpuInferenceStages;
                         if (immediateIsCpu)
                         {
-                            _activeCpuLeases++;
-                            UpdateCpuBudgetLocked();
+                            IncrementCpuLeaseLocked();
                         }
                     }
                     else
@@ -322,11 +336,10 @@ namespace AstraTTS.Core.Core
                         immediateEngine = _pool.Pop();
                         _activeLeases++;
                         _leaseGeneration++;
-                        immediateIsCpu = !immediateEngine.IsVulkanActive;
+                        immediateIsCpu = immediateEngine.HasCpuInferenceStages;
                         if (immediateIsCpu)
                         {
-                            _activeCpuLeases++;
-                            UpdateCpuBudgetLocked();
+                            IncrementCpuLeaseLocked();
                         }
                     }
                     else
@@ -433,10 +446,9 @@ namespace AstraTTS.Core.Core
                 if (_disposed)
                 {
                     if (_activeLeases > 0) _activeLeases--;
-                    if (wasCpuLease && _activeCpuLeases > 0)
+                    if (wasCpuLease)
                     {
-                        _activeCpuLeases--;
-                        UpdateCpuBudgetLocked();
+                        DecrementCpuLeaseLocked();
                     }
                     // 池已销毁：不能立即释放模板（可能被其他共享租约使用），
                     // 等所有租约归还后一起释放。
@@ -453,10 +465,9 @@ namespace AstraTTS.Core.Core
                     if (nextWaiter == null)
                     {
                         if (_activeLeases > 0) _activeLeases--;
-                        if (wasCpuLease && _activeCpuLeases > 0)
+                        if (wasCpuLease)
                         {
-                            _activeCpuLeases--;
-                            UpdateCpuBudgetLocked();
+                            DecrementCpuLeaseLocked();
                         }
                         _pool.Push(engine);
                     }
@@ -464,12 +475,11 @@ namespace AstraTTS.Core.Core
                     {
                         // 直接移交给 nextWaiter 时 _activeLeases 保持不变（归还 -1，新租约 +1）。
                         _leaseGeneration++;
-                        nextIsCpu = !engine.IsVulkanActive;
+                        nextIsCpu = engine.HasCpuInferenceStages;
                         if (wasCpuLease != nextIsCpu)
                         {
-                            if (wasCpuLease && _activeCpuLeases > 0) _activeCpuLeases--;
-                            else if (nextIsCpu) _activeCpuLeases++;
-                            UpdateCpuBudgetLocked();
+                            if (wasCpuLease) DecrementCpuLeaseLocked();
+                            else if (nextIsCpu) IncrementCpuLeaseLocked();
                         }
                     }
                 }

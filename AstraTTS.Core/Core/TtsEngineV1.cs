@@ -56,6 +56,7 @@ namespace AstraTTS.Core.Core
 
         public int SamplingRate => 32000;
         public bool IsVulkanActive => false;
+        public bool HasCpuInferenceStages => true;
         public string ActiveDevice => "ONNX Runtime";
 
         public Task LoadAsync(TTSConfig config)

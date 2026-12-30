@@ -103,8 +103,10 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
     private readonly float[] _tokenTypeEmbeddings;
     private readonly float[] _embeddingNormWeight, _embeddingNormBias;
     private readonly Layer[] _layers;
+    private int _lastEncodeThreads;
 
     public string ComputeBackend => NativeBlas.BackendName;
+    internal int LastEncodeThreads => Volatile.Read(ref _lastEncodeThreads);
 
     public static SafetensorsBertEncoder Load(string weightsPath)
     {
@@ -311,6 +313,7 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         if (t == 0) return Array.Empty<float>();
         int threads = Math.Max(1, NativeBlas.Threads);
         if (maxThreads > 0) threads = Math.Min(threads, maxThreads);
+        Volatile.Write(ref _lastEncodeThreads, threads);
         int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 
@@ -567,8 +570,10 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         int sumT,
         int maxThreads)
     {
+        using var batchWeightScope = NativeBlas.BeginBatchWeightScope(batchCount);
         int threads = Math.Max(1, NativeBlas.Threads);
         if (maxThreads > 0) threads = Math.Min(threads, maxThreads);
+        Volatile.Write(ref _lastEncodeThreads, threads);
         int st = Math.Min(threads, 16);
         var po = new ParallelOptions { MaxDegreeOfParallelism = threads };
 

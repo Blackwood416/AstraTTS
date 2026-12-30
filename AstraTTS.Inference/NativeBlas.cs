@@ -28,6 +28,7 @@ internal static class NativeBlas
     private static readonly object Gate = new();
     private static int _threads = Math.Max(1, Environment.ProcessorCount);
     private static readonly AsyncLocal<ThreadCapNode?> _threadCap = new();
+    private static readonly AsyncLocal<int> _batchWeight = new();
     private static bool _initialized;
 #if ASTRA_NATIVE_BLAS
     private static bool _openBlasAvailable = true;
@@ -61,10 +62,13 @@ internal static class NativeBlas
             var node = _threadCap.Value;
             if (node == null) return configured;
 
+            int batchWeight = _batchWeight.Value;
+            if (batchWeight < 1) batchWeight = 1;
+
             int effective = configured;
             for (var cur = node; cur != null; cur = cur.Parent)
             {
-                int cap = cur.GetEffectiveCap(configured);
+                int cap = cur.GetEffectiveCap(configured, batchWeight);
                 if (cap > 0 && cap < effective)
                 {
                     effective = cap;
@@ -99,12 +103,34 @@ internal static class NativeBlas
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int IncrementDivisor()
+            => Interlocked.Increment(ref _divisor);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int DecrementDivisor()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _divisor);
+                if (current <= 0) return 0;
+                if (Interlocked.CompareExchange(ref _divisor, current - 1, current) == current)
+                    return current - 1;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int GetBudget(int configuredThreads)
+            => GetBudget(configuredThreads, 1);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int GetBudget(int configuredThreads, int batchWeight)
         {
             int d = Volatile.Read(ref _divisor);
             if (d <= 0) return 0;
             int maxThreads = _maxThreads > 0 ? Math.Min(configuredThreads, _maxThreads) : configuredThreads;
-            return Math.Max(1, maxThreads / d);
+            int weight = batchWeight > 1 ? batchWeight : 1;
+            long scaled = (long)maxThreads * weight / d;
+            return (int)Math.Clamp(scaled, 1L, maxThreads);
         }
     }
 
@@ -157,12 +183,12 @@ internal static class NativeBlas
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetEffectiveCap(int configuredThreads)
+        public int GetEffectiveCap(int configuredThreads, int batchWeight = 1)
         {
             if (Volatile.Read(ref _state) != 1) return 0;
             if (FixedCap > 0) return FixedCap;
             var cell = Volatile.Read(ref _budgetCell);
-            return cell != null ? cell.GetBudget(configuredThreads) : 0;
+            return cell != null ? cell.GetBudget(configuredThreads, batchWeight) : 0;
         }
     }
 
@@ -250,6 +276,39 @@ internal static class NativeBlas
         var node = new ThreadCapNode(_threadCap.Value, budgetCell);
         _threadCap.Value = node;
         return new ThreadCapScope(node);
+    }
+
+    internal readonly struct BatchWeightScope : IDisposable
+    {
+        private readonly int _previous;
+        private readonly bool _active;
+
+        internal BatchWeightScope(int previous)
+        {
+            _previous = previous;
+            _active = true;
+        }
+
+        public void Dispose()
+        {
+            if (_active)
+                _batchWeight.Value = _previous;
+        }
+    }
+
+    /// <summary>
+    /// Scales dynamic <see cref="ThreadBudgetCell"/> budgets for the current async execution
+    /// context by <paramref name="batchSize"/> (clamped to configured threads) while preserving
+    /// stricter explicit <see cref="BeginThreadCap"/> limits.
+    /// </summary>
+    internal static BatchWeightScope BeginBatchWeightScope(int batchSize)
+    {
+        int normalized = batchSize > 1 ? batchSize : 1;
+        int previous = _batchWeight.Value;
+        if (normalized == 1 && previous <= 1)
+            return default;
+        _batchWeight.Value = normalized;
+        return new BatchWeightScope(previous);
     }
 
     /// <summary>

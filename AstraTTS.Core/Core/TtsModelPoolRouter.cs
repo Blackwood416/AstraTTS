@@ -6,6 +6,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
+using AstraTTS.Inference;
 
 namespace AstraTTS.Core.Core
 {
@@ -55,6 +56,7 @@ namespace AstraTTS.Core.Core
         private readonly Func<DateTime> _utcNow;
         private readonly SharedVulkanRuntimeRegistry _vulkanRegistry;
         private readonly SharedBertRegistry _bertRegistry;
+        private readonly NativeBlas.ThreadBudgetCell _sharedCpuBudgetCell = new();
         private readonly AsyncDisposalQueue _disposalQueue;
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
@@ -68,6 +70,7 @@ namespace AstraTTS.Core.Core
 
         internal SharedVulkanRuntimeRegistry VulkanRegistry => _vulkanRegistry;
         internal SharedBertRegistry BertRegistry => _bertRegistry;
+        internal int SharedCpuBudgetDivisor => _sharedCpuBudgetCell.Divisor;
 
         private sealed class PoolSlot
         {
@@ -722,7 +725,7 @@ namespace AstraTTS.Core.Core
                     {
                         var s = Volatile.Read(ref createdSlot);
                         if (s != null) TouchSlot(s);
-                    });
+                    }, _sharedCpuBudgetCell);
                     slot = new PoolSlot(route.Key, route.ModelId, route.UseEngineV2, pool, now);
                     Volatile.Write(ref createdSlot, slot);
                     _pools[route.Key] = slot;

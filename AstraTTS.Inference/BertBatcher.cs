@@ -531,43 +531,46 @@ public sealed class BertBatcher : IDisposable
             }
 
             float[][] outputs;
-            if (allPhoneFeatures)
+            using (NativeBlas.BeginBatchWeightScope(batch.Count))
             {
-                var inputs = new BertPhoneFeaturesInput[batch.Count];
-                for (int i = 0; i < batch.Count; i++)
-                    inputs[i] = new BertPhoneFeaturesInput(batch[i].InputIds, batch[i].AttentionMask, batch[i].Repeats!);
-                outputs = _encoder is SafetensorsBertEncoder native
-                    ? native.EncodePhoneFeaturesBatch(inputs, effThreads)
-                    : _encoder.EncodePhoneFeaturesBatch(inputs);
-            }
-            else if (allRawEncode)
-            {
-                var inputs = new BertEncodeInput[batch.Count];
-                for (int i = 0; i < batch.Count; i++)
-                    inputs[i] = new BertEncodeInput(batch[i].InputIds, batch[i].AttentionMask, batch[i].TokenTypeIds!);
-                outputs = _encoder is SafetensorsBertEncoder native
-                    ? native.EncodeBatch(inputs, effThreads)
-                    : _encoder.EncodeBatch(inputs);
-            }
-            else
-            {
-                var inputs = new BertEncodeInput[batch.Count];
-                for (int i = 0; i < batch.Count; i++)
+                if (allPhoneFeatures)
                 {
-                    var p = batch[i];
-                    var types = p.TokenTypeIds ?? new long[p.InputIds.Length];
-                    inputs[i] = new BertEncodeInput(p.InputIds, p.AttentionMask, types);
+                    var inputs = new BertPhoneFeaturesInput[batch.Count];
+                    for (int i = 0; i < batch.Count; i++)
+                        inputs[i] = new BertPhoneFeaturesInput(batch[i].InputIds, batch[i].AttentionMask, batch[i].Repeats!);
+                    outputs = _encoder is SafetensorsBertEncoder native
+                        ? native.EncodePhoneFeaturesBatch(inputs, effThreads)
+                        : _encoder.EncodePhoneFeaturesBatch(inputs);
                 }
-                var hiddenBatch = _encoder is SafetensorsBertEncoder native
-                    ? native.EncodeBatch(inputs, effThreads)
-                    : _encoder.EncodeBatch(inputs);
-                outputs = new float[batch.Count][];
-                for (int i = 0; i < batch.Count; i++)
+                else if (allRawEncode)
                 {
-                    var p = batch[i];
-                    outputs[i] = p.IsPhoneFeatures
-                        ? SafetensorsBertEncoder.GatherPhoneFeatures(hiddenBatch[i], 0, p.Repeats!, p.RepeatTotal)
-                        : hiddenBatch[i];
+                    var inputs = new BertEncodeInput[batch.Count];
+                    for (int i = 0; i < batch.Count; i++)
+                        inputs[i] = new BertEncodeInput(batch[i].InputIds, batch[i].AttentionMask, batch[i].TokenTypeIds!);
+                    outputs = _encoder is SafetensorsBertEncoder native
+                        ? native.EncodeBatch(inputs, effThreads)
+                        : _encoder.EncodeBatch(inputs);
+                }
+                else
+                {
+                    var inputs = new BertEncodeInput[batch.Count];
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        var p = batch[i];
+                        var types = p.TokenTypeIds ?? new long[p.InputIds.Length];
+                        inputs[i] = new BertEncodeInput(p.InputIds, p.AttentionMask, types);
+                    }
+                    var hiddenBatch = _encoder is SafetensorsBertEncoder native
+                        ? native.EncodeBatch(inputs, effThreads)
+                        : _encoder.EncodeBatch(inputs);
+                    outputs = new float[batch.Count][];
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        var p = batch[i];
+                        outputs[i] = p.IsPhoneFeatures
+                            ? SafetensorsBertEncoder.GatherPhoneFeatures(hiddenBatch[i], 0, p.Repeats!, p.RepeatTotal)
+                            : hiddenBatch[i];
+                    }
                 }
             }
 

@@ -34,6 +34,12 @@ public interface IGptStep
     /// <summary>Number of CPU worker threads used by this gpt_step backend.</summary>
     int StepThreads => 8;
 
+    /// <summary>Whether this gpt_step backend currently has active decode steps or worker sessions.</summary>
+    bool IsActive => false;
+
+    /// <summary>Number of worker threads in this gpt_step backend's worker pool.</summary>
+    int WorkerThreads => StepThreads;
+
     /// <summary>Registers an active autoregressive decode loop for batch leader sizing.</summary>
     void BeginDecodeSession() { }
 

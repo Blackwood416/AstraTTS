@@ -578,6 +578,7 @@ public sealed partial class SafetensorsGptStep
         int B = inputs.Count;
         var results = new GptStepOutput[B];
 
+        using var batchWeightScope = NativeBlas.BeginBatchWeightScope(B);
         lock (_stepLock)
         {
             var ws = _batchWorkspace ??= new BatchWorkspace();

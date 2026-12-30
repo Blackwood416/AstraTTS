@@ -214,8 +214,8 @@ namespace AstraTTS.Core.Core
         public InferenceStats Stats { get; } = new();
         public string ModelVersion => _modelVersion;
         public bool IsV5 => _isV5;
-        internal bool IsGptStepActive => _gptStepBackend is SafetensorsGptStep s && s.IsActive;
-        internal int GptStepWorkerThreads => _gptStepBackend is SafetensorsGptStep s ? s.WorkerThreads : 0;
+        internal bool IsGptStepActive => _gptStepBackend?.IsActive ?? false;
+        internal int GptStepWorkerThreads => _gptStepBackend?.WorkerThreads ?? 0;
         public Config.V5Config V5Config => _v5Config;
         internal int MaxKvLen => _kvCacheShape.Length >= 3 ? _kvCacheShape[2] : _maxKvLen;
         public bool IsLoaded => _sslBackend != null && (_isV5
