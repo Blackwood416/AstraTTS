@@ -230,3 +230,9 @@ Text
   英文 WER（历史 A/B：全量词间 SP 使 V5 WER 0.087→0.414）。
 - **日志降噪与 CLI 帮助**：三个语种 `custom_dict` 的 `Skipped ...` 日志按“语言+词典路径”进程内只打印一次；
   `--help` 中 `--g2p-dump <text>` 明确位置参数语义，并提示以 `--` 引导以 `-` 开头的文本。
+
+## 8. 句内点号与带点缩写切分（PR #163）
+
+- `LanguageDetector.SplitSentences` 将 ASCII 字母/数字之间的点号视为词内点号，保留 URL（`https://example.com/a.b.c`）、域名、邮箱、文件名（`config.yaml`、`test.wav`）与带点标识符（`Node.js`、`ASP.NET`、`AstraTTS.Core`）。
+- 多字母带点缩写（`U.S.A.`、`U.K.`、`Ph.D.`、`M.Sc.`）末尾点号在句中不切分；后接空白 + 大写英文（或先闭合引号/括号）时按句末处理。
+- `NormalizePunctuation` 将 `。` 转为 `.` 且不加空格时，`example.com.Next`、`Hello.World`、`1.Next` 仍按句末切分，避免两句话被合并成同一音频段而丢失句间停顿。

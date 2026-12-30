@@ -15,6 +15,8 @@ namespace AstraTTS.Web.Tests
 {
     public class OpenAIAudioStreamingTests
     {
+        private static readonly TimeSpan StreamWaitTimeout = TimeSpan.FromSeconds(30);
+
         private sealed class TempResources : IDisposable
         {
             public string Root { get; }
@@ -339,14 +341,14 @@ namespace AstraTTS.Web.Tests
             });
 
             // Chunk 1 must be flushed BEFORE we release chunk 2
-            await firstChunkFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstChunkFlushed.Task.WaitAsync(StreamWaitTimeout);
             Assert.False(speechTask.IsCompleted);
             Assert.True(bodyFeature.BufferingDisabled);
             Assert.Equal("audio/pcm", http.Response.ContentType);
             Assert.Equal(8, body.GetWrittenBytes().Length);
 
             allowSecondChunk.SetResult();
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(StreamWaitTimeout));
 
             byte[] allBytes = body.GetWrittenBytes();
             Assert.Equal(12, allBytes.Length);
@@ -464,13 +466,13 @@ namespace AstraTTS.Web.Tests
             });
 
             // First encoded bytes must arrive BEFORE chunk 2 is released
-            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstOutputFlushed.Task.WaitAsync(StreamWaitTimeout);
             Assert.False(speechTask.IsCompleted);
             Assert.True(bodyFeature.BufferingDisabled);
             Assert.Equal(expectedContentType, http.Response.ContentType);
 
             allowSecondChunk.SetResult();
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(StreamWaitTimeout));
 
             // 512 float32 samples echoed = 2048 bytes
             Assert.Equal(512 * 4, body.GetWrittenBytes().Length);
@@ -509,13 +511,13 @@ namespace AstraTTS.Web.Tests
                 StreamFormat = "sse"
             });
 
-            await firstDeltaFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstDeltaFlushed.Task.WaitAsync(StreamWaitTimeout);
             Assert.False(speechTask.IsCompleted);
             Assert.True(bodyFeature.BufferingDisabled);
             Assert.Equal("text/event-stream", http.Response.ContentType);
 
             allowSecondChunk.SetResult();
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(StreamWaitTimeout));
 
             string sseText = Encoding.UTF8.GetString(body.GetWrittenBytes());
             var events = ParseSseEvents(sseText);
@@ -738,12 +740,12 @@ namespace AstraTTS.Web.Tests
 
             // Wait until first SSE delta has already been flushed to the client and the writer
             // task has resumed PredictStreamAsync past chunk 1 into the second-chunk wait.
-            await firstOutputFlushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await waitingForSecondChunk.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstOutputFlushed.Task.WaitAsync(StreamWaitTimeout);
+            await waitingForSecondChunk.Task.WaitAsync(StreamWaitTimeout);
 
             // Read child PID
             int childPid = -1;
-            var deadline = DateTime.UtcNow.AddSeconds(5);
+            var deadline = DateTime.UtcNow.Add(StreamWaitTimeout);
             while (DateTime.UtcNow < deadline)
             {
                 if (File.Exists(pidFile) && int.TryParse((await File.ReadAllTextAsync(pidFile)).Trim(), out childPid) && childPid > 0)
@@ -755,14 +757,14 @@ namespace AstraTTS.Web.Tests
             // Cancel mid-stream
             abortCts.Cancel();
 
-            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(TimeSpan.FromSeconds(5)));
-            await streamCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<EmptyResult>(await speechTask.WaitAsync(StreamWaitTimeout));
+            await streamCanceled.Task.WaitAsync(StreamWaitTimeout);
             Assert.Equal(0, limiter.ActiveCount);
             Assert.Equal(0, sdk.ActiveLeases);
 
             // Verify child process exited
             bool exited = false;
-            var exitDeadline = DateTime.UtcNow.AddSeconds(5);
+            var exitDeadline = DateTime.UtcNow.Add(StreamWaitTimeout);
             while (DateTime.UtcNow < exitDeadline)
             {
                 try

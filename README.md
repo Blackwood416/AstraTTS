@@ -45,6 +45,7 @@ AstraTTS v1.3.0 是 V2 引擎完成去 ONNX 后的首个正式版本，也是首
 
 ### ⚠️ 行为与兼容性变更
 - 原生 `/api/tts/*` 端点鉴权默认收紧：无密钥时非直连回环/反代请求返回 403；配置 `OpenAIApiKey` 时所有原生端点会要求密钥。
+- OpenAI `/v1/*` 端点鉴权同步收紧：`OpenAIApiKey` 为空时回退 `TtsApiKey`（以及启用管理端点时的 `AdminApiKey`），全空时仅允许本机直连回环请求，非回环/反代/Docker 网桥请求返回 403。
 - 音色 `Avatar.ModelId` 与参考音频路径严格限制在配置的模型/音色目录内，不再接受外部绝对路径；非法资源 ID 返回 400。
 - OpenAI `/v1/audio/speech` 改为流式输出：移除 `X-Audio-Duration` 响应头，`X-Synthesis-Time` 表示首块延迟，WAV 流使用未知长度（`0xFFFFFFFF`）头。
 - 默认启用 `SentencePauseMs=200` / `BoundaryFadeMs=10`（可设为 0 关闭）；V1 流式末句不再额外追加 200ms 静音。
@@ -151,9 +152,11 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 > 注意：macOS 上 V1 与 V2 CPU 推理均可用；Vulkan 需要系统提供 Vulkan 驱动（如 MoltenVK），未启用时自动回退 CPU。
 
 ### 2. Docker 部署 (推荐服务器使用)
-项目内置了多阶段构建的 `Dockerfile`，提供两个运行目标：
-- **`slim`（默认）**：基于 `.NET 10` 运行时，内置 `ffmpeg`（支持 OpenAI `/v1/audio/speech` 默认 MP3 输出）与 `curl`（内置 `/healthz` 健康检查），不含 Python/PyTorch，镜像体积更小，适合生产推理部署。
-- **`full`（可选，`--target full`）**：在 `slim` 基础上额外安装 `python3` 与 `/opt/venv` 转换依赖（含 CPU 版 `torch`），适合需要在容器内使用 WebUI 模型转换的场景。
+项目内置了多阶段构建的 `Dockerfile`，提供四个运行目标：
+- **`slim`（默认）**：基于 `.NET 10` 运行时，内置 `ffmpeg`（支持 OpenAI `/v1/audio/speech` 默认 MP3 输出）与 `curl`（内置 `/healthz` 健康检查），不含 Python/PyTorch 及 GPU 驱动，镜像体积最小，适合纯 CPU 生产推理部署。
+- **`full`（可选，`--target full`）**：在 `slim` 基础上额外安装 `python3` 与 `/opt/venv` 转换依赖（含 CPU 版 `torch`），适合需要在 CPU 容器内使用 WebUI 模型转换的场景。
+- **`vulkan`（可选，`--target vulkan`）**：在 `slim` 基础上额外安装 `libvulkan1` 与 `mesa-vulkan-drivers`，预创建 UID `1654` 可写的着色器缓存目录 `/app/vk_cache` 并默认设置 `ASTRATTS_VK_CACHE_DIR=/app/vk_cache`，适合 Linux 服务器上的 Intel / AMD / NVIDIA Vulkan GPU 推理部署。
+- **`full-vulkan`（可选，`--target full-vulkan`）**：在 `vulkan` 基础上叠加 `python3` 与 `/opt/venv` 模型转换依赖，适合同时需要 GPU Vulkan 推理与容器内 WebUI 模型转换的场景。
 
 容器默认以**非 root 用户 `app`（UID `1654`）**运行，且镜像不再内置模型文件，需在运行时通过 `-v` 挂载宿主机资源目录：
 
@@ -174,6 +177,10 @@ docker build -t astratts-server:latest .
 
 # 如需在容器内使用 WebUI 模型转换（含 Python 与 /opt/venv 依赖），请构建 full 目标：
 # docker build --target full -t astratts-server:full .
+
+# 如需在 Linux 宿主机启用 Vulkan GPU 加速（精简推理镜像 / 含转换器的完整镜像）：
+# docker build --target vulkan -t astratts-server:vulkan .
+# docker build --target full-vulkan -t astratts-server:full-vulkan .
 
 # 4. 配置宿主机目录权限并运行容器
 # 容器以 UID 1654（app 用户）运行：
@@ -208,9 +215,94 @@ docker build --target full \
   --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
   --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
   -t astratts-server:full .
+
+# 构建 vulkan 或 full-vulkan 目标同样支持 APT_MIRROR 等国内镜像源参数：
+docker build --target vulkan \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  -t astratts-server:vulkan .
+
+docker build --target full-vulkan \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
+  -t astratts-server:full-vulkan .
 ```
 
-容器启动后，在浏览器访问 `http://localhost:5000`，在右上角 **「API Key」** 对话框中填入并保存启动时设置的 `ASTRATTS_ADMIN_API_KEY` 即可使用完整的 Web 控制面板（Docker 网桥转发流量在容器内属于非本机回环地址，未设置管理密钥时管理端点会返回 `403`）。Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。若单文件挂载宿主机 `config.yaml` 并希望通过 WebUI 保存配置，需确保该文件对容器内 UID 1654 可写（`sudo chown 1654:1654 ./config.yaml`）；如需临时文件原子替换写入，请改为挂载可写配置目录并设置环境变量 `ASTRATTS_CONFIG`（如 `/app/config/config.yaml`）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` 镜像，V5 上游依赖见下文）。
+#### Vulkan GPU 加速部署（Linux 宿主机）
+仓库内置了可直接运行的 Compose 模板 `docker-compose.vulkan.yml`，支持 Intel / AMD（`/dev/dri` 直通）与 NVIDIA（NVIDIA Container Toolkit）两种 Linux GPU 部署方式，并自动挂载持久化命名卷 `astratts_vk_cache:/app/vk_cache` 以跨容器重启保留编译后的 SPIR-V 着色器管线缓存（避免每次重启冷编译）。
+
+> 说明：Docker GPU 直通仅适用于 Linux 服务器宿主机（不支持 Windows / macOS Docker Desktop）。镜像不内置 NVIDIA 闭源用户态驱动（需由宿主机 NVIDIA Container Toolkit 注入以匹配内核驱动版本）；若未传入 GPU 设备，`vulkan` 镜像仍可正常启动并按 `VulkanFallbackToCpu` 自动回退至 CPU 推理。注意 `mesa-vulkan-drivers` 包含 `lavapipe` 软件 Vulkan ICD：建议保持 `VulkanDeviceIndex: -1` 自动选择硬件 GPU；若显式设为 `0` 等索引，可能在无 GPU 宿主机上选中软件设备，请通过启动日志 `[V2] Vulkan 运行时已创建：<name>` 确认实际设备。
+
+**1. 准备 V2 / V5 配置文件（开启 Vulkan）**
+
+复制 `config.template.yaml` 为 `./config.yaml`（若需 WebUI 修改配置，执行 `sudo chown 1654:1654 ./config.yaml`），并取消注释或调整 Vulkan 段落：
+
+```yaml
+V2Accelerator: vulkan            # auto（检测到 Vulkan 即启用，失败自动回退 CPU）| vulkan
+VulkanDeviceIndex: -1            # -1 = 自动选择独显；0 = 第一块设备
+VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
+VulkanFallbackToCpu: true        # 无可用 GPU 或初始化失败时回退至 CPU
+VulkanPrecision: f32             # f32 | fp16 | auto（支持时 cfm_step 启用 fp16）
+```
+
+**2. Intel / AMD GPU（`/dev/dri` 直通 + UID 1654 设备组权限）**
+
+容器以非 root 用户 `app`（UID `1654`）运行，访问 `/dev/dri/renderD*` 需要将宿主机的 `render` 与 `video` 组 ID 传入容器。先在宿主机查询 GID：
+
+```bash
+# 查询宿主机 render / video 组 ID（也可通过 stat -c '%g' /dev/dri/renderD128 确认渲染节点属组）
+export RENDER_GID="$(getent group render | cut -d: -f3)"
+export VIDEO_GID="$(getent group video | cut -d: -f3)"
+export ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+
+# 使用 Compose 模板启动（自动构建 vulkan 目标并挂载 astratts_vk_cache:/app/vk_cache）
+# 若需在容器内进行模型转换，可附加 ASTRATTS_DOCKER_TARGET=full-vulkan
+docker compose -f docker-compose.vulkan.yml --profile dri up -d --build
+```
+
+对应的 `docker run` 等效命令：
+
+```bash
+docker run -d --name astratts-vulkan \
+  -p 5000:5000 \
+  --device /dev/dri:/dev/dri \
+  --group-add "${RENDER_GID}" \
+  --group-add "${VIDEO_GID}" \
+  -e ASTRATTS_ADMIN_API_KEY="<your-strong-key>" \
+  -e ASTRATTS_VK_CACHE_DIR=/app/vk_cache \
+  -v ./resources:/app/resources \
+  -v ./config.yaml:/app/config.yaml \
+  -v astratts_vk_cache:/app/vk_cache \
+  astratts-server:vulkan
+```
+
+**3. NVIDIA GPU（NVIDIA Container Toolkit）**
+
+请先在 Linux 宿主机安装 NVIDIA 驱动与 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。Vulkan 驱动加载需要 `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`：
+
+```bash
+export ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+docker compose -f docker-compose.vulkan.yml --profile nvidia up -d --build
+```
+
+对应的 `docker run` 等效命令：
+
+```bash
+docker run -d --name astratts-vulkan-nvidia \
+  -p 5000:5000 \
+  --gpus all \
+  -e ASTRATTS_ADMIN_API_KEY="<your-strong-key>" \
+  -e ASTRATTS_VK_CACHE_DIR=/app/vk_cache \
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+  -v ./resources:/app/resources \
+  -v ./config.yaml:/app/config.yaml \
+  -v astratts_vk_cache:/app/vk_cache \
+  astratts-server:vulkan
+```
+
+容器启动后，在浏览器访问 `http://localhost:5000`，在右上角 **「API Key」** 对话框中填入并保存启动时设置的 `ASTRATTS_ADMIN_API_KEY` 即可使用完整的 Web 控制面板（Docker 网桥转发流量在容器内属于非本机回环地址，未设置管理密钥时管理端点会返回 `403`）。Docker 健康状态可通过 `GET /healthz` 自动探测。`resources-minimal` 只包含 V1 模型，容器默认使用 `config.template.v1.yaml`（V1 引擎）；如需 V2/V5，请挂载完整 `resources` 并将 `config.yaml` 切换为 `config.template.yaml`（V2 引擎）。若单文件挂载宿主机 `config.yaml` 并希望通过 WebUI 保存配置，需确保该文件对容器内 UID 1654 可写（`sudo chown 1654:1654 ./config.yaml`）；如需临时文件原子替换写入，请改为挂载可写配置目录并设置环境变量 `ASTRATTS_CONFIG`（如 `/app/config/config.yaml`）。配置热重载、音色库管理以及模型转换脚本均已随镜像提供（容器内执行模型转换需使用 `full` / `full-vulkan` 镜像，V5 上游依赖见下文）。
 
 ### 3. 局域网访问 (跨设备使用)
 
@@ -233,9 +325,10 @@ docker build --target full \
 | 环境变量 | 说明 | 优先级与行为 |
 | :--- | :--- | :--- |
 | `ASTRATTS_ADMIN_API_KEY` | 管理端点 API Key（用于 WebUI 及 `/api/tts/*` 管理接口鉴权） | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `AdminApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_ADMIN_API_KEY` > `config.yaml` 中的 `AdminApiKey` > 留空（仅允许本机直连回环地址，Docker 网桥/局域网/代理转发请求返回 HTTP 403）。 |
-| `ASTRATTS_OPENAI_API_KEY` | OpenAI 兼容端点（`/v1/audio/speech`、`/v1/models`）API Key | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `OpenAIApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_OPENAI_API_KEY` > `config.yaml` 中的 `OpenAIApiKey` > 留空（不鉴权）。 |
+| `ASTRATTS_OPENAI_API_KEY` | OpenAI 兼容端点（`/v1/audio/speech`、`/v1/models`）API Key | 非空（去除首尾空白）时在内存中覆盖 `config.yaml` 的 `OpenAIApiKey`，**不会持久化写回磁盘**。优先级：`ASTRATTS_OPENAI_API_KEY` > `config.yaml` 中的 `OpenAIApiKey` > 回退 `TtsApiKey`（及启用管理端点时的 `AdminApiKey`） > 均留空时仅允许本机直连回环地址（Docker 网桥/局域网/代理转发请求返回 HTTP 403）。 |
 | `ASTRATTS_CONFIG` | 指定配置文件路径（不存在时自动创建默认配置） | 优先级：CLI `-c` / `--config` > `ASTRATTS_CONFIG` > 当前工作目录 `./config.yaml` / `./config.json` > 程序目录 `<AppDir>/config.yaml` / `<AppDir>/config.json`。 |
 | `ASTRATTS_PORT` | 回退监听端口（合法整数 `1-65535`，绑定为 `http://127.0.0.1:<port>`） | 优先级：CLI `--urls` > `ASPNETCORE_URLS`（注：Docker 镜像默认设置 `ASPNETCORE_URLS=http://+:5000`） > `ASTRATTS_PORT` > ASP.NET Core 默认值（`http://localhost:5000`）。 |
+| `ASTRATTS_VK_CACHE_DIR` | Vulkan SPIR-V 管线着色器缓存目录 | 未设置时默认写入 `LocalApplicationData/AstraTTS/vk_cache`。`vulkan` / `full-vulkan` Docker 镜像默认设置为 `/app/vk_cache`（由 UID `1654` 拥有），建议挂载持久化卷以避免重启后冷编译。 |
 
 ---
 
@@ -410,7 +503,7 @@ Inference:
 # 管理端点安全（可选）
 EnableAdminEndpoints: true    # false 时禁用 /config、avatars 写、fs/*、converter/*
 AdminApiKey: ""               # 非空时需 Authorization: Bearer <key> 或 X-Admin-Key: <key>
-OpenAIApiKey: ""              # 非空时 /v1/* 需 Authorization: Bearer <key> 或 X-Api-Key: <key>
+OpenAIApiKey: ""              # 非空时 /v1/* 需 Bearer / X-Api-Key / X-Admin-Key；留空回退 TtsApiKey（及启用时的 AdminApiKey），全空仅放行直连回环
 # AllowedBrowseRoots:          # fs/browse 允许的根目录白名单（不配 = 不限制）
 #   - "resources"
 # ConverterPython: ""         # 自定义转换器 Python 解释器路径（需加入白名单）

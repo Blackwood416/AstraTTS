@@ -287,16 +287,6 @@ namespace AstraTTS.Tests
         private static TtsEngineV1 CreateFakeV1Engine(string tempDir, TTSConfig config, int samplesPerSentence = 1000)
         {
             Directory.CreateDirectory(tempDir);
-            string jiebaDir = Path.Combine(tempDir, "jieba");
-            Directory.CreateDirectory(jiebaDir);
-            File.WriteAllText(Path.Combine(jiebaDir, "dict.txt"), "你 100 r\n好 100 a\n世 100 n\n界 100 n\n");
-            File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_start.json"), "{\"S-n\": -1.0}");
-            File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_trans.json"), "{\"S-n\": {\"S-n\": -1.0}}");
-            File.WriteAllText(Path.Combine(jiebaDir, "pos_prob_emit.json"), "{\"S-n\": {}}");
-            File.WriteAllText(Path.Combine(jiebaDir, "char_state_tab.json"), "{}");
-            File.WriteAllText(Path.Combine(jiebaDir, "prob_trans.json"),
-                "{\"B\": {\"E\": -0.5, \"M\": -0.5}, \"E\": {\"B\": -0.5, \"S\": -0.5}, \"M\": {\"E\": -0.5, \"M\": -0.5}, \"S\": {\"B\": -0.5, \"S\": -0.5}}");
-            File.WriteAllText(Path.Combine(jiebaDir, "prob_emit.json"), "{\"B\": {}, \"E\": {}, \"M\": {}, \"S\": {}}");
 
             string vocabPath = Path.Combine(tempDir, "vocab.txt");
             File.WriteAllText(vocabPath, "ni\tn i\nhao\th ao\nshi\tsh ir\njie\tj ie\n");
@@ -307,7 +297,7 @@ namespace AstraTTS.Tests
             string cmuPath = Path.Combine(tempDir, "cmudict.dict");
             File.WriteAllText(cmuPath, "hello HH AH0 L OW1\n");
 
-            var zh = new ChineseG2P(vocabPath, pinyinPath, "", polyPath, jiebaDir);
+            var zh = new ChineseG2P(vocabPath, pinyinPath, "", polyPath, TestJiebaResources.ResolveJiebaDir());
             var en = new EnglishG2P(cmuPath);
             var mixed = new MixedLanguageG2P(zh, en, null, new[] { "zh", "en" });
 

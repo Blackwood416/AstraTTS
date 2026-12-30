@@ -12,6 +12,7 @@ using Xunit;
 
 namespace AstraTTS.Tests
 {
+    [Collection("SyntheticSafetensors")]
     public class PoolSchedulerTests
     {
         private sealed class TempResources : IDisposable

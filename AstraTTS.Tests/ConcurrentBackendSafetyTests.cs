@@ -23,6 +23,7 @@ namespace AstraTTS.Tests
     /// 结构测试不依赖模型权重；真实权重并发/一致性测试通过 ASTRATTS_V5_MODELS 开启，
     /// G2P 并发测试通过 ASTRATTS_SHARED_DIR 或仓库 resources/shared 提供词典。
     /// </summary>
+    [Collection("SyntheticSafetensors")]
     public class ConcurrentBackendSafetyTests
     {
         private static readonly string ProjectDir =

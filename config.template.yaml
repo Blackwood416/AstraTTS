@@ -197,14 +197,17 @@ Inference:
 
 # --- Web 管理端点安全 ---
 # EnableAdminEndpoints: 是否启用管理/写操作端点（/api/tts/config、avatars 写操作、fs/*、converter/*）。
-# 设为 false 时这些端点返回 403；/api/tts/predict、predict-stream、avatars 查询、info/status 与 OpenAI 端点不受影响。
+# 设为 false 时这些端点返回 403；/api/tts/predict、predict-stream、avatars 查询、info/status 与 OpenAI 端点主体不受影响，
+# 但 /v1/* 不再接受 AdminApiKey。
 # EnableAdminEndpoints: true
 # AdminApiKey: 管理端点 API Key。非空时要求 Authorization: Bearer <key> 或 X-Admin-Key: <key>；
 # 留空时仅放行本机直连回环请求（127.0.0.1 / ::1 且无代理转发头），Docker 网桥、局域网或反代转发流量会返回 HTTP 403。
 # 可通过环境变量 ASTRATTS_ADMIN_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）；公网/Docker/局域网部署请设置强随机值。
 # AdminApiKey: ""
 # OpenAIApiKey: OpenAI 兼容端点 (/v1/audio/speech、/v1/models) API Key。非空时要求
-# Authorization: Bearer <key> 或 X-Api-Key: <key>；留空表示不鉴权（本地开发默认）。
+# Authorization: Bearer <key>、X-Api-Key: <key> 或 X-Admin-Key: <key>；留空时回退使用 TtsApiKey，
+# 同时当 EnableAdminEndpoints=true 时始终接受有效的 AdminApiKey。未配置任何密钥时仅放行本机直连回环请求，
+# 非回环或反代转发请求返回 HTTP 403。
 # 可通过环境变量 ASTRATTS_OPENAI_API_KEY 在内存中覆盖此值（不会将密钥持久化写回磁盘）。
 # OpenAIApiKey: ""
 # TtsApiKey: 原生 TTS 合成与发现端点 (/api/tts/*) API Key。非空时要求

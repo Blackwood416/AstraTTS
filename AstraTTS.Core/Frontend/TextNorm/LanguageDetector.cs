@@ -115,6 +115,69 @@ namespace AstraTTS.Core.Frontend.TextNorm
             return false;
         }
 
+        private static bool IsFollowedBySpaceAndAsciiUpper(string text, int dotIndex)
+        {
+            int next = dotIndex + 1;
+            // 跳过紧跟缩写末尾的右引号/右括号（如 He said "I live in the U.S." Then ...）
+            while (next < text.Length && System.Array.IndexOf(ClosingQuotesAndBrackets, text[next]) >= 0)
+            {
+                next++;
+            }
+            bool sawSpace = false;
+            while (next < text.Length && (text[next] == ' ' || text[next] == '\t'))
+            {
+                sawSpace = true;
+                next++;
+            }
+            return sawSpace && next < text.Length && char.IsAsciiLetterUpper(text[next]);
+        }
+
+        private static bool IsDottedInitialismEnd(string text, int dotIndex)
+        {
+            // 匹配词边界内的多字母带点缩写末尾点号（如 U.S.A. / U.K. / Ph.D. / M.Sc.）：
+            // 末尾为 1~2 字母 ASCII 段，前面紧跟一个或多个由 "." 分隔的 1~2 字母 ASCII 段。
+            int finalStart = dotIndex;
+            while (finalStart > 0 && char.IsAsciiLetter(text[finalStart - 1]))
+            {
+                finalStart--;
+            }
+
+            int finalLen = dotIndex - finalStart;
+            if (finalLen < 1 || finalLen > 2) return false;
+            if (finalStart == 0 || text[finalStart - 1] != '.') return false;
+
+            bool boundaryAfter = dotIndex + 1 == text.Length || !char.IsAsciiLetterOrDigit(text[dotIndex + 1]);
+            if (!boundaryAfter) return false;
+
+            int pos = finalStart - 1;
+            while (pos > 0 && text[pos] == '.')
+            {
+                int segEnd = pos;
+                int segStart = pos;
+                while (segStart > 0 && char.IsAsciiLetter(text[segStart - 1]))
+                {
+                    segStart--;
+                }
+
+                int segLen = segEnd - segStart;
+                if (segLen < 1 || segLen > 2) return false;
+
+                if (segStart == 0 || !char.IsAsciiLetterOrDigit(text[segStart - 1]))
+                {
+                    if (segStart > 0 && text[segStart - 1] == '.')
+                    {
+                        pos = segStart - 1;
+                        continue;
+                    }
+                    return true;
+                }
+
+                return false;
+            }
+
+            return false;
+        }
+
         private static bool IsNonSplittingPeriod(string text, int dotIndex)
         {
             // 1. 小数点逻辑：前后都是数字，不视为句号
@@ -125,13 +188,19 @@ namespace AstraTTS.Core.Frontend.TextNorm
             // 省略号（如 ...）仍按句末标点切分
             if (dotIndex + 1 < text.Length && text[dotIndex + 1] == '.') return false;
 
-            // 2. 双点缩写内部点号：e.g. / i.e. / a.m. / p.m. 的第一个点号
-            if (dotIndex >= 1 && dotIndex + 2 < text.Length && text[dotIndex + 2] == '.')
+            // 2. 词内点号：前后均为 ASCII 字母或数字（如 URL、域名、邮箱、文件名、带点标识符、缩写内部点号）
+            if (dotIndex > 0 && dotIndex < text.Length - 1 &&
+                char.IsAsciiLetterOrDigit(text[dotIndex - 1]) &&
+                char.IsAsciiLetterOrDigit(text[dotIndex + 1]))
             {
-                bool boundaryBefore = dotIndex - 1 == 0 || !char.IsLetterOrDigit(text[dotIndex - 2]);
-                bool boundaryAfter = dotIndex + 3 == text.Length || !char.IsLetterOrDigit(text[dotIndex + 3]);
-                if (boundaryBefore && boundaryAfter &&
-                    IsDottedAbbreviationPair(text[dotIndex - 1], text[dotIndex + 1], out _))
+                // NormalizePunctuation 会把全角句号 "。" 替换为无空格的 "."（如 "example.com。Next"
+                // 或 "Hello。World"），不能把这种句末边界误判为词内点号。
+                bool looksLikeNormalizedSentenceBoundary =
+                    (char.IsAsciiLetterLower(text[dotIndex - 1]) || char.IsAsciiDigit(text[dotIndex - 1])) &&
+                    char.IsAsciiLetterUpper(text[dotIndex + 1]) &&
+                    dotIndex + 2 < text.Length &&
+                    char.IsAsciiLetterLower(text[dotIndex + 2]);
+                if (!looksLikeNormalizedSentenceBoundary)
                 {
                     return true;
                 }
@@ -147,28 +216,24 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 {
                     if (!isTimeSuffix)
                     {
-                        // e.g. / i.e. 不在末尾点号断句
+                        // e.g. / i.e. 不在末尾点号断句（即使后接大写词）
                         return true;
                     }
 
                     // a.m. / p.m. 末尾点号若紧跟空白与大写英文字母（如 "10:30 p.m. He left early."），视为句末并断句；
                     // 否则（如 "10:30 a.m. today" / "10:30 p.m., then" / 句尾）不断句。
-                    int next = dotIndex + 1;
-                    bool sawSpace = false;
-                    while (next < text.Length && (text[next] == ' ' || text[next] == '\t'))
-                    {
-                        sawSpace = true;
-                        next++;
-                    }
-                    if (sawSpace && next < text.Length && char.IsAsciiLetterUpper(text[next]))
-                    {
-                        return false;
-                    }
-                    return true;
+                    return !IsFollowedBySpaceAndAsciiUpper(text, dotIndex);
                 }
             }
 
-            // 4. 常见英文单点缩写：Mr. / Mrs. / Dr. / Prof. / St. / Co. / Ltd.
+            // 4. 多字母带点缩写末尾点号：如 U.S.A. / U.K. / Ph.D.
+            // 若紧跟空白与大写英文字母，视为句末并断句；否则不断句。
+            if (IsDottedInitialismEnd(text, dotIndex))
+            {
+                return !IsFollowedBySpaceAndAsciiUpper(text, dotIndex);
+            }
+
+            // 5. 常见英文单点缩写：Mr. / Mrs. / Dr. / Prof. / St. / Co. / Ltd.
             int wordStart = dotIndex;
             while (wordStart > 0 && char.IsAsciiLetter(text[wordStart - 1]))
             {

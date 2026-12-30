@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AstraTTS.Core.Config;
 using AstraTTS.Core.Core;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -7,8 +8,11 @@ using Microsoft.AspNetCore.Mvc.Filters;
 namespace AstraTTS.Web.Middleware
 {
     /// <summary>
-    /// OpenAI 兼容端点访问策略：根据 TTSConfig.OpenAIApiKey 决定是否放行。
-    /// 每次请求读取当前 SDK 配置，配置热重载后立即生效。
+    /// OpenAI 兼容端点 (/v1/*) 访问策略：
+    /// 每次请求动态读取当前 SDK 配置，配置热重载后立即生效。
+    /// 接受 OpenAIApiKey（非空时优先），未设置时回退到 TtsApiKey；
+    /// 当 EnableAdminEndpoints=true 且已配置 AdminApiKey 时同时接受有效的 AdminApiKey。
+    /// 未配置任何密钥时仅放行本机直连回环请求，非回环或反代转发请求返回 403。
     /// </summary>
     public sealed class OpenAIApiKeyGuard
     {
@@ -25,14 +29,24 @@ namespace AstraTTS.Web.Middleware
         /// <summary>返回 null 表示放行；否则返回应写入的 HTTP 状态码与错误消息。</summary>
         public OpenAIKeyAuthorizationFailure? Authorize(HttpContext context)
         {
-            var expectedKey = _sdk.Config.OpenAIApiKey;
-            if (string.IsNullOrEmpty(expectedKey))
+            var config = _sdk.Config;
+            var acceptedKeys = ResolveAcceptedKeys(config);
+
+            if (acceptedKeys.Count == 0)
             {
+                if (!AdminEndpointGuard.IsDirectLoopbackRequest(context))
+                {
+                    return new OpenAIKeyAuthorizationFailure(
+                        StatusCodes.Status403Forbidden,
+                        $"OpenAI endpoints require OpenAIApiKey (or {TTSConfig.OpenAIApiKeyEnvVar} / TtsApiKey / AdminApiKey) for non-loopback or proxy-forwarded requests.");
+                }
+
                 if (Interlocked.Exchange(ref _unauthenticatedWarningLogged, 1) == 0)
                 {
                     _logger.LogWarning(
-                        "[AstraTTS.Web] OpenAI endpoints are enabled without OpenAIApiKey; /v1 endpoints are unauthenticated. " +
-                        "Set OpenAIApiKey in config.yaml to require Authorization: Bearer <key> or X-Api-Key: <key>.");
+                        "[AstraTTS.Web] OpenAI endpoints are enabled without OpenAIApiKey/TtsApiKey/AdminApiKey; allowing direct loopback requests only. " +
+                        "Set OpenAIApiKey in config.yaml or {EnvVar} to allow authenticated remote access.",
+                        TTSConfig.OpenAIApiKeyEnvVar);
                 }
                 return null;
             }
@@ -42,12 +56,15 @@ namespace AstraTTS.Web.Middleware
             {
                 return new OpenAIKeyAuthorizationFailure(
                     StatusCodes.Status401Unauthorized,
-                    "OpenAI API key is required. Provide Authorization: Bearer <key> or X-Api-Key: <key>.");
+                    "OpenAI API key is required. Provide Authorization: Bearer <key>, X-Api-Key: <key>, or X-Admin-Key: <key>.");
             }
 
             foreach (var provided in providedKeys)
             {
-                if (FixedTimeEquals(provided, expectedKey)) return null;
+                foreach (var expected in acceptedKeys)
+                {
+                    if (FixedTimeEquals(provided, expected)) return null;
+                }
             }
 
             return new OpenAIKeyAuthorizationFailure(
@@ -55,14 +72,41 @@ namespace AstraTTS.Web.Middleware
                 "Invalid OpenAI API key.");
         }
 
+        private static List<string> ResolveAcceptedKeys(TTSConfig config)
+        {
+            var accepted = new List<string>(2);
+
+            var primaryKey = !string.IsNullOrEmpty(config.OpenAIApiKey)
+                ? config.OpenAIApiKey
+                : config.TtsApiKey;
+            if (!string.IsNullOrEmpty(primaryKey))
+            {
+                accepted.Add(primaryKey);
+            }
+
+            if (config.EnableAdminEndpoints && !string.IsNullOrEmpty(config.AdminApiKey))
+            {
+                accepted.Add(config.AdminApiKey);
+            }
+
+            return accepted;
+        }
+
         private static List<string> ExtractProvidedKeys(HttpRequest request)
         {
-            var keys = new List<string>();
+            var keys = new List<string>(3);
 
             var apiKey = request.Headers["X-Api-Key"].ToString();
             if (!string.IsNullOrEmpty(apiKey))
             {
                 var trimmed = apiKey.Trim();
+                if (trimmed.Length > 0) keys.Add(trimmed);
+            }
+
+            var adminKey = request.Headers["X-Admin-Key"].ToString();
+            if (!string.IsNullOrEmpty(adminKey))
+            {
+                var trimmed = adminKey.Trim();
                 if (trimmed.Length > 0) keys.Add(trimmed);
             }
 
@@ -113,7 +157,7 @@ namespace AstraTTS.Web.Middleware
                 denied.Message,
                 OpenAIErrorResponses.InvalidRequestError,
                 param: null,
-                code: "invalid_api_key");
+                code: denied.StatusCode == StatusCodes.Status401Unauthorized ? "invalid_api_key" : null);
         }
     }
 }

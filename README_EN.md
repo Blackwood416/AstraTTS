@@ -43,6 +43,7 @@ AstraTTS v1.3.0 is the first release after the V2 engine removed ONNX Runtime, a
 
 ### ⚠️ Behavior & Compatibility Changes
 - Native `/api/tts/*` endpoints now enforce API-key authentication by default: non-loopback/proxy requests without a key return 403; configuring `OpenAIApiKey` also requires a key for all native endpoints.
+- OpenAI `/v1/*` endpoints now enforce the same fail-closed posture: when `OpenAIApiKey` is empty, authentication falls back to `TtsApiKey` (and `AdminApiKey` when admin endpoints are enabled); with all keys empty only direct loopback requests are allowed, and non-loopback/proxy/Docker-bridge requests return 403.
 - `Avatar.ModelId` and reference audio paths are confined to configured model/avatar directories; external absolute paths are rejected and invalid resource IDs return 400.
 - OpenAI `/v1/audio/speech` now streams responses: `X-Audio-Duration` is removed, `X-Synthesis-Time` reports first-chunk latency, and streaming WAV uses unknown-length (`0xFFFFFFFF`) headers.
 - Defaults now enable `SentencePauseMs=200` / `BoundaryFadeMs=10` (set to 0 to disable); V1 streaming no longer appends an extra 200ms tail on the final sentence.
@@ -149,9 +150,11 @@ Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs; both V1 and V2 CPU inferenc
 > Note: V2 CPU inference is cross-platform; Vulkan acceleration requires a system Vulkan driver and falls back to CPU when unavailable.
 
 ### 2. Docker Deployment (Recommended for Servers)
-The project includes a multi-stage `Dockerfile` with two runtime targets:
-- **`slim` (default)**: Built on `.NET 10` runtime with `ffmpeg` (for OpenAI `/v1/audio/speech` default MP3 output) and `curl` (for the built-in `/healthz` `HEALTHCHECK`), without Python/PyTorch. Compact and recommended for production serving.
-- **`full` (optional, `--target full`)**: Extends `slim` with `python3` and `/opt/venv` converter dependencies (including CPU `torch`) for running the WebUI model converter inside the container.
+The project includes a multi-stage `Dockerfile` with four runtime targets:
+- **`slim` (default)**: Built on `.NET 10` runtime with `ffmpeg` (for OpenAI `/v1/audio/speech` default MP3 output) and `curl` (for the built-in `/healthz` `HEALTHCHECK`), without Python/PyTorch or GPU drivers. Compact and recommended for CPU-only production serving.
+- **`full` (optional, `--target full`)**: Extends `slim` with `python3` and `/opt/venv` converter dependencies (including CPU `torch`) for running the WebUI model converter inside a CPU container.
+- **`vulkan` (optional, `--target vulkan`)**: Extends `slim` with `libvulkan1` and `mesa-vulkan-drivers`, pre-creates a UID `1654`-writable `/app/vk_cache` shader cache directory, and sets `ASTRATTS_VK_CACHE_DIR=/app/vk_cache` for Intel, AMD, and NVIDIA Vulkan GPU inference on Linux hosts.
+- **`full-vulkan` (optional, `--target full-vulkan`)**: Combines `vulkan` with `python3` and `/opt/venv` converter dependencies for hosts that need both Vulkan GPU serving and in-container WebUI model conversion.
 
 The container runs as the **non-root `app` user (UID `1654`)** and does not bake model weights into the image; mount your host model directory via `-v` at runtime:
 
@@ -172,6 +175,10 @@ docker build -t astratts-server:latest .
 
 # To include Python and /opt/venv for in-container WebUI model conversion, build the full target:
 # docker build --target full -t astratts-server:full .
+
+# For Vulkan GPU acceleration on Linux hosts (slim serving or full converter + Vulkan):
+# docker build --target vulkan -t astratts-server:vulkan .
+# docker build --target full-vulkan -t astratts-server:full-vulkan .
 
 # 4. Set host directory permissions and run the container
 # The container runs as UID 1654 (app user):
@@ -206,9 +213,93 @@ docker build --target full \
   --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
   --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
   -t astratts-server:full .
+
+# Mirror overrides also apply to the vulkan and full-vulkan targets:
+docker build --target vulkan \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  -t astratts-server:vulkan .
+
+docker build --target full-vulkan \
+  --build-arg REGISTRY=swr.cn-north-4.myhuaweicloud.com/ddn-k8s/mcr.microsoft.com \
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg PYTORCH_WHEEL_INDEX=https://mirrors.aliyun.com/pytorch-wheels/cpu \
+  -t astratts-server:full-vulkan .
 ```
 
-After the container starts, open `http://localhost:5000` in your browser and enter the same `ASTRATTS_ADMIN_API_KEY` value in the WebUI top-right **API Key** dialog to use the full Web management dashboard (traffic routed through Docker bridge networking arrives from a non-loopback address inside the container, so admin endpoints return HTTP `403` when no admin key is configured). Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. If you bind-mount a single `config.yaml` file and want WebUI config edits to persist, ensure UID 1654 has write access (`sudo chown 1654:1654 ./config.yaml`); operators who want atomic temp-file saves in Docker can mount a writable config directory and point `ASTRATTS_CONFIG` to it (for example `-e ASTRATTS_CONFIG=/app/config/config.yaml`). Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` target.
+#### Vulkan GPU Deployment (Linux Hosts)
+A ready-to-run Compose template is provided in `docker-compose.vulkan.yml` for both Intel/AMD (`/dev/dri` passthrough) and NVIDIA (NVIDIA Container Toolkit) Linux hosts. It mounts a persistent named volume (`astratts_vk_cache:/app/vk_cache`) so compiled SPIR-V pipeline caches survive container restarts without cold recompilation.
+
+> Note: GPU passthrough applies to Linux server hosts only (Windows and macOS Docker Desktop GPU passthrough are out of scope). Proprietary NVIDIA user-space drivers are intentionally not bundled in the image; the NVIDIA Container Toolkit injects matching host driver ICDs at runtime. If no GPU device is passed through, the `vulkan` image still starts cleanly and falls back to CPU according to `VulkanFallbackToCpu`. Note that `mesa-vulkan-drivers` includes the `lavapipe` software Vulkan ICD: keep `VulkanDeviceIndex: -1` for automatic hardware GPU selection; an explicit index such as `0` may select the software device on GPU-less hosts. Check the startup log `[V2] Vulkan 运行时已创建：<name>` to confirm the active device.
+
+**1. Configure Vulkan in `config.yaml`**
+
+Copy `config.template.yaml` to `./config.yaml` (run `sudo chown 1654:1654 ./config.yaml` if you want WebUI config edits to persist) and enable Vulkan:
+
+```yaml
+V2Accelerator: vulkan            # auto (use Vulkan when available, else CPU) | vulkan
+VulkanDeviceIndex: -1            # -1 = auto-select discrete GPU; 0 = first device
+VulkanModules: [cfm, cfm_cond, vocoder, encp, gpt_encoder, sovits]
+VulkanFallbackToCpu: true        # fall back to CPU when no GPU is passed or init fails
+VulkanPrecision: f32             # f32 | fp16 | auto (uses fp16 for cfm_step when supported)
+```
+
+**2. Intel / AMD GPUs (`/dev/dri` + UID 1654 Group Permissions)**
+
+Because the container runs as non-root user `app` (UID `1654`), it needs the host `render` and `video` group IDs to open `/dev/dri/renderD*`. Discover your host GIDs and start the `dri` profile:
+
+```bash
+# Discover host render and video GIDs (or check stat -c '%g' /dev/dri/renderD128)
+export RENDER_GID="$(getent group render | cut -d: -f3)"
+export VIDEO_GID="$(getent group video | cut -d: -f3)"
+export ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+
+# Start with Compose (set ASTRATTS_DOCKER_TARGET=full-vulkan if you also need converter deps)
+docker compose -f docker-compose.vulkan.yml --profile dri up -d --build
+```
+
+Equivalent `docker run` command:
+
+```bash
+docker run -d --name astratts-vulkan \
+  -p 5000:5000 \
+  --device /dev/dri:/dev/dri \
+  --group-add "${RENDER_GID}" \
+  --group-add "${VIDEO_GID}" \
+  -e ASTRATTS_ADMIN_API_KEY="<your-strong-key>" \
+  -e ASTRATTS_VK_CACHE_DIR=/app/vk_cache \
+  -v ./resources:/app/resources \
+  -v ./config.yaml:/app/config.yaml \
+  -v astratts_vk_cache:/app/vk_cache \
+  astratts-server:vulkan
+```
+
+**3. NVIDIA GPUs (NVIDIA Container Toolkit)**
+
+Install the host NVIDIA driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) first. Vulkan ICD injection requires `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`:
+
+```bash
+export ASTRATTS_ADMIN_API_KEY="<your-strong-key>"
+docker compose -f docker-compose.vulkan.yml --profile nvidia up -d --build
+```
+
+Equivalent `docker run` command:
+
+```bash
+docker run -d --name astratts-vulkan-nvidia \
+  -p 5000:5000 \
+  --gpus all \
+  -e ASTRATTS_ADMIN_API_KEY="<your-strong-key>" \
+  -e ASTRATTS_VK_CACHE_DIR=/app/vk_cache \
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+  -v ./resources:/app/resources \
+  -v ./config.yaml:/app/config.yaml \
+  -v astratts_vk_cache:/app/vk_cache \
+  astratts-server:vulkan
+```
+
+After the container starts, open `http://localhost:5000` in your browser and enter the same `ASTRATTS_ADMIN_API_KEY` value in the WebUI top-right **API Key** dialog to use the full Web management dashboard (traffic routed through Docker bridge networking arrives from a non-loopback address inside the container, so admin endpoints return HTTP `403` when no admin key is configured). Docker health status is probed automatically via `GET /healthz`. `resources-minimal` contains V1 models only and the container defaults to `config.template.v1.yaml` (V1 engine); for V2/V5, mount your full `resources` directory and switch `config.yaml` to `config.template.yaml`. If you bind-mount a single `config.yaml` file and want WebUI config edits to persist, ensure UID 1654 has write access (`sudo chown 1654:1654 ./config.yaml`); operators who want atomic temp-file saves in Docker can mount a writable config directory and point `ASTRATTS_CONFIG` to it (for example `-e ASTRATTS_CONFIG=/app/config/config.yaml`). Config hot-reloading and voice bank management work in both images, while in-container model conversion requires the `full` or `full-vulkan` target.
 
 ### 3. LAN Access (Cross-Device Usage)
 
@@ -231,9 +322,10 @@ After starting, open this computer's LAN IP address in the browser on another de
 | Variable | Description | Precedence & Behavior |
 | :--- | :--- | :--- |
 | `ASTRATTS_ADMIN_API_KEY` | Admin endpoint API key (used by WebUI and `/api/tts/*` admin endpoints) | When non-empty (trimmed), overrides `AdminApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_ADMIN_API_KEY` > `config.yaml` `AdminApiKey` > empty (direct loopback only; Docker bridge, LAN, and proxy-forwarded requests receive HTTP 403). |
-| `ASTRATTS_OPENAI_API_KEY` | API key for OpenAI-compatible endpoints (`/v1/audio/speech`, `/v1/models`) | When non-empty (trimmed), overrides `OpenAIApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_OPENAI_API_KEY` > `config.yaml` `OpenAIApiKey` > empty (unauthenticated). |
+| `ASTRATTS_OPENAI_API_KEY` | API key for OpenAI-compatible endpoints (`/v1/audio/speech`, `/v1/models`) | When non-empty (trimmed), overrides `OpenAIApiKey` from `config.yaml` in memory **without persisting secrets to disk**. Precedence: `ASTRATTS_OPENAI_API_KEY` > `config.yaml` `OpenAIApiKey` > fallback to `TtsApiKey` (and `AdminApiKey` when `EnableAdminEndpoints=true`) > empty (direct loopback only; Docker bridge, LAN, and proxy-forwarded requests receive HTTP 403). |
 | `ASTRATTS_CONFIG` | Path to the configuration file (auto-created with defaults if missing) | Precedence: CLI `-c` / `--config` > `ASTRATTS_CONFIG` > `./config.yaml` / `./config.json` (current working directory) > `<AppDir>/config.yaml` / `<AppDir>/config.json`. |
 | `ASTRATTS_PORT` | Fallback loopback port (integer `1-65535`, binds `http://127.0.0.1:<port>`) | Precedence: CLI `--urls` > `ASPNETCORE_URLS` (note: the Docker image sets `ASPNETCORE_URLS=http://+:5000`) > `ASTRATTS_PORT` > ASP.NET Core default (`http://localhost:5000`). |
+| `ASTRATTS_VK_CACHE_DIR` | Directory for persistent Vulkan SPIR-V pipeline caches | Defaults to `LocalApplicationData/AstraTTS/vk_cache` when unset. The `vulkan` and `full-vulkan` Docker images default this to `/app/vk_cache` (owned by UID `1654`); mount a persistent volume there to avoid cold shader recompilation across restarts. |
 
 ---
 
@@ -411,7 +503,7 @@ Inference:
 # Admin endpoint security (optional)
 EnableAdminEndpoints: true    # false disables /config, avatar writes, fs/*, converter/*
 AdminApiKey: ""               # when set, require Authorization: Bearer <key> or X-Admin-Key: <key>
-OpenAIApiKey: ""              # when set, /v1/* requires Authorization: Bearer <key> or X-Api-Key: <key>
+OpenAIApiKey: ""              # when set, /v1/* requires Bearer / X-Api-Key / X-Admin-Key; falls back to TtsApiKey (and enabled AdminApiKey); direct loopback only if all empty
 # AllowedBrowseRoots:          # allowed roots for fs/browse (unset = unrestricted)
 #   - "resources"
 # ConverterPython: ""         # custom converter Python path (must be whitelisted)

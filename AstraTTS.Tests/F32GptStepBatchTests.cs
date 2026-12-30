@@ -14,6 +14,7 @@ namespace AstraTTS.Tests
     /// <summary>
     /// v2ProPlus dense F32 gpt_step batch parity tests (real weights; requires ASTRATTS_V2_MODELS or repo default model).
     /// </summary>
+    [Collection("SyntheticSafetensors")]
     public class F32GptStepBatchTests
     {
         private static readonly string ProjectDir =

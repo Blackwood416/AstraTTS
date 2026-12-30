@@ -767,20 +767,21 @@ namespace AstraTTS.Core.Config
         /// <summary>
         /// 是否启用管理/写操作端点（/api/tts/config、/avatars 写操作、/fs/*、/converter/*）。
         /// 设为 false 时这些端点返回 403；/api/tts/predict、predict-stream、avatars 查询、
-        /// info/status 与 OpenAI 兼容端点不受影响。默认 true 以兼容本地开发。
+        /// info/status 与 OpenAI 兼容端点主体不受影响，但 /v1/* 不再接受 AdminApiKey。默认 true 以兼容本地开发。
         /// </summary>
         public bool EnableAdminEndpoints { get; set; } = true;
 
         /// <summary>
         /// 管理端点 API Key。非空时要求请求头 Authorization: Bearer &lt;key&gt;
-        /// 或 X-Admin-Key: &lt;key&gt;。留空表示不鉴权（本地开发默认）。
+        /// 或 X-Admin-Key: &lt;key&gt;。留空时仅放行本机直连回环请求，非回环或反代转发请求返回 403。
         /// </summary>
         public string? AdminApiKey { get; set; }
 
         /// <summary>
         /// OpenAI 兼容端点 (/v1/audio/speech、/v1/models) API Key。非空时要求请求头
-        /// Authorization: Bearer &lt;key&gt; 或 X-Api-Key: &lt;key&gt;；留空表示不鉴权（本地开发默认），
-        /// 首次访问时会记录一次未鉴权警告。
+        /// Authorization: Bearer &lt;key&gt;、X-Api-Key: &lt;key&gt; 或 X-Admin-Key: &lt;key&gt;；
+        /// 留空时回退使用 TtsApiKey，同时当 EnableAdminEndpoints=true 时始终接受有效的 AdminApiKey。
+        /// 未配置任何密钥时仅放行本机直连回环请求，非回环或反代转发请求返回 403。
         /// </summary>
         public string? OpenAIApiKey { get; set; }
 

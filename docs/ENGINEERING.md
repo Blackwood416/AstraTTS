@@ -222,8 +222,10 @@
   - `GET /healthz` 始终 200（进程存活）；`GET /readyz` 在 SDK 已初始化且
     `AvailableEngines + ActiveLeases > 0` 时 200，否则 503（不触发模型加载）。
   - `TTSConfig.OpenAIApiKey`（默认空）：非空时 `/v1/audio/speech` 与 `/v1/models` 需要
-    `Authorization: Bearer <key>` 或 `X-Api-Key: <key>`（SHA-256 定长比较）；缺失/错误返回 401
-    `WWW-Authenticate: Bearer` + OpenAI `invalid_api_key` 错误格式；为空时兼容放行并首次告警。
+    `Authorization: Bearer <key>`、`X-Api-Key: <key>` 或 `X-Admin-Key: <key>`（SHA-256 定长比较）；
+    缺失/错误返回 401 `WWW-Authenticate: Bearer` + OpenAI `invalid_api_key` 错误格式。为空时回退使用
+    `TtsApiKey`，并在 `EnableAdminEndpoints=true` 时接受 `AdminApiKey`；全空时仅放行本机直连回环请求，
+    非回环或反代转发请求返回 403（无 `WWW-Authenticate`，`code=null`）。
 - **模型目录清单 API**
   - `GET /api/tts/models`（公开摘要，errors/warnings 截断 5 条）、`GET /api/tts/models/{id}`
     （含 files 摘要）、`GET /api/tts/models/current`（当前默认模型校验摘要）；
