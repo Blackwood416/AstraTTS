@@ -341,15 +341,18 @@ dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build
    （方案见 `docs/G2P.md`）。
 2. **多模型内存与懒加载**：每个被请求过的模型各自持有 `PoolCapacity` 引擎（模型间不共享权重）；
    首次请求新模型需支付加载耗时。已提供 `ModelPoolIdleTimeoutSeconds`（默认 0 = 不回收）惰性空闲
-   回收；后续可考虑预热列表/定时回收或显式卸载端点。
+   回收；后续可考虑预热列表/定时回收或显式卸载端点。Vulkan 空闲工作区裁剪已统一使用 `_modelLock`
+   与非阻塞 `TryTrimWorkspace`，池裁剪与引擎销毁通过 `TtsEnginePool._trimLock` 及路由器 `Trimming` 标记
+   串行化；V5 Vocoder/SoVITS 工作区去除冗余 scratch，并采用有界 16 MiB 步进增长与迟滞回收，避免
+   常规长句反复 256 MiB 重分配。
 3. **前端与 G2P 质量**：per-call CFM workspace 池已限制为 8；G2P/tokenizer 仍由
    `_frontendProcessLock` 串行化，BERT native 编码已改为锁外受控并发（V5 1 路 / V2 4 路）；
    高并发下 BERT 仍非真批处理。G2P 常见数字/日期/单位/标点/全角字母/`嗯` 已修复；Seed-TTS-Eval
    3508 条目标文本 G2P 覆盖 0 UNK/0 错位，与 pypinyin 段位一致率 99.9%+，抽样 CER/WER 表明主要
    误差在声学/模型/ASR 而非多音字，神经多音字模型暂不作为默认依赖（详见 `docs/G2P.md` §6）。
 4. **管理/模型 API 细节**：WebUI 已支持 `AdminApiKey`；路径包含检查已解析符号链接/目录联接，
-   `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，配置热重载后
-   旧缓存依赖 TTL；浏览器 localStorage 中的 key 可被同源 XSS 读取。
+   `fs/avatars` 已纳入管理员保护；`ModelCatalogService` 缓存按配置实例/绝对目录键控，并通过全局与按模型
+   失效版本阻止在途校验在 `Clear()`/`Invalidate()` 后写回过期条目；浏览器 localStorage 中的 key 可被同源 XSS 读取。
 5. **OpenAI 端点**：`/v1/audio/speech` 与 `/v1/models` 已支持 `OpenAIApiKey`；mp3/opus/aac/flac
    依赖系统 ffmpeg；不含语音识别端点（见 `docs/OPENAI_AUDIO_API.md`）。
 6. **模型目录资源**：`verify_model_dir.py` 已集成转换与模型清单 API；`resources/models_v2/v5turbo`
