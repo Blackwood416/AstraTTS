@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Core.Config;
@@ -1100,6 +1101,49 @@ namespace AstraTTS.Tests
             poolConfig.Save(yamlPath);
             Assert.DoesNotContain("RuntimeModelId", File.ReadAllText(jsonPath), StringComparison.Ordinal);
             Assert.DoesNotContain("RuntimeModelId", File.ReadAllText(yamlPath), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void Router_CreatePoolConfig_PreservesAllInferenceQualityGuardFields()
+        {
+            using var res = new TempResources();
+            var source = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                Inference = new TTSConfig.InferenceConfig
+                {
+                    MaxRetries = 7,
+                    MinTokenMultiplierChinese = 3.25f,
+                    MinTokenMultiplierJapanese = 2.75f,
+                    MinTokenMultiplierEnglish = 1.85f,
+                    MinTokenMultiplierOther = 0.95f,
+                    SampleSteps = 16,
+                    CfgRate = 1.5f,
+                    V5StreamCoreFrames = 120,
+                    V5StreamCoreFramesMax = 480,
+                    EnableQualityGuards = false,
+                    QualityGuardMaxSilenceMs = 1234,
+                    QualityGuardMaxIdenticalTokens = 42,
+                    QualityGuardNoiseCollapseMs = 321,
+                    QualityGuardSibilanceMs = 654,
+                    QualityGuardAutoRetry = true,
+                    QualityGuardMaxRetries = 3,
+                }
+            };
+
+            var poolConfig = TtsModelPoolRouter.CreatePoolConfig(source, "shared_v2", useEngineV2: true);
+
+            var properties = typeof(TTSConfig.InferenceConfig).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            Assert.NotEmpty(properties);
+            foreach (var property in properties)
+            {
+                Assert.Equal(property.GetValue(source.Inference), property.GetValue(poolConfig.Inference));
+            }
+
+            // 必须是独立副本，修改子池配置不能污染原始配置。
+            poolConfig.Inference.QualityGuardMaxSilenceMs = 99;
+            Assert.Equal(1234, source.Inference.QualityGuardMaxSilenceMs);
         }
 
         [Fact]

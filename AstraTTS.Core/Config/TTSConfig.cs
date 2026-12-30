@@ -713,6 +713,32 @@ namespace AstraTTS.Core.Config
             /// 质量门禁触发的自动重试次数上限（默认 1，合法范围 0-5）。
             /// </summary>
             public int QualityGuardMaxRetries { get; set; } = 1;
+
+            /// <summary>
+            /// 深拷贝推理配置；新增属性时请同步更新并依赖 Clone_ReflectionParity 测试兜底。
+            /// </summary>
+            public InferenceConfig Clone()
+            {
+                return new InferenceConfig
+                {
+                    MaxRetries = MaxRetries,
+                    MinTokenMultiplierChinese = MinTokenMultiplierChinese,
+                    MinTokenMultiplierJapanese = MinTokenMultiplierJapanese,
+                    MinTokenMultiplierEnglish = MinTokenMultiplierEnglish,
+                    MinTokenMultiplierOther = MinTokenMultiplierOther,
+                    SampleSteps = SampleSteps,
+                    CfgRate = CfgRate,
+                    V5StreamCoreFrames = V5StreamCoreFrames,
+                    V5StreamCoreFramesMax = V5StreamCoreFramesMax,
+                    EnableQualityGuards = EnableQualityGuards,
+                    QualityGuardMaxSilenceMs = QualityGuardMaxSilenceMs,
+                    QualityGuardMaxIdenticalTokens = QualityGuardMaxIdenticalTokens,
+                    QualityGuardNoiseCollapseMs = QualityGuardNoiseCollapseMs,
+                    QualityGuardSibilanceMs = QualityGuardSibilanceMs,
+                    QualityGuardAutoRetry = QualityGuardAutoRetry,
+                    QualityGuardMaxRetries = QualityGuardMaxRetries,
+                };
+            }
         }
 
         // ============================================================
@@ -1306,7 +1332,7 @@ namespace AstraTTS.Core.Config
                 LockFreeBufferSize = LockFreeBufferSize,
 
                 DebugMode = DebugMode,
-                Inference = CloneInference(Inference),
+                Inference = Inference?.Clone() ?? new InferenceConfig(),
                 G2P = CloneG2P(G2P),
 
                 EnableAdminEndpoints = EnableAdminEndpoints,
@@ -1339,30 +1365,6 @@ namespace AstraTTS.Core.Config
                     Text = r.Text,
                     Language = r.Language,
                 }).ToList() ?? new List<ReferenceAudio>(),
-            };
-        }
-
-        private static InferenceConfig CloneInference(InferenceConfig? source)
-        {
-            if (source == null) return new InferenceConfig();
-            return new InferenceConfig
-            {
-                MaxRetries = source.MaxRetries,
-                MinTokenMultiplierChinese = source.MinTokenMultiplierChinese,
-                MinTokenMultiplierJapanese = source.MinTokenMultiplierJapanese,
-                MinTokenMultiplierEnglish = source.MinTokenMultiplierEnglish,
-                MinTokenMultiplierOther = source.MinTokenMultiplierOther,
-                SampleSteps = source.SampleSteps,
-                CfgRate = source.CfgRate,
-                V5StreamCoreFrames = source.V5StreamCoreFrames,
-                V5StreamCoreFramesMax = source.V5StreamCoreFramesMax,
-                EnableQualityGuards = source.EnableQualityGuards,
-                QualityGuardMaxSilenceMs = source.QualityGuardMaxSilenceMs,
-                QualityGuardMaxIdenticalTokens = source.QualityGuardMaxIdenticalTokens,
-                QualityGuardNoiseCollapseMs = source.QualityGuardNoiseCollapseMs,
-                QualityGuardSibilanceMs = source.QualityGuardSibilanceMs,
-                QualityGuardAutoRetry = source.QualityGuardAutoRetry,
-                QualityGuardMaxRetries = source.QualityGuardMaxRetries,
             };
         }
 
