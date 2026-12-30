@@ -541,6 +541,185 @@ namespace AstraTTS.Tests
             Assert.DoesNotContain("UNK", res.Phones);
         }
 
+        [Fact]
+        public void TaggedTextParser_Parse_WhitelistsLanguageTagsAndRecognizesSpaceSeparatedNativeBlocks()
+        {
+            // Valid language tags (case-insensitive whitelist)
+            var zhDecimal = TaggedTextParser.Parse("GPT{zh 5.3}-Codex");
+            Assert.Equal(3, zhDecimal.Count);
+            Assert.Equal(("GPT", (string?)null, TextSegmentType.Normal), (zhDecimal[0].Text, zhDecimal[0].Language, zhDecimal[0].Type));
+            Assert.Equal(("5.3", "zh", TextSegmentType.Normal), (zhDecimal[1].Text, zhDecimal[1].Language, zhDecimal[1].Type));
+            Assert.Equal(("-Codex", (string?)null, TextSegmentType.Normal), (zhDecimal[2].Text, zhDecimal[2].Language, zhDecimal[2].Type));
+
+            var enNum = TaggedTextParser.Parse("{en 123}");
+            Assert.Single(enNum);
+            Assert.Equal(("123", "en", TextSegmentType.Normal), (enNum[0].Text, enNum[0].Language, enNum[0].Type));
+
+            var jaKana = TaggedTextParser.Parse("{ja さくら}");
+            Assert.Single(jaKana);
+            Assert.Equal(("さくら", "ja", TextSegmentType.Normal), (jaKana[0].Text, jaKana[0].Language, jaKana[0].Type));
+
+            foreach (string tag in new[] { "zh", "chs", "en", "ja", "jp", "jpn", "ZH", "EN", "JA" })
+            {
+                Assert.True(TaggedTextParser.IsSupportedLanguageTag(tag));
+                var parsed = TaggedTextParser.Parse($"{{{tag} 测试}}");
+                Assert.Single(parsed);
+                Assert.Equal(TextSegmentType.Normal, parsed[0].Type);
+                Assert.Equal(tag, parsed[0].Language);
+                Assert.Equal("测试", parsed[0].Text);
+            }
+
+            // Disambiguate {zh a} (language override) vs {zh ong4} (native Chinese phoneme sequence)
+            var zhSingleLetter = TaggedTextParser.Parse("{zh a}");
+            Assert.Single(zhSingleLetter);
+            Assert.Equal(("a", "zh", TextSegmentType.Normal), (zhSingleLetter[0].Text, zhSingleLetter[0].Language, zhSingleLetter[0].Type));
+
+            // Space-separated and single-token native phoneme/pinyin blocks
+            foreach (string block in new[]
+            {
+                "{zh ong4}",
+                "{ch ong2}",
+                "{sh i4}",
+                "{hh ah0 l ow1}",
+                "{n i3 h ao3}",
+                "{ni3}",
+                "{SH}"
+            })
+            {
+                var parsed = TaggedTextParser.Parse(block);
+                Assert.Single(parsed);
+                Assert.Equal(TextSegmentType.Native, parsed[0].Type);
+                Assert.Null(parsed[0].Language);
+                Assert.Equal(block, parsed[0].Text);
+            }
+
+            // Adjacent single-token native blocks
+            var adjacent = TaggedTextParser.Parse("你好 {ni3}{hao3}");
+            Assert.Equal(3, adjacent.Count);
+            Assert.Equal(TextSegmentType.Normal, adjacent[0].Type);
+            Assert.Equal(TextSegmentType.Native, adjacent[1].Type);
+            Assert.Equal("{ni3}", adjacent[1].Text);
+            Assert.Equal(TextSegmentType.Native, adjacent[2].Type);
+            Assert.Equal("{hao3}", adjacent[2].Text);
+
+            // Arbitrary braced prose stays Normal without fragmenting
+            var prose = TaggedTextParser.Parse("Say {hello world} please");
+            Assert.Single(prose);
+            Assert.Equal(TextSegmentType.Normal, prose[0].Type);
+            Assert.Null(prose[0].Language);
+            Assert.Equal("Say {hello world} please", prose[0].Text);
+        }
+
+        [Fact]
+        public void TtsEngineV2_TrySplitOversizedChunk_DoesNotTreatPhonemeBlocksAsLanguageTags()
+        {
+            Assert.False(TtsEngineV2.TrySplitOversizedChunk("{ch ong2 sh i4 hh ah0 l ow1}", out _, out _));
+            Assert.False(TtsEngineV2.TrySplitOversizedChunk("{zh ong4 g uo2 sh i4}", out _, out _));
+            Assert.False(TtsEngineV2.TrySplitOversizedChunk("{hh ah0 l ow1 w er1 l d}", out _, out _));
+
+            // Valid language tags still split properly
+            Assert.True(TtsEngineV2.TrySplitOversizedChunk("{zh 你好世界测试中文}", out var lZh, out var rZh));
+            Assert.StartsWith("{zh ", lZh);
+            Assert.StartsWith("{zh ", rZh);
+        }
+
+        [Fact]
+        public void MixedLanguageG2P_NativePhonemeBlocks_HandledDirectlyWithAlignedZeroBertSpans()
+        {
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en", "ja" });
+            long unkId = Symbols.GetId("UNK");
+
+            // Digitless native tag after English text must NOT be routed through EnglishG2P (which would spell S H)
+            var helloSh = mixed.Process("Hello {SH}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            var shSeg = Assert.Single(helloSh.Segments!, s => s.Text == "{SH}");
+            Assert.Equal(PhoneLanguage.English, shSeg.Language);
+            Assert.Equal(1, shSeg.PhoneCount);
+            Assert.Equal("SH", helloSh.Phones[shSeg.StartPhoneIndex]);
+            Assert.Equal(new[] { 1 }, shSeg.Word2Ph);
+            Assert.NotNull(shSeg.PhoneSpans);
+            Assert.All(shSeg.PhoneSpans!, span => Assert.True(span.ZeroBert));
+            Assert.DoesNotContain(unkId, helloSh.PhoneIds);
+            Assert.DoesNotContain("SP", helloSh.Phones);
+
+            // Digitless native tag after Japanese text must NOT be routed through JapaneseG2P or insert cross-language SP
+            var jaSh = mixed.Process("ラーメン {SH}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            var jaSeg = Assert.Single(jaSh.Segments!, s => s.Language == PhoneLanguage.Japanese);
+            var jaShSeg = Assert.Single(jaSh.Segments!, s => s.Text == "{SH}");
+            Assert.Equal(jaSeg.StartPhoneIndex + jaSeg.PhoneCount, jaShSeg.StartPhoneIndex);
+            Assert.Equal("SH", jaSh.Phones[jaShSeg.StartPhoneIndex]);
+            Assert.NotNull(jaShSeg.PhoneSpans);
+            Assert.All(jaShSeg.PhoneSpans!, span => Assert.True(span.ZeroBert));
+            Assert.DoesNotContain(unkId, jaSh.PhoneIds);
+
+            // Space-separated Chinese phoneme blocks preserve exact lowercase symbols
+            var zhOng = mixed.Process("{zh ong4}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "zh", "ong4", "." }, zhOng.Phones);
+            Assert.DoesNotContain(unkId, zhOng.PhoneIds);
+            Assert.All(zhOng.Segments![0].PhoneSpans!, span => Assert.True(span.ZeroBert));
+
+            var chOng = mixed.Process("{ch ong2}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "ch", "ong2", "." }, chOng.Phones);
+            Assert.DoesNotContain(unkId, chOng.PhoneIds);
+
+            var shI4 = mixed.Process("{sh i4}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "sh", "i4", "." }, shI4.Phones);
+            Assert.DoesNotContain(unkId, shI4.PhoneIds);
+
+            // Lowercase ARPAbet tokens fall back to uppercase only when exact token maps to UNK (preserving lowercase 'l')
+            var lowerArpa = mixed.Process("{hh ah0 l ow1}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "HH", "AH0", "l", "OW1", "." }, lowerArpa.Phones);
+            Assert.DoesNotContain(unkId, lowerArpa.PhoneIds);
+            Assert.Equal(PhoneLanguage.English, lowerArpa.Segments![0].Language);
+            Assert.Equal(new[] { 1, 1, 1, 1 }, lowerArpa.Segments[0].Word2Ph);
+            Assert.All(lowerArpa.Segments[0].PhoneSpans!, span => Assert.True(span.ZeroBert));
+
+            // Uppercase ARPAbet tokens stay exact
+            var upperArpa = mixed.Process("{HH AH0 L OW1}", explicitLanguage: null, priorityMode: null, padShortInput: false);
+            Assert.Equal(new[] { "HH", "AH0", "L", "OW1", "." }, upperArpa.Phones);
+            Assert.DoesNotContain(unkId, upperArpa.PhoneIds);
+        }
+
+        [Fact]
+        public void TtsEngineV2_ProcessFrontend_NativePhonemeBlock_ReceivesZeroBertFeatures()
+        {
+            using var engine = new TtsEngineV2();
+            var fakeBert = new RecordingFakeBertEncoder();
+            using var bert = new RobertaFeatureExtractor("unused.onnx", _tokenizerJsonPath, null, fakeBert);
+            var mixed = new MixedLanguageG2P(_chinese, _english, _japanese, new[] { "zh", "en" });
+
+            SetPrivateField(engine, "_chineseG2p", _chinese);
+            SetPrivateField(engine, "_englishG2p", _english);
+            SetPrivateField(engine, "_japaneseG2p", _japanese);
+            SetPrivateField(engine, "_mixedG2p", mixed);
+            SetPrivateField(engine, "_bert", bert);
+
+            var options = new TtsOptions { Languages = new List<string> { "zh", "en" } };
+            var processFrontend = typeof(TtsEngineV2).GetMethod("ProcessFrontend", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("ProcessFrontend not found");
+
+            var rawResult = processFrontend.Invoke(engine, new object?[] { "今天 {zh ong4} {hh ah0 l ow1}", options, null });
+            var (res, _, bertFeat) = ((G2PResult, long[], float[,]))rawResult!;
+
+            // Only the real Chinese text segment "今天" triggers BERT encoding; native blocks are ZeroBert
+            Assert.Equal(1, fakeBert.CallCount);
+
+            var zhTextSeg = Assert.Single(res.Segments!, s => s.Text.Contains("今天"));
+            for (int r = zhTextSeg.StartPhoneIndex; r < zhTextSeg.StartPhoneIndex + zhTextSeg.PhoneCount; r++)
+            {
+                Assert.False(RowIsAllZero(bertFeat, r), $"Expected non-zero BERT at row {r} for Chinese text");
+            }
+
+            foreach (var nativeSeg in res.Segments!.Where(s => s.Text.StartsWith("{")))
+            {
+                Assert.NotNull(nativeSeg.PhoneSpans);
+                Assert.All(nativeSeg.PhoneSpans!, span => Assert.True(span.ZeroBert));
+                for (int r = nativeSeg.StartPhoneIndex; r < nativeSeg.StartPhoneIndex + nativeSeg.PhoneCount; r++)
+                {
+                    Assert.True(RowIsAllZero(bertFeat, r), $"Expected zero BERT at row {r} for native block '{nativeSeg.Text}'");
+                }
+            }
+        }
+
         public void Dispose()
         {
             _japanese.Dispose();

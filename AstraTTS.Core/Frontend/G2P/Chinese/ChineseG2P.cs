@@ -415,13 +415,13 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                     }
                     else
                     {
-                        phones.Add(unit);
+                        phones.Add(ResolveNativeSymbol(unit));
                         count = 1;
                     }
                 }
                 else
                 {
-                    phones.Add(unit);
+                    phones.Add(ResolveNativeSymbol(unit));
                     count = 1;
                 }
                 w2p.Add(count);
@@ -436,6 +436,19 @@ namespace AstraTTS.Core.Frontend.G2P.Chinese
                 Word2Ph = w2p.ToArray(),
                 PhoneSpans = spans.ToArray()
             };
+        }
+
+        private static string ResolveNativeSymbol(string unit)
+        {
+            int unkId = Symbols.GetId("UNK");
+            if (Symbols.GetId(unit) != unkId)
+                return unit;
+
+            string upper = unit.ToUpperInvariant();
+            if (Symbols.GetId(upper) != unkId)
+                return upper;
+
+            return unit;
         }
 
         private List<string> GetPinyin(string word)

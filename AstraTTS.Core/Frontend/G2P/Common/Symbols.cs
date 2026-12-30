@@ -759,6 +759,8 @@ namespace AstraTTS.Core.Frontend.G2P.Common
             }
         }
 
+        public static bool Contains(string symbol) => !string.IsNullOrEmpty(symbol) && _symbolToId.ContainsKey(symbol);
+
         public static int GetId(string symbol) => _symbolToId.TryGetValue(symbol, out int id) ? id : _symbolToId["UNK"];
 
         public static long[] GetIds(IEnumerable<string> symbols) => symbols.Select(s => (long)GetId(s)).ToArray();
