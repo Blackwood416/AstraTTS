@@ -95,8 +95,10 @@ pack_mac() {
     rm -f "$mac_tar"
     echo -e "\n正在压缩 macOS ($arch_label) 整合包 -> $mac_tar ..."
 
-    cp init-env-mac.sh "$pub_dir/"
-    chmod +x "$pub_dir/init-env-mac.sh"
+    if [ -f "init-env-mac.sh" ]; then
+        cp init-env-mac.sh "$pub_dir/"
+        chmod +x "$pub_dir/init-env-mac.sh"
+    fi
 
     (cd "$pub_dir" && tar -czf "$mac_tar_abs" ./*)
 

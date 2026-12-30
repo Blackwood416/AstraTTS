@@ -85,6 +85,12 @@ if [ -d "tools" ]; then
     fi
 fi
 
+# 拷贝 Linux 初始化脚本
+if [ -f "init-env.sh" ]; then
+    cp init-env.sh "$PublishDir/init-env.sh"
+    chmod +x "$PublishDir/init-env.sh"
+fi
+
 echo "✅ 发布完成！输出目录: $PublishDir"
 chmod +x "$PublishDir/astra-server"
 chmod +x "$PublishDir/astra-cli"

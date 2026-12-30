@@ -322,6 +322,7 @@ jobs:
           for dir in publish-linux-x64 publish-linux-arm64; do
             test -x "$dir/astra-server"
             test -x "$dir/astra-cli"
+            test -x "$dir/init-env.sh"
             test -f "$dir/config.yaml"
             test ! -d "$dir/tools/seed_eval"
             test ! -f "$dir/tools/converter/requirements-ci.txt"
@@ -501,6 +502,19 @@ jobs:
             ls -la "$dmg_hdiutil_tmp"
             exit 1
           fi
+
+          # 5b. pack_mac must succeed without init-env-mac.sh in CWD and keep pre-staged script
+          pack_mac_dir="$tmpdir/pack-mac"
+          mkdir -p "$pack_mac_dir/publish-mac-arm64"
+          cp pack-release.sh VERSION "$pack_mac_dir/"
+          echo "dummy" > "$pack_mac_dir/publish-mac-arm64/astra-server"
+          printf '#!/bin/bash\nexit 0\n' > "$pack_mac_dir/publish-mac-arm64/init-env-mac.sh"
+          chmod +x "$pack_mac_dir/pack-release.sh" "$pack_mac_dir/publish-mac-arm64/init-env-mac.sh"
+          (cd "$pack_mac_dir" && ./pack-release.sh >"$pack_mac_dir/out.log" 2>&1)
+          mac_version="v$(tr -d '[:space:]' < VERSION)"
+          mac_archive="$pack_mac_dir/releases/AstraTTS-${mac_version}-macOS-arm64.tar.gz"
+          test -f "$mac_archive"
+          tar -tzf "$mac_archive" | grep -Eq '(^|/)init-env-mac\.sh$'
 
           # 6. Failing ditto in pack-mac-dmg.sh must exit non-zero and clean up staging dir
           dmg_ditto_dir="$tmpdir/dmg-ditto"
