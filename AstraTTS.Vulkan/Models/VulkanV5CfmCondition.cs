@@ -311,17 +311,45 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IVulkanMemoryTracked
     public bool TrimWorkspace(ulong targetCapacityBytes = 0)
     {
         if (_disposed) return false;
-        lock (_runtime.ExecutionLock)
+        lock (_modelLock)
         lock (_runtime.Context.SyncRoot)
         {
-            if (_disposed) return false;
-            if (_workspace.Trim(targetCapacityBytes))
-            {
-                _wsFrames = 0;
-                return true;
-            }
-            return false;
+            return TrimWorkspaceLocked(targetCapacityBytes);
         }
+    }
+
+    public bool TryTrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        if (!Monitor.TryEnter(_modelLock)) return false;
+        try
+        {
+            if (_disposed) return false;
+            if (!Monitor.TryEnter(_runtime.Context.SyncRoot)) return false;
+            try
+            {
+                return TrimWorkspaceLocked(targetCapacityBytes);
+            }
+            finally
+            {
+                Monitor.Exit(_runtime.Context.SyncRoot);
+            }
+        }
+        finally
+        {
+            Monitor.Exit(_modelLock);
+        }
+    }
+
+    private bool TrimWorkspaceLocked(ulong targetCapacityBytes)
+    {
+        if (_disposed) return false;
+        if (_workspace.Trim(targetCapacityBytes))
+        {
+            _wsFrames = 0;
+            return true;
+        }
+        return false;
     }
 
     public void Dispose()

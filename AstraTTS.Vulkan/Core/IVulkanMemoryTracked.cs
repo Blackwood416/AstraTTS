@@ -18,4 +18,10 @@ public interface IVulkanMemoryTracked
     /// Returns true if any workspace buffer was shrunk or released.
     /// </summary>
     bool TrimWorkspace(ulong targetCapacityBytes = 0);
+
+    /// <summary>
+    /// Non-blocking variant of <see cref="TrimWorkspace"/> for background idle trimming.
+    /// Immediately returns false if the model or Vulkan device context is currently busy.
+    /// </summary>
+    bool TryTrimWorkspace(ulong targetCapacityBytes = 0) => TrimWorkspace(targetCapacityBytes);
 }

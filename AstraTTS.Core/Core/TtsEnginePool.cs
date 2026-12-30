@@ -46,6 +46,8 @@ namespace AstraTTS.Core.Core
         private int _activeLeases;
         private int _activeCpuLeases;
         private int _consecutiveHighGrants;
+        private long _leaseGeneration;
+        private int _trimInProgress;
         private readonly NativeBlas.ThreadBudgetCell _cpuBudgetCell = new();
 
         public TtsEnginePool(TTSConfig config)
@@ -255,6 +257,7 @@ namespace AstraTTS.Core.Core
                     {
                         immediateEngine = _pool.Pop();
                         _activeLeases++;
+                        _leaseGeneration++;
                         immediateIsCpu = !immediateEngine.IsVulkanActive;
                         if (immediateIsCpu)
                         {
@@ -318,6 +321,7 @@ namespace AstraTTS.Core.Core
                     {
                         immediateEngine = _pool.Pop();
                         _activeLeases++;
+                        _leaseGeneration++;
                         immediateIsCpu = !immediateEngine.IsVulkanActive;
                         if (immediateIsCpu)
                         {
@@ -459,6 +463,7 @@ namespace AstraTTS.Core.Core
                     else
                     {
                         // 直接移交给 nextWaiter 时 _activeLeases 保持不变（归还 -1，新租约 +1）。
+                        _leaseGeneration++;
                         nextIsCpu = !engine.IsVulkanActive;
                         if (wasCpuLease != nextIsCpu)
                         {
@@ -692,34 +697,60 @@ namespace AstraTTS.Core.Core
 
         /// <summary>
         /// 仅在模型池无活跃租约时回收空闲工作区显存与宿主 KV-Cache 缓存。
+        /// 使用租约代际校验与非阻塞防重入，避免在并发新请求到来时阻塞或误裁剪活跃模型。
         /// </summary>
         public bool TrimIdleResources()
         {
-            List<ITtsEngine>? snapshot = null;
-            ITtsEngine? template = null;
+            if (Interlocked.CompareExchange(ref _trimInProgress, 1, 0) != 0)
+                return false;
+            try
+            {
+                List<ITtsEngine>? snapshot = null;
+                ITtsEngine? template = null;
+                long generation;
+                lock (_stateLock)
+                {
+                    if (_disposed || !_isInitialized || _activeLeases > 0)
+                        return false;
+                    generation = _leaseGeneration;
+                    if (_config.ReuseMemory)
+                        template = _templateEngine;
+                    else
+                        snapshot = new List<ITtsEngine>(_allEngines);
+                }
+
+                if (template != null)
+                {
+                    if (!IsIdleForTrim(generation))
+                        return false;
+                    return template.TrimIdleResources();
+                }
+
+                if (snapshot == null)
+                    return false;
+
+                bool trimmed = false;
+                foreach (var engine in snapshot)
+                {
+                    if (!IsIdleForTrim(generation))
+                        break;
+                    if (engine.TrimIdleResources())
+                        trimmed = true;
+                }
+                return trimmed;
+            }
+            finally
+            {
+                Volatile.Write(ref _trimInProgress, 0);
+            }
+        }
+
+        private bool IsIdleForTrim(long expectedGeneration)
+        {
             lock (_stateLock)
             {
-                if (_disposed || !_isInitialized || _activeLeases > 0)
-                    return false;
-                if (_config.ReuseMemory)
-                    template = _templateEngine;
-                else
-                    snapshot = new List<ITtsEngine>(_allEngines);
+                return !_disposed && _isInitialized && _activeLeases == 0 && _leaseGeneration == expectedGeneration;
             }
-
-            if (template != null)
-                return template.TrimIdleResources();
-
-            if (snapshot == null)
-                return false;
-
-            bool trimmed = false;
-            foreach (var engine in snapshot)
-            {
-                if (engine.TrimIdleResources())
-                    trimmed = true;
-            }
-            return trimmed;
         }
     }
 

@@ -120,6 +120,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
     private float[]? _cachedTextEnc;
 
     private bool _disposed;
+    private int _belowThresholdStreak;
     private VulkanArenaUploadBatch? _uploadBatch;
     private readonly bool _useSmallConv;
     private readonly bool _useMedConv;
@@ -127,6 +128,11 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
 
     internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 192UL << 20;
     internal ulong WorkspaceTrimTargetBytes { get; set; } = 64UL << 20;
+    internal ulong? WorkspaceOutlierCeilingBytes { get; set; }
+    internal int WorkspaceTrimHysteresisCalls { get; set; } = 8;
+    internal int WorkspaceAllocationCount => _workspace.BufferAllocationCount;
+    internal ulong WorkspaceCapacityBytes => _workspace.Capacity;
+    internal ulong LastDecodeWorkspaceBytes { get; private set; }
 
     public string ComputeBackend => "Vulkan F32";
     public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
@@ -397,7 +403,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
         return slices;
     }
 
-    private (VulkanBufferSlice[] Pinned, VulkanBufferSlice[][] Scratch) AllocAliasedRegions(
+    private (VulkanBufferSlice[] Pinned, VulkanBufferSlice[][] Scratch, ulong TotalBytes) AllocAliasedRegions(
         ulong[] pinnedElems, ulong[][] scratchGroups)
     {
         ulong pinnedBytes = 0;
@@ -414,7 +420,8 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             if (groupBytes > maxScratchBytes) maxScratchBytes = groupBytes;
         }
 
-        _workspace.EnsureCapacity(checked(pinnedBytes + maxScratchBytes));
+        ulong totalBytes = checked(pinnedBytes + maxScratchBytes);
+        _workspace.EnsureCapacity(totalBytes);
         _workspace.Reset();
 
         var pinned = new VulkanBufferSlice[pinnedElems.Length];
@@ -437,7 +444,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             }
             scratch[g] = slices;
         }
-        return (pinned, scratch);
+        return (pinned, scratch, totalBytes);
     }
 
     private static VulkanBufferSlice Sub(VulkanBufferSlice s, ulong elemOffset, ulong elemCount)
@@ -508,10 +515,8 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
     }
 
     private void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice input, VulkanBufferSlice output,
-        VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
-        uint frames, uint channels)
+        VulkanBufferSlice temp, VulkanBufferSlice resAlt, uint frames, uint channels)
     {
-        uint count = checked(frames * channels);
         bool small = channels <= 32u && _useSmallConv;
         bool med = !small && channels <= 48u && _useMedConv;
         for (int i = 0; i < 3; i++)
@@ -523,32 +528,25 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             var c1 = block.Conv1[i];
             if (small)
             {
-                VulkanVocoderOps.ConvSmall(rec, cur, c1.Weight, c1.Bias, padded, temp,
+                VulkanVocoderOps.ConvSmall(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
                     frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
                     (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
             }
             else if (med)
             {
-                VulkanVocoderOps.ConvMed(rec, cur, c1.Weight, c1.Bias, padded, temp,
+                VulkanVocoderOps.ConvMed(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
+                    frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                    (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+            }
+            else if (channels % 4u == 0u)
+            {
+                VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
                     frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
                     (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
             }
             else
             {
-                if (channels % 4u == 0u)
-                {
-                    VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
-                        frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
-                        (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
-                }
-                else
-                {
-                    VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
-                    for (int k = 0; k < c1.Kernel; k++)
-                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
-                            frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
-                    VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
-                }
+                throw new NotSupportedException($"Unsupported SoVITS resblock channels: {channels}");
             }
 
             var c2 = block.Conv2[i];
@@ -564,22 +562,15 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                     frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
                     (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
             }
+            else if (channels % 4u == 0u)
+            {
+                VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, dst,
+                    frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                    (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+            }
             else
             {
-                if (channels % 4u == 0u)
-                {
-                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, dst,
-                        frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
-                        (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
-                }
-                else
-                {
-                    VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
-                    for (int k = 0; k < c2.Kernel; k++)
-                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
-                            frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, dst, count, channels);
-                }
+                throw new NotSupportedException($"Unsupported SoVITS resblock channels: {channels}");
             }
         }
     }
@@ -799,37 +790,18 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
 
     // ---------------------------------------------------------------- Fused EncodeZ + SampleZ + Flow + Sliced Decode
 
-    private void ComputeDecodeSizes(int winFrames, out int maxLen, out int maxPadded, out int outFramesFinal)
+    private void ComputeDecodeSizes(int winFrames, out int maxLen, out int outFramesFinal)
     {
         if (winFrames <= 0) throw new ArgumentException("winFrames must be positive", nameof(winFrames));
         maxLen = checked(DecChannels * winFrames);
         int curFrames = winFrames;
-        maxPadded = checked((winFrames + 2 * _decPre.Pad) * DecChannels);
         for (int stage = 0; stage < 5; stage++)
         {
             curFrames = checked(curFrames * Rates[stage]);
             int stageLen = checked((DecChannels >> (stage + 1)) * curFrames);
             if (stageLen > maxLen) maxLen = stageLen;
-            int maxPadStage = 0;
-            for (int b = 0; b < 3; b++)
-            {
-                int block = stage * 3 + b;
-                for (int i = 0; i < 3; i++)
-                {
-                    int p1 = _resblocks[block].Conv1[i].Pad;
-                    int p2 = _resblocks[block].Conv2[i].Pad;
-                    if (p1 > maxPadStage) maxPadStage = p1;
-                    if (p2 > maxPadStage) maxPadStage = p2;
-                }
-            }
-            int stageCh = DecChannels >> (stage + 1);
-            int paddedStage = checked((curFrames + 2 * maxPadStage) * stageCh);
-            if (paddedStage > maxPadded) maxPadded = paddedStage;
         }
         outFramesFinal = curFrames;
-        int postPad = _decPost.Pad;
-        int postPadded = checked((outFramesFinal + 2 * postPad) * 24);
-        if (postPadded > maxPadded) maxPadded = postPadded;
     }
 
     private void EncodeFlowDecode(
@@ -858,7 +830,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             throw new ArgumentOutOfRangeException(nameof(winFrames),
                 $"Invalid decode window [{winStartFrame}..{winStartFrame + winFrames}) for frames={frames}");
 
-        ComputeDecodeSizes(winFrames, out int maxLen, out int maxPadded, out int outFramesFinal);
+        ComputeDecodeSizes(winFrames, out int maxLen, out int outFramesFinal);
         if (audioOut.Length < outFramesFinal)
             throw new ArgumentException($"audioOut too small: {audioOut.Length} < {outFramesFinal}", nameof(audioOut));
 
@@ -940,11 +912,9 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                     (ulong)maxLen,         // 1 U
                     (ulong)maxLen,         // 2 B1
                     (ulong)maxLen,         // 3 temp
-                    (ulong)maxLen,         // 4 convTmp
-                    (ulong)maxLen,         // 5 resAlt
-                    (ulong)maxPadded,      // 6 padded
-                    (ulong)outFramesFinal, // 7 postOut
-                    768,                   // 8 cond
+                    (ulong)maxLen,         // 4 resAlt
+                    (ulong)outFramesFinal, // 5 postOut
+                    768,                   // 6 cond
                 },
             };
 
@@ -952,7 +922,8 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             var ctx = _runtime.Context;
             lock (_modelLock)
             {
-                var (pinned, scratch) = AllocAliasedRegions(pinnedElems, scratchGroups);
+                var (pinned, scratch, totalWorkspaceBytes) = AllocAliasedRegions(pinnedElems, scratchGroups);
+                LastDecodeWorkspaceBytes = totalWorkspaceBytes;
                 var z = pinned[0];
                 var dummy = pinned[1];
                 var text = hasPersistent ? persistentText!.Value : pinned[2];
@@ -973,8 +944,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
 
                 var d = scratch[2];
                 var A = d[0]; var U = d[1]; var B1 = d[2]; var temp = d[3];
-                var dConvTmp = d[4]; var resAlt = d[5]; var dPadded = d[6];
-                var dPostOut = d[7]; var cond = d[8];
+                var resAlt = d[4]; var dPostOut = d[5]; var cond = d[6];
 
                 ulong upReserve = Align256((ulong)qElems * 4UL);
                 if (uploadText != null) upReserve += Align256((ulong)uploadText.Length * 4UL);
@@ -1043,8 +1013,8 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                     // Phase 3: Zero-copy GPU window slice (Hidden * 4 = 768 bytes = 3 * 256) + Decode
                     var zWin = Sub(z, checked((ulong)winStartFrame * Hidden), checked((ulong)winFrames * Hidden));
                     uint uWinF = (uint)winFrames;
-                    RecordConv(rec, _decPre, zWin, A, dConvTmp, dPadded, uWinF);
-                    RecordConv(rec, _decCond, ge1024Slice, cond, dConvTmp, dPadded, 1);
+                    RecordConv(rec, _decPre, zWin, A, dummy, dummy, uWinF);
+                    RecordConv(rec, _decCond, ge1024Slice, cond, dummy, dummy, 1);
                     VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
 
                     int curF = winFrames;
@@ -1059,12 +1029,12 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                             (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
                             (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
 
-                        RecordResBlock(rec, _resblocks[stage * 3], U, A, temp, dConvTmp, resAlt, dPadded,
+                        RecordResBlock(rec, _resblocks[stage * 3], U, A, temp, resAlt,
                             (uint)outFrames, (uint)outCh);
-                        RecordResBlock(rec, _resblocks[stage * 3 + 1], U, B1, temp, dConvTmp, resAlt, dPadded,
+                        RecordResBlock(rec, _resblocks[stage * 3 + 1], U, B1, temp, resAlt,
                             (uint)outFrames, (uint)outCh);
                         VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
-                        RecordResBlock(rec, _resblocks[stage * 3 + 2], U, B1, temp, dConvTmp, resAlt, dPadded,
+                        RecordResBlock(rec, _resblocks[stage * 3 + 2], U, B1, temp, resAlt,
                             (uint)outFrames, (uint)outCh);
                         VulkanVocoderOps.AddScaleInPlace(rec, A, B1, outCount, 1f / 3f);
 
@@ -1073,14 +1043,14 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                     }
                     if (curF != outFramesFinal || curC != 24)
                         throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
-                    RecordConv(rec, _decPost, A, dPostOut, dConvTmp, dPadded, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+                    RecordConv(rec, _decPost, A, dPostOut, dummy, dummy, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
 
                     _staging.Download(rec, dPostOut, outFramesFinal * 4);
                     rec.EndAndWait();
                 }
 
                 _staging.ReadDownload(MemoryMarshal.AsBytes(audioOut.Slice(0, outFramesFinal)));
-                _workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes);
+                TryTrimWorkspaceAfterCall(totalWorkspaceBytes);
             }
         }
         finally
@@ -1388,15 +1358,83 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
         }
     }
 
+    private bool TryTrimWorkspaceAfterCall(ulong callUsedBytes)
+    {
+        ulong capacity = _workspace.Capacity;
+        ulong threshold = Math.Max(WorkspaceHighWaterThresholdBytes, WorkspaceTrimTargetBytes);
+        if (capacity <= threshold)
+        {
+            _belowThresholdStreak = 0;
+            return false;
+        }
+
+        ulong outlierCeiling = WorkspaceOutlierCeilingBytes
+            ?? (threshold <= ulong.MaxValue / 2 ? threshold * 2 : ulong.MaxValue);
+        if (capacity > outlierCeiling)
+        {
+            _belowThresholdStreak = 0;
+            return _workspace.Trim(WorkspaceTrimTargetBytes, threshold);
+        }
+
+        if (callUsedBytes <= threshold)
+        {
+            _belowThresholdStreak++;
+            int required = Math.Max(1, WorkspaceTrimHysteresisCalls);
+            if (_belowThresholdStreak >= required)
+            {
+                _belowThresholdStreak = 0;
+                return _workspace.Trim(WorkspaceTrimTargetBytes, threshold);
+            }
+        }
+        else
+        {
+            _belowThresholdStreak = 0;
+        }
+        return false;
+    }
+
     public bool TrimWorkspace(ulong targetCapacityBytes = 0)
     {
         if (_disposed) return false;
-        lock (_runtime.ExecutionLock)
+        lock (_modelLock)
         lock (_runtime.Context.SyncRoot)
         {
-            if (_disposed) return false;
-            return _workspace.Trim(targetCapacityBytes);
+            return TrimWorkspaceLocked(targetCapacityBytes);
         }
+    }
+
+    public bool TryTrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        if (!Monitor.TryEnter(_modelLock)) return false;
+        try
+        {
+            if (_disposed) return false;
+            if (!Monitor.TryEnter(_runtime.Context.SyncRoot)) return false;
+            try
+            {
+                return TrimWorkspaceLocked(targetCapacityBytes);
+            }
+            finally
+            {
+                Monitor.Exit(_runtime.Context.SyncRoot);
+            }
+        }
+        finally
+        {
+            Monitor.Exit(_modelLock);
+        }
+    }
+
+    private bool TrimWorkspaceLocked(ulong targetCapacityBytes)
+    {
+        if (_disposed) return false;
+        if (_workspace.Trim(targetCapacityBytes))
+        {
+            _belowThresholdStreak = 0;
+            return true;
+        }
+        return false;
     }
 
     public void Dispose()
