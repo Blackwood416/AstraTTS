@@ -232,18 +232,19 @@ namespace AstraTTS.Tests
             Assert.False(sharedRuntime.IsDisposed);
 
             bool effectiveValidation = string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-            Assert.Equal(2, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation));
+            bool effectiveAllowSoftware = string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE"), "1", StringComparison.Ordinal);
+            Assert.Equal(2, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation, effectiveAllowSoftware));
 
             // Evicting the v5 pool releases its lease without disposing the shared VulkanRuntime.
             now = now.AddSeconds(60);
             Assert.Equal(1, router.EvictIdlePools(now));
             await router.DrainBackgroundDisposalsAsync();
-            Assert.Equal(1, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation));
+            Assert.Equal(1, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation, effectiveAllowSoftware));
             Assert.False(sharedRuntime.IsDisposed);
 
             // Disposing the router disposes remaining pools and deterministically disposes the shared VulkanRuntime.
             router.Dispose();
-            Assert.Equal(0, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation));
+            Assert.Equal(0, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation, effectiveAllowSoftware));
             Assert.True(sharedRuntime.IsDisposed);
         }
 
@@ -776,7 +777,8 @@ namespace AstraTTS.Tests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.LoadAsync(config, cts.Token));
 
             bool effectiveValidation = string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
-            Assert.Equal(0, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation));
+            bool effectiveAllowSoftware = string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_ALLOW_SOFTWARE"), "1", StringComparison.Ordinal);
+            Assert.Equal(0, vulkanRegistry.GetActiveLeaseCount(0, effectiveValidation, effectiveAllowSoftware));
             Assert.Equal(0, bertRegistry.GetActiveLeaseCount(ws.SharedBertPath));
             Assert.NotNull(sharedEncoder);
             Assert.Equal(0, sharedEncoder!.DisposeCount);
