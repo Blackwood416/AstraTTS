@@ -59,6 +59,8 @@ namespace AstraTTS.Core.Core
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource _shutdownCts = new();
+        private int _activeTrims;
+        private TaskCompletionSource? _trimsDrainedTcs;
         private bool _disposed;
 
         internal TimeSpan IdleTrimThreshold { get; set; } = DefaultIdleTrimInterval;
@@ -89,6 +91,7 @@ namespace AstraTTS.Core.Core
             public int InUse;                 // 受 _gate 保护：正在初始化/租借中的请求数
             public DateTime LastUsedUtc;      // 受 _gate 保护
             public bool Evicted;              // 受 _gate 保护
+            public bool Trimming;             // 受 _gate 保护：正在执行 TrimIdleResources
         }
 
         /// <summary>
@@ -305,7 +308,14 @@ namespace AstraTTS.Core.Core
                 ThrowIfDisposed();
                 cancellationToken.ThrowIfCancellationRequested();
                 ValidateAvatarId(avatarId);
-                EvictIdlePools();
+                try
+                {
+                    EvictIdlePools();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 忽略并发裁剪/销毁竞态；若当前路由器已销毁，后续 AcquireSlot 会抛出 ObjectDisposedException。
+                }
 
                 var route = ResolveRoute(avatarId);
                 var slot = AcquireSlot(route);
@@ -335,7 +345,14 @@ namespace AstraTTS.Core.Core
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
             ValidateAvatarId(avatarId);
-            EvictIdlePools();
+            try
+            {
+                EvictIdlePools();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 忽略并发裁剪/销毁竞态；若当前路由器已销毁，后续 AcquireSlot 会抛出 ObjectDisposedException。
+            }
             var route = ResolveRoute(avatarId);
             var slot = AcquireSlot(route);
             try
@@ -396,7 +413,7 @@ namespace AstraTTS.Core.Core
                 : IdleTrimThreshold;
             string defaultKey = ResolveRoute(null).Key;
             var toDispose = new List<TtsEnginePool>();
-            var toTrim = new List<TtsEnginePool>();
+            var toTrim = new List<PoolSlot>();
 
             lock (_gate)
             {
@@ -404,7 +421,7 @@ namespace AstraTTS.Core.Core
                 foreach (var pair in _pools.ToList())
                 {
                     var slot = pair.Value;
-                    if (slot.Evicted || slot.InUse > 0 || slot.Initializing || !slot.Initialized) continue;
+                    if (slot.Evicted || slot.InUse > 0 || slot.Initializing || slot.Trimming || !slot.Initialized) continue;
                     if (slot.Pool.ActiveLeases > 0) continue;
 
                     TimeSpan idleFor = utcNow - slot.LastUsedUtc;
@@ -420,15 +437,58 @@ namespace AstraTTS.Core.Core
 
                     if (idleFor >= trimThreshold)
                     {
-                        toTrim.Add(slot.Pool);
+                        slot.Trimming = true;
+                        toTrim.Add(slot);
                     }
                 }
+
+                if (toTrim.Count > 0)
+                    _activeTrims++;
             }
 
             foreach (var pool in toDispose)
                 _disposalQueue.Enqueue(pool);
-            foreach (var pool in toTrim)
-                pool.TrimIdleResources();
+
+            if (toTrim.Count > 0)
+            {
+                try
+                {
+                    foreach (var slot in toTrim)
+                    {
+                        try
+                        {
+                            slot.Pool.TrimIdleResources();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // 池或底层后端在并发销毁时抛出 ObjectDisposedException，安全忽略。
+                        }
+                        finally
+                        {
+                            lock (_gate)
+                            {
+                                slot.Trimming = false;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    TaskCompletionSource? trimsDrainedToSignal = null;
+                    lock (_gate)
+                    {
+                        foreach (var slot in toTrim)
+                            slot.Trimming = false;
+                        _activeTrims--;
+                        if (_activeTrims == 0 && _trimsDrainedTcs != null)
+                        {
+                            trimsDrainedToSignal = _trimsDrainedTcs;
+                            _trimsDrainedTcs = null;
+                        }
+                    }
+                    trimsDrainedToSignal?.TrySetResult();
+                }
+            }
             return toDispose.Count;
         }
 
@@ -604,6 +664,7 @@ namespace AstraTTS.Core.Core
                                             && !s.Evicted
                                             && s.InUse == 0
                                             && !s.Initializing
+                                            && !s.Trimming
                                             && s.Pool.ActiveLeases == 0)
                                 .OrderBy(s => s.LastUsedUtc)
                                 .ThenBy(s => s.Key, StringComparer.Ordinal)
@@ -806,16 +867,21 @@ namespace AstraTTS.Core.Core
         public void Dispose()
         {
             List<TtsEnginePool> pools;
-            List<Task> inFlightInits;
+            List<Task> pendingTeardown;
             lock (_gate)
             {
                 if (_disposed) return;
                 _disposed = true;
                 pools = _pools.Values.Select(s => s.Pool).ToList();
-                inFlightInits = _pools.Values
+                pendingTeardown = _pools.Values
                     .Where(s => s.InitTask != null && !s.InitTask.IsCompleted)
                     .Select(s => s.InitTask!)
                     .ToList();
+                if (_activeTrims > 0)
+                {
+                    _trimsDrainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    pendingTeardown.Add(_trimsDrainedTcs.Task);
+                }
                 foreach (var slot in _pools.Values)
                     slot.Evicted = true;
                 _pools.Clear();
@@ -825,12 +891,12 @@ namespace AstraTTS.Core.Core
 
             foreach (var pool in pools)
             {
-                // 池自身会延迟销毁仍有在途租约的引擎。
+                // 池自身会延迟销毁仍有在途租约或正在执行 TrimIdleResources 的引擎。
                 pool.Dispose();
             }
 
-            // 后台冷加载仍可能使用共享 BERT / Vulkan 注册表与 disposal 队列，必须在所有
-            // in-flight 初始化完成后再释放这些共享资源，避免 ObjectDisposedException / native UAF。
+            // 后台冷加载与空闲裁剪仍可能使用共享 BERT / Vulkan 注册表与 disposal 队列，必须在所有
+            // in-flight 初始化与裁剪完成后再释放这些共享资源，避免 ObjectDisposedException / native UAF。
             void DisposeSharedResources()
             {
                 try { _disposalQueue.Dispose(); } catch { /* best effort */ }
@@ -839,13 +905,13 @@ namespace AstraTTS.Core.Core
                 try { _shutdownCts.Dispose(); } catch { /* best effort */ }
             }
 
-            if (inFlightInits.Count == 0)
+            if (pendingTeardown.Count == 0)
             {
                 DisposeSharedResources();
             }
             else
             {
-                _ = Task.WhenAll(inFlightInits).ContinueWith(
+                _ = Task.WhenAll(pendingTeardown).ContinueWith(
                     static (_, state) => ((Action)state!)(),
                     (Action)DisposeSharedResources,
                     CancellationToken.None,

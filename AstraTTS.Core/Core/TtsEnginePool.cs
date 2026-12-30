@@ -38,6 +38,7 @@ namespace AstraTTS.Core.Core
         private readonly LinkedList<LeaseWaiter> _normalQueue = new();
         private readonly SemaphoreSlim _initLock = new(1, 1);
         private readonly object _stateLock = new();
+        private readonly object _trimLock = new();
         private readonly List<ITtsEngine> _retired = new();
         private readonly List<ITtsEngine> _allEngines = new();
         private ITtsEngine? _templateEngine;
@@ -472,9 +473,12 @@ namespace AstraTTS.Core.Core
 
             if (toDispose != null)
             {
-                foreach (var item in toDispose)
+                lock (_trimLock)
                 {
-                    try { item.Dispose(); } catch { /* best effort */ }
+                    foreach (var item in toDispose)
+                    {
+                        try { item.Dispose(); } catch { /* best effort */ }
+                    }
                 }
             }
             else if (nextWaiter != null)
@@ -637,9 +641,12 @@ namespace AstraTTS.Core.Core
 
             if (toDispose != null)
             {
-                foreach (var engine in toDispose)
+                lock (_trimLock)
                 {
-                    try { engine.Dispose(); } catch { /* best effort */ }
+                    foreach (var engine in toDispose)
+                    {
+                        try { engine.Dispose(); } catch { /* best effort */ }
+                    }
                 }
             }
         }
@@ -695,31 +702,41 @@ namespace AstraTTS.Core.Core
         /// </summary>
         public bool TrimIdleResources()
         {
-            List<ITtsEngine>? snapshot = null;
-            ITtsEngine? template = null;
-            lock (_stateLock)
-            {
-                if (_disposed || !_isInitialized || _activeLeases > 0)
-                    return false;
-                if (_config.ReuseMemory)
-                    template = _templateEngine;
-                else
-                    snapshot = new List<ITtsEngine>(_allEngines);
-            }
-
-            if (template != null)
-                return template.TrimIdleResources();
-
-            if (snapshot == null)
+            if (!Monitor.TryEnter(_trimLock))
                 return false;
 
-            bool trimmed = false;
-            foreach (var engine in snapshot)
+            try
             {
-                if (engine.TrimIdleResources())
-                    trimmed = true;
+                List<ITtsEngine>? snapshot = null;
+                ITtsEngine? template = null;
+                lock (_stateLock)
+                {
+                    if (_disposed || !_isInitialized || _activeLeases > 0)
+                        return false;
+                    if (_config.ReuseMemory)
+                        template = _templateEngine;
+                    else
+                        snapshot = new List<ITtsEngine>(_allEngines);
+                }
+
+                if (template != null)
+                    return template.TrimIdleResources();
+
+                if (snapshot == null)
+                    return false;
+
+                bool trimmed = false;
+                foreach (var engine in snapshot)
+                {
+                    if (engine.TrimIdleResources())
+                        trimmed = true;
+                }
+                return trimmed;
             }
-            return trimmed;
+            finally
+            {
+                Monitor.Exit(_trimLock);
+            }
         }
     }
 
