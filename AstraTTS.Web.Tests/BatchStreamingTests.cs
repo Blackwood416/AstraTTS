@@ -1016,5 +1016,130 @@ namespace AstraTTS.Web.Tests
 
             Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Exception?.Message == secretDetail);
         }
+
+        private sealed class ModelAwareDelayedFakeEngine : ITtsEngine
+        {
+            private readonly int _delayMs;
+            public int SamplingRate { get; }
+
+            public ModelAwareDelayedFakeEngine(int samplingRate, int delayMs = 15)
+            {
+                SamplingRate = samplingRate;
+                _delayMs = delayMs;
+            }
+
+            public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
+
+            public async Task<TtsResult> PredictAsync(string text, TtsOptions options)
+            {
+                await Task.Delay(_delayMs).ConfigureAwait(false);
+                return new TtsResult
+                {
+                    Audio = new float[32],
+                    TokenCount = 1,
+                    SampleRate = SamplingRate
+                };
+            }
+
+            public async IAsyncEnumerable<float[]> PredictStreamAsync(
+                string text,
+                TtsOptions options,
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                yield return new float[32];
+            }
+
+            public void Dispose() { }
+        }
+
+        [Fact]
+        public async Task PredictBatchStream_MixedModels_MaxLoadedModelsOne_StreamsAllItemsWithoutEvictionErrors()
+        {
+            using var res = new TempResources();
+            var config = new TTSConfig
+            {
+                ResourcesDir = res.Root,
+                DefaultAvatarId = "default",
+                UseEngineV2 = true,
+                PoolCapacity = 2,
+                MaxBatchConcurrency = 4,
+                MaxLoadedModels = 1,
+                Avatars = new List<Avatar>
+                {
+                    new() { Id = "default" },
+                    new() { Id = "m1", ModelId = "model1" },
+                    new() { Id = "m2", ModelId = "model2" },
+                }
+            };
+
+            using var sdk = new AstraTtsSdk(config, cfg => new ModelAwareDelayedFakeEngine(
+                cfg.RuntimeModelId switch
+                {
+                    "model1" => 24000,
+                    "model2" => 48000,
+                    _ => 32000
+                }));
+
+            var http = new DefaultHttpContext();
+            var body = new MemoryStream();
+            http.Response.Body = body;
+            var controller = new TtsController(sdk, new StreamSessionManager())
+            {
+                ControllerContext = new ControllerContext { HttpContext = http }
+            };
+
+            var request = new TtsBatchRequest
+            {
+                Items = new List<TtsBatchItemRequest>
+                {
+                    new() { Id = "d1", Text = "def-short", AvatarId = "default" },
+                    new() { Id = "a1", Text = "m1-short", AvatarId = "m1" },
+                    new() { Id = "b1", Text = "m2-short", AvatarId = "m2" },
+                    new() { Id = "a2", Text = "m1-much-longer-text", AvatarId = "m1" },
+                    new() { Id = "d2", Text = "def-much-longer-text", AvatarId = "default" },
+                    new() { Id = "b2", Text = "m2-much-longer-text", AvatarId = "m2" },
+                }
+            };
+
+            var result = await controller.PredictBatchStream(request);
+            Assert.IsType<EmptyResult>(result);
+            Assert.Equal("application/x-ndjson; charset=utf-8", http.Response.ContentType);
+
+            body.Position = 0;
+            var events = Encoding.UTF8.GetString(body.ToArray())
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => JsonDocument.Parse(l).RootElement.Clone())
+                .ToList();
+
+            Assert.Equal("start", events[0].GetProperty("type").GetString());
+            Assert.Equal(6, events[0].GetProperty("count").GetInt32());
+
+            var itemEvents = events
+                .Where(e => e.GetProperty("type").GetString() == "item")
+                .ToDictionary(e => e.GetProperty("index").GetInt32());
+            Assert.Equal(6, itemEvents.Count);
+            Assert.All(itemEvents.Values, e => Assert.True(e.GetProperty("success").GetBoolean(), e.GetRawText()));
+
+            Assert.Equal("d1", itemEvents[0].GetProperty("id").GetString());
+            Assert.Equal(32000, itemEvents[0].GetProperty("sampleRate").GetInt32());
+            Assert.Equal("a1", itemEvents[1].GetProperty("id").GetString());
+            Assert.Equal(24000, itemEvents[1].GetProperty("sampleRate").GetInt32());
+            Assert.Equal("b1", itemEvents[2].GetProperty("id").GetString());
+            Assert.Equal(48000, itemEvents[2].GetProperty("sampleRate").GetInt32());
+            Assert.Equal("a2", itemEvents[3].GetProperty("id").GetString());
+            Assert.Equal(24000, itemEvents[3].GetProperty("sampleRate").GetInt32());
+            Assert.Equal("d2", itemEvents[4].GetProperty("id").GetString());
+            Assert.Equal(32000, itemEvents[4].GetProperty("sampleRate").GetInt32());
+            Assert.Equal("b2", itemEvents[5].GetProperty("id").GetString());
+            Assert.Equal(48000, itemEvents[5].GetProperty("sampleRate").GetInt32());
+
+            var done = events[^1];
+            Assert.Equal("done", done.GetProperty("type").GetString());
+            Assert.Equal(6, done.GetProperty("count").GetInt32());
+            Assert.Equal(6, done.GetProperty("succeeded").GetInt32());
+            Assert.Equal(0, done.GetProperty("failed").GetInt32());
+            Assert.Single(sdk.GetModelPools());
+        }
     }
 }
