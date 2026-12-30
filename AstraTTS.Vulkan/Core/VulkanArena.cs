@@ -1,3 +1,4 @@
+using AstraTTS.Inference;
 using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
@@ -158,14 +159,19 @@ public sealed unsafe class VulkanArena : IDisposable
         {
             var ctx = Context;
             var api = ctx.DeviceApi;
-            lock (ctx.SyncRoot)
+            using (ctx.AcquireScheduler(BatchPriority.Normal))
+            using (var slotLease = ctx.AcquireCommandSlot())
             {
-                ctx.ResetCommandBuffer();
-                ctx.BeginCommandBuffer();
+                var slot = slotLease.Slot;
+                ctx.ResetAndBeginCommandBuffer(slot);
                 var copy = new VkBufferCopy { srcOffset = 0, dstOffset = 0, size = _buffer.Size };
-                api.vkCmdCopyBuffer(ctx.CommandBuffer, _buffer.Buffer, newBuffer.Buffer, 1, &copy);
-                ctx.EndCommandBuffer();
-                ctx.SubmitAndWait();
+                api.vkCmdCopyBuffer(slot.CommandBuffer, _buffer.Buffer, newBuffer.Buffer, 1, &copy);
+                ctx.MemoryBarrier(slot.CommandBuffer,
+                    VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                    VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
+                ctx.EndCommandBuffer(slot);
+                ctx.Submit(slot);
+                ctx.WaitForSlot(slot);
             }
         }
         _buffer?.Dispose();

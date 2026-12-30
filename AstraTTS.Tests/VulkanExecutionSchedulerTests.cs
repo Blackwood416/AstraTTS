@@ -268,5 +268,117 @@ namespace AstraTTS.Tests
             Assert.True(finalSnap.TotalQueueWaitMs >= finalSnap.HighQueueWaitMs + finalSnap.NormalQueueWaitMs - 0.01);
             Assert.True(finalSnap.MaxQueueWaitMs >= finalSnap.HighQueueWaitMs - 0.01);
         }
+
+        private static VulkanRuntime TryCreateRuntime()
+        {
+            bool validation = string.Equals(Environment.GetEnvironmentVariable("ASTRATTS_VK_VALIDATION"), "1", StringComparison.Ordinal);
+            try
+            {
+                return VulkanRuntime.Create(0, validation);
+            }
+            catch (Exception ex)
+            {
+                Skip.If(true, "Vulkan runtime unavailable: " + ex.Message);
+                throw;
+            }
+        }
+
+        [SkippableFact]
+        public async Task UtilityGpuPaths_RouteThroughSchedulerAtNormalPriority_AndDoNotInvertHighWaiters()
+        {
+            using var runtime = TryCreateRuntime();
+            var scheduler = runtime.Scheduler;
+            var ctx = runtime.Context;
+
+            async Task AssertScheduledNormalUtility(string label, Action utilityOp)
+            {
+                var order = new List<string>();
+                var gate = new object();
+
+                long normalBefore = scheduler.GetTelemetrySnapshot().TotalNormalAcquisitions;
+                var holder = scheduler.Acquire(BatchPriority.Normal);
+
+                var utilTask = Task.Run(() =>
+                {
+                    utilityOp();
+                    lock (gate) order.Add($"Util:{label}");
+                });
+
+                WaitUntil(() => scheduler.NormalQueueDepth == 1);
+
+                var highTask = Task.Run(() =>
+                {
+                    using var highLease = scheduler.Acquire(BatchPriority.High);
+                    lock (gate) order.Add($"High:{label}");
+                });
+
+                WaitUntil(() => scheduler.HighQueueDepth == 1);
+
+                holder.Dispose();
+                await Task.WhenAll(utilTask, highTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+                Assert.Equal(new[] { $"High:{label}", $"Util:{label}" }, order);
+                Assert.True(scheduler.GetTelemetrySnapshot().TotalNormalAcquisitions >= normalBefore + 2,
+                    $"{label} must acquire the scheduler at Normal priority.");
+            }
+
+            // Helper for creating device-local storage buffers.
+            VulkanBuffer CreateStorage(ulong sizeBytes) => ctx.CreateBuffer(
+                sizeBytes,
+                Vortice.Vulkan.VkBufferUsageFlags.StorageBuffer | Vortice.Vulkan.VkBufferUsageFlags.TransferSrc | Vortice.Vulkan.VkBufferUsageFlags.TransferDst,
+                Vortice.Vulkan.VkMemoryPropertyFlags.DeviceLocal);
+
+            // 1. VulkanBuffer.Upload & VulkanBuffer.Download
+            var srcData = new float[] { 1.25f, -2.5f, 3.75f, 4.5f };
+            var dstData = new float[srcData.Length];
+            var srcBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(srcData.AsSpan()).ToArray();
+            var dstBytes = new byte[srcBytes.Length];
+            using var buf = CreateStorage((ulong)srcBytes.Length);
+
+            await AssertScheduledNormalUtility("BufferUpload", () => buf.Upload(srcBytes));
+            await AssertScheduledNormalUtility("BufferDownload", () => buf.Download(dstBytes));
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(dstBytes).CopyTo(dstData);
+            Assert.Equal(srcData, dstData);
+
+            // 2. VulkanArena.EnsureCapacity (preserve-on-grow copy)
+            using var arena = new VulkanArena(ctx, "test-grow", preserveOnGrow: true, initialCapacity: 256);
+            var slice = arena.Allocate(16);
+            arena.Upload(slice, srcBytes);
+            ulong growTarget = arena.Capacity + (1UL << 20);
+            await AssertScheduledNormalUtility("ArenaGrowCopy", () => arena.EnsureCapacity(growTarget));
+
+            var arenaReadbackBytes = new byte[srcBytes.Length];
+            arena.Buffer!.Download(arenaReadbackBytes, slice.Offset);
+            var arenaReadback = new float[srcData.Length];
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(arenaReadbackBytes).CopyTo(arenaReadback);
+            Assert.Equal(srcData, arenaReadback);
+
+            // 3. VulkanArenaUploadBatch.Flush
+            using var batchArena = new VulkanArena(ctx, "test-batch", preserveOnGrow: true, initialCapacity: 256);
+            using var batch = new VulkanArenaUploadBatch(batchArena, stagingCapacityBytes: 4096);
+            var batchSlice = batch.Stage(srcBytes);
+            await AssertScheduledNormalUtility("ArenaUploadBatchFlush", () => batch.Flush());
+
+            var batchReadbackBytes = new byte[srcBytes.Length];
+            batchArena.Buffer!.Download(batchReadbackBytes, batchSlice.Offset);
+            var batchReadback = new float[srcData.Length];
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(batchReadbackBytes).CopyTo(batchReadback);
+            Assert.Equal(srcData, batchReadback);
+
+            // 4. VulkanOperatorLibrary.Dispatch (via Axpy)
+            using var vecA = CreateStorage(16);
+            using var vecB = CreateStorage(16);
+            using var vecOut = CreateStorage(16);
+            vecA.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(new float[] { 1f, 2f, 3f, 4f }.AsSpan()));
+            vecB.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(new float[] { 10f, 20f, 30f, 40f }.AsSpan()));
+            await AssertScheduledNormalUtility("OperatorDispatch", () =>
+                runtime.Ops.Axpy(new VulkanBufferSlice(vecA, 0, 16), new VulkanBufferSlice(vecB, 0, 16), new VulkanBufferSlice(vecOut, 0, 16), count: 4, alpha: 1f));
+
+            var addOutBytes = new byte[16];
+            vecOut.Download(addOutBytes);
+            var addOut = new float[4];
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(addOutBytes).CopyTo(addOut);
+            Assert.Equal(new float[] { 11f, 22f, 33f, 44f }, addOut);
+        }
     }
 }

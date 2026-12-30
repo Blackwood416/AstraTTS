@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using AstraTTS.Inference;
 using Vortice.Vulkan;
 using VorticeVk = Vortice.Vulkan.Vulkan;
 
@@ -18,6 +19,7 @@ public sealed class VulkanException : Exception
 public sealed unsafe class VulkanContext : IDisposable
 {
     public const string PushDescriptorExtension = "VK_KHR_push_descriptor";
+    public const int DefaultCommandSlotCount = 3;
 
     public VkInstance Instance { get; private set; }
     public VkInstanceApi InstanceApi { get; private set; } = null!;
@@ -26,15 +28,22 @@ public sealed unsafe class VulkanContext : IDisposable
     public VkDeviceApi DeviceApi { get; private set; } = null!;
     public VkQueue ComputeQueue { get; private set; }
     public uint ComputeQueueFamily { get; private set; }
-    public VkCommandPool CommandPool { get; private set; }
-    public VkCommandBuffer CommandBuffer { get; private set; }
-    public VkFence Fence { get; private set; }
+    public VkCommandPool CommandPool => _slots.Length > 0 ? _slots[0].CommandPool : default;
+    public VkCommandBuffer CommandBuffer => _slots.Length > 0 ? _slots[0].CommandBuffer : default;
+    public VkFence Fence => _slots.Length > 0 ? _slots[0].Fence : default;
+    public int CommandSlotCount => _slots.Length;
     public VulkanDeviceInfo DeviceInfo { get; private set; } = null!;
     public bool ValidationEnabled { get; private set; }
     public bool SupportsPushDescriptors { get; private set; }
-    /// <summary>External synchronization for the shared command buffer/fence/submission sequence.</summary>
+    /// <summary>Optional priority-aware scheduler attached by <see cref="VulkanRuntime"/>.</summary>
+    public VulkanExecutionScheduler? Scheduler { get; internal set; }
+    /// <summary>External synchronization for <c>vkQueueSubmit</c> and pipeline cache operations.</summary>
     public object SyncRoot { get; } = new();
 
+    private VulkanCommandSlot[] _slots = Array.Empty<VulkanCommandSlot>();
+    private readonly object _slotPoolLock = new();
+    private readonly Queue<VulkanCommandSlot> _freeSlots = new();
+    private SemaphoreSlim? _slotSemaphore;
     private bool _disposed;
 
     private VulkanContext() { }
@@ -47,12 +56,14 @@ public sealed unsafe class VulkanContext : IDisposable
         };
     }
 
-    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false, bool allowSoftwareDevice = false)
+    public static VulkanContext Create(int deviceIndex = -1, bool enableValidation = false, bool requirePushDescriptors = false, bool allowSoftwareDevice = false, int commandSlotCount = DefaultCommandSlotCount)
     {
+        if (commandSlotCount < 2)
+            throw new ArgumentOutOfRangeException(nameof(commandSlotCount), "At least 2 command slots are required for pipelined submissions.");
         var ctx = new VulkanContext();
         try
         {
-            ctx.Initialize(deviceIndex, enableValidation, requirePushDescriptors, allowSoftwareDevice);
+            ctx.Initialize(deviceIndex, enableValidation, requirePushDescriptors, allowSoftwareDevice, commandSlotCount);
             return ctx;
         }
         catch
@@ -71,7 +82,7 @@ public sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    private void Initialize(int deviceIndex, bool enableValidation, bool requirePushDescriptors, bool allowSoftwareDevice)
+    private void Initialize(int deviceIndex, bool enableValidation, bool requirePushDescriptors, bool allowSoftwareDevice, int commandSlotCount)
     {
         if (!VulkanLoader.TryInitialize(out string loader, out VkResult init))
             throw new VulkanException(
@@ -322,31 +333,51 @@ public sealed unsafe class VulkanContext : IDisposable
         if (queue.IsNull) throw new VulkanException("vkGetDeviceQueue returned null queue");
         ComputeQueue = queue;
 
-        var cpci = new VkCommandPoolCreateInfo
+        var slots = new VulkanCommandSlot[commandSlotCount];
+        for (int i = 0; i < commandSlotCount; i++)
         {
-            sType = VkStructureType.CommandPoolCreateInfo,
-            queueFamilyIndex = queueFamily,
-            flags = VkCommandPoolCreateFlags.ResetCommandBuffer,
-        };
-        VkCommandPool pool = default;
-        Check(DeviceApi.vkCreateCommandPool(&cpci, null, &pool), "vkCreateCommandPool");
-        CommandPool = pool;
+            var cpci = new VkCommandPoolCreateInfo
+            {
+                sType = VkStructureType.CommandPoolCreateInfo,
+                queueFamilyIndex = queueFamily,
+                flags = VkCommandPoolCreateFlags.ResetCommandBuffer,
+            };
+            VkCommandPool pool = default;
+            Check(DeviceApi.vkCreateCommandPool(&cpci, null, &pool), "vkCreateCommandPool");
 
-        var cbai = new VkCommandBufferAllocateInfo
+            VkCommandBuffer cmd = default;
+            VkFence fence = default;
+            try
+            {
+                var cbai = new VkCommandBufferAllocateInfo
+                {
+                    sType = VkStructureType.CommandBufferAllocateInfo,
+                    commandPool = pool,
+                    level = VkCommandBufferLevel.Primary,
+                    commandBufferCount = 1,
+                };
+                Check(DeviceApi.vkAllocateCommandBuffers(&cbai, &cmd), "vkAllocateCommandBuffers");
+
+                var fci = new VkFenceCreateInfo { sType = VkStructureType.FenceCreateInfo };
+                Check(DeviceApi.vkCreateFence(&fci, null, &fence), "vkCreateFence");
+            }
+            catch
+            {
+                if (fence.IsNotNull) DeviceApi.vkDestroyFence(fence);
+                if (pool.IsNotNull) DeviceApi.vkDestroyCommandPool(pool);
+                for (int j = 0; j < i; j++) slots[j].Dispose();
+                throw;
+            }
+            slots[i] = new VulkanCommandSlot(this, i, pool, cmd, fence);
+        }
+        _slots = slots;
+        lock (_slotPoolLock)
         {
-            sType = VkStructureType.CommandBufferAllocateInfo,
-            commandPool = CommandPool,
-            level = VkCommandBufferLevel.Primary,
-            commandBufferCount = 1,
-        };
-        VkCommandBuffer cmd = default;
-        Check(DeviceApi.vkAllocateCommandBuffers(&cbai, &cmd), "vkAllocateCommandBuffers");
-        CommandBuffer = cmd;
-
-        var fci = new VkFenceCreateInfo { sType = VkStructureType.FenceCreateInfo };
-        VkFence fence = default;
-        Check(DeviceApi.vkCreateFence(&fci, null, &fence), "vkCreateFence");
-        Fence = fence;
+            _freeSlots.Clear();
+            for (int i = 0; i < slots.Length; i++)
+                _freeSlots.Enqueue(slots[i]);
+        }
+        _slotSemaphore = new SemaphoreSlim(slots.Length, slots.Length);
     }
 
     internal static (VkPhysicalDeviceVulkan11Features Vulkan11, VkPhysicalDeviceVulkan12Features Vulkan12)
@@ -504,6 +535,79 @@ public sealed unsafe class VulkanContext : IDisposable
         }
     }
 
+    public VulkanExecutionScheduler.Lease? AcquireScheduler(
+        BatchPriority priority = BatchPriority.Normal,
+        CancellationToken cancellationToken = default)
+        => Scheduler?.Acquire(priority, cancellationToken);
+
+    public VulkanCommandSlotLease AcquireCommandSlot(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanContext));
+        var sem = _slotSemaphore ?? throw new InvalidOperationException("Command slots are not initialized on this VulkanContext.");
+        sem.Wait(cancellationToken);
+        VulkanCommandSlot slot;
+        lock (_slotPoolLock)
+        {
+            if (_disposed)
+            {
+                sem.Release();
+                throw new ObjectDisposedException(nameof(VulkanContext));
+            }
+            slot = _freeSlots.Dequeue();
+        }
+        return new VulkanCommandSlotLease(this, slot);
+    }
+
+    public bool TryAcquireCommandSlot(out VulkanCommandSlotLease? lease)
+    {
+        lease = null;
+        if (_disposed) return false;
+        var sem = _slotSemaphore;
+        if (sem == null) return false;
+        if (!sem.Wait(0)) return false;
+        VulkanCommandSlot slot;
+        lock (_slotPoolLock)
+        {
+            if (_disposed)
+            {
+                sem.Release();
+                return false;
+            }
+            slot = _freeSlots.Dequeue();
+        }
+        lease = new VulkanCommandSlotLease(this, slot);
+        return true;
+    }
+
+    internal void ReleaseCommandSlot(VulkanCommandSlot slot)
+    {
+        if (slot.IsInFlight && !_disposed && Device.IsNotNull)
+        {
+            try { WaitForSlot(slot); } catch { }
+        }
+        else
+        {
+            slot.ReleaseRetired();
+        }
+        lock (_slotPoolLock)
+        {
+            if (_disposed) return;
+            _freeSlots.Enqueue(slot);
+        }
+        try { _slotSemaphore?.Release(); } catch (ObjectDisposedException) { }
+    }
+
+    public void ResetAndBeginCommandBuffer(VulkanCommandSlot slot)
+    {
+        Check(DeviceApi.vkResetCommandBuffer(slot.CommandBuffer, default), "vkResetCommandBuffer");
+        Check(DeviceApi.vkBeginCommandBuffer(slot.CommandBuffer, VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer");
+    }
+
+    public void EndCommandBuffer(VulkanCommandSlot slot)
+    {
+        Check(DeviceApi.vkEndCommandBuffer(slot.CommandBuffer), "vkEndCommandBuffer");
+    }
+
     public void ResetCommandBuffer()
     {
         Check(DeviceApi.vkResetCommandBuffer(CommandBuffer, default), "vkResetCommandBuffer");
@@ -521,15 +625,18 @@ public sealed unsafe class VulkanContext : IDisposable
 
     public void Execute(Action<VkCommandBuffer> record)
     {
-        ResetCommandBuffer();
-        BeginCommandBuffer();
-        record(CommandBuffer);
-        EndCommandBuffer();
-        SubmitAndWait();
+        using var schedLease = AcquireScheduler(BatchPriority.Normal);
+        using var slotLease = AcquireCommandSlot();
+        var slot = slotLease.Slot;
+        ResetAndBeginCommandBuffer(slot);
+        record(slot.CommandBuffer);
+        EndCommandBuffer(slot);
+        Submit(slot);
+        WaitForSlot(slot);
     }
 
-    /// <summary>Global memory barrier between compute dispatches.</summary>
-    public unsafe void MemoryBarrier(VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
+    /// <summary>Global memory barrier between compute dispatches on a specific command buffer.</summary>
+    public unsafe void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
     {
         var barrier = new VkMemoryBarrier
         {
@@ -537,46 +644,74 @@ public sealed unsafe class VulkanContext : IDisposable
             srcAccessMask = srcAccess,
             dstAccessMask = dstAccess,
         };
-        DeviceApi.vkCmdPipelineBarrier(CommandBuffer, srcStage, dstStage, 0, 1, &barrier, 0, null, 0, null);
+        DeviceApi.vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 1, &barrier, 0, null, 0, null);
     }
 
-    public void ComputeBarrier()
+    public void ComputeBarrier(VkCommandBuffer cmd)
     {
-        MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+        MemoryBarrier(cmd, VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
             VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite);
     }
+
+    /// <summary>Global memory barrier between compute dispatches on the legacy slot-0 command buffer.</summary>
+    public void MemoryBarrier(VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
+        => MemoryBarrier(CommandBuffer, srcStage, srcAccess, dstStage, dstAccess);
+
+    public void ComputeBarrier() => ComputeBarrier(CommandBuffer);
 
     private long _submitCount;
     internal long SubmitCount => Volatile.Read(ref _submitCount);
 
-    public void SubmitAndWait(ulong timeoutNs = 30_000_000_000UL)
+    /// <summary>
+    /// Submits <paramref name="slot"/> to <see cref="ComputeQueue"/>, holding <see cref="SyncRoot"/>
+    /// only for <c>vkQueueSubmit</c>. Call <see cref="WaitForSlot"/> outside <see cref="SyncRoot"/>.
+    /// </summary>
+    public void Submit(VulkanCommandSlot slot)
     {
-        Check(DeviceApi.vkResetFences(Fence), "vkResetFences");
+        Check(DeviceApi.vkResetFences(slot.Fence), "vkResetFences");
         var submit = new VkSubmitInfo
         {
             sType = VkStructureType.SubmitInfo,
             commandBufferCount = 1,
         };
-        var cmd = CommandBuffer;
+        var cmd = slot.CommandBuffer;
         submit.pCommandBuffers = &cmd;
-        Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
-        Interlocked.Increment(ref _submitCount);
-        Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
+        lock (SyncRoot)
+        {
+            Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, slot.Fence), "vkQueueSubmit");
+            Interlocked.Increment(ref _submitCount);
+        }
+        slot.MarkSubmitted();
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="slot"/>'s fence outside <see cref="SyncRoot"/> and releases any
+    /// retired resources attached to the slot once the fence signals.
+    /// </summary>
+    public void WaitForSlot(VulkanCommandSlot slot, ulong timeoutNs = 30_000_000_000UL)
+    {
+        if (!slot.IsInFlight)
+        {
+            slot.ReleaseRetired();
+            return;
+        }
+        Check(DeviceApi.vkWaitForFences(slot.Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
+        slot.MarkCompleted();
+        slot.ReleaseRetired();
+    }
+
+    public void SubmitAndWait(ulong timeoutNs = 30_000_000_000UL)
+    {
+        var slot = _slots[0];
+        Submit(slot);
+        WaitForSlot(slot, timeoutNs);
     }
 
     public void SubmitAndWait(ulong timeoutNs, out double gpuMs, VkQueryPool queryPool)
     {
-        Check(DeviceApi.vkResetFences(Fence), "vkResetFences");
-        var submit = new VkSubmitInfo
-        {
-            sType = VkStructureType.SubmitInfo,
-            commandBufferCount = 1,
-        };
-        var cmd = CommandBuffer;
-        submit.pCommandBuffers = &cmd;
-        Check(DeviceApi.vkQueueSubmit(ComputeQueue, 1, &submit, Fence), "vkQueueSubmit");
-        Interlocked.Increment(ref _submitCount);
-        Check(DeviceApi.vkWaitForFences(Fence, VkBool32.True, timeoutNs), "vkWaitForFences");
+        var slot = _slots[0];
+        Submit(slot);
+        WaitForSlot(slot, timeoutNs);
         ulong* data = stackalloc ulong[2];
         Check(DeviceApi.vkGetQueryPoolResults(queryPool, 0, 2, (nuint)16, data, 8, VkQueryResultFlags.Bit64), "vkGetQueryPoolResults");
         gpuMs = (data[1] - data[0]) * 1e-6;
@@ -621,12 +756,16 @@ public sealed unsafe class VulkanContext : IDisposable
             if (Device.IsNotNull)
             {
                 DeviceApi?.vkDeviceWaitIdle();
-                if (Fence.IsNotNull) DeviceApi?.vkDestroyFence(Fence);
-                if (CommandPool.IsNotNull) DeviceApi?.vkDestroyCommandPool(CommandPool);
+                for (int i = 0; i < _slots.Length; i++)
+                    _slots[i].Dispose();
+                _slots = Array.Empty<VulkanCommandSlot>();
+                lock (_slotPoolLock) _freeSlots.Clear();
                 DeviceApi?.vkDestroyDevice();
             }
         }
         catch { }
+        try { _slotSemaphore?.Dispose(); } catch { }
+        _slotSemaphore = null;
         try
         {
             if (Instance.IsNotNull) InstanceApi?.vkDestroyInstance();

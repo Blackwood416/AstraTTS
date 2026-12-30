@@ -3085,6 +3085,36 @@ namespace AstraTTS.Core.Core
 
             var backend = _v5CfmStepBackend
                 ?? throw new InvalidOperationException("cfm_step 后端未加载");
+            if (steps <= 0)
+                return x;
+
+            if (backend.SupportsGpuOde)
+            {
+                backend.BeginCfmSession();
+                try
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    var result = backend.RunOde(
+                        x,
+                        frames,
+                        promptLen,
+                        steps,
+                        stepSize,
+                        cfg,
+                        stat,
+                        cfg > 1e-5f ? negative : null,
+                        cancellationToken,
+                        priority);
+                    Stats.CfmStepCalls += steps;
+                    Stats.CfmStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    return result;
+                }
+                finally
+                {
+                    backend.EndCfmSession();
+                }
+            }
+
             backend.BeginCfmSession();
             try
             {

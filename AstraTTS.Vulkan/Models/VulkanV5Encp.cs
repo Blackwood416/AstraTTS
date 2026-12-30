@@ -402,11 +402,8 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
             _staging.Begin(Align256((ulong)specTM.Length * 4UL), Align256(checked((ulong)frames * 512UL * 4UL)));
             _staging.StageUpload(_ws.RSpec, MemoryMarshal.AsBytes(specTM.AsSpan()));
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
                 _staging.FlushUploads(rec);
                 uint uT = (uint)frames;
                 // spectral MLP: 704 -> 128 + Mish, 128 -> 128 + Mish
@@ -431,8 +428,7 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
                 VulkanCfmOps.GemmF32(rec, _ws.RH, _refWout.Tap(0), _ws.DConvTmp, uT, 512, 128);
                 VulkanCfmOps.BiasAct(rec, _ws.DConvTmp, _refWout.Bias, _ws.RFeats, uT, 512);
                 _staging.Download(rec, _ws.RFeats, frames * 512 * 4);
-                rec.EndAndWait();
-            }
+            });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(feats.AsSpan()));
         }
@@ -490,11 +486,8 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
             _staging.StageUpload(_ws.DText, MemoryMarshal.AsBytes(textTM.AsSpan()));
             _staging.StageUpload(_ws.DGe, MemoryMarshal.AsBytes(ge.AsSpan()));
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
                 _staging.FlushUploads(rec);
                 uint uF2 = (uint)frames2;
                 uint uP = (uint)phoneFrames;
@@ -544,8 +537,7 @@ public sealed class VulkanV5Encp : IV5Encp, IVulkanMemoryTracked, IDisposable
                 }
                 RecordConv(rec, _wnProj, _ws.DOut, _ws.DUp, _ws.DConvTmp, _ws.DPadded, uOut);
                 _staging.Download(rec, _ws.DUp, outFrames * 512 * 4);
-                rec.EndAndWait();
-            }
+            });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(tm.AsSpan()));
             if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))

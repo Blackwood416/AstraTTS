@@ -23,6 +23,8 @@ public sealed class VulkanRuntime : IDisposable
         PipelineCache = cache;
         Ops = ops;
         Scheduler = new VulkanExecutionScheduler(maxConsecutiveHigh);
+        if (context != null)
+            context.Scheduler = Scheduler;
     }
 
     public static VulkanRuntime Create(int deviceIndex = -1, bool validation = false, bool allowSoftwareDevice = false)

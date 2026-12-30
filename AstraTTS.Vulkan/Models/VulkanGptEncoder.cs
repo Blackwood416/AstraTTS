@@ -381,21 +381,18 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IVulkanMemoryTracked,
             ulong kDlOff = Align256(logitsBytes);
             ulong vDlOff = kDlOff + Align256(compactBytes);
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
-                var cmd = ctx.CommandBuffer;
+                var cmd = rec.CommandBuffer;
 
                 // Upload H2D copies into workspace inside the same command buffer.
-                ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                rec.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
                     VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
                 var upBert = new VkBufferCopy { srcOffset = 0, dstOffset = _ws.BertIn.Offset, size = bertBytes };
                 var upIds = new VkBufferCopy { srcOffset = idsOff, dstOffset = _ws.Ids.Offset, size = idsBytes };
                 api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, _ws.BertIn.Buffer.Buffer, 1, &upBert);
                 api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, _ws.Ids.Buffer.Buffer, 1, &upIds);
-                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
                     VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
 
                 // Exact-sized workspace slices for current (t, l).
@@ -451,7 +448,7 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IVulkanMemoryTracked,
                 VulkanGptOps.MatVec(rec, _predictWT, lastRow, _ws.Logits, PredictVocab, Hidden, barrierAfter: false);
 
                 // Download D2H copies (logits + compact [24, L, 512] K/V caches) in the same command buffer.
-                ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                rec.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
                     VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
                 var dlLogits = new VkBufferCopy { srcOffset = _ws.Logits.Offset, dstOffset = 0, size = logitsBytes };
                 var dlK = new VkBufferCopy { srcOffset = _ws.CacheK.Offset, dstOffset = kDlOff, size = compactBytes };
@@ -459,11 +456,9 @@ public sealed unsafe class VulkanGptEncoder : IGptEncoder, IVulkanMemoryTracked,
                 api.vkCmdCopyBuffer(cmd, _ws.Logits.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlLogits);
                 api.vkCmdCopyBuffer(cmd, _ws.CacheK.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlK);
                 api.vkCmdCopyBuffer(cmd, _ws.CacheV.Buffer.Buffer, _downloadStaging.Buffer, 1, &dlV);
-                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
                     VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
-
-                rec.EndAndWait();
-            }
+            });
 
             // Copy logits + valid [24, L, 512] slices out of persistent download staging outside shared GPU lock.
             new ReadOnlySpan<float>(_downloadPtr, PredictVocab).CopyTo(logits);

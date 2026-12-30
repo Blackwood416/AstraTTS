@@ -1,3 +1,5 @@
+using AstraTTS.Inference;
+
 namespace AstraTTS.Vulkan;
 
 public enum VulkanActivation : uint
@@ -68,17 +70,26 @@ public sealed class VulkanOperatorLibrary : IDisposable
     {
         if (pushConstants.Length != pushConstantSize)
             throw new ArgumentException($"Expected {pushConstantSize} push bytes, got {pushConstants.Length}");
-        lock (Context.SyncRoot)
+        var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
+        using var schedLease = Context.AcquireScheduler(BatchPriority.Normal);
+        using var slotLease = Context.AcquireCommandSlot();
+        var slot = slotLease.Slot;
+        Context.ResetAndBeginCommandBuffer(slot);
+        if (pipe.UsesPushDescriptors)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(VulkanOperatorLibrary));
-            var pipe = GetPipeline(shader, pushConstantSize, bindingCount);
-            pipe.SetBufferSlices(slices);
-            Context.ResetCommandBuffer();
-            Context.BeginCommandBuffer();
-            pipe.Record(Context.CommandBuffer, gx, gy, gz, pushConstants);
-            Context.EndCommandBuffer();
-            Context.SubmitAndWait();
+            pipe.RecordWithSlices(slot.CommandBuffer, slices, pushConstants, gx, gy, gz);
         }
+        else
+        {
+            lock (Context.SyncRoot)
+            {
+                pipe.SetBufferSlices(slices);
+                pipe.Record(slot.CommandBuffer, gx, gy, gz, pushConstants);
+            }
+        }
+        Context.EndCommandBuffer(slot);
+        Context.Submit(slot);
+        Context.WaitForSlot(slot);
     }
 
     private static uint F32Bits(float v) => BitConverter.SingleToUInt32Bits(v);

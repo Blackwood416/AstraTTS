@@ -1,0 +1,36 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float xData[]; };
+layout(set = 0, binding = 1) readonly buffer Vel { float velData[]; };
+layout(push_constant) uniform PC {
+    uint frames;
+    uint mel;
+    uint promptLen;
+    float stepSize;
+    float cfg;
+    uint hasCfg;
+} pc;
+
+void main() {
+    uint total = pc.frames * pc.mel;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+
+    uint frame = idx / pc.mel;
+    float newX;
+    if (frame < pc.promptLen) {
+        newX = 0.0;
+    } else {
+        float v = velData[idx];
+        if (pc.hasCfg != 0u) {
+            float vNeg = velData[idx + total];
+            v = v + pc.cfg * (v - vNeg);
+        }
+        newX = xData[idx] + pc.stepSize * v;
+    }
+
+    xData[idx] = newX;
+    if (pc.hasCfg != 0u) {
+        xData[idx + total] = newX;
+    }
+}

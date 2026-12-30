@@ -657,11 +657,8 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             _staging.Begin(Align256((ulong)specTM.Length * 4UL), Align256(checked((ulong)frames * 1024UL * 4UL)));
             _staging.StageUpload(spec, MemoryMarshal.AsBytes(specTM.AsSpan()));
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
                 _staging.FlushUploads(rec);
                 uint uR = (uint)frames;
                 VulkanCfmOps.GemmF32(rec, spec, _refW0.Tap(0), convTmp, uR, 128, 704);
@@ -683,8 +680,7 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                 VulkanVocoderOps.AddInPlace(rec, h, proj, checked(uR * 128));
                 RecordConv(rec, _refWout, h, feats, convTmp, padded, uR);
                 _staging.Download(rec, feats, frames * 1024 * 4);
-                rec.EndAndWait();
-            }
+            });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(featsCpu.AsSpan()));
         }
@@ -767,16 +763,12 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
             _staging.Begin(Align256((ulong)textTM.Length * 4UL), Align256(checked((ulong)p * Hidden * 4UL)));
             _staging.StageUpload(x, MemoryMarshal.AsBytes(textTM.AsSpan()));
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
                 _staging.FlushUploads(rec);
                 RecordConformer(rec, _encoderText, x, (uint)p, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
                 _staging.Download(rec, x, p * Hidden * 4);
-                rec.EndAndWait();
-            }
+            });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(result.AsSpan()));
         }
@@ -803,6 +795,9 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
         }
         outFramesFinal = curFrames;
     }
+
+    internal Action<int>? OnStageChunkBoundary { get; set; }
+    internal int LastStageYieldCount { get; private set; }
 
     private void EncodeFlowDecode(
         ReadOnlySpan<long> codes,
@@ -958,16 +953,15 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                 if (uploadGe512 != null) _staging.StageUpload(ge512Slice, MemoryMarshal.AsBytes(uploadGe512.AsSpan()));
                 if (uploadGe1024 != null) _staging.StageUpload(ge1024Slice, MemoryMarshal.AsBytes(uploadGe1024.AsSpan()));
 
-                using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-                lock (ctx.SyncRoot)
-                {
-                    var rec = _recorder;
-                    rec.Begin();
-                    _staging.FlushUploads(rec);
+                LastStageYieldCount = 0;
+                uint uF = (uint)frames;
+                uint uP = (uint)p;
+                var zWin = Sub(z, checked((ulong)winStartFrame * Hidden), checked((ulong)winFrames * Hidden));
+                uint uWinF = (uint)winFrames;
 
-                    // Phase 1: enc_p + GPU Gaussian noise sampling -> z
-                    uint uF = (uint)frames;
-                    uint uP = (uint)p;
+                void RecordPhase1(VulkanGraphRecorder rec)
+                {
+                    _staging.FlushUploads(rec);
                     RecordConv(rec, _sslProj, q, y, convTmp, padded, uF);
                     RecordConformer(rec, _encoderSsl, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
 
@@ -984,8 +978,10 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                     RecordConformer(rec, _encoder2, y, uF, tq, tk, tv, tAttn, ty, tNorm, tFf, convTmp, padded, dummy);
                     RecordConv(rec, _proj, y, stats, convTmp, padded, uF);
                     VulkanSovitsOps.SampleZ(rec, stats, z, uF, Hidden, noiseScale, perFrameNoise, (uint)frameOffset);
+                }
 
-                    // Phase 2: 4-block reverse Flow (in-place on z)
+                void RecordPhase2(VulkanGraphRecorder rec)
+                {
                     for (int i = 3; i >= 0; i--)
                     {
                         var flow = _flows[i];
@@ -1009,44 +1005,117 @@ public sealed class VulkanSovits : ISovits, IVulkanMemoryTracked, IDisposable
                         RecordConv(rec, flow.Post, outBuf, fPostOut, fConvTmp, fPadded, uF);
                         VulkanSovitsOps.SubHalf(rec, z, fPostOut, uF, Hidden, 96);
                     }
+                }
 
-                    // Phase 3: Zero-copy GPU window slice (Hidden * 4 = 768 bytes = 3 * 256) + Decode
-                    var zWin = Sub(z, checked((ulong)winStartFrame * Hidden), checked((ulong)winFrames * Hidden));
-                    uint uWinF = (uint)winFrames;
-                    RecordConv(rec, _decPre, zWin, A, dummy, dummy, uWinF);
-                    RecordConv(rec, _decCond, ge1024Slice, cond, dummy, dummy, 1);
-                    VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
+                void RecordDecodeStage(VulkanGraphRecorder rec, int stage, ref int curF, ref int curC)
+                {
+                    var up = _ups[stage];
+                    int outFrames = checked(curF * up.Rate);
+                    int outCh = up.OutC;
+                    uint outCount = checked((uint)outFrames * (uint)outCh);
+                    VulkanVocoderOps.ConvT(rec, A, up.Weight, up.Bias, U,
+                        (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
+                        (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
 
-                    int curF = winFrames;
-                    int curC = DecChannels;
-                    for (int stage = 0; stage < 5; stage++)
+                    RecordResBlock(rec, _resblocks[stage * 3], U, A, temp, resAlt,
+                        (uint)outFrames, (uint)outCh);
+                    RecordResBlock(rec, _resblocks[stage * 3 + 1], U, B1, temp, resAlt,
+                        (uint)outFrames, (uint)outCh);
+                    VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
+                    RecordResBlock(rec, _resblocks[stage * 3 + 2], U, B1, temp, resAlt,
+                        (uint)outFrames, (uint)outCh);
+                    VulkanVocoderOps.AddScaleInPlace(rec, A, B1, outCount, 1f / 3f);
+
+                    curF = outFrames;
+                    curC = outCh;
+                }
+
+                if (priority == BatchPriority.High)
+                {
+                    _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
                     {
-                        var up = _ups[stage];
-                        int outFrames = checked(curF * up.Rate);
-                        int outCh = up.OutC;
-                        uint outCount = checked((uint)outFrames * (uint)outCh);
-                        VulkanVocoderOps.ConvT(rec, A, up.Weight, up.Bias, U,
-                            (uint)curF, (uint)outFrames, (uint)curC, (uint)outCh,
-                            (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
+                        RecordPhase1(rec);
+                        RecordPhase2(rec);
 
-                        RecordResBlock(rec, _resblocks[stage * 3], U, A, temp, resAlt,
-                            (uint)outFrames, (uint)outCh);
-                        RecordResBlock(rec, _resblocks[stage * 3 + 1], U, B1, temp, resAlt,
-                            (uint)outFrames, (uint)outCh);
-                        VulkanVocoderOps.AddInPlace(rec, A, B1, outCount);
-                        RecordResBlock(rec, _resblocks[stage * 3 + 2], U, B1, temp, resAlt,
-                            (uint)outFrames, (uint)outCh);
-                        VulkanVocoderOps.AddScaleInPlace(rec, A, B1, outCount, 1f / 3f);
+                        RecordConv(rec, _decPre, zWin, A, dummy, dummy, uWinF);
+                        RecordConv(rec, _decCond, ge1024Slice, cond, dummy, dummy, 1);
+                        VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
 
-                        curF = outFrames;
-                        curC = outCh;
+                        int curF = winFrames;
+                        int curC = DecChannels;
+                        for (int stage = 0; stage < 5; stage++)
+                            RecordDecodeStage(rec, stage, ref curF, ref curC);
+                        if (curF != outFramesFinal || curC != 24)
+                            throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
+                        RecordConv(rec, _decPost, A, dPostOut, dummy, dummy, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+                        _staging.Download(rec, dPostOut, outFramesFinal * 4);
+                    });
+                }
+                else
+                {
+                    // Normal-priority runs submit in bounded chunks at Phase 1, Phase 2, and decode
+                    // stage boundaries so High-priority streaming requests can preempt promptly.
+                    var lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                    int boundaryIndex = 0;
+                    void FinishChunkAndYieldIfNeeded(VulkanGraphRecorder rec)
+                    {
+                        rec.EndAndWait();
+                        OnStageChunkBoundary?.Invoke(boundaryIndex++);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (_runtime.Scheduler.HighQueueDepth > 0)
+                        {
+                            lease!.Dispose();
+                            lease = null;
+                            LastStageYieldCount++;
+                            lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                        }
+                        rec.Begin(cancellationToken);
                     }
-                    if (curF != outFramesFinal || curC != 24)
-                        throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
-                    RecordConv(rec, _decPost, A, dPostOut, dummy, dummy, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
 
-                    _staging.Download(rec, dPostOut, outFramesFinal * 4);
-                    rec.EndAndWait();
+                    try
+                    {
+                        var rec = _recorder;
+                        rec.Begin(cancellationToken);
+                        try
+                        {
+                            // Phase 1: enc_p + SampleZ -> z
+                            RecordPhase1(rec);
+                            FinishChunkAndYieldIfNeeded(rec);
+
+                            // Phase 2: 4-block reverse Flow (in-place on z)
+                            RecordPhase2(rec);
+                            FinishChunkAndYieldIfNeeded(rec);
+
+                            // Phase 3: Sliced Decode
+                            RecordConv(rec, _decPre, zWin, A, dummy, dummy, uWinF);
+                            RecordConv(rec, _decCond, ge1024Slice, cond, dummy, dummy, 1);
+                            VulkanSovitsOps.AddCond(rec, A, cond, uWinF, DecChannels);
+
+                            int curF = winFrames;
+                            int curC = DecChannels;
+                            for (int stage = 0; stage < 5; stage++)
+                            {
+                                RecordDecodeStage(rec, stage, ref curF, ref curC);
+                                if (stage < 4)
+                                    FinishChunkAndYieldIfNeeded(rec);
+                            }
+                            if (curF != outFramesFinal || curC != 24)
+                                throw new InvalidDataException($"SoVITS decoder length mismatch: frames={winFrames}, workFrames={curF}, channels={curC}");
+                            RecordConv(rec, _decPost, A, dPostOut, dummy, dummy, (uint)outFramesFinal, 0.01f, VulkanActivation.Tanh);
+
+                            _staging.Download(rec, dPostOut, outFramesFinal * 4);
+                            rec.EndAndWait();
+                        }
+                        catch
+                        {
+                            if (rec.IsRecording) rec.Abort();
+                            throw;
+                        }
+                    }
+                    finally
+                    {
+                        lease?.Dispose();
+                    }
                 }
 
                 _staging.ReadDownload(MemoryMarshal.AsBytes(audioOut.Slice(0, outFramesFinal)));
