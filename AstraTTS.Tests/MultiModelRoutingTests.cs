@@ -2323,5 +2323,596 @@ namespace AstraTTS.Tests
             Assert.NotNull(createdEngine);
             Assert.Equal(1, createdEngine!.DisposeCount);
         }
+
+        [Fact]
+        public async Task Router_MaxVramBudgetBytes_ConcurrentColdLoads_SerializeAndNeverOvershootBudget()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+            res.CreateModelDir("models_v2", "carol");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000; // fits 2 pools of 400 bytes each (800 <= 1000), not 3 (1200 > 1000)
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+            config.Avatars.Add(new Avatar { Id = "carol" });
+
+            int activeLoads = 0;
+            int maxConcurrentLoads = 0;
+            long liveVramBytes = 0;
+            long peakLiveVramBytes = 0;
+
+            void RecordMax(ref int target, int value)
+            {
+                int current;
+                while ((current = Volatile.Read(ref target)) < value)
+                {
+                    if (Interlocked.CompareExchange(ref target, value, current) == current)
+                        break;
+                }
+            }
+
+            void RecordMaxLong(ref long target, long value)
+            {
+                long current;
+                while ((current = Volatile.Read(ref target)) < value)
+                {
+                    if (Interlocked.CompareExchange(ref target, value, current) == current)
+                        break;
+                }
+            }
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    SamplingRate = cfg.RuntimeModelId == "carol" ? 48000 : 32000,
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 350, DeviceWorkspaceBytes: 50, HostKvCacheBytes: 100)
+                };
+                eng.OnLoad = async _ =>
+                {
+                    int concurrent = Interlocked.Increment(ref activeLoads);
+                    RecordMax(ref maxConcurrentLoads, concurrent);
+                    long live = Interlocked.Add(ref liveVramBytes, 400);
+                    RecordMaxLong(ref peakLiveVramBytes, live);
+                    try
+                    {
+                        await Task.Delay(25).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref activeLoads);
+                    }
+                };
+                eng.OnDispose = () => Interlocked.Add(ref liveVramBytes, -400);
+                return eng;
+            }, () => now = now.AddSeconds(1));
+
+            await router.InitializeAsync();
+
+            // Launch concurrent LeaseAsync and GetSamplingRateAsync calls for distinct unloaded models.
+            // Depending on scheduling, a waiting cold load may enter the gate while the prior pool is still
+            // actively leased (triggering a fast budget rejection) or after it becomes idle (triggering eviction).
+            // In all schedules, cold loads must serialize (maxConcurrentLoads == 1) and live VRAM must never overshoot.
+            int succeeded = 0;
+            int budgetRejected = 0;
+
+            async Task RunLeaseAsync(string avatarId)
+            {
+                try
+                {
+                    using var lease = await router.LeaseAsync(avatarId).ConfigureAwait(false);
+                    Interlocked.Increment(ref succeeded);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("VRAM budget", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref budgetRejected);
+                }
+            }
+
+            async Task RunSamplingRateAsync(string avatarId)
+            {
+                try
+                {
+                    int rate = await router.GetSamplingRateAsync(avatarId).ConfigureAwait(false);
+                    Assert.Equal(48000, rate);
+                    Interlocked.Increment(ref succeeded);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("VRAM budget", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref budgetRejected);
+                }
+            }
+
+            var tasks = new[]
+            {
+                Task.Run(() => RunLeaseAsync("alice")),
+                Task.Run(() => RunLeaseAsync("bob")),
+                Task.Run(() => RunSamplingRateAsync("carol"))
+            };
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.True(Volatile.Read(ref succeeded) >= 1, "At least one concurrent cold load should succeed.");
+            Assert.Equal(3, Volatile.Read(ref succeeded) + Volatile.Read(ref budgetRejected));
+            Assert.Equal(1, Volatile.Read(ref maxConcurrentLoads));
+            Assert.True(
+                Volatile.Read(ref peakLiveVramBytes) <= config.MaxVramBudgetBytes,
+                $"Peak live VRAM ({Volatile.Read(ref peakLiveVramBytes)}) exceeded MaxVramBudgetBytes ({config.MaxVramBudgetBytes}).");
+            Assert.True(router.PoolCount <= 2);
+        }
+
+        [Fact]
+        public async Task Router_MaxKvCacheBudgetBytes_ConcurrentColdLoads_SerializeAndNeverOvershootBudget()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+            res.CreateModelDir("models_v2", "carol");
+
+            var config = CreateConfig(res);
+            config.MaxKvCacheBudgetBytes = 250; // fits 2 pools of 100 bytes each, not 3
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+            config.Avatars.Add(new Avatar { Id = "carol" });
+
+            int activeLoads = 0;
+            int maxConcurrentLoads = 0;
+            long liveKvBytes = 0;
+            long peakLiveKvBytes = 0;
+
+            void RecordMax(ref int target, int value)
+            {
+                int current;
+                while ((current = Volatile.Read(ref target)) < value)
+                {
+                    if (Interlocked.CompareExchange(ref target, value, current) == current)
+                        break;
+                }
+            }
+
+            void RecordMaxLong(ref long target, long value)
+            {
+                long current;
+                while ((current = Volatile.Read(ref target)) < value)
+                {
+                    if (Interlocked.CompareExchange(ref target, value, current) == current)
+                        break;
+                }
+            }
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            using var router = new TtsModelPoolRouter(config, _ =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 0, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 100)
+                };
+                eng.OnLoad = async _ =>
+                {
+                    int concurrent = Interlocked.Increment(ref activeLoads);
+                    RecordMax(ref maxConcurrentLoads, concurrent);
+                    long live = Interlocked.Add(ref liveKvBytes, 100);
+                    RecordMaxLong(ref peakLiveKvBytes, live);
+                    try
+                    {
+                        await Task.Delay(25).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref activeLoads);
+                    }
+                };
+                eng.OnDispose = () => Interlocked.Add(ref liveKvBytes, -100);
+                return eng;
+            }, () => now = now.AddSeconds(1));
+
+            await router.InitializeAsync();
+
+            int succeeded = 0;
+            int budgetRejected = 0;
+
+            async Task RunLeaseAsync(string avatarId)
+            {
+                try
+                {
+                    using var lease = await router.LeaseAsync(avatarId).ConfigureAwait(false);
+                    Interlocked.Increment(ref succeeded);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("KV-cache budget", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref budgetRejected);
+                }
+            }
+
+            async Task RunSamplingRateAsync(string avatarId)
+            {
+                try
+                {
+                    await router.GetSamplingRateAsync(avatarId).ConfigureAwait(false);
+                    Interlocked.Increment(ref succeeded);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("KV-cache budget", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref budgetRejected);
+                }
+            }
+
+            var tasks = new[]
+            {
+                Task.Run(() => RunLeaseAsync("alice")),
+                Task.Run(() => RunSamplingRateAsync("bob")),
+                Task.Run(() => RunLeaseAsync("carol"))
+            };
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.True(Volatile.Read(ref succeeded) >= 1, "At least one concurrent cold load should succeed.");
+            Assert.Equal(3, Volatile.Read(ref succeeded) + Volatile.Read(ref budgetRejected));
+            Assert.Equal(1, Volatile.Read(ref maxConcurrentLoads));
+            Assert.True(
+                Volatile.Read(ref peakLiveKvBytes) <= config.MaxKvCacheBudgetBytes,
+                $"Peak live KV cache ({Volatile.Read(ref peakLiveKvBytes)}) exceeded MaxKvCacheBudgetBytes ({config.MaxKvCacheBudgetBytes}).");
+            Assert.True(router.PoolCount <= 2);
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_DrainsEvictedVictimsSynchronouslyBeforeIncomingInitialize()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000; // fits 2 pools of 400 bytes each
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+
+            var events = new ConcurrentQueue<string>();
+            var aliceDisposeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var allowAliceDisposeFinish = new ManualResetEventSlim(false);
+            var bobLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var engines = new ConcurrentDictionary<string, FakeEngine>(StringComparer.Ordinal);
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                string id = cfg.RuntimeModelId!;
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (id == "alice")
+                {
+                    eng.OnDispose = () =>
+                    {
+                        events.Enqueue("alice:dispose-start");
+                        aliceDisposeStarted.TrySetResult();
+                        Assert.True(allowAliceDisposeFinish.Wait(TimeSpan.FromSeconds(5)));
+                        events.Enqueue("alice:dispose-end");
+                    };
+                }
+                else if (id == "bob")
+                {
+                    eng.OnLoad = _ =>
+                    {
+                        events.Enqueue("bob:load-start");
+                        bobLoadStarted.TrySetResult();
+                        Assert.Equal(1, engines["alice"].DisposeCount);
+                        return Task.CompletedTask;
+                    };
+                }
+                engines[id] = eng;
+                return eng;
+            }, () => now);
+
+            await router.InitializeAsync();
+            now = now.AddSeconds(1);
+            using (await router.LeaseAsync("alice")) { }
+
+            now = now.AddSeconds(1);
+            var bobLeaseTask = router.LeaseAsync("bob");
+
+            // Wait until alice's disposal has started in AsyncDisposalQueue.
+            await aliceDisposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // While alice's Dispose() is still blocked, bob MUST NOT have started LoadAsync yet.
+            await Task.Delay(50);
+            Assert.False(bobLoadStarted.Task.IsCompleted, "Incoming pool LoadAsync started before evicted victim finished Dispose().");
+
+            // Allow alice's Dispose() to finish; bob should now proceed and complete.
+            allowAliceDisposeFinish.Set();
+            using (await bobLeaseTask.WaitAsync(TimeSpan.FromSeconds(5))) { }
+
+            Assert.Equal(
+                new[] { "alice:dispose-start", "alice:dispose-end", "bob:load-start" },
+                events.ToArray());
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_WarmPoolRequestsBypassColdLoadGate()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+
+            var aliceLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAliceLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    SamplingRate = 32000,
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (cfg.RuntimeModelId == "alice")
+                {
+                    eng.OnLoad = async _ =>
+                    {
+                        aliceLoadStarted.TrySetResult();
+                        await releaseAliceLoad.Task.ConfigureAwait(false);
+                    };
+                }
+                return eng;
+            });
+
+            await router.InitializeAsync();
+
+            // Start a cold load for alice that holds the cold-load admission gate.
+            var aliceTask = router.LeaseAsync("alice");
+            await aliceLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Warm requests for default must bypass the cold-load gate and complete immediately.
+            int warmRate = await router.GetSamplingRateAsync("default").WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(32000, warmRate);
+            using (var warmLease = await router.LeaseAsync("default").WaitAsync(TimeSpan.FromSeconds(2)))
+            {
+                Assert.NotNull(warmLease.Engine);
+            }
+
+            Assert.False(aliceTask.IsCompleted);
+
+            releaseAliceLoad.SetResult();
+            using (await aliceTask.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_BurstForSameUnloadedModel_InitializesOnceAndReusesWarmSlot()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+
+            var aliceLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAliceLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int aliceLoadCount = 0;
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (cfg.RuntimeModelId == "alice")
+                {
+                    eng.OnLoad = async _ =>
+                    {
+                        Interlocked.Increment(ref aliceLoadCount);
+                        aliceLoadStarted.TrySetResult();
+                        await releaseAliceLoad.Task.ConfigureAwait(false);
+                    };
+                }
+                return eng;
+            });
+
+            await router.InitializeAsync();
+
+            var waiters = Enumerable.Range(0, 5)
+                .Select(_ => Task.Run(async () =>
+                {
+                    using var lease = await router.LeaseAsync("alice").ConfigureAwait(false);
+                }))
+                .ToArray();
+
+            await aliceLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            releaseAliceLoad.SetResult();
+
+            await Task.WhenAll(waiters).WaitAsync(TimeSpan.FromSeconds(5));
+
+            // PoolCapacity=2 with ReuseMemory=false creates 2 engine instances in one pool, or with default ReuseMemory=true creates 1 template.
+            // Either way, only one pool initialization ran for v2:alice.
+            Assert.Equal(2, router.PoolCount);
+            Assert.Equal(new[] { "v2:alice", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+            int expectedLoadsPerInit = config.ReuseMemory ? 1 : config.PoolCapacity;
+            Assert.Equal(expectedLoadsPerInit, Volatile.Read(ref aliceLoadCount));
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_CanceledWaiterOnGate_ThrowsOperationCanceledWithoutLeakingGateOrCorruptingPools()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+            res.CreateModelDir("models_v2", "carol");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+            config.Avatars.Add(new Avatar { Id = "carol" });
+
+            var aliceLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAliceLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int bobLoadCount = 0;
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (cfg.RuntimeModelId == "alice")
+                {
+                    eng.OnLoad = async _ =>
+                    {
+                        aliceLoadStarted.TrySetResult();
+                        await releaseAliceLoad.Task.ConfigureAwait(false);
+                    };
+                }
+                else if (cfg.RuntimeModelId == "bob")
+                {
+                    eng.OnLoad = _ =>
+                    {
+                        Interlocked.Increment(ref bobLoadCount);
+                        return Task.CompletedTask;
+                    };
+                }
+                return eng;
+            });
+
+            await router.InitializeAsync();
+
+            // Hold the cold-load gate with alice.
+            var aliceTask = router.LeaseAsync("alice");
+            await aliceLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Queue bob on the cold-load gate and cancel bob while waiting.
+            using var bobCts = new CancellationTokenSource();
+            var bobTask = router.LeaseAsync("bob", bobCts.Token);
+            await Task.Delay(30);
+            bobCts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bobTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // Release alice and verify pools are intact and bob never loaded.
+            releaseAliceLoad.SetResult();
+            using (await aliceTask.WaitAsync(TimeSpan.FromSeconds(5))) { }
+
+            Assert.Equal(0, Volatile.Read(ref bobLoadCount));
+            Assert.Equal(new[] { "v2:alice", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+
+            // Subsequent cold load (carol) must acquire the gate cleanly, proving no semaphore leak.
+            using (await router.LeaseAsync("carol").WaitAsync(TimeSpan.FromSeconds(5))) { }
+            Assert.Equal(new[] { "v2:carol", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_InitializeAsyncParticipatesInColdLoadGate()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+
+            var defaultLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDefaultLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var aliceLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (cfg.RuntimeModelId == "default")
+                {
+                    eng.OnLoad = async _ =>
+                    {
+                        defaultLoadStarted.TrySetResult();
+                        await releaseDefaultLoad.Task.ConfigureAwait(false);
+                    };
+                }
+                else if (cfg.RuntimeModelId == "alice")
+                {
+                    eng.OnLoad = _ =>
+                    {
+                        aliceLoadStarted.TrySetResult();
+                        return Task.CompletedTask;
+                    };
+                }
+                return eng;
+            });
+
+            // Start InitializeAsync (startup pre-warm) and race an early LeaseAsync("alice") against it.
+            var initTask = router.InitializeAsync();
+            await defaultLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var aliceTask = router.LeaseAsync("alice");
+
+            // While default is still initializing inside the cold-load gate, alice must wait.
+            await Task.Delay(50);
+            Assert.False(aliceLoadStarted.Task.IsCompleted, "Early LeaseAsync raced ahead of InitializeAsync while budget gate was held.");
+
+            releaseDefaultLoad.SetResult();
+            await initTask.WaitAsync(TimeSpan.FromSeconds(5));
+            using (await aliceTask.WaitAsync(TimeSpan.FromSeconds(5))) { }
+
+            Assert.Equal(new[] { "v2:alice", "v2:default" }, router.ModelKeys.OrderBy(k => k).ToArray());
+        }
+
+        [Fact]
+        public async Task Router_BudgetColdLoad_DisposeWhileWaiterQueuedOnGate_ThrowsObjectDisposedCleanly()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            res.CreateModelDir("models_v2", "alice");
+            res.CreateModelDir("models_v2", "bob");
+
+            var config = CreateConfig(res);
+            config.MaxVramBudgetBytes = 1000;
+            config.Avatars.Add(new Avatar { Id = "alice" });
+            config.Avatars.Add(new Avatar { Id = "bob" });
+
+            var aliceLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var router = new TtsModelPoolRouter(config, cfg =>
+            {
+                var eng = new FakeEngine
+                {
+                    MemoryUsage = new EngineMemoryUsage(DeviceWeightBytes: 400, DeviceWorkspaceBytes: 0, HostKvCacheBytes: 0)
+                };
+                if (cfg.RuntimeModelId == "alice")
+                {
+                    eng.OnLoadWithToken = async (_, ct) =>
+                    {
+                        aliceLoadStarted.TrySetResult();
+                        await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                    };
+                }
+                return eng;
+            });
+
+            await router.InitializeAsync();
+
+            var aliceTask = router.LeaseAsync("alice");
+            await aliceLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var bobTask = router.LeaseAsync("bob");
+            await Task.Delay(30);
+
+            router.Dispose();
+
+            await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => aliceTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => bobTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
     }
 }
