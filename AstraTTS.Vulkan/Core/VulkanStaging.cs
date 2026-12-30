@@ -63,6 +63,7 @@ public sealed unsafe class VulkanStaging : IDisposable
     private readonly List<PendingCopy> _pendingDownloads = new();
     private readonly List<(IntPtr BasePtr, ulong Offset, int Size)> _downloads = new();
     private readonly List<(VulkanBuffer Buffer, IntPtr Ptr)> _retired = new();
+    private readonly List<(VulkanBuffer Buffer, IntPtr Ptr)> _retiredDownloads = new();
     private bool _disposed;
 
     public int UploadBarrierCount { get; private set; }
@@ -108,11 +109,16 @@ public sealed unsafe class VulkanStaging : IDisposable
         for (int i = 0; i < _retired.Count; i++)
             DisposeBuffer(_retired[i].Buffer, _retired[i].Ptr);
         _retired.Clear();
+        for (int i = 0; i < _retiredDownloads.Count; i++)
+            DisposeBuffer(_retiredDownloads[i].Buffer, _retiredDownloads[i].Ptr);
+        _retiredDownloads.Clear();
     }
 
     /// <summary>
-    /// Transfers any retired staging buffers onto <paramref name="slot"/> so they are freed
-    /// only after that slot's fence signals.
+    /// Transfers any retired upload staging buffers onto <paramref name="slot"/> so they are
+    /// freed only after that slot's fence signals. Retired download buffers must stay alive
+    /// until the caller has read the corresponding <see cref="ReadDownload"/> entries, so they
+    /// are intentionally kept out of the slot retirement queue.
     /// </summary>
     internal void AttachRetiredTo(VulkanCommandSlot? slot)
     {
@@ -125,7 +131,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         _retired.Clear();
     }
 
-    internal int RetiredCount => _retired.Count;
+    internal int RetiredCount => _retired.Count + _retiredDownloads.Count;
 
     public void Begin(ulong reserveUploadBytes = 0, ulong reserveDownloadBytes = 0)
     {
@@ -235,7 +241,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         }
         if (_down != null)
         {
-            if (_downBound) _retired.Add((_down, (IntPtr)_downPtr));
+            if (_downBound) _retiredDownloads.Add((_down, (IntPtr)_downPtr));
             else DisposeBuffer(_down, (IntPtr)_downPtr);
         }
         _down = newBuf;

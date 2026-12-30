@@ -200,9 +200,12 @@ namespace AstraTTS.Tests
             Assert.NotNull(activeSlot);
             staging.Begin();
             staging.BeginUploads();
-            staging.Upload(rec, new VulkanBufferSlice(dst, 0, (ulong)(small.Length * sizeof(float))),
+            ulong smallBytes = (ulong)(small.Length * sizeof(float));
+            ulong bigOffset = 64UL << 10;
+            ulong bigBytes = (ulong)(big.Length * sizeof(float));
+            staging.Upload(rec, new VulkanBufferSlice(dst, 0, smallBytes),
                 MemoryMarshal.AsBytes(small.AsSpan()));
-            staging.Upload(rec, new VulkanBufferSlice(dst, 0, (ulong)(big.Length * sizeof(float))),
+            staging.Upload(rec, new VulkanBufferSlice(dst, bigOffset, bigBytes),
                 MemoryMarshal.AsBytes(big.AsSpan()));
             Assert.Equal(1, staging.RetiredCount);
             staging.FlushUploads(rec);
@@ -213,11 +216,93 @@ namespace AstraTTS.Tests
             sub.Wait();
             Assert.Equal(0, activeSlot.RetiredCount);
 
-            var readbackBytes = new byte[big.Length * sizeof(float)];
-            dst.Download(readbackBytes, 0);
+            // Both the retired 1 MiB staging buffer (small payload) and the grown 2 MiB buffer (big payload)
+            // must remain valid until the slot fence signals.
+            var smallReadbackBytes = new byte[smallBytes];
+            dst.Download(smallReadbackBytes, 0);
+            var smallReadback = new float[small.Length];
+            MemoryMarshal.Cast<byte, float>(smallReadbackBytes).CopyTo(smallReadback);
+            Assert.Equal(small, smallReadback);
+
+            var readbackBytes = new byte[bigBytes];
+            dst.Download(readbackBytes, bigOffset);
             var readback = new float[big.Length];
             MemoryMarshal.Cast<byte, float>(readbackBytes).CopyTo(readback);
             Assert.Equal(big, readback);
+        }
+
+        [SkippableFact]
+        public void PreRecordSlotGate_LeavesAtLeastOneSlotForSchedulerHolder()
+        {
+            using var runtime = TryCreateRuntime();
+            var ctx = runtime.Context;
+            if (ctx.CommandSlotCount <= 1)
+                return;
+
+            int preRecordPermits = ctx.CommandSlotCount - 1;
+            var leases = new List<VulkanCommandSlotLease>();
+            try
+            {
+                for (int i = 0; i < preRecordPermits; i++)
+                {
+                    Assert.True(ctx.TryAcquirePreRecordCommandSlot(out var lease));
+                    leases.Add(lease!);
+                }
+                Assert.False(ctx.TryAcquirePreRecordCommandSlot(out _));
+
+                // The remaining slot is still available to the scheduler holder (Normal path).
+                using (var normal = ctx.AcquireCommandSlot())
+                    Assert.NotNull(normal);
+
+                leases[0].Dispose();
+                leases.RemoveAt(0);
+                Assert.True(ctx.TryAcquirePreRecordCommandSlot(out var reacquired));
+                leases.Add(reacquired!);
+            }
+            finally
+            {
+                foreach (var lease in leases) lease.Dispose();
+            }
+        }
+
+        [SkippableFact]
+        public void DownloadStagingGrowth_RetainsRetiredDownloadBufferUntilReadDownload()
+        {
+            using var runtime = TryCreateRuntime();
+            var ctx = runtime.Context;
+            using var staging = new VulkanStaging(ctx);
+            using var src = CreateStorage(ctx, 4UL << 20);
+
+            var small = RandomArray(1024, 401);
+            var big = RandomArray(300 * 1024, 402);
+            ulong smallBytes = (ulong)(small.Length * sizeof(float));
+            ulong bigOffset = 64UL << 10;
+            ulong bigBytes = (ulong)(big.Length * sizeof(float));
+            src.Upload(MemoryMarshal.AsBytes(small.AsSpan()), 0);
+            src.Upload(MemoryMarshal.AsBytes(big.AsSpan()), bigOffset);
+
+            var rec = new VulkanGraphRecorder(ctx, runtime.Ops);
+            rec.Begin();
+            staging.Begin();
+            staging.BeginDownloads();
+            staging.Download(rec, new VulkanBufferSlice(src, 0, smallBytes), (int)smallBytes);
+            staging.Download(rec, new VulkanBufferSlice(src, bigOffset, bigBytes), (int)bigBytes);
+            Assert.Equal(1, staging.RetiredCount);
+            staging.FlushDownloads(rec);
+            Assert.Equal(1, staging.RetiredCount); // Download retirement stays host-side until ReadDownload.
+            rec.EndAndWait();
+
+            var gotSmallBytes = new byte[smallBytes];
+            staging.ReadDownload(gotSmallBytes, 0);
+            var gotSmall = new float[small.Length];
+            MemoryMarshal.Cast<byte, float>(gotSmallBytes).CopyTo(gotSmall);
+            Assert.Equal(small, gotSmall);
+
+            var gotBigBytes = new byte[bigBytes];
+            staging.ReadDownload(gotBigBytes, 1);
+            var gotBig = new float[big.Length];
+            MemoryMarshal.Cast<byte, float>(gotBigBytes).CopyTo(gotBig);
+            Assert.Equal(big, gotBig);
         }
 
         [SkippableFact]
@@ -517,6 +602,11 @@ namespace AstraTTS.Tests
                     frames, promptLen, steps, cfg, melCh, stepSize, CancellationToken.None, BatchPriority.High);
                 Assert.True(MaxAbsDiff(cpuLoopOut, engineOut) < 1e-4f,
                     $"InferenceEngineV2 GPU ODE diverged from per-step CPU Euler loop: maxDiff={MaxAbsDiff(cpuLoopOut, engineOut)}");
+
+                // ODE time buffer + workspace must be accounted for and fully released by TrimWorkspace(0).
+                Assert.True(cfm.DeviceWorkspaceBytes > 0);
+                Assert.True(cfm.TrimWorkspace(0));
+                Assert.Equal(0L, cfm.DeviceWorkspaceBytes);
             }
             finally
             {

@@ -235,11 +235,15 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
     private int _wsMaxFrames;
     private VulkanBufferSlice _bMeta, _bStatic, _bMod, _bModOut, _bTimeIn, _bTimeH, _bTimeEmb;
     private int _wsMaxBatchFrames;
+    private int _wsBelowThresholdStreak;
+    private int _batchWsBelowThresholdStreak;
     private VulkanArenaUploadBatch? _uploadBatch;
     private bool _disposed;
 
     internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 192UL << 20;
     internal ulong WorkspaceTrimTargetBytes { get; set; } = 96UL << 20;
+    internal ulong? WorkspaceOutlierCeilingBytes { get; set; }
+    internal int WorkspaceTrimHysteresisCalls { get; set; } = 8;
 
     public string ComputeBackend => _useFp16 ? "Vulkan FP16-mixed" : "Vulkan F32";
 
@@ -257,6 +261,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 var slot = _staticSlots[i];
                 if (slot != null) total += (long)slot.AllocationSize;
             }
+            if (_odeTimeBuffer != null) total += (long)_odeTimeBuffer.AllocationSize;
+            if (_batchStaticCache != null) total += _batchStaticCache.DeviceBytes;
             return total;
         }
     }
@@ -721,6 +727,14 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
     private void InvalidateBatchStaticCache()
     {
         _batchStaticCache?.InvalidateBStaticLayout();
+    }
+
+    private bool ReleaseBatchStaticCache()
+    {
+        if (_batchStaticCache == null || _batchStaticCache.DeviceBytes == 0)
+            return false;
+        _batchStaticCache.ReleaseBuffers();
+        return true;
     }
 
     private void RecordLinearF32(VulkanGraphRecorder rec, VulkanBufferSlice a, VulkanBufferSlice b,
@@ -1298,7 +1312,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 }
 
                 new ReadOnlySpan<float>(_downloadPtr, melElems).CopyTo(velT.AsSpan(0, melElems));
-                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                if (TryTrimWorkspaceAfterCall(_workspace, ref _wsBelowThresholdStreak))
                     _wsMaxFrames = 0;
             }
 
@@ -1639,9 +1653,9 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 _batchStaticCache.CommitBatch(inputs, staticPlan);
 
                 new ReadOnlySpan<float>(_downloadPtr, melElems).CopyTo(velT.AsSpan(0, melElems));
-                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                if (TryTrimWorkspaceAfterCall(_workspace, ref _wsBelowThresholdStreak))
                     _wsMaxFrames = 0;
-                if (_batchWorkspace != null && _batchWorkspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                if (_batchWorkspace != null && TryTrimWorkspaceAfterCall(_batchWorkspace, ref _batchWsBelowThresholdStreak))
                 {
                     _wsMaxBatchFrames = 0;
                     InvalidateBatchStaticCache();
@@ -2367,9 +2381,9 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 }
 
                 new ReadOnlySpan<float>(_downloadPtr, singleMelElems).CopyTo(outT.AsSpan(0, singleMelElems));
-                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                if (TryTrimWorkspaceAfterCall(_workspace, ref _wsBelowThresholdStreak))
                     _wsMaxFrames = 0;
-                if (_batchWorkspace != null && _batchWorkspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                if (_batchWorkspace != null && TryTrimWorkspaceAfterCall(_batchWorkspace, ref _batchWsBelowThresholdStreak))
                 {
                     _wsMaxBatchFrames = 0;
                     InvalidateBatchStaticCache();
@@ -2424,10 +2438,47 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
         }
     }
 
+    private bool TryTrimWorkspaceAfterCall(VulkanArena arena, ref int belowThresholdStreak)
+    {
+        ulong capacity = arena.Capacity;
+        ulong threshold = Math.Max(WorkspaceHighWaterThresholdBytes, WorkspaceTrimTargetBytes);
+        if (capacity <= threshold)
+        {
+            belowThresholdStreak = 0;
+            return false;
+        }
+
+        ulong outlierCeiling = WorkspaceOutlierCeilingBytes
+            ?? (threshold <= ulong.MaxValue / 2 ? threshold * 2 : ulong.MaxValue);
+        if (capacity > outlierCeiling)
+        {
+            belowThresholdStreak = 0;
+            return arena.Trim(WorkspaceTrimTargetBytes, threshold);
+        }
+
+        if (arena.Used <= threshold)
+        {
+            belowThresholdStreak++;
+            int required = Math.Max(1, WorkspaceTrimHysteresisCalls);
+            if (belowThresholdStreak >= required)
+            {
+                belowThresholdStreak = 0;
+                return arena.Trim(WorkspaceTrimTargetBytes, threshold);
+            }
+        }
+        else
+        {
+            belowThresholdStreak = 0;
+        }
+        return false;
+    }
+
     private bool TrimWorkspaceLocked(ulong targetCapacityBytes)
     {
         if (_disposed) return false;
         bool trimmed = false;
+        _wsBelowThresholdStreak = 0;
+        _batchWsBelowThresholdStreak = 0;
         if (_workspace != null && _workspace.Trim(targetCapacityBytes))
         {
             _wsMaxFrames = 0;
@@ -2459,6 +2510,8 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 _odeTimeMaxSteps = 0;
                 trimmed = true;
             }
+            if (ReleaseBatchStaticCache())
+                trimmed = true;
         }
         return trimmed;
     }
@@ -2580,6 +2633,35 @@ internal sealed class StaticCondLruCache<TBuffer> : IDisposable where TBuffer : 
     }
 
     public int Capacity => _entries.Length;
+
+    public long DeviceBytes
+    {
+        get
+        {
+            long total = 0;
+            for (int i = 0; i < _entries.Length; i++)
+            {
+                var buf = _entries[i].Buffer;
+                if (buf != null) total += (long)_getSize(buf);
+            }
+            return total;
+        }
+    }
+
+    /// <summary>Disposes all cached device buffers while keeping the cache reusable.</summary>
+    public void ReleaseBuffers()
+    {
+        InvalidateBStaticLayout();
+        for (int i = 0; i < _entries.Length; i++)
+        {
+            var buf = _entries[i].Buffer;
+            _entries[i].Buffer = null;
+            _entries[i].CondRef = null;
+            _entries[i].Frames = 0;
+            _entries[i].LastUsedTick = 0;
+            try { buf?.Dispose(); } catch { }
+        }
+    }
 
     public void InvalidateBStaticLayout()
     {
@@ -2758,14 +2840,6 @@ internal sealed class StaticCondLruCache<TBuffer> : IDisposable where TBuffer : 
     {
         if (_disposed) return;
         _disposed = true;
-        InvalidateBStaticLayout();
-        for (int i = 0; i < _entries.Length; i++)
-        {
-            var buf = _entries[i].Buffer;
-            _entries[i].Buffer = null;
-            _entries[i].CondRef = null;
-            _entries[i].Frames = 0;
-            try { buf?.Dispose(); } catch { }
-        }
+        ReleaseBuffers();
     }
 }

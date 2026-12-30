@@ -262,7 +262,7 @@ public sealed class VulkanGraphRecorder
         CancellationToken cancellationToken,
         Action<VulkanGraphRecorder> record)
     {
-        if (priority == BatchPriority.High && Context != null && Context.TryAcquireCommandSlot(out var preSlot))
+        if (priority == BatchPriority.High && Context != null && Context.TryAcquirePreRecordCommandSlot(out var preSlot))
         {
             BeginWithSlot(preSlot!);
             try

@@ -44,6 +44,7 @@ public sealed unsafe class VulkanContext : IDisposable
     private readonly object _slotPoolLock = new();
     private readonly Queue<VulkanCommandSlot> _freeSlots = new();
     private SemaphoreSlim? _slotSemaphore;
+    private SemaphoreSlim? _preRecordSlotGate;
     private bool _disposed;
 
     private VulkanContext() { }
@@ -378,6 +379,7 @@ public sealed unsafe class VulkanContext : IDisposable
                 _freeSlots.Enqueue(slots[i]);
         }
         _slotSemaphore = new SemaphoreSlim(slots.Length, slots.Length);
+        _preRecordSlotGate = slots.Length > 1 ? new SemaphoreSlim(slots.Length - 1, slots.Length - 1) : null;
     }
 
     internal static (VkPhysicalDeviceVulkan11Features Vulkan11, VkPhysicalDeviceVulkan12Features Vulkan12)
@@ -559,6 +561,9 @@ public sealed unsafe class VulkanContext : IDisposable
     }
 
     public bool TryAcquireCommandSlot(out VulkanCommandSlotLease? lease)
+        => TryAcquireCommandSlotCore(null, out lease);
+
+    private bool TryAcquireCommandSlotCore(SemaphoreSlim? preRecordGate, out VulkanCommandSlotLease? lease)
     {
         lease = null;
         if (_disposed) return false;
@@ -575,15 +580,44 @@ public sealed unsafe class VulkanContext : IDisposable
             }
             slot = _freeSlots.Dequeue();
         }
-        lease = new VulkanCommandSlotLease(this, slot);
+        lease = new VulkanCommandSlotLease(this, slot, preRecordGate);
         return true;
     }
 
-    internal void ReleaseCommandSlot(VulkanCommandSlot slot)
+    /// <summary>
+    /// Reserves a command slot for High-priority CPU pre-recording while leaving at least one
+    /// slot free for the thread that holds (or next acquires) the execution scheduler. This
+    /// prevents an AB-BA deadlock between slot leases and the scheduler lease.
+    /// </summary>
+    internal bool TryAcquirePreRecordCommandSlot(out VulkanCommandSlotLease? lease)
+    {
+        lease = null;
+        var gate = _preRecordSlotGate;
+        if (gate == null || _disposed) return false;
+        if (!gate.Wait(0)) return false;
+
+        if (!TryAcquireCommandSlotCore(gate, out lease))
+        {
+            gate.Release();
+            return false;
+        }
+        return true;
+    }
+
+    internal bool ReleaseCommandSlot(VulkanCommandSlot slot)
     {
         if (slot.IsInFlight && !_disposed && Device.IsNotNull)
         {
-            try { WaitForSlot(slot); } catch { }
+            try
+            {
+                WaitForSlot(slot);
+            }
+            catch
+            {
+                // Do not recycle a slot whose fence did not signal (timeout / device lost):
+                // reusing its command buffer/fence would be undefined behavior.
+                return false;
+            }
         }
         else
         {
@@ -591,10 +625,11 @@ public sealed unsafe class VulkanContext : IDisposable
         }
         lock (_slotPoolLock)
         {
-            if (_disposed) return;
+            if (_disposed) return false;
             _freeSlots.Enqueue(slot);
         }
         try { _slotSemaphore?.Release(); } catch (ObjectDisposedException) { }
+        return true;
     }
 
     public void ResetAndBeginCommandBuffer(VulkanCommandSlot slot)
@@ -766,6 +801,8 @@ public sealed unsafe class VulkanContext : IDisposable
         catch { }
         try { _slotSemaphore?.Dispose(); } catch { }
         _slotSemaphore = null;
+        try { _preRecordSlotGate?.Dispose(); } catch { }
+        _preRecordSlotGate = null;
         try
         {
             if (Instance.IsNotNull) InstanceApi?.vkDestroyInstance();

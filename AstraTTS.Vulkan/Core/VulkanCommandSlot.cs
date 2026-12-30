@@ -1,3 +1,4 @@
+using System.Threading;
 using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
@@ -83,11 +84,13 @@ public sealed class VulkanCommandSlotLease : IDisposable
 {
     private VulkanContext? _context;
     private VulkanCommandSlot? _slot;
+    private readonly SemaphoreSlim? _preRecordGate;
 
-    internal VulkanCommandSlotLease(VulkanContext context, VulkanCommandSlot slot)
+    internal VulkanCommandSlotLease(VulkanContext context, VulkanCommandSlot slot, SemaphoreSlim? preRecordGate = null)
     {
         _context = context;
         _slot = slot;
+        _preRecordGate = preRecordGate;
     }
 
     public VulkanCommandSlot Slot => _slot ?? throw new ObjectDisposedException(nameof(VulkanCommandSlotLease));
@@ -98,7 +101,8 @@ public sealed class VulkanCommandSlotLease : IDisposable
         var slot = Interlocked.Exchange(ref _slot, null);
         if (context != null && slot != null)
         {
-            context.ReleaseCommandSlot(slot);
+            if (context.ReleaseCommandSlot(slot))
+                _preRecordGate?.Release();
         }
     }
 }
