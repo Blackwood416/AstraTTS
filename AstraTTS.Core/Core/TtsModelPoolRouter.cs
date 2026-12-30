@@ -61,9 +61,14 @@ namespace AstraTTS.Core.Core
         private readonly object _gate = new();
         private readonly Dictionary<string, PoolSlot> _pools = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource _shutdownCts = new();
+        private readonly SemaphoreSlim _coldLoadGate = new(1, 1);
         private int _activeTrims;
         private TaskCompletionSource? _trimsDrainedTcs;
+        private int _activeColdLoadOps;
+        private TaskCompletionSource? _coldLoadDrainedTcs;
         private bool _disposed;
+
+        private bool HasMemoryBudget => _config.MaxVramBudgetBytes > 0 || _config.MaxKvCacheBudgetBytes > 0;
 
         internal TimeSpan IdleTrimThreshold { get; set; } = DefaultIdleTrimInterval;
         internal Func<(string Key, string ModelId, bool UseEngineV2), EngineMemoryUsage>? IncomingMemoryEstimator { get; set; }
@@ -267,15 +272,8 @@ namespace AstraTTS.Core.Core
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
             var route = ResolveRoute(null);
-            var slot = AcquireSlot(route);
-            try
-            {
-                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                ReleaseSlot(slot);
-            }
+            var slot = await AcquireAndEnsureInitializedSlotAsync(route, cancellationToken).ConfigureAwait(false);
+            ReleaseSlot(slot);
         }
 
         /// <summary>
@@ -321,10 +319,9 @@ namespace AstraTTS.Core.Core
                 }
 
                 var route = ResolveRoute(avatarId);
-                var slot = AcquireSlot(route);
+                var slot = await AcquireAndEnsureInitializedSlotAsync(route, cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
                     return await slot.Pool.LeaseWithDeferredCapAsync(priority, deferredCap, cancellationToken).ConfigureAwait(false);
                 }
                 finally
@@ -357,10 +354,9 @@ namespace AstraTTS.Core.Core
                 // 忽略并发裁剪/销毁竞态；若当前路由器已销毁，后续 AcquireSlot 会抛出 ObjectDisposedException。
             }
             var route = ResolveRoute(avatarId);
-            var slot = AcquireSlot(route);
+            var slot = await AcquireAndEnsureInitializedSlotAsync(route, cancellationToken).ConfigureAwait(false);
             try
             {
-                await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
                 return slot.Pool.SamplingRate;
             }
             finally
@@ -597,7 +593,182 @@ namespace AstraTTS.Core.Core
         private static string BuildRouteKey(bool useV2, string modelId)
             => $"{(useV2 ? "v2" : "v1")}:{modelId}";
 
-        private PoolSlot AcquireSlot((string Key, string ModelId, bool UseEngineV2) route)
+        private bool TryAcquireWarmSlot(string routeKey, out PoolSlot? slot)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+
+                if (_pools.TryGetValue(routeKey, out var existing)
+                    && !existing.Evicted
+                    && existing.Initialized
+                    && existing.InitError == null
+                    && existing.Pool.IsInitialized)
+                {
+                    existing.InUse++;
+                    existing.LastUsedUtc = _utcNow();
+                    slot = existing;
+                    return true;
+                }
+            }
+
+            slot = null;
+            return false;
+        }
+
+        private async Task<PoolSlot> AcquireAndEnsureInitializedSlotAsync(
+            (string Key, string ModelId, bool UseEngineV2) route,
+            CancellationToken cancellationToken)
+        {
+            if (!HasMemoryBudget)
+            {
+                var unbudgetedSlot = AcquireSlot(route, out _);
+                try
+                {
+                    await EnsureInitializedAsync(unbudgetedSlot, cancellationToken).ConfigureAwait(false);
+                    return unbudgetedSlot;
+                }
+                catch
+                {
+                    ReleaseAndCleanupUnstartedSlot(unbudgetedSlot);
+                    throw;
+                }
+            }
+
+            // Warm hits bypass the cold-load admission gate completely so active inference is never blocked.
+            if (TryAcquireWarmSlot(route.Key, out var warmSlot))
+                return warmSlot!;
+
+            lock (_gate)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+                _activeColdLoadOps++;
+            }
+
+            try
+            {
+                using var linkedCts = cancellationToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token)
+                    : null;
+                var waitToken = linkedCts?.Token ?? _shutdownCts.Token;
+
+                bool gateAcquired = false;
+                try
+                {
+                    try
+                    {
+                        await _coldLoadGate.WaitAsync(waitToken).ConfigureAwait(false);
+                        gateAcquired = true;
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && _shutdownCts.IsCancellationRequested)
+                    {
+                        throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+                    }
+
+                    ThrowIfDisposed();
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    // Re-check _pools inside the gate: an earlier waiter may have already initialized this model.
+                    if (TryAcquireWarmSlot(route.Key, out var existingWarmSlot))
+                        return existingWarmSlot!;
+
+                    // Wait for any lingering background initialization left behind by a previously canceled caller
+                    // so budget accounting sees exact post-initialization GetMemoryUsage() values.
+                    await WaitForInFlightInitializationsAsync(waitToken, cancellationToken).ConfigureAwait(false);
+
+                    if (TryAcquireWarmSlot(route.Key, out existingWarmSlot))
+                        return existingWarmSlot!;
+
+                    // Drain any pending background disposals before budget evaluation.
+                    await WaitForDisposalsAsync(waitToken, cancellationToken).ConfigureAwait(false);
+
+                    var slot = AcquireSlot(route, out bool evictedAny);
+                    try
+                    {
+                        // Synchronously drain any evicted victims (or concurrent idle evictions) before allocating new memory.
+                        if (evictedAny || _disposalQueue.PendingCount > 0)
+                            await WaitForDisposalsAsync(waitToken, cancellationToken).ConfigureAwait(false);
+
+                        await EnsureInitializedAsync(slot, cancellationToken).ConfigureAwait(false);
+                        return slot;
+                    }
+                    catch
+                    {
+                        ReleaseAndCleanupUnstartedSlot(slot);
+                        throw;
+                    }
+                }
+                finally
+                {
+                    if (gateAcquired)
+                        _coldLoadGate.Release();
+                }
+            }
+            finally
+            {
+                TaskCompletionSource? drainedToSignal = null;
+                lock (_gate)
+                {
+                    _activeColdLoadOps--;
+                    if (_activeColdLoadOps == 0 && _coldLoadDrainedTcs != null)
+                    {
+                        drainedToSignal = _coldLoadDrainedTcs;
+                        _coldLoadDrainedTcs = null;
+                    }
+                }
+                drainedToSignal?.TrySetResult();
+            }
+        }
+
+        private async Task WaitForInFlightInitializationsAsync(CancellationToken waitToken, CancellationToken callerToken)
+        {
+            while (true)
+            {
+                List<Task>? inFlight = null;
+                lock (_gate)
+                {
+                    if (_disposed)
+                        throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+
+                    foreach (var slot in _pools.Values)
+                    {
+                        if (slot.Initializing && slot.InitTask != null && !slot.InitTask.IsCompleted)
+                        {
+                            inFlight ??= new List<Task>();
+                            inFlight.Add(slot.InitTask);
+                        }
+                    }
+                }
+
+                if (inFlight == null)
+                    return;
+
+                try
+                {
+                    await Task.WhenAll(inFlight).WaitAsync(waitToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && _shutdownCts.IsCancellationRequested)
+                {
+                    throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+                }
+            }
+        }
+
+        private async Task WaitForDisposalsAsync(CancellationToken waitToken, CancellationToken callerToken)
+        {
+            try
+            {
+                await _disposalQueue.WaitForIdleAsync(waitToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && _shutdownCts.IsCancellationRequested)
+            {
+                throw new ObjectDisposedException(nameof(TtsModelPoolRouter));
+            }
+        }
+
+        private PoolSlot AcquireSlot((string Key, string ModelId, bool UseEngineV2) route, out bool evictedAny)
         {
             string defaultKey = ResolveRoute(null).Key;
             List<TtsEnginePool>? toDispose = null;
@@ -735,6 +906,7 @@ namespace AstraTTS.Core.Core
                 slot.LastUsedUtc = now;
             }
 
+            evictedAny = toDispose != null && toDispose.Count > 0;
             if (toDispose != null)
             {
                 foreach (var pool in toDispose)
@@ -760,6 +932,31 @@ namespace AstraTTS.Core.Core
                 if (slot.InUse > 0) slot.InUse--;
                 if (!_disposed && !slot.Evicted)
                     slot.LastUsedUtc = _utcNow();
+            }
+        }
+
+        private void ReleaseAndCleanupUnstartedSlot(PoolSlot slot)
+        {
+            bool shouldDispose = false;
+            lock (_gate)
+            {
+                if (slot.InUse > 0) slot.InUse--;
+                if (slot.InUse == 0 && !slot.Initialized && !slot.Initializing && slot.InitTask == null && !slot.Evicted)
+                {
+                    slot.Evicted = true;
+                    if (_pools.TryGetValue(slot.Key, out var current) && ReferenceEquals(current, slot))
+                        _pools.Remove(slot.Key);
+                    shouldDispose = true;
+                }
+                else if (!_disposed && !slot.Evicted)
+                {
+                    slot.LastUsedUtc = _utcNow();
+                }
+            }
+
+            if (shouldDispose)
+            {
+                try { slot.Pool.Dispose(); } catch { /* best effort */ }
             }
         }
 
@@ -885,6 +1082,11 @@ namespace AstraTTS.Core.Core
                     _trimsDrainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     pendingTeardown.Add(_trimsDrainedTcs.Task);
                 }
+                if (_activeColdLoadOps > 0)
+                {
+                    _coldLoadDrainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    pendingTeardown.Add(_coldLoadDrainedTcs.Task);
+                }
                 foreach (var slot in _pools.Values)
                     slot.Evicted = true;
                 _pools.Clear();
@@ -905,6 +1107,7 @@ namespace AstraTTS.Core.Core
                 try { _disposalQueue.Dispose(); } catch { /* best effort */ }
                 try { _bertRegistry.Dispose(); } catch { /* best effort */ }
                 try { _vulkanRegistry.Dispose(); } catch { /* best effort */ }
+                try { _coldLoadGate.Dispose(); } catch { /* best effort */ }
                 try { _shutdownCts.Dispose(); } catch { /* best effort */ }
             }
 
