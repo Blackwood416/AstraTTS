@@ -676,10 +676,11 @@ namespace AstraTTS.Web.Tests
             var secondItemEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
+            int callCount = 0;
             using var sdk = new AstraTtsSdk(res.CreateConfig(poolCapacity: 1), _ => new FakeShutdownEngine(
-                predictAsync: async (text, _, ct) =>
+                predictAsync: async (_, _, ct) =>
                 {
-                    if (text == "first")
+                    if (Interlocked.Increment(ref callCount) == 1)
                     {
                         return new TtsResult
                         {

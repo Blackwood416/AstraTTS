@@ -1710,6 +1710,256 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public async Task Sdk_PredictBatchStreamAsync_MaxLoadedModelsOne_DrainsGroupsSequentially_AndPreservesOriginalIndices()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 4;
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var activeModels = new ConcurrentDictionary<string, int>();
+            int maxConcurrentDistinctModels = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                SamplingRate = cfg.RuntimeModelId switch
+                {
+                    "model1" => 24000,
+                    "model2" => 48000,
+                    _ => 32000
+                },
+                OnPredict = async (_, _) =>
+                {
+                    string modelId = cfg.RuntimeModelId!;
+                    activeModels.AddOrUpdate(modelId, 1, (_, v) => v + 1);
+                    int distinct = activeModels.Count(kv => kv.Value > 0);
+                    int prev;
+                    while (distinct > (prev = Volatile.Read(ref maxConcurrentDistinctModels)))
+                        Interlocked.CompareExchange(ref maxConcurrentDistinctModels, distinct, prev);
+
+                    await Task.Delay(15).ConfigureAwait(false);
+                    activeModels.AddOrUpdate(modelId, 0, (_, v) => Math.Max(0, v - 1));
+                }
+            });
+
+            // 未预热默认池：交错提交默认与多个非默认模型，MaxLoadedModels=1 下必须按组排空避免驱逐失败。
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-short", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-short", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-short", AvatarId: "m2"),
+                new TtsBatchRequestItem("m1-much-longer-item", AvatarId: "m1"),
+                new TtsBatchRequestItem("def-much-longer-item", AvatarId: "default"),
+                new TtsBatchRequestItem("m2-much-longer-item", AvatarId: "m2"),
+            };
+
+            var streamed = new List<TtsBatchItemResult>();
+            await foreach (var result in sdk.PredictBatchStreamAsync(items))
+                streamed.Add(result);
+
+            Assert.Equal(items.Length, streamed.Count);
+            Assert.All(streamed, r => Assert.True(r.Success, r.Error));
+            Assert.Equal(1, maxConcurrentDistinctModels);
+            Assert.Single(sdk.GetModelPools());
+
+            var byIndex = streamed.ToDictionary(r => r.Index);
+            Assert.Equal(items.Length, byIndex.Count);
+            for (int i = 0; i < items.Length; i++)
+            {
+                Assert.Equal(items[i].Text, byIndex[i].Text);
+                Assert.NotNull(byIndex[i].Result);
+            }
+            Assert.Equal(32000, byIndex[0].Result!.SampleRate);
+            Assert.Equal(24000, byIndex[1].Result!.SampleRate);
+            Assert.Equal(48000, byIndex[2].Result!.SampleRate);
+            Assert.Equal(24000, byIndex[3].Result!.SampleRate);
+            Assert.Equal(32000, byIndex[4].Result!.SampleRate);
+            Assert.Equal(48000, byIndex[5].Result!.SampleRate);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchStreamAsync_GroupsByRoute_SortsByDescendingTextLength_AndIsolatesPerItemErrors()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 1;
+            config.Avatars.Add(new Avatar { Id = "alice", ModelId = "alice_model" });
+
+            var dispatchLog = new List<(string ModelId, string Text)>();
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                OnPredict = (text, _) =>
+                {
+                    lock (dispatchLog)
+                        dispatchLog.Add((cfg.RuntimeModelId!, text));
+                    return Task.CompletedTask;
+                }
+            });
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("a-short", AvatarId: "alice"),                // 0
+                new TtsBatchRequestItem("d-short", AvatarId: "default"),              // 1
+                new TtsBatchRequestItem("ghost-item", AvatarId: "ghost"),             // 2: unknown avatar -> isolated error
+                new TtsBatchRequestItem("a-much-longer-text", AvatarId: "alice"),     // 3
+                new TtsBatchRequestItem("d-much-longer-text", AvatarId: "default"),   // 4
+                new TtsBatchRequestItem("   ", AvatarId: "default"),                  // 5: blank -> isolated error
+            };
+
+            var streamed = new List<TtsBatchItemResult>();
+            await foreach (var result in sdk.PredictBatchStreamAsync(items))
+                streamed.Add(result);
+
+            Assert.Equal(
+                new (string, string)[]
+                {
+                    ("default", "d-much-longer-text"),
+                    ("default", "d-short"),
+                    ("alice_model", "a-much-longer-text"),
+                    ("alice_model", "a-short"),
+                },
+                dispatchLog);
+
+            var byIndex = streamed.ToDictionary(r => r.Index);
+            Assert.Equal(items.Length, byIndex.Count);
+            Assert.True(byIndex[0].Success);
+            Assert.True(byIndex[1].Success);
+            Assert.False(byIndex[2].Success);
+            Assert.Contains("ghost", byIndex[2].Error, StringComparison.OrdinalIgnoreCase);
+            Assert.True(byIndex[3].Success);
+            Assert.True(byIndex[4].Success);
+            Assert.False(byIndex[5].Success);
+            Assert.Contains("empty", byIndex[5].Error, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchStreamAsync_MaxLoadedModelsOne_EarlyBreak_DrainsActiveGroupAndSkipsSubsequentGroups()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 2);
+            config.MaxBatchConcurrency = 2;
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var slowStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int slowCompleted = 0;
+            int m1Loads = 0;
+            int m2Loads = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                OnLoad = c =>
+                {
+                    if (c.RuntimeModelId == "model1") Interlocked.Increment(ref m1Loads);
+                    if (c.RuntimeModelId == "model2") Interlocked.Increment(ref m2Loads);
+                    return Task.CompletedTask;
+                },
+                OnPredict = async (text, _) =>
+                {
+                    if (text == "def-slow")
+                    {
+                        slowStarted.TrySetResult();
+                        await Task.Delay(120).ConfigureAwait(false);
+                        Interlocked.Exchange(ref slowCompleted, 1);
+                    }
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-fast-item", AvatarId: "default"),
+                new TtsBatchRequestItem("def-slow", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-item", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-item", AvatarId: "m2"),
+            };
+
+            int received = 0;
+            await foreach (var _ in sdk.PredictBatchStreamAsync(items))
+            {
+                received++;
+                await slowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                break;
+            }
+
+            Assert.Equal(1, received);
+            Assert.Equal(1, Volatile.Read(ref slowCompleted));
+            Assert.Equal(0, Volatile.Read(ref m1Loads));
+            Assert.Equal(0, Volatile.Read(ref m2Loads));
+        }
+
+        [Fact]
+        public async Task Sdk_PredictBatchStreamAsync_BackpressureCancelsSiblingWorkers_AndSkipsLaterModelGroups()
+        {
+            using var res = new TempResources();
+            res.CreateModelDir("models_v2", "default");
+            var config = CreateConfig(res, poolCapacity: 1);
+            config.MaxBatchConcurrency = 4;
+            config.MaxQueueDepth = 1;
+            config.MaxNormalQueueDepth = 1;
+            config.QueueTimeoutMs = 5000;
+            config.MaxLoadedModels = 1;
+            config.Avatars.Add(new Avatar { Id = "m1", ModelId = "model1" });
+            config.Avatars.Add(new Avatar { Id = "m2", ModelId = "model2" });
+
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int m1Loads = 0;
+            int m2Loads = 0;
+
+            using var sdk = new AstraTtsSdk(config, cfg => new FakeEngine
+            {
+                OnLoad = c =>
+                {
+                    if (c.RuntimeModelId == "model1") Interlocked.Increment(ref m1Loads);
+                    if (c.RuntimeModelId == "model2") Interlocked.Increment(ref m2Loads);
+                    return Task.CompletedTask;
+                },
+                OnPredict = async (_, _) =>
+                {
+                    firstStarted.TrySetResult();
+                    await releaseFirst.Task.ConfigureAwait(false);
+                }
+            });
+
+            await sdk.InitializeAsync();
+
+            var items = new[]
+            {
+                new TtsBatchRequestItem("def-1", AvatarId: "default"),
+                new TtsBatchRequestItem("def-2", AvatarId: "default"),
+                new TtsBatchRequestItem("def-3", AvatarId: "default"),
+                new TtsBatchRequestItem("def-4", AvatarId: "default"),
+                new TtsBatchRequestItem("m1-1", AvatarId: "m1"),
+                new TtsBatchRequestItem("m2-1", AvatarId: "m2"),
+            };
+
+            var consumeTask = Task.Run(async () =>
+            {
+                await foreach (var _ in sdk.PredictBatchStreamAsync(items))
+                {
+                    // Drain until backpressure exception surfaces.
+                }
+            });
+
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(500);
+            releaseFirst.TrySetResult();
+
+            await Assert.ThrowsAsync<TtsQueueFullException>(() => consumeTask);
+            Assert.Equal(0, Volatile.Read(ref m1Loads));
+            Assert.Equal(0, Volatile.Read(ref m2Loads));
+        }
+
+        [Fact]
         public async Task Router_ColdLoad_FirstCallerCancels_SecondCallerSucceedsOnSamePool()
         {
             using var res = new TempResources();
