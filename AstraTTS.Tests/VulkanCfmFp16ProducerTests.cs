@@ -91,8 +91,18 @@ namespace AstraTTS.Tests
             int validElems = validRows * cols;
             for (int i = 0; i < validElems; i++)
             {
-                Assert.True(expected[i] == actual[i],
-                    $"{what}: FP16 mismatch at elem {i} (row {i / cols}, col {i % cols}): expected 0x{expected[i]:X4} ({BitConverter.UInt16BitsToHalf(expected[i])}), got 0x{actual[i]:X4} ({BitConverter.UInt16BitsToHalf(actual[i])})");
+                if (expected[i] == actual[i]) continue;
+
+                // Different Vulkan drivers may contract the F32 GELU arithmetic differently (FMA vs
+                // separate mul/add), which can flip a value sitting on an FP16 rounding boundary by
+                // one ULP. Allow at most 1 ULP for valid elements; the padding tail below stays exact.
+                ushort expAbs = (ushort)(expected[i] & 0x7FFF);
+                ushort actAbs = (ushort)(actual[i] & 0x7FFF);
+                bool bothZero = expAbs == 0 && actAbs == 0;
+                bool sameSign = (expected[i] & 0x8000) == (actual[i] & 0x8000);
+                int ulpDelta = Math.Abs(expAbs - actAbs);
+                Assert.True(bothZero || (sameSign && ulpDelta <= 1),
+                    $"{what}: FP16 mismatch at elem {i} (row {i / cols}, col {i % cols}): expected 0x{expected[i]:X4} ({BitConverter.UInt16BitsToHalf(expected[i])}), got 0x{actual[i]:X4} ({BitConverter.UInt16BitsToHalf(actual[i])}), ULP delta {ulpDelta}");
             }
             for (int i = validElems; i < actual.Length; i++)
             {

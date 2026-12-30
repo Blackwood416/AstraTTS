@@ -9,12 +9,16 @@ namespace AstraTTS.Vulkan;
 /// </summary>
 public sealed unsafe class VulkanArena : IDisposable
 {
+    internal const ulong WorkspaceDoubleCeilingBytes = 64UL << 20;
+    internal const ulong WorkspaceGrowthStepBytes = 16UL << 20;
+
     public VulkanContext Context { get; }
     public string Name { get; }
     public bool PreserveOnGrow { get; }
     public ulong Capacity => _buffer?.Size ?? 0;
     public ulong Used { get; private set; }
     public VulkanBuffer? Buffer => _buffer;
+    internal int BufferAllocationCount { get; private set; }
 
     private VulkanBuffer? _buffer;
     private ulong _alignment;
@@ -111,6 +115,7 @@ public sealed unsafe class VulkanArena : IDisposable
             return false;
 
         var newBuffer = Context.CreateBuffer(newCapacity, VkBufferUsageFlags.StorageBuffer, VkMemoryPropertyFlags.DeviceLocal);
+        BufferAllocationCount++;
         _buffer.Dispose();
         _buffer = newBuffer;
         Used = 0;
@@ -121,11 +126,34 @@ public sealed unsafe class VulkanArena : IDisposable
     {
         if (_buffer != null && _buffer.Size >= needed) return;
         ulong newCapacity = _buffer?.Size ?? 0;
-        if (newCapacity == 0) newCapacity = Math.Max(needed, 1UL << 20);
-        while (newCapacity < needed) newCapacity = checked(newCapacity * 2);
-        // Grow in reasonable chunks to reduce reallocation.
-        if (newCapacity < needed + (1UL << 20)) newCapacity = needed + (1UL << 20);
+        if (!PreserveOnGrow)
+        {
+            ulong target = Align(checked(needed + (1UL << 20)), _alignment);
+            if (target > WorkspaceDoubleCeilingBytes)
+            {
+                newCapacity = Align(target, WorkspaceGrowthStepBytes);
+            }
+            else if (newCapacity == 0)
+            {
+                newCapacity = Math.Max(target, 1UL << 20);
+            }
+            else
+            {
+                while (newCapacity < needed)
+                    newCapacity = Math.Min(checked(newCapacity * 2), WorkspaceDoubleCeilingBytes);
+                if (newCapacity < target)
+                    newCapacity = Math.Min(target, WorkspaceDoubleCeilingBytes);
+            }
+        }
+        else
+        {
+            if (newCapacity == 0) newCapacity = Math.Max(needed, 1UL << 20);
+            while (newCapacity < needed) newCapacity = checked(newCapacity * 2);
+            // Grow in reasonable chunks to reduce reallocation.
+            if (newCapacity < needed + (1UL << 20)) newCapacity = needed + (1UL << 20);
+        }
         var newBuffer = Context.CreateBuffer(newCapacity, VkBufferUsageFlags.StorageBuffer, VkMemoryPropertyFlags.DeviceLocal);
+        BufferAllocationCount++;
         if (PreserveOnGrow && _buffer != null && _buffer.Size > 0)
         {
             var ctx = Context;

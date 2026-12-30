@@ -1829,38 +1829,66 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
     public bool TrimWorkspace(ulong targetCapacityBytes = 0)
     {
         if (_disposed || _runtime == null) return false;
-        lock (_runtime.ExecutionLock)
+        lock (_modelLock)
         lock (_runtime.Context.SyncRoot)
         {
+            return TrimWorkspaceLocked(targetCapacityBytes);
+        }
+    }
+
+    public bool TryTrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed || _runtime == null) return false;
+        if (!Monitor.TryEnter(_modelLock)) return false;
+        try
+        {
             if (_disposed) return false;
-            bool trimmed = false;
-            if (_workspace != null && _workspace.Trim(targetCapacityBytes))
+            if (!Monitor.TryEnter(_runtime.Context.SyncRoot)) return false;
+            try
             {
-                _wsMaxFrames = 0;
-                trimmed = true;
+                return TrimWorkspaceLocked(targetCapacityBytes);
             }
-            if (_batchWorkspace != null && _batchWorkspace.Trim(targetCapacityBytes))
+            finally
             {
-                _wsMaxBatchFrames = 0;
-                InvalidateBatchStaticCache();
-                trimmed = true;
+                Monitor.Exit(_runtime.Context.SyncRoot);
             }
-            if (targetCapacityBytes == 0)
+        }
+        finally
+        {
+            Monitor.Exit(_modelLock);
+        }
+    }
+
+    private bool TrimWorkspaceLocked(ulong targetCapacityBytes)
+    {
+        if (_disposed) return false;
+        bool trimmed = false;
+        if (_workspace != null && _workspace.Trim(targetCapacityBytes))
+        {
+            _wsMaxFrames = 0;
+            trimmed = true;
+        }
+        if (_batchWorkspace != null && _batchWorkspace.Trim(targetCapacityBytes))
+        {
+            _wsMaxBatchFrames = 0;
+            InvalidateBatchStaticCache();
+            trimmed = true;
+        }
+        if (targetCapacityBytes == 0)
+        {
+            for (int i = 0; i < _staticSlots.Length; i++)
             {
-                for (int i = 0; i < _staticSlots.Length; i++)
+                if (_staticSlots[i] != null)
                 {
-                    if (_staticSlots[i] != null)
-                    {
-                        _staticSlots[i]!.Dispose();
-                        _staticSlots[i] = null;
-                        _staticRefs[i] = null;
-                        _staticFrames[i] = 0;
-                        trimmed = true;
-                    }
+                    _staticSlots[i]!.Dispose();
+                    _staticSlots[i] = null;
+                    _staticRefs[i] = null;
+                    _staticFrames[i] = 0;
+                    trimmed = true;
                 }
             }
-            return trimmed;
         }
+        return trimmed;
     }
 
     public void Dispose()

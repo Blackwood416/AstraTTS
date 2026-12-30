@@ -159,7 +159,7 @@ namespace AstraTTS.Core.Core
 
             void TrimBackend(object? backend)
             {
-                if (backend is IVulkanMemoryTracked tracked && tracked.TrimWorkspace(0))
+                if (backend is IVulkanMemoryTracked tracked && tracked.TryTrimWorkspace(0))
                     trimmed = true;
             }
 

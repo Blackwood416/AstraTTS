@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AstraTTS.Core.Config;
+using AstraTTS.Core.Core;
+using AstraTTS.Inference;
 using AstraTTS.Vulkan;
 using Xunit;
 
@@ -227,6 +229,395 @@ namespace AstraTTS.Tests
         }
 
         [SkippableFact]
+        public void VulkanArena_EnsureCapacity_UsesBoundedStepGrowthAbove64MiB_ForNonPersistentWorkspace()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            using var workspace = new VulkanArena(runtime.Context, "step_growth_workspace", preserveOnGrow: false);
+
+            // Below 64 MiB: grows normally up to 64 MiB.
+            workspace.EnsureCapacity(63UL << 20);
+            Assert.Equal(64UL << 20, workspace.Capacity);
+
+            // Just above 64 MiB (65 MiB + 1 MiB headroom = 66 MiB) -> 80 MiB (64 + 16 MiB), not 128 MiB.
+            workspace.EnsureCapacity(65UL << 20);
+            Assert.Equal(80UL << 20, workspace.Capacity);
+
+            // Above 128 MiB (129 MiB + 1 MiB headroom = 130 MiB) -> 144 MiB (128 + 16 MiB), not 256 MiB.
+            workspace.EnsureCapacity(129UL << 20);
+            Assert.Equal(144UL << 20, workspace.Capacity);
+
+            // SoVITS 310-code (620-frame) 5-slice workspace (~184 MiB) -> 192 MiB, not 256 MiB.
+            workspace.EnsureCapacity(184UL << 20);
+            Assert.Equal(192UL << 20, workspace.Capacity);
+
+            // Explicit Trim(0) still releases 100% of VRAM.
+            Assert.True(workspace.Trim(0));
+            Assert.Equal(0UL, workspace.Capacity);
+            Assert.Null(workspace.Buffer);
+        }
+
+        [SkippableFact]
+        public void VulkanV5Vocoder_FiveSliceScratch_AndHystereticTrim_AvoidsReallocationsAndMatchesCpu()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_vocoder_hyst_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string weightsPath = SyntheticSafetensorsBuilder.WriteV5Vocoder(tempDir, seed: 2027);
+                using var vocoder = VulkanV5Vocoder.Load(weightsPath, runtime);
+                var cpuVocoder = SafetensorsV5Vocoder.Load(weightsPath);
+
+                // Verify 613-frame (~6.1s) workspace fits in 96 MiB (5 slices, 28.6% smaller than 7 slices)
+                // and does not reallocate on repeated warmups.
+                static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+                const int longFrames = 613;
+                ulong expected613Used =
+                    Align256((ulong)(longFrames * 100) * 4UL) +
+                    5UL * Align256((ulong)(longFrames * 480 * 16) * 4UL) +
+                    (ulong)(longFrames * 480) * 4UL;
+                vocoder.Warmup(longFrames);
+                Assert.Equal(expected613Used, vocoder.WorkspaceUsedBytes);
+                Assert.Equal(96UL << 20, vocoder.WorkspaceCapacityBytes);
+                Assert.True(vocoder.WorkspaceCapacityBytes <= vocoder.WorkspaceHighWaterThresholdBytes);
+                int allocsAfter613 = vocoder.WorkspaceAllocationCount;
+                vocoder.Warmup(longFrames);
+                Assert.Equal(allocsAfter613, vocoder.WorkspaceAllocationCount);
+                Assert.True(vocoder.TrimWorkspace(0));
+                Assert.Equal(0L, vocoder.DeviceWorkspaceBytes);
+
+                // Verify CPU parity with 5-slice workspace on short synthesis.
+                const int shortFrames = 2;
+                var rng = new Random(88);
+                var shortMel = new float[100 * shortFrames];
+                for (int i = 0; i < shortMel.Length; i++)
+                    shortMel[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+                float[] cpuShort = cpuVocoder.Synthesize(shortMel, shortFrames);
+                float[] vkShort = vocoder.Synthesize(shortMel, shortFrames);
+                Assert.Equal(cpuShort.Length, vkShort.Length);
+                double maxAbs = 0;
+                for (int i = 0; i < cpuShort.Length; i++)
+                    maxAbs = Math.Max(maxAbs, Math.Abs(cpuShort[i] - vkShort[i]));
+                Assert.True(maxAbs < 1e-3, $"Vocoder CPU/Vulkan drift too high: {maxAbs:E3}");
+
+                ulong baselineCap = vocoder.WorkspaceCapacityBytes;
+
+                // Configure hysteretic trim: threshold = baselineCap, outlier ceiling = 8x baselineCap,
+                // hysteresis window = 3 consecutive below-threshold calls.
+                vocoder.WorkspaceTrimTargetBytes = baselineCap;
+                vocoder.WorkspaceHighWaterThresholdBytes = baselineCap;
+                vocoder.WorkspaceOutlierCeilingBytes = baselineCap * 8;
+                vocoder.WorkspaceTrimHysteresisCalls = 3;
+
+                const int mediumFrames = 12;
+                var mediumMel = new float[100 * mediumFrames];
+                for (int i = 0; i < mediumMel.Length; i++)
+                    mediumMel[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+                // First medium call grows workspace; repeated medium calls trigger ZERO reallocations.
+                _ = vocoder.Synthesize(mediumMel, mediumFrames);
+                ulong peakCap = vocoder.WorkspaceCapacityBytes;
+                Assert.True(peakCap > baselineCap);
+                int allocsAtPeak = vocoder.WorkspaceAllocationCount;
+
+                for (int i = 0; i < 3; i++)
+                {
+                    _ = vocoder.Synthesize(mediumMel, mediumFrames);
+                    Assert.Equal(allocsAtPeak, vocoder.WorkspaceAllocationCount);
+                    Assert.Equal(peakCap, vocoder.WorkspaceCapacityBytes);
+                }
+
+                // 2 short calls (< hysteresis window of 3) must NOT shrink yet.
+                _ = vocoder.Synthesize(shortMel, shortFrames);
+                _ = vocoder.Synthesize(shortMel, shortFrames);
+                Assert.Equal(peakCap, vocoder.WorkspaceCapacityBytes);
+                Assert.Equal(allocsAtPeak, vocoder.WorkspaceAllocationCount);
+
+                // An above-threshold call resets the below-threshold streak.
+                _ = vocoder.Synthesize(mediumMel, mediumFrames);
+                Assert.Equal(peakCap, vocoder.WorkspaceCapacityBytes);
+                _ = vocoder.Synthesize(shortMel, shortFrames);
+                _ = vocoder.Synthesize(shortMel, shortFrames);
+                Assert.Equal(peakCap, vocoder.WorkspaceCapacityBytes);
+
+                // 3rd consecutive below-threshold call shrinks back to target capacity.
+                float[] shrunkAudio = vocoder.Synthesize(shortMel, shortFrames);
+                Assert.Equal(baselineCap, vocoder.WorkspaceCapacityBytes);
+                Assert.Equal(vkShort, shrunkAudio);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [SkippableFact]
+        public void VulkanSovits_FiveSliceScratch_AndHystereticTrim_AvoidsReallocationsAndMatchesCpu()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_sovits_hyst_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string weightsPath = SyntheticSafetensorsBuilder.WriteSovits(tempDir, seed: 2028);
+                using var sovits = VulkanSovits.Load(weightsPath, runtime);
+                var cpuSovits = SafetensorsSovits.Load(weightsPath);
+
+                var rng = new Random(91);
+                var phones = new long[] { 1, 2, 3, 4 };
+                var spec = new float[1025 * 8];
+                for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                var sv = new float[20480];
+                for (int i = 0; i < sv.Length; i++) sv[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+
+                var shortCodes = new long[] { 5 };
+                var mediumCodes = new long[] { 5, 10, 15 };
+
+                // Verify CPU parity and 5-slice Phase 2 workspace sizing.
+                float[] cpuAudio = cpuSovits.Synthesize(shortCodes, phones, spec, 8, sv, 0f);
+                float[] vkAudio = sovits.Synthesize(shortCodes, phones, spec, 8, sv, 0f);
+                Assert.Equal(cpuAudio.Length, vkAudio.Length);
+                double maxAbs = 0;
+                for (int i = 0; i < cpuAudio.Length; i++)
+                    maxAbs = Math.Max(maxAbs, Math.Abs(cpuAudio[i] - vkAudio[i]));
+                Assert.True(maxAbs < 5e-3, $"SoVITS CPU/Vulkan drift too high: {maxAbs:E3}");
+
+                // Phase 2 for shortCodes (winFrames=2): maxLen = 2 * 640 * 24 = 30,720 floats;
+                // 5 slices instead of 7 saves 2 * 120 KiB = 240 KiB.
+                static ulong Align256(ulong v) => (v + 255UL) & ~255UL;
+                ulong maxLenShort = 2UL * 640UL * 24UL;
+                ulong sevenSliceLowerBound = 7UL * Align256(maxLenShort * 4UL);
+                Assert.True(sovits.LastDecodeWorkspaceBytes < sevenSliceLowerBound,
+                    $"Expected 5-slice SoVITS workspace ({sovits.LastDecodeWorkspaceBytes}) < 7-slice lower bound ({sevenSliceLowerBound})");
+
+                ulong baselineCap = sovits.WorkspaceCapacityBytes;
+                sovits.WorkspaceTrimTargetBytes = baselineCap;
+                sovits.WorkspaceHighWaterThresholdBytes = baselineCap;
+                sovits.WorkspaceOutlierCeilingBytes = baselineCap * 8;
+                sovits.WorkspaceTrimHysteresisCalls = 3;
+
+                // First medium call grows workspace; repeated medium calls trigger ZERO reallocations.
+                _ = sovits.Synthesize(mediumCodes, phones, spec, 8, sv, 0f);
+                ulong peakCap = sovits.WorkspaceCapacityBytes;
+                Assert.True(peakCap > baselineCap);
+                int allocsAtPeak = sovits.WorkspaceAllocationCount;
+
+                for (int i = 0; i < 2; i++)
+                {
+                    _ = sovits.Synthesize(mediumCodes, phones, spec, 8, sv, 0f);
+                    Assert.Equal(allocsAtPeak, sovits.WorkspaceAllocationCount);
+                    Assert.Equal(peakCap, sovits.WorkspaceCapacityBytes);
+                }
+
+                // 2 short calls do not trim; 3rd consecutive short call trims back to baselineCap.
+                _ = sovits.Synthesize(shortCodes, phones, spec, 8, sv, 0f);
+                _ = sovits.Synthesize(shortCodes, phones, spec, 8, sv, 0f);
+                Assert.Equal(peakCap, sovits.WorkspaceCapacityBytes);
+                float[] audioAfterShrink = sovits.Synthesize(shortCodes, phones, spec, 8, sv, 0f);
+                Assert.Equal(baselineCap, sovits.WorkspaceCapacityBytes);
+                Assert.Equal(vkAudio, audioAfterShrink);
+
+                // Explicit TrimWorkspace(0) releases 100% of VRAM.
+                Assert.True(sovits.TrimWorkspace(0));
+                Assert.Equal(0L, sovits.DeviceWorkspaceBytes);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [SkippableFact]
+        public void VulkanModels_ConcurrentSynthesizeAndTrimWorkspace_NoDisposedBufferOrDeadlock()
+        {
+            using var runtime = TryCreateRuntime();
+            if (runtime == null) return;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "astratts_vk_trim_race_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string vocoderPath = SyntheticSafetensorsBuilder.WriteV5Vocoder(tempDir, seed: 2029);
+                using var vocoder = VulkanV5Vocoder.Load(vocoderPath, runtime);
+
+                const int frames = 4;
+                var rng = new Random(101);
+                var mel = new float[100 * frames];
+                for (int i = 0; i < mel.Length; i++) mel[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                float[] baseline = vocoder.Synthesize(mel, frames);
+
+                using var stop = new CancellationTokenSource();
+                var trimmerTask = Task.Factory.StartNew(() =>
+                {
+                    int iter = 0;
+                    while (!stop.IsCancellationRequested)
+                    {
+                        if ((iter++ & 1) == 0)
+                            vocoder.TrimWorkspace(0);
+                        else
+                            vocoder.TryTrimWorkspace(0);
+                        Thread.Yield();
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                try
+                {
+                    for (int i = 0; i < 15; i++)
+                    {
+                        float[] actual = vocoder.Synthesize(mel, frames);
+                        Assert.Equal(baseline, actual);
+                    }
+                }
+                finally
+                {
+                    stop.Cancel();
+                }
+
+                Assert.True(trimmerTask.Wait(TimeSpan.FromSeconds(10)), "Concurrent vocoder trim task deadlocked");
+                Assert.True(vocoder.TryTrimWorkspace(0) || vocoder.DeviceWorkspaceBytes == 0);
+                Assert.Equal(0L, vocoder.DeviceWorkspaceBytes);
+
+                // Also stress-test VulkanSovits with concurrent Synthesize + TrimWorkspace(0) / TryTrimWorkspace(0).
+                string sovitsPath = SyntheticSafetensorsBuilder.WriteSovits(tempDir, seed: 2030);
+                using var sovits = VulkanSovits.Load(sovitsPath, runtime);
+
+                var phones = new long[] { 1, 2, 3, 4 };
+                var spec = new float[1025 * 8];
+                for (int i = 0; i < spec.Length; i++) spec[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                var sv = new float[20480];
+                for (int i = 0; i < sv.Length; i++) sv[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+                var codes = new long[] { 5, 10 };
+                float[] sovitsBaseline = sovits.Synthesize(codes, phones, spec, 8, sv, 0f);
+
+                using var stopSovits = new CancellationTokenSource();
+                var sovitsTrimmerTask = Task.Factory.StartNew(() =>
+                {
+                    int iter = 0;
+                    while (!stopSovits.IsCancellationRequested)
+                    {
+                        if ((iter++ & 1) == 0)
+                            sovits.TrimWorkspace(0);
+                        else
+                            sovits.TryTrimWorkspace(0);
+                        Thread.Yield();
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                try
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        float[] actual = sovits.Synthesize(codes, phones, spec, 8, sv, 0f);
+                        Assert.Equal(sovitsBaseline, actual);
+                    }
+                }
+                finally
+                {
+                    stopSovits.Cancel();
+                }
+
+                Assert.True(sovitsTrimmerTask.Wait(TimeSpan.FromSeconds(10)), "Concurrent SoVITS trim task deadlocked");
+                Assert.True(sovits.TryTrimWorkspace(0) || sovits.DeviceWorkspaceBytes == 0);
+                Assert.Equal(0L, sovits.DeviceWorkspaceBytes);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private sealed class TrimRaceFakeEngine : ITtsEngine
+        {
+            private readonly Action? _onTrim;
+            private int _trimCalls;
+            public int TrimCalls => Volatile.Read(ref _trimCalls);
+            public int SamplingRate => 32000;
+
+            public TrimRaceFakeEngine(Action? onTrim = null) => _onTrim = onTrim;
+
+            public Task LoadAsync(TTSConfig config) => Task.CompletedTask;
+            public Task<TtsResult> PredictAsync(string text, TtsOptions options) =>
+                Task.FromResult(new TtsResult { Audio = new[] { 0.1f }, TokenCount = 1, SampleRate = 32000 });
+            public async IAsyncEnumerable<float[]> PredictStreamAsync(string text, TtsOptions options,
+                [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                yield return new[] { 0.1f };
+            }
+            public bool TrimIdleResources()
+            {
+                Interlocked.Increment(ref _trimCalls);
+                _onTrim?.Invoke();
+                return true;
+            }
+            public void Dispose() { }
+        }
+
+        [Fact]
+        public async Task TtsEnginePool_TrimIdleResources_AbortsWhenNewLeaseAcquiredMidTrim()
+        {
+            var config = new TTSConfig
+            {
+                PoolCapacity = 2,
+                ReuseMemory = false,
+            };
+
+            var engines = new List<TrimRaceFakeEngine>();
+            TtsEnginePool? pool = null;
+            EngineLease? acquiredLease = null;
+
+            pool = new TtsEnginePool(config, _ =>
+            {
+                int idx = engines.Count;
+                var eng = new TrimRaceFakeEngine(() =>
+                {
+                    if (idx == 0 && acquiredLease == null)
+                    {
+                        // Simulate a new request acquiring a lease while background trim is in progress.
+                        acquiredLease = pool!.LeaseAsync().GetAwaiter().GetResult();
+                    }
+                });
+                engines.Add(eng);
+                return eng;
+            });
+
+            try
+            {
+                await pool.InitializeAsync();
+                Assert.Equal(2, engines.Count);
+
+                // Engine 0 trims and triggers a concurrent lease; Engine 1 must be skipped due to generation change.
+                bool trimmed = pool.TrimIdleResources();
+                Assert.True(trimmed);
+                Assert.NotNull(acquiredLease);
+                Assert.Equal(1, engines[0].TrimCalls);
+                Assert.Equal(0, engines[1].TrimCalls);
+
+                // While lease is active, TrimIdleResources returns false immediately.
+                Assert.False(pool.TrimIdleResources());
+                Assert.Equal(0, engines[1].TrimCalls);
+
+                // Once lease is returned, TrimIdleResources trims both idle engines.
+                acquiredLease!.Dispose();
+                Assert.True(pool.TrimIdleResources());
+                Assert.Equal(2, engines[0].TrimCalls);
+                Assert.Equal(1, engines[1].TrimCalls);
+            }
+            finally
+            {
+                acquiredLease?.Dispose();
+                pool.Dispose();
+            }
+        }
+
+        [SkippableFact]
         public void VulkanBuffer_Dispose_ConcurrentCalls_AreAtomicAndIdempotent()
         {
             using var runtime = TryCreateRuntime();
@@ -254,5 +645,6 @@ namespace AstraTTS.Tests
                 buffer.Dispose();
             }
         }
+
     }
 }

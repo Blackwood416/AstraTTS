@@ -51,14 +51,21 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
     private readonly UpW[] _ups = new UpW[5];
     private readonly ResBlockW[] _resblocks = new ResBlockW[15];
 
-    private VulkanBufferSlice _melTM, _a, _u, _b1, _temp, _convTmp, _resAlt, _padded, _postOut;
+    private VulkanBufferSlice _melTM, _a, _u, _b1, _temp, _resAlt, _postOut;
     private int _wsFrames;
+    private ulong _wsNeededBytes;
+    private int _belowThresholdStreak;
     private VulkanArenaUploadBatch? _uploadBatch;
     private readonly bool _useSmallConv;
     private bool _disposed;
 
     internal ulong WorkspaceHighWaterThresholdBytes { get; set; } = 128UL << 20;
     internal ulong WorkspaceTrimTargetBytes { get; set; } = 64UL << 20;
+    internal ulong? WorkspaceOutlierCeilingBytes { get; set; }
+    internal int WorkspaceTrimHysteresisCalls { get; set; } = 8;
+    internal int WorkspaceAllocationCount => _workspace.BufferAllocationCount;
+    internal ulong WorkspaceUsedBytes => _workspace.Used;
+    internal ulong WorkspaceCapacityBytes => _workspace.Capacity;
 
     public string ComputeBackend => "Vulkan F32";
     public long DeviceWeightBytes => (long)(_weights.Buffer?.AllocationSize ?? _weights.Capacity);
@@ -228,7 +235,6 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
         if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
         if (frames == _wsFrames && _workspace.Used > 0) return;
         int maxLen = checked(frames * 480 * 16);
-        int paddedLen = checked(maxLen + 12800);
         int melLen = checked(frames * 100);
         int postLen = checked(frames * 480);
         ulong[] elems =
@@ -238,9 +244,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
             (ulong)maxLen,   // U
             (ulong)maxLen,   // B1
             (ulong)maxLen,   // temp
-            (ulong)maxLen,   // convTmp
             (ulong)maxLen,   // resAlt
-            (ulong)paddedLen,// padded
             (ulong)postLen,  // postOut
         };
         ulong total = 0;
@@ -252,11 +256,10 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
         _u = _workspace.Allocate(elems[2] * 4UL);
         _b1 = _workspace.Allocate(elems[3] * 4UL);
         _temp = _workspace.Allocate(elems[4] * 4UL);
-        _convTmp = _workspace.Allocate(elems[5] * 4UL);
-        _resAlt = _workspace.Allocate(elems[6] * 4UL);
-        _padded = _workspace.Allocate(elems[7] * 4UL);
-        _postOut = _workspace.Allocate(elems[8] * 4UL);
+        _resAlt = _workspace.Allocate(elems[5] * 4UL);
+        _postOut = _workspace.Allocate(elems[6] * 4UL);
         _wsFrames = frames;
+        _wsNeededBytes = total;
     }
 
     public void Warmup(int frames)
@@ -266,7 +269,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
     }
 
     private static void RecordConv(VulkanGraphRecorder rec, ConvW conv, VulkanBufferSlice input, VulkanBufferSlice output,
-        VulkanBufferSlice convTmp, VulkanBufferSlice padded, uint frames, float leakySlope, VulkanActivation activation)
+        uint frames, float leakySlope, VulkanActivation activation)
     {
         if (conv.OutC == 1 && conv.InC <= 24 && conv.Kernel <= 11 && conv.Pad <= 4 &&
             (activation == VulkanActivation.None || activation == VulkanActivation.Tanh))
@@ -284,20 +287,13 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
                 (uint)conv.Pad, (uint)(conv.TapStrideBytes / 4), addResidual: false, leakySlope, activation, 0f);
             return;
         }
-        VulkanVocoderOps.PadTime(rec, input, padded, frames, (uint)conv.InC, (uint)conv.Pad, leakySlope);
-        for (int k = 0; k < conv.Kernel; k++)
-        {
-            VulkanVocoderOps.GemmOffsetAcc(rec, padded, conv.Tap(k), convTmp,
-                frames, (uint)conv.OutC, (uint)conv.InC, (uint)(k * conv.Dilation), k > 0);
-        }
-        VulkanCfmOps.BiasAct(rec, convTmp, conv.Bias, output, frames, (uint)conv.OutC, activation);
+        throw new NotSupportedException(
+            $"Unsupported V5 vocoder conv shape: inC={conv.InC}, outC={conv.OutC}, kernel={conv.Kernel}, pad={conv.Pad}, act={activation}");
     }
 
     private void RecordResBlock(VulkanGraphRecorder rec, ResBlockW block, VulkanBufferSlice input, VulkanBufferSlice output,
-        VulkanBufferSlice temp, VulkanBufferSlice convTmp, VulkanBufferSlice resAlt, VulkanBufferSlice padded,
-        uint frames, uint channels)
+        VulkanBufferSlice temp, VulkanBufferSlice resAlt, uint frames, uint channels)
     {
-        uint count = checked(frames * channels);
         bool small = channels <= 32u && _useSmallConv;
         for (int i = 0; i < 3; i++)
         {
@@ -309,29 +305,22 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
             var c1 = block.Conv1[i];
             if (small)
             {
-                VulkanVocoderOps.ConvSmall(rec, cur, c1.Weight, c1.Bias, padded, temp,
+                VulkanVocoderOps.ConvSmall(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
+                    frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
+                    (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
+            }
+            else if (channels % 4u == 0u)
+            {
+                VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
                     frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
                     (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
             }
             else
             {
-                if (channels % 4u == 0u)
-                {
-                    VulkanVocoderOps.ConvGemm(rec, cur, c1.Weight, c1.Bias, c1.Bias, temp,
-                        frames, channels, channels, (uint)c1.Kernel, (uint)c1.Dilation, (uint)c1.Pad,
-                        (uint)(c1.TapStrideBytes / 4), addResidual: false, 0.1f);
-                }
-                else
-                {
-                    VulkanVocoderOps.PadTime(rec, cur, padded, frames, channels, (uint)c1.Pad, 0.1f);
-                    for (int k = 0; k < c1.Kernel; k++)
-                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c1.Tap(k), convTmp,
-                            frames, channels, channels, (uint)(k * c1.Dilation), k > 0);
-                    VulkanCfmOps.BiasAct(rec, convTmp, c1.Bias, temp, frames, channels, VulkanActivation.None);
-                }
+                throw new NotSupportedException($"Unsupported V5 vocoder resblock channels: {channels}");
             }
 
-            // conv2: temp (leaky 0.1) -> convTmp, then cur + convTmp + bias -> dst
+            // conv2: temp (leaky 0.1) + cur + bias -> dst
             var c2 = block.Conv2[i];
             if (small)
             {
@@ -339,22 +328,15 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
                     frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
                     (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
             }
+            else if (channels % 4u == 0u)
+            {
+                VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, dst,
+                    frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
+                    (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
+            }
             else
             {
-                if (channels % 4u == 0u)
-                {
-                    VulkanVocoderOps.ConvGemm(rec, temp, c2.Weight, c2.Bias, cur, dst,
-                        frames, channels, channels, (uint)c2.Kernel, (uint)c2.Dilation, (uint)c2.Pad,
-                        (uint)(c2.TapStrideBytes / 4), addResidual: true, 0.1f);
-                }
-                else
-                {
-                    VulkanVocoderOps.PadTime(rec, temp, padded, frames, channels, (uint)c2.Pad, 0.1f);
-                    for (int k = 0; k < c2.Kernel; k++)
-                        VulkanVocoderOps.GemmOffsetAcc(rec, padded, c2.Tap(k), convTmp,
-                            frames, channels, channels, (uint)(k * c2.Dilation), k > 0);
-                    VulkanCfmOps.CfmResidualBias(rec, convTmp, cur, c2.Bias, dst, count, channels);
-                }
+                throw new NotSupportedException($"Unsupported V5 vocoder resblock channels: {channels}");
             }
         }
     }
@@ -393,7 +375,7 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
                 _staging.FlushUploads(rec);
 
                 // conv_pre: [frames,100] -> [frames,512]
-                RecordConv(rec, _pre, _melTM, _a, _convTmp, _padded, (uint)frames, 1f, VulkanActivation.None);
+                RecordConv(rec, _pre, _melTM, _a, (uint)frames, 1f, VulkanActivation.None);
 
                 int curFrames = frames;
                 int curCh = 512;
@@ -409,14 +391,14 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
                         (uint)up.Rate, (uint)up.Pad, (uint)up.Taps, 0.1f);
 
                     // branch0: _u (read-only) -> _a
-                    RecordResBlock(rec, _resblocks[stage * 3], _u, _a, _temp, _convTmp, _resAlt, _padded,
+                    RecordResBlock(rec, _resblocks[stage * 3], _u, _a, _temp, _resAlt,
                         (uint)outFrames, (uint)outCh);
                     // branch1: _u (read-only) -> _b1, accumulate into _a
-                    RecordResBlock(rec, _resblocks[stage * 3 + 1], _u, _b1, _temp, _convTmp, _resAlt, _padded,
+                    RecordResBlock(rec, _resblocks[stage * 3 + 1], _u, _b1, _temp, _resAlt,
                         (uint)outFrames, (uint)outCh);
                     VulkanVocoderOps.AddInPlace(rec, _a, _b1, outCount);
                     // branch2: _u (read-only) -> _b1 (now free), accumulate and scale by 1/3
-                    RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _b1, _temp, _convTmp, _resAlt, _padded,
+                    RecordResBlock(rec, _resblocks[stage * 3 + 2], _u, _b1, _temp, _resAlt,
                         (uint)outFrames, (uint)outCh);
                     VulkanVocoderOps.AddScaleInPlace(rec, _a, _b1, outCount, 1f / 3f);
 
@@ -426,33 +408,101 @@ public sealed class VulkanV5Vocoder : IV5Vocoder, IVulkanMemoryTracked, IDisposa
 
                 if (curFrames != outLen || curCh != 16)
                     throw new InvalidDataException($"V5 vocoder length mismatch: mel={frames}, workFrames={curFrames}, channels={curCh}");
-                // Final LeakyReLU(0.01) fused into pad copy; post conv 16->1 k7 + bias + tanh.
-                RecordConv(rec, _post, _a, _postOut, _convTmp, _padded, (uint)outLen, 0.01f, VulkanActivation.Tanh);
+                // Final LeakyReLU(0.01) fused into ConvOut1; post conv 16->1 k7 + bias + tanh.
+                RecordConv(rec, _post, _a, _postOut, (uint)outLen, 0.01f, VulkanActivation.Tanh);
                 _staging.Download(rec, _postOut, outLen * 4);
                 rec.EndAndWait();
             }
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(output.AsSpan()));
-            if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+            if (TryTrimWorkspaceAfterCall(_wsNeededBytes))
+            {
                 _wsFrames = 0;
+                _wsNeededBytes = 0;
+            }
         }
         return output;
+    }
+
+    private bool TryTrimWorkspaceAfterCall(ulong callUsedBytes)
+    {
+        ulong capacity = _workspace.Capacity;
+        ulong threshold = Math.Max(WorkspaceHighWaterThresholdBytes, WorkspaceTrimTargetBytes);
+        if (capacity <= threshold)
+        {
+            _belowThresholdStreak = 0;
+            return false;
+        }
+
+        ulong outlierCeiling = WorkspaceOutlierCeilingBytes
+            ?? (threshold <= ulong.MaxValue / 2 ? threshold * 2 : ulong.MaxValue);
+        if (capacity > outlierCeiling)
+        {
+            _belowThresholdStreak = 0;
+            return _workspace.Trim(WorkspaceTrimTargetBytes, threshold);
+        }
+
+        if (callUsedBytes <= threshold)
+        {
+            _belowThresholdStreak++;
+            int required = Math.Max(1, WorkspaceTrimHysteresisCalls);
+            if (_belowThresholdStreak >= required)
+            {
+                _belowThresholdStreak = 0;
+                return _workspace.Trim(WorkspaceTrimTargetBytes, threshold);
+            }
+        }
+        else
+        {
+            _belowThresholdStreak = 0;
+        }
+        return false;
     }
 
     public bool TrimWorkspace(ulong targetCapacityBytes = 0)
     {
         if (_disposed) return false;
-        lock (_runtime.ExecutionLock)
+        lock (_modelLock)
         lock (_runtime.Context.SyncRoot)
         {
-            if (_disposed) return false;
-            if (_workspace.Trim(targetCapacityBytes))
-            {
-                _wsFrames = 0;
-                return true;
-            }
-            return false;
+            return TrimWorkspaceLocked(targetCapacityBytes);
         }
+    }
+
+    public bool TryTrimWorkspace(ulong targetCapacityBytes = 0)
+    {
+        if (_disposed) return false;
+        if (!Monitor.TryEnter(_modelLock)) return false;
+        try
+        {
+            if (_disposed) return false;
+            if (!Monitor.TryEnter(_runtime.Context.SyncRoot)) return false;
+            try
+            {
+                return TrimWorkspaceLocked(targetCapacityBytes);
+            }
+            finally
+            {
+                Monitor.Exit(_runtime.Context.SyncRoot);
+            }
+        }
+        finally
+        {
+            Monitor.Exit(_modelLock);
+        }
+    }
+
+    private bool TrimWorkspaceLocked(ulong targetCapacityBytes)
+    {
+        if (_disposed) return false;
+        if (_workspace.Trim(targetCapacityBytes))
+        {
+            _wsFrames = 0;
+            _wsNeededBytes = 0;
+            _belowThresholdStreak = 0;
+            return true;
+        }
+        return false;
     }
 
     public void Dispose()
