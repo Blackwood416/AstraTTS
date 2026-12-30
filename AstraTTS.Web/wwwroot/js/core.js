@@ -337,6 +337,14 @@ const App = {
             if (typeof Avatars !== 'undefined') Avatars.renderList();
             if (typeof Config !== 'undefined') Config.renderForm();
             if (typeof Playground !== 'undefined') Playground.updateAvatars();
+            if (typeof Converter !== 'undefined') {
+                if (this.state.activeTab === 'converter' || Converter.envChecked) {
+                    Converter.checkEnv(false, { silent: true });
+                } else {
+                    Converter.status = null;
+                    Converter.deps = null;
+                }
+            }
         } catch (e) {
             console.error('[App] fetchAll Error:', e);
             this.state.status = null;
@@ -376,6 +384,9 @@ const App = {
         document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.tab === tabId));
         document.querySelectorAll('.tab-content').forEach(t => t.classList.toggle('active', t.id === tabId + '-tab'));
         this.state.activeTab = tabId;
+        if (tabId === 'converter' && typeof Converter !== 'undefined' && !Converter.status) {
+            Converter.checkEnv(false, { silent: true });
+        }
     },
 
     // --- Theme ---

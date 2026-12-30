@@ -12,6 +12,7 @@ const Converter = {
 
     status: null,
     deps: null,
+    envChecked: false,
     isRunning: false,
     activeController: null,
     cancelledByUser: false,
@@ -38,7 +39,6 @@ const Converter = {
     },
 
     init() {
-        this.checkEnv();
         document.getElementById('conv-ckpt-browse').addEventListener('click', () => {
             this.openFilePicker('*.ckpt', (path) => document.getElementById('conv-ckpt').value = path);
         });
@@ -113,12 +113,36 @@ const Converter = {
         });
     },
 
-    async checkEnv(refresh = false) {
+    renderEnvMessage(text, color = '#f59e0b') {
         const el = document.getElementById('converter-env-status');
         if (!el) return;
+        const span = document.createElement('span');
+        span.style.color = color;
+        span.textContent = text;
+        el.replaceChildren(span);
+    },
+
+    async handleEnvAuthFailure(response) {
+        this.status = null;
+        this.deps = null;
+        const authMessage = (typeof App !== 'undefined' && App.classifyAdminAuthFailure)
+            ? await App.classifyAdminAuthFailure(response)
+            : null;
+        this.renderEnvMessage(authMessage || `⚠ 环境检测请求失败: HTTP ${response.status}`);
+    },
+
+    async checkEnv(refresh = false, options = {}) {
+        const el = document.getElementById('converter-env-status');
+        if (!el) return;
+        const silent = Boolean(options && options.silent);
+        this.envChecked = true;
         try {
-            const r = await fetch('/api/tts/converter/status');
+            const r = await fetch('/api/tts/converter/status', { cache: 'no-cache', silentAdminAuth: silent });
             if (!r.ok) {
+                if ((r.status === 401 || r.status === 403) && silent) {
+                    await this.handleEnvAuthFailure(r);
+                    return;
+                }
                 let errMsg = `HTTP ${r.status}`;
                 try {
                     const errData = await r.json();
@@ -131,13 +155,14 @@ const Converter = {
             this.status = await r.json();
             this.renderEnvStatus();
             if (this.status.pythonAvailable !== false || document.getElementById('conv-python')?.value.trim()) {
-                await this.probeDeps(refresh);
+                await this.probeDeps(refresh, options);
             }
         } catch (e) {
-            const span = document.createElement('span');
-            span.style.color = '#f59e0b';
-            span.textContent = `⚠ 环境检测请求失败: ${e && e.message ? e.message : String(e)}`;
-            el.replaceChildren(span);
+            if (e && e.isAdminAuthError) {
+                this.status = null;
+                this.deps = null;
+            }
+            this.renderEnvMessage(`⚠ 环境检测请求失败: ${e && e.message ? e.message : String(e)}`);
         }
     },
 
@@ -215,16 +240,21 @@ const Converter = {
         el.replaceChildren(fragment);
     },
 
-    async probeDeps(refresh = false) {
+    async probeDeps(refresh = false, options = {}) {
         const refreshBtn = document.getElementById('conv-env-refresh-btn');
         if (refreshBtn) refreshBtn.disabled = true;
+        const silent = Boolean(options && options.silent);
         try {
             const params = new URLSearchParams();
             const py = document.getElementById('conv-python').value.trim();
             if (py) params.set('python', py);
             if (refresh) params.set('refresh', 'true');
             const qs = params.toString();
-            const r = await fetch('/api/tts/converter/probe' + (qs ? '?' + qs : ''));
+            const r = await fetch('/api/tts/converter/probe' + (qs ? '?' + qs : ''), { cache: 'no-cache', silentAdminAuth: silent });
+            if ((r.status === 401 || r.status === 403) && silent) {
+                await this.handleEnvAuthFailure(r);
+                return;
+            }
             let payload = null;
             try { payload = await r.json(); } catch { /* ignore JSON parse error */ }
             if (!r.ok) {
