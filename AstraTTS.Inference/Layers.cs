@@ -28,8 +28,9 @@ internal sealed class Conv1d
 
     public Conv1d(Dictionary<string, SafeTensor> tensors, string prefix, int dilation = 1, int? padding = null)
     {
-        var weight = tensors[prefix + ".weight"];
-        if (weight.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        string weightKey = prefix + ".weight";
+        var weight = tensors[weightKey];
+        if (weight.Shape.Length != 3) throw new InvalidDataException($"{weightKey} must rank 3");
         _outChannels = weight.Shape[0];
         _inChannels = weight.Shape[1];
         _kernel = weight.Shape[2];
@@ -39,15 +40,9 @@ internal sealed class Conv1d
 
         if (_kernel == 1 && _padding == 0 && _outChannels > 4)
         {
-            var wt = new float[checked(_inChannels * _outChannels)];
-            for (int o = 0; o < _outChannels; o++)
-            {
-                int oBase = o * _inChannels;
-                for (int c = 0; c < _inChannels; c++)
-                    wt[c * _outChannels + o] = weight.Data[oBase + c];
-            }
-            _packedK1 = NativeBlas.PackWeightB(wt, _inChannels, _outChannels);
+            _packedK1 = NativeBlas.PackConv1dTapWeightB(weight.Data, _outChannels, _inChannels, 1, 0);
             _weightTaps = Array.Empty<float[]>();
+            tensors.Remove(weightKey);
             return;
         }
 
@@ -55,19 +50,10 @@ internal sealed class Conv1d
             (_dilation >= 16 || (_inChannels >= 512 && _outChannels >= 512 && _kernel <= 5)))
         {
             _packedTaps = new float[_kernel][];
-            int tapSize = checked(_inChannels * _outChannels);
             for (int k = 0; k < _kernel; k++)
-            {
-                var wt = new float[tapSize];
-                for (int o = 0; o < _outChannels; o++)
-                {
-                    int oBase = o * _inChannels;
-                    for (int c = 0; c < _inChannels; c++)
-                        wt[c * _outChannels + o] = weight.Data[(oBase + c) * _kernel + k];
-                }
-                _packedTaps[k] = NativeBlas.PackWeightB(wt, _inChannels, _outChannels);
-            }
+                _packedTaps[k] = NativeBlas.PackConv1dTapWeightB(weight.Data, _outChannels, _inChannels, _kernel, k);
             _weightTaps = Array.Empty<float[]>();
+            tensors.Remove(weightKey);
             return;
         }
 
@@ -84,6 +70,7 @@ internal sealed class Conv1d
             }
             _weightTaps[k] = tap;
         }
+        tensors.Remove(weightKey);
     }
 
     public int InChannels => _inChannels;
@@ -1032,8 +1019,9 @@ internal sealed class ConvTranspose1d
 
     public ConvTranspose1d(Dictionary<string, SafeTensor> tensors, string prefix, int stride, int padding)
     {
-        var weight = tensors[prefix + ".weight"];
-        if (weight.Shape.Length != 3) throw new InvalidDataException($"{prefix}.weight must rank 3");
+        string weightKey = prefix + ".weight";
+        var weight = tensors[weightKey];
+        if (weight.Shape.Length != 3) throw new InvalidDataException($"{weightKey} must rank 3");
         _inChannels = weight.Shape[0];
         _outChannels = weight.Shape[1];
         _kernel = weight.Shape[2];
@@ -1045,8 +1033,6 @@ internal sealed class ConvTranspose1d
             _outChannels >= 8 && _outChannels % 8 == 0 && _inChannels >= 8)
         {
             int tapsPerPhase = _kernel / _stride;
-            int totalN = checked(tapsPerPhase * _stride * _outChannels);
-            var wt = new float[checked(_inChannels * totalN)];
             var inOff = new int[_stride];
             int minOff = int.MaxValue;
             int maxOff = int.MinValue;
@@ -1057,25 +1043,15 @@ internal sealed class ConvTranspose1d
                 inOff[phase] = off;
                 if (off - (tapsPerPhase - 1) < minOff) minOff = off - (tapsPerPhase - 1);
                 if (off > maxOff) maxOff = off;
-                for (int j = 0; j < tapsPerPhase; j++)
-                {
-                    int k = k0 + j * _stride;
-                    int dstBase = (j * _stride + phase) * _outChannels;
-                    for (int c = 0; c < _inChannels; c++)
-                    {
-                        int cRow = c * totalN + dstBase;
-                        int wCBase = c * _outChannels;
-                        for (int o = 0; o < _outChannels; o++)
-                            wt[cRow + o] = weight.Data[(wCBase + o) * _kernel + k];
-                    }
-                }
             }
-            _packedAll = NativeBlas.PackWeightB(wt, _inChannels, totalN);
+            _packedAll = NativeBlas.PackConvTranspose1dWeightB(
+                weight.Data, _inChannels, _outChannels, _kernel, _stride, _padding);
             _phaseInputOffset = inOff;
             _tapsPerPhase = tapsPerPhase;
             _minInOff = minOff;
             _maxInOff = maxOff;
             _phases = Array.Empty<PhasePlan>();
+            tensors.Remove(weightKey);
             return;
         }
 
@@ -1094,6 +1070,7 @@ internal sealed class ConvTranspose1d
                             weight.Data[(c * _outChannels + o) * _kernel + taps[j]];
             _phases[phase] = new PhasePlan(phase, inputOffset, taps.ToArray(), packed);
         }
+        tensors.Remove(weightKey);
     }
 
     public int InChannels => _inChannels;

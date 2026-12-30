@@ -165,10 +165,12 @@ public sealed class SafetensorsSovits : ISovits
         Require("ref_enc.spectral.0.fc.weight", 704, 128);
         Require("ref_enc.spectral.0.fc.bias", 128);
         _refW0 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.0.fc.weight"].Data, 704, 128);
+        tensors.Remove("ref_enc.spectral.0.fc.weight");
         _refB0 = tensors["ref_enc.spectral.0.fc.bias"].Data;
         Require("ref_enc.spectral.3.fc.weight", 128, 128);
         Require("ref_enc.spectral.3.fc.bias", 128);
         _refW3 = NativeBlas.PackWeightB(tensors["ref_enc.spectral.3.fc.weight"].Data, 128, 128);
+        tensors.Remove("ref_enc.spectral.3.fc.weight");
         _refB3 = tensors["ref_enc.spectral.3.fc.bias"].Data;
         _refTemporal0 = new Conv1d(tensors, "ref_enc.temporal.0.conv1.conv");
         _refTemporal1 = new Conv1d(tensors, "ref_enc.temporal.1.conv1.conv");
@@ -181,16 +183,21 @@ public sealed class SafetensorsSovits : ISovits
         Require("ref_enc.slf_attn.fc.weight", 128, 128);
         Require("ref_enc.slf_attn.fc.bias", 128);
         _refWq = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_qs.weight"].Data, 128, 128);
+        tensors.Remove("ref_enc.slf_attn.w_qs.weight");
         _refBq = tensors["ref_enc.slf_attn.w_qs.bias"].Data;
         _refWk = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_ks.weight"].Data, 128, 128);
+        tensors.Remove("ref_enc.slf_attn.w_ks.weight");
         _refBk = tensors["ref_enc.slf_attn.w_ks.bias"].Data;
         _refWv = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.w_vs.weight"].Data, 128, 128);
+        tensors.Remove("ref_enc.slf_attn.w_vs.weight");
         _refBv = tensors["ref_enc.slf_attn.w_vs.bias"].Data;
         _refWfc = NativeBlas.PackWeightB(tensors["ref_enc.slf_attn.fc.weight"].Data, 128, 128);
+        tensors.Remove("ref_enc.slf_attn.fc.weight");
         _refBfc = tensors["ref_enc.slf_attn.fc.bias"].Data;
         Require("ref_enc.fc.fc.weight", 128, RefStyleDim);
         Require("ref_enc.fc.fc.bias", RefStyleDim);
         _refWout = NativeBlas.PackWeightB(tensors["ref_enc.fc.fc.weight"].Data, 128, RefStyleDim);
+        tensors.Remove("ref_enc.fc.fc.weight");
         _refBout = tensors["ref_enc.fc.fc.bias"].Data;
 
         Require("sv_emb.weight", Gin, SvDim);
@@ -202,6 +209,7 @@ public sealed class SafetensorsSovits : ISovits
         Require("ge_to512.weight", Gin, 512);
         Require("ge_to512.bias", 512);
         _geTo512Packed = NativeBlas.PackWeightB(tensors["ge_to512.weight"].Data, Gin, 512);
+        tensors.Remove("ge_to512.weight");
         _geTo512Bias = tensors["ge_to512.bias"].Data;
 
         _sslProj = new Conv1d(tensors, "enc_p.ssl_proj");

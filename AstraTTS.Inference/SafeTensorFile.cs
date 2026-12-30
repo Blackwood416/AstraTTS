@@ -1,5 +1,5 @@
 using System.Buffers.Binary;
-using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace AstraTTS.Inference;
@@ -80,8 +80,6 @@ internal static class SafeTensorFile
         long dataStart = checked(8L + (long)headerLength);
         var tensors = new Dictionary<string, SafeTensor>(StringComparer.Ordinal);
 
-        using var mapping = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        using var view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
         foreach (var property in json.RootElement.EnumerateObject())
         {
             if (property.NameEquals("__metadata__")) continue;
@@ -102,22 +100,28 @@ internal static class SafeTensorFile
             }
             int elementBytes = dtype == "F32" ? sizeof(float) : sizeof(sbyte);
             long byteCount = checked(count * elementBytes);
-            if (offsets[1] - offsets[0] != byteCount || dataStart + offsets[1] > stream.Length || byteCount > int.MaxValue)
+            if (offsets[1] - offsets[0] != byteCount || checked(dataStart + offsets[1]) > stream.Length || byteCount > int.MaxValue)
                 throw new InvalidDataException($"{property.Name}: tensor byte count does not match shape");
 
-            byte[] bytes = new byte[checked((int)byteCount)];
-            int read = view.ReadArray(dataStart + offsets[0], bytes, 0, bytes.Length);
-            if (read != bytes.Length) throw new EndOfStreamException($"Short tensor read: {property.Name}");
+            long targetPos = checked(dataStart + offsets[0]);
             if (dtype == "F32")
             {
                 var values = new float[checked((int)count)];
-                Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+                if (values.Length > 0)
+                {
+                    if (stream.Position != targetPos) stream.Position = targetPos;
+                    stream.ReadExactly(MemoryMarshal.AsBytes(values.AsSpan()));
+                }
                 tensors.Add(property.Name, new SafeTensor(property.Name, shape, values));
             }
             else
             {
                 var values = new sbyte[checked((int)count)];
-                Buffer.BlockCopy(bytes, 0, values, 0, bytes.Length);
+                if (values.Length > 0)
+                {
+                    if (stream.Position != targetPos) stream.Position = targetPos;
+                    stream.ReadExactly(MemoryMarshal.AsBytes(values.AsSpan()));
+                }
                 tensors.Add(property.Name, new SafeTensor(property.Name, shape, Array.Empty<float>(), values));
             }
         }

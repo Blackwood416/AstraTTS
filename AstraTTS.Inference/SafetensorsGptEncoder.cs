@@ -118,6 +118,13 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         return tensor.Data;
     }
 
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Get(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
+    }
+
     internal SafetensorsGptEncoder(Dictionary<string, SafeTensor> tensors)
     {
         if (tensors.Count != 296)
@@ -128,10 +135,10 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
         _audioAlpha = Get(tensors, "audio_alpha", 1)[0];
         _textEmbedding = Get(tensors, "text_embedding", TextVocab, Hidden);
         _audioEmbedding = Get(tensors, "audio_embedding", AudioVocab, Hidden);
-        _bertProjWeight = NativeBlas.PackWeightB(Get(tensors, "bert_proj.weight", 1024, Hidden), 1024, Hidden);
+        _bertProjWeight = NativeBlas.PackWeightB(Take(tensors, "bert_proj.weight", 1024, Hidden), 1024, Hidden);
         _bertProjBias = Get(tensors, "bert_proj.bias", Hidden);
 
-        var predRaw = Get(tensors, "predict.weight", Hidden, PredictVocab);
+        var predRaw = Take(tensors, "predict.weight", Hidden, PredictVocab);
         _predictWeightT = new float[PredictVocab * Hidden];
         for (int c = 0; c < Hidden; c++)
             for (int j = 0; j < PredictVocab; j++)
@@ -143,13 +150,13 @@ public sealed class SafetensorsGptEncoder : IGptEncoder
             string p = $"layers.{n}.";
             _layers[n] = new Layer
             {
-                InProjWeight = NativeBlas.PackWeightB(Get(tensors, p + "in_proj.weight", Hidden, 3 * Hidden), Hidden, 3 * Hidden),
+                InProjWeight = NativeBlas.PackWeightB(Take(tensors, p + "in_proj.weight", Hidden, 3 * Hidden), Hidden, 3 * Hidden),
                 InProjBias = Get(tensors, p + "in_proj.bias", 3 * Hidden),
-                OutProjWeight = NativeBlas.PackWeightB(Get(tensors, p + "out_proj.weight", Hidden, Hidden), Hidden, Hidden),
+                OutProjWeight = NativeBlas.PackWeightB(Take(tensors, p + "out_proj.weight", Hidden, Hidden), Hidden, Hidden),
                 OutProjBias = Get(tensors, p + "out_proj.bias", Hidden),
-                Linear1Weight = NativeBlas.PackWeightB(Get(tensors, p + "linear1.weight", Hidden, Ffn), Hidden, Ffn),
+                Linear1Weight = NativeBlas.PackWeightB(Take(tensors, p + "linear1.weight", Hidden, Ffn), Hidden, Ffn),
                 Linear1Bias = Get(tensors, p + "linear1.bias", Ffn),
-                Linear2Weight = NativeBlas.PackWeightB(Get(tensors, p + "linear2.weight", Ffn, Hidden), Ffn, Hidden),
+                Linear2Weight = NativeBlas.PackWeightB(Take(tensors, p + "linear2.weight", Ffn, Hidden), Ffn, Hidden),
                 Linear2Bias = Get(tensors, p + "linear2.bias", Hidden),
                 Norm1Weight = Get(tensors, p + "norm1.weight", Hidden),
                 Norm1Bias = Get(tensors, p + "norm1.bias", Hidden),

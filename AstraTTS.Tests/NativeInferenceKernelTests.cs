@@ -1,5 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AstraTTS.Inference;
@@ -253,6 +258,173 @@ namespace AstraTTS.Tests
             Assert.Equal(1, cappedObserved);
             Assert.Equal(baseline, uncappedObserved);
             Assert.Equal(baseline, NativeBlas.Threads);
+        }
+
+        [Theory]
+        [InlineData(64, 64)]
+        [InlineData(33, 37)]
+        [InlineData(128, 768)]
+        [InlineData(64, 1024)]
+        public void PackWeightBInto_DirectQkvPacking_MatchesSeparatePackAndConcat(int k, int n)
+        {
+            var wq = RandomArray(k * n, 301 + k);
+            var wk = RandomArray(k * n, 302 + n);
+            var wv = RandomArray(k * n, 303 + k + n);
+
+            var qPacked = NativeBlas.PackWeightB(wq, k, n);
+            var kPacked = NativeBlas.PackWeightB(wk, k, n);
+            var vPacked = NativeBlas.PackWeightB(wv, k, n);
+            var expected = new float[qPacked.Length + kPacked.Length + vPacked.Length];
+            Array.Copy(qPacked, 0, expected, 0, qPacked.Length);
+            Array.Copy(kPacked, 0, expected, qPacked.Length, kPacked.Length);
+            Array.Copy(vPacked, 0, expected, qPacked.Length + kPacked.Length, vPacked.Length);
+
+            int panelLen = NativeBlas.PackedWeightBLength(k, n);
+            Assert.Equal(qPacked.Length, panelLen);
+            var actual = new float[3 * panelLen];
+            NativeBlas.PackWeightBInto(wq, k, n, actual, 0);
+            NativeBlas.PackWeightBInto(wk, k, n, actual, panelLen);
+            NativeBlas.PackWeightBInto(wv, k, n, actual, 2 * panelLen);
+
+            Assert.Equal(expected, actual);
+            Assert.Throws<ArgumentException>(() => NativeBlas.PackWeightBInto(wq, k, n, new float[panelLen - 1], 0));
+            Assert.Throws<ArgumentException>(() => NativeBlas.PackWeightBInto(wq, k, n, actual, actual.Length - panelLen + 1));
+        }
+
+        [Theory]
+        [InlineData(16, 8, 1)]
+        [InlineData(23, 17, 1)]
+        [InlineData(32, 24, 3)]
+        [InlineData(29, 13, 5)]
+        public void PackConv1dTapWeightB_MatchesTransposeAndPackWeightB(int outChannels, int inChannels, int kernel)
+        {
+            var weight = RandomArray(outChannels * inChannels * kernel, 401 + outChannels + kernel);
+            for (int tap = 0; tap < kernel; tap++)
+            {
+                var wt = new float[inChannels * outChannels];
+                for (int o = 0; o < outChannels; o++)
+                {
+                    int oBase = o * inChannels;
+                    for (int c = 0; c < inChannels; c++)
+                        wt[c * outChannels + o] = weight[(oBase + c) * kernel + tap];
+                }
+                var expected = NativeBlas.PackWeightB(wt, inChannels, outChannels);
+                var actual = NativeBlas.PackConv1dTapWeightB(weight, outChannels, inChannels, kernel, tap);
+                Assert.Equal(expected, actual);
+            }
+
+            var (tensors, _, _) = MakeConvTensors(outChannels, inChannels, kernel, 411 + outChannels);
+            _ = new Conv1d(tensors, "test");
+            Assert.False(tensors.ContainsKey("test.weight"));
+            Assert.True(tensors.ContainsKey("test.bias"));
+        }
+
+        [Theory]
+        [InlineData(8, 8, 4, 2, 1)]
+        [InlineData(16, 8, 12, 6, 3)]
+        [InlineData(16, 16, 20, 10, 5)]
+        [InlineData(12, 24, 8, 4, 2)]
+        public void PackConvTranspose1dWeightB_MatchesTransposeAndPackWeightB(
+            int inChannels, int outChannels, int kernel, int stride, int padding)
+        {
+            var weight = RandomArray(inChannels * outChannels * kernel, 501 + inChannels + outChannels);
+            int tapsPerPhase = kernel / stride;
+            int totalN = tapsPerPhase * stride * outChannels;
+            var wt = new float[inChannels * totalN];
+            for (int phase = 0; phase < stride; phase++)
+            {
+                int r = (phase + padding) % stride;
+                int k0 = r < 0 ? r + stride : r;
+                for (int j = 0; j < tapsPerPhase; j++)
+                {
+                    int k = k0 + j * stride;
+                    int dstBase = (j * stride + phase) * outChannels;
+                    for (int c = 0; c < inChannels; c++)
+                    {
+                        int cRow = c * totalN + dstBase;
+                        int wCBase = c * outChannels;
+                        for (int o = 0; o < outChannels; o++)
+                            wt[cRow + o] = weight[(wCBase + o) * kernel + k];
+                    }
+                }
+            }
+            var expected = NativeBlas.PackWeightB(wt, inChannels, totalN);
+            var actual = NativeBlas.PackConvTranspose1dWeightB(weight, inChannels, outChannels, kernel, stride, padding);
+            Assert.Equal(expected, actual);
+
+            var bias = RandomArray(outChannels, 511 + outChannels);
+            var tensors = new Dictionary<string, SafeTensor>
+            {
+                ["test.weight"] = new SafeTensor("test.weight", new[] { inChannels, outChannels, kernel }, weight),
+                ["test.bias"] = new SafeTensor("test.bias", new[] { outChannels }, bias),
+            };
+            _ = new ConvTranspose1d(tensors, "test", stride, padding);
+            Assert.False(tensors.ContainsKey("test.weight"));
+            Assert.True(tensors.ContainsKey("test.bias"));
+        }
+
+        [Fact]
+        public void SafeTensorFile_Load_DirectTypedRead_MatchesExactF32AndI8Values()
+        {
+            string tempPath = Path.Combine(Path.GetTempPath(), $"astratts-st-{Guid.NewGuid():N}.safetensors");
+            try
+            {
+                float[] expectedF32 = [0f, -0f, 1.25f, -3.5f, float.Epsilon, 12345.678f, -9876.5f];
+                sbyte[] expectedI8 = [sbyte.MinValue, -42, -1, 0, 1, 42, sbyte.MaxValue];
+
+                int f32Bytes = expectedF32.Length * sizeof(float);
+                int i8Bytes = expectedI8.Length * sizeof(sbyte);
+                // Place I8 first in the payload but list F32 first in JSON to exercise non-sequential seeks.
+                var headerObj = new Dictionary<string, object>
+                {
+                    ["__metadata__"] = new Dictionary<string, string>
+                    {
+                        ["schema"] = "test-schema-v1",
+                        ["component"] = "test-comp",
+                    },
+                    ["weights.f32"] = new Dictionary<string, object>
+                    {
+                        ["dtype"] = "F32",
+                        ["shape"] = new[] { expectedF32.Length },
+                        ["data_offsets"] = new long[] { i8Bytes, i8Bytes + f32Bytes },
+                    },
+                    ["weights.i8"] = new Dictionary<string, object>
+                    {
+                        ["dtype"] = "I8",
+                        ["shape"] = new[] { expectedI8.Length },
+                        ["data_offsets"] = new long[] { 0, i8Bytes },
+                    },
+                    ["empty.f32"] = new Dictionary<string, object>
+                    {
+                        ["dtype"] = "F32",
+                        ["shape"] = new[] { 0 },
+                        ["data_offsets"] = new long[] { 0, 0 },
+                    },
+                };
+
+                byte[] headerBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    Span<byte> lenBuf = stackalloc byte[8];
+                    BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)headerBytes.Length);
+                    fs.Write(lenBuf);
+                    fs.Write(headerBytes);
+                    fs.Write(MemoryMarshal.AsBytes(expectedI8.AsSpan()));
+                    fs.Write(MemoryMarshal.AsBytes(expectedF32.AsSpan()));
+                }
+
+                var loaded = SafeTensorFile.Load(tempPath, "test-schema-v1", "test-comp");
+                Assert.Equal(3, loaded.Count);
+                Assert.Equal(expectedF32, loaded["weights.f32"].Data);
+                Assert.Null(loaded["weights.f32"].Int8);
+                Assert.Equal(expectedI8, loaded["weights.i8"].Int8);
+                Assert.Empty(loaded["weights.i8"].Data);
+                Assert.Empty(loaded["empty.f32"].Data);
+            }
+            finally
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
     }
 }

@@ -127,6 +127,13 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         return tensor.Data;
     }
 
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Get(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
+    }
+
     private SafetensorsBertEncoder(Dictionary<string, SafeTensor> tensors)
     {
         if (tensors.Count != 357)
@@ -138,21 +145,19 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         _embeddingNormWeight = Get(tensors, "embeddings.layer_norm.weight", Hidden);
         _embeddingNormBias = Get(tensors, "embeddings.layer_norm.bias", Hidden);
 
+        int qkvPanelLen = NativeBlas.PackedWeightBLength(Hidden, Hidden);
         _layers = new Layer[Layers];
         for (int n = 0; n < Layers; n++)
         {
             string p = $"encoder.layer.{n}.";
-            var qPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.self.query.weight", Hidden, Hidden), Hidden, Hidden);
-            var kPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.self.key.weight", Hidden, Hidden), Hidden, Hidden);
-            var vPacked = NativeBlas.PackWeightB(Get(tensors, p + "attention.self.value.weight", Hidden, Hidden), Hidden, Hidden);
-            var qkvPacked = new float[qPacked.Length + kPacked.Length + vPacked.Length];
-            Buffer.BlockCopy(qPacked, 0, qkvPacked, 0, qPacked.Length * sizeof(float));
-            Buffer.BlockCopy(kPacked, 0, qkvPacked, qPacked.Length * sizeof(float), kPacked.Length * sizeof(float));
-            Buffer.BlockCopy(vPacked, 0, qkvPacked, (qPacked.Length + kPacked.Length) * sizeof(float), vPacked.Length * sizeof(float));
+            var qkvPacked = new float[checked(3 * qkvPanelLen)];
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.self.query.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 0);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.self.key.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, qkvPanelLen);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "attention.self.value.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 2 * qkvPanelLen);
 
-            var qb = Get(tensors, p + "attention.self.query.bias", Hidden);
-            var kb = Get(tensors, p + "attention.self.key.bias", Hidden);
-            var vb = Get(tensors, p + "attention.self.value.bias", Hidden);
+            var qb = Take(tensors, p + "attention.self.query.bias", Hidden);
+            var kb = Take(tensors, p + "attention.self.key.bias", Hidden);
+            var vb = Take(tensors, p + "attention.self.value.bias", Hidden);
             var qkvBias = new float[3 * Hidden];
             Array.Copy(qb, 0, qkvBias, 0, Hidden);
             Array.Copy(kb, 0, qkvBias, Hidden, Hidden);
@@ -162,13 +167,13 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
             {
                 QkvWeight = qkvPacked,
                 QkvBias = qkvBias,
-                OutWeight = NativeBlas.PackWeightB(Get(tensors, p + "attention.output.dense.weight", Hidden, Hidden), Hidden, Hidden),
+                OutWeight = NativeBlas.PackWeightB(Take(tensors, p + "attention.output.dense.weight", Hidden, Hidden), Hidden, Hidden),
                 OutBias = Get(tensors, p + "attention.output.dense.bias", Hidden),
                 AttnNormWeight = Get(tensors, p + "attention.output.layer_norm.weight", Hidden),
                 AttnNormBias = Get(tensors, p + "attention.output.layer_norm.bias", Hidden),
-                Ff1Weight = NativeBlas.PackWeightB(Get(tensors, p + "intermediate.dense.weight", Hidden, Ffn), Hidden, Ffn),
+                Ff1Weight = NativeBlas.PackWeightB(Take(tensors, p + "intermediate.dense.weight", Hidden, Ffn), Hidden, Ffn),
                 Ff1Bias = Get(tensors, p + "intermediate.dense.bias", Ffn),
-                Ff2Weight = NativeBlas.PackWeightB(Get(tensors, p + "output.dense.weight", Ffn, Hidden), Ffn, Hidden),
+                Ff2Weight = NativeBlas.PackWeightB(Take(tensors, p + "output.dense.weight", Ffn, Hidden), Ffn, Hidden),
                 Ff2Bias = Get(tensors, p + "output.dense.bias", Hidden),
                 OutNormWeight = Get(tensors, p + "output.layer_norm.weight", Hidden),
                 OutNormBias = Get(tensors, p + "output.layer_norm.bias", Hidden),
@@ -221,16 +226,14 @@ public sealed class SafetensorsBertEncoder : IBertEncoder
         var embNormW = Ones(Hidden);
         var embNormB = Rand(Hidden, 0.02f);
 
+        int qkvPanelLen = NativeBlas.PackedWeightBLength(Hidden, Hidden);
         var layers = new Layer[layerCount];
         for (int n = 0; n < layerCount; n++)
         {
-            var qPacked = NativeBlas.PackWeightB(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden);
-            var kPacked = NativeBlas.PackWeightB(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden);
-            var vPacked = NativeBlas.PackWeightB(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden);
-            var qkvPacked = new float[qPacked.Length + kPacked.Length + vPacked.Length];
-            Buffer.BlockCopy(qPacked, 0, qkvPacked, 0, qPacked.Length * sizeof(float));
-            Buffer.BlockCopy(kPacked, 0, qkvPacked, qPacked.Length * sizeof(float), kPacked.Length * sizeof(float));
-            Buffer.BlockCopy(vPacked, 0, qkvPacked, (qPacked.Length + kPacked.Length) * sizeof(float), vPacked.Length * sizeof(float));
+            var qkvPacked = new float[checked(3 * qkvPanelLen)];
+            NativeBlas.PackWeightBInto(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden, qkvPacked, 0);
+            NativeBlas.PackWeightBInto(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden, qkvPacked, qkvPanelLen);
+            NativeBlas.PackWeightBInto(Rand(Hidden * Hidden, 0.03f), Hidden, Hidden, qkvPacked, 2 * qkvPanelLen);
 
             layers[n] = new Layer
             {

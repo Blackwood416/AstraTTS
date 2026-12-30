@@ -212,9 +212,16 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         return tensor.Data;
     }
 
+    private static float[] Take(Dictionary<string, SafeTensor> tensors, string name, params int[] shape)
+    {
+        var data = Get(tensors, name, shape);
+        tensors.Remove(name);
+        return data;
+    }
+
     private static float[][][] BuildConvTaps(Dictionary<string, SafeTensor> tensors, string prefix)
     {
-        var w = Get(tensors, prefix + ".weight", 1024, ConvChannels, ConvKernel);
+        var w = Take(tensors, prefix + ".weight", 1024, ConvChannels, ConvKernel);
         var taps = new float[ConvGroups][][];
         for (int g = 0; g < ConvGroups; g++)
         {
@@ -245,30 +252,28 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
         _timeB0 = Get(tensors, "time_mlp.0.bias", 1024);
         _timeW2 = Get(tensors, "time_mlp.2.weight", 1024, 1024);
         _timeB2 = Get(tensors, "time_mlp.2.bias", 1024);
-        _inputProjW = NativeBlas.PackWeightB(Get(tensors, "input_embed.proj.weight", Mel, Hidden), Mel, Hidden);
+        _inputProjW = NativeBlas.PackWeightB(Take(tensors, "input_embed.proj.weight", Mel, Hidden), Mel, Hidden);
         _conv0Taps = BuildConvTaps(tensors, "conv_pos.0");
         _conv0Bias = Get(tensors, "conv_pos.0.bias", 1024);
         _conv2Taps = BuildConvTaps(tensors, "conv_pos.2");
         _conv2Bias = Get(tensors, "conv_pos.2.bias", 1024);
         _normOutW = Get(tensors, "norm_out.linear.weight", 2048, 1024);
         _normOutB = Get(tensors, "norm_out.linear.bias", 2048);
-        _projOutW = NativeBlas.PackWeightB(Get(tensors, "proj_out.weight", 1024, Mel), Hidden, Mel);
+        _projOutW = NativeBlas.PackWeightB(Take(tensors, "proj_out.weight", 1024, Mel), Hidden, Mel);
         _projOutB = Get(tensors, "proj_out.bias", Mel);
 
+        int qkvPanelLen = NativeBlas.PackedWeightBLength(Hidden, Hidden);
         _blocks = new Block[Blocks];
         for (int n = 0; n < Blocks; n++)
         {
             string p = $"blocks.{n}.";
-            var qPacked = NativeBlas.PackWeightB(Get(tensors, p + "to_q.weight", Hidden, Hidden), Hidden, Hidden);
-            var kPacked = NativeBlas.PackWeightB(Get(tensors, p + "to_k.weight", Hidden, Hidden), Hidden, Hidden);
-            var vPacked = NativeBlas.PackWeightB(Get(tensors, p + "to_v.weight", Hidden, Hidden), Hidden, Hidden);
-            var qkvPacked = new float[qPacked.Length + kPacked.Length + vPacked.Length];
-            Array.Copy(qPacked, 0, qkvPacked, 0, qPacked.Length);
-            Array.Copy(kPacked, 0, qkvPacked, qPacked.Length, kPacked.Length);
-            Array.Copy(vPacked, 0, qkvPacked, qPacked.Length + kPacked.Length, vPacked.Length);
-            var qb = Get(tensors, p + "to_q.bias", Hidden);
-            var kb = Get(tensors, p + "to_k.bias", Hidden);
-            var vb = Get(tensors, p + "to_v.bias", Hidden);
+            var qkvPacked = new float[checked(3 * qkvPanelLen)];
+            NativeBlas.PackWeightBInto(Take(tensors, p + "to_q.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 0);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "to_k.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, qkvPanelLen);
+            NativeBlas.PackWeightBInto(Take(tensors, p + "to_v.weight", Hidden, Hidden), Hidden, Hidden, qkvPacked, 2 * qkvPanelLen);
+            var qb = Take(tensors, p + "to_q.bias", Hidden);
+            var kb = Take(tensors, p + "to_k.bias", Hidden);
+            var vb = Take(tensors, p + "to_v.bias", Hidden);
             var qkvBias = new float[3 * Hidden];
             Array.Copy(qb, 0, qkvBias, 0, Hidden);
             Array.Copy(kb, 0, qkvBias, Hidden, Hidden);
@@ -279,11 +284,11 @@ public sealed class SafetensorsV5CfmStep : IV5CfmStep
                 AttnNormBias = Get(tensors, p + "attn_norm.bias", 6144),
                 QKVWeight = qkvPacked,
                 QKVBias = qkvBias,
-                OutWeight = NativeBlas.PackWeightB(Get(tensors, p + "to_out.weight", Hidden, Hidden), Hidden, Hidden),
+                OutWeight = NativeBlas.PackWeightB(Take(tensors, p + "to_out.weight", Hidden, Hidden), Hidden, Hidden),
                 OutBias = Get(tensors, p + "to_out.bias", Hidden),
-                Ff1Weight = NativeBlas.PackWeightB(Get(tensors, p + "ff1.weight", Hidden, Ffn), Hidden, Ffn),
+                Ff1Weight = NativeBlas.PackWeightB(Take(tensors, p + "ff1.weight", Hidden, Ffn), Hidden, Ffn),
                 Ff1Bias = Get(tensors, p + "ff1.bias", Ffn),
-                Ff2Weight = NativeBlas.PackWeightB(Get(tensors, p + "ff2.weight", Ffn, Hidden), Ffn, Hidden),
+                Ff2Weight = NativeBlas.PackWeightB(Take(tensors, p + "ff2.weight", Ffn, Hidden), Ffn, Hidden),
                 Ff2Bias = Get(tensors, p + "ff2.bias", Hidden),
             };
         }
