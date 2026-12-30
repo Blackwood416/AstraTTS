@@ -669,15 +669,21 @@ namespace AstraTTS.Core.Config
 
             /// <summary>
             /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
-            /// 留空时：启用 Vulkan V5 声学模块自动选 160，纯 CPU 保持模型 config.json 默认值。
+            /// 留空时：CPU 与 Vulkan 统一自动选 72 帧以降低首音延迟。
             /// </summary>
             public int? V5StreamCoreFrames { get; set; }
 
             /// <summary>
             /// V5 流式合成首窗后的核心窗口帧数上限（100 Hz 帧网格）。
-            /// 留空时：启用 Vulkan V5 声学模块自动选 568，纯 CPU 保持模型 config.json 默认值。
+            /// 留空时：启用 Vulkan V5 声学模块自动选 568，纯 CPU 保持模型 config.json 稳态默认值。
             /// </summary>
             public int? V5StreamCoreFramesMax { get; set; }
+
+            /// <summary>
+            /// V5 流式合成参考音频上下文上限帧数（100 Hz 帧网格，取尾部帧）。
+            /// 留空时：使用模型 config.json 的 stream_reference_frames 或引擎默认值 240；非流式合成仍使用 ReferenceFrames (500)。
+            /// </summary>
+            public int? V5StreamReferenceFrames { get; set; }
 
             /// <summary>
             /// 是否启用 V2 合成质量守护（语义 token 重复/EOS 防护、音频静音门禁与高频异常检测，默认 true）。
@@ -730,6 +736,7 @@ namespace AstraTTS.Core.Config
                     CfgRate = CfgRate,
                     V5StreamCoreFrames = V5StreamCoreFrames,
                     V5StreamCoreFramesMax = V5StreamCoreFramesMax,
+                    V5StreamReferenceFrames = V5StreamReferenceFrames,
                     EnableQualityGuards = EnableQualityGuards,
                     QualityGuardMaxSilenceMs = QualityGuardMaxSilenceMs,
                     QualityGuardMaxIdenticalTokens = QualityGuardMaxIdenticalTokens,

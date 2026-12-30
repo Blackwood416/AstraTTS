@@ -222,15 +222,21 @@ namespace AstraTTS.Core.Core
 
         /// <summary>
         /// V5 流式合成首窗核心帧数（100 Hz 帧网格）。
-        /// 如果不设置，则使用全局配置、Vulkan 自动策略（160）或模型 config.json 默认值。
+        /// 如果不设置，则使用全局配置或统一低延迟默认值（72）。
         /// </summary>
         public int? V5StreamCoreFrames { get; set; }
 
         /// <summary>
         /// V5 流式合成首窗后的核心窗口帧数上限（100 Hz 帧网格）。
-        /// 如果不设置，则使用全局配置、Vulkan 自动策略（568）或模型 config.json 默认值。
+        /// 如果不设置，则使用全局配置、Vulkan 自动策略（568）或模型 config.json 稳态默认值。
         /// </summary>
         public int? V5StreamCoreFramesMax { get; set; }
+
+        /// <summary>
+        /// V5 流式合成参考音频上下文上限帧数（100 Hz 帧网格，取尾部帧）。
+        /// 如果不设置，则使用全局配置、模型 config.json 的 stream_reference_frames 或默认值（240）。
+        /// </summary>
+        public int? V5StreamReferenceFrames { get; set; }
 
         /// <summary>
         /// 句间静音停顿时长覆盖（毫秒，合法范围 0-5000）。

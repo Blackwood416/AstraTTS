@@ -178,15 +178,23 @@ namespace AstraTTS.Tests
         private sealed class FakeV5CfmCondition : IV5CfmCondition
         {
             public string ComputeBackend { get; init; } = "Fake";
+            public List<int> RecordedFrames { get; } = new();
             public (float[] Static, float[] NegativeStatic) Compute(float[] promptX, int frames, float[] condition)
-                => (new float[frames * 1024], new float[frames * 1024]);
+            {
+                lock (RecordedFrames) RecordedFrames.Add(frames);
+                return (new float[frames * 1024], new float[frames * 1024]);
+            }
         }
 
         private sealed class FakeV5CfmStep : IV5CfmStep
         {
             public string ComputeBackend { get; init; } = "Fake";
+            public List<int> RecordedFrames { get; } = new();
             public float[] Step(float[] x, int frames, float t, float[] staticCond)
-                => new float[100 * frames];
+            {
+                lock (RecordedFrames) RecordedFrames.Add(frames);
+                return new float[100 * frames];
+            }
         }
 
         private sealed class ContinuousRampV5Vocoder : IV5Vocoder
@@ -276,48 +284,122 @@ namespace AstraTTS.Tests
         [Fact]
         public void Window1Holdback_DefaultsToZero_AndRetainsSteadyStateHoldbackForWindow2Plus()
         {
-            // Vulkan default: core=120, maxCore=568, lookahead=12, firstHoldback=0, steadyHoldback=50.
+            // Vulkan default: unified Window 1 core=72, maxCore=568, lookahead=12, firstHoldback=0, steadyHoldback=50.
             var (vkEngine, vkEncp, vkPrompt) = CreateEngine(vulkanAcoustic: true, streamPipeline: true, totalNonEosTokens: 20);
             using (vkEngine)
             {
                 var synth = vkEngine.CreateV5Streaming(new long[] { 20, 21, 22 }, promptState: vkPrompt);
 
-                Assert.Equal(120, synth.EffectiveCoreFrames);
+                Assert.Equal(72, synth.EffectiveCoreFrames);
                 Assert.Equal(568, synth.EffectiveMaxCoreFrames);
                 Assert.Equal(0, synth.EffectiveFirstWindowHoldbackFrames);
                 Assert.Equal(50, synth.EffectiveHoldbackFrames);
-                // ceil((120 + 12 + 0) / 4) = 33 tokens (instead of 56 with core=160 + holdback=50)
-                Assert.Equal(33, synth.MinimumTokensForFirstBlock);
-                Assert.Equal(33, synth.TokensNeededToEmit);
+                // ceil((72 + 12 + 0) / 4) = 21 tokens (within 19..23 target)
+                Assert.Equal(21, synth.MinimumTokensForFirstBlock);
+                Assert.Equal(21, synth.TokensNeededToEmit);
 
-                // 32 tokens (128 frames) is below 33 -> does not emit.
-                Assert.Empty(synth.Push(Enumerable.Range(1, 32).Select(i => (long)i).ToArray(), finished: false));
+                // 20 tokens (80 frames) is below 21 -> does not emit.
+                Assert.Empty(synth.Push(Enumerable.Range(1, 20).Select(i => (long)i).ToArray(), finished: false));
                 Assert.Equal(0, synth.Cursor);
 
-                // 33 tokens (132 frames = 120 core + 12 lookahead) -> emits Window 1 immediately!
-                var w1 = synth.Push(Enumerable.Range(1, 33).Select(i => (long)i).ToArray(), finished: false);
+                // 21 tokens (84 frames = 72 core + 12 lookahead) -> emits Window 1 immediately!
+                var w1 = synth.Push(Enumerable.Range(1, 21).Select(i => (long)i).ToArray(), finished: false);
                 Assert.Single(w1);
-                Assert.Equal(120, synth.Cursor);
+                Assert.Equal(72, synth.Cursor);
 
                 // After Window 1, TokensNeededToEmit includes steady-state holdback=50:
-                // ceil((120 + 568 + 12 + 50) / 4) = ceil(750 / 4) = 188 tokens.
-                Assert.Equal(188, synth.TokensNeededToEmit);
+                // ceil((72 + 568 + 12 + 50) / 4) = ceil(702 / 4) = 176 tokens.
+                Assert.Equal(176, synth.TokensNeededToEmit);
                 Assert.Equal(1, vkEncp.ReferenceOnlyCalls);
                 Assert.Equal(0, vkEncp.FullComputeCalls);
             }
 
-            // CPU default: core=200, lookahead=12, firstHoldback=0, steadyHoldback=50.
+            // CPU default: unified Window 1 core=72, steady-state maxCore=200, lookahead=12, firstHoldback=0, steadyHoldback=50.
             var (cpuEngine, _, cpuPrompt) = CreateEngine(vulkanAcoustic: false, streamPipeline: true, totalNonEosTokens: 20);
             using (cpuEngine)
             {
                 var synth = cpuEngine.CreateV5Streaming(new long[] { 20, 21, 22 }, promptState: cpuPrompt);
 
-                Assert.Equal(200, synth.EffectiveCoreFrames);
+                Assert.Equal(72, synth.EffectiveCoreFrames);
+                Assert.Equal(200, synth.EffectiveMaxCoreFrames);
                 Assert.Equal(0, synth.EffectiveFirstWindowHoldbackFrames);
                 Assert.Equal(50, synth.EffectiveHoldbackFrames);
-                // ceil((200 + 12 + 0) / 4) = 53 tokens (down from 66 with holdback=50)
-                Assert.Equal(53, synth.MinimumTokensForFirstBlock);
-                Assert.Equal(53, synth.TokensNeededToEmit);
+                // ceil((72 + 12 + 0) / 4) = 21 tokens (down from 53 with core=200)
+                Assert.Equal(21, synth.MinimumTokensForFirstBlock);
+                Assert.Equal(21, synth.TokensNeededToEmit);
+
+                var w1 = synth.Push(Enumerable.Range(1, 21).Select(i => (long)i).ToArray(), finished: false);
+                Assert.Single(w1);
+                Assert.Equal(72, synth.Cursor);
+                // After Window 1 on CPU, Window 2+ retains steady-state core=200 + holdback=50:
+                // ceil((72 + 200 + 12 + 50) / 4) = ceil(334 / 4) = 84 tokens.
+                Assert.Equal(84, synth.TokensNeededToEmit);
+            }
+        }
+
+        [Fact]
+        public void StreamingReferenceCap_BoundsWindow1CfmBelow350Frames_WhileOfflineKeeps500Frames()
+        {
+            var (engine, _, _) = CreateEngine(vulkanAcoustic: true, streamPipeline: true, totalNonEosTokens: 30);
+            using (engine)
+            {
+                var cfmCond = new FakeV5CfmCondition { ComputeBackend = "Vulkan (Fake)" };
+                var cfmStep = new FakeV5CfmStep { ComputeBackend = "Vulkan (Fake)" };
+                SetPrivateField(engine, "_cfmCondBackend", cfmCond);
+                SetPrivateField(engine, "_v5CfmStepBackend", cfmStep);
+
+                // 125 prompt tokens * 4 = 500 reference frames.
+                const int promptTokens = 125;
+                const int refFrames = promptTokens * 4;
+                var longPrompt = new V5PromptState(
+                    promptSemantic: Enumerable.Range(1, promptTokens).Select(i => (long)i).ToArray(),
+                    promptPhones: new long[] { 10, 11, 12, 13 },
+                    referSpec: MakeSpec(4, seed: 2026),
+                    referSpecLen: 4,
+                    referMel: new float[engine.V5Config.MelChannels * refFrames],
+                    referMelFrames: refFrames);
+
+                // 1) Default streaming cap: 240 ref frames + 72 core + 12 lookahead = 324 (< 350).
+                var defaultSynth = engine.CreateV5Streaming(new long[] { 20, 21, 22 }, promptState: longPrompt);
+                Assert.Equal(240, defaultSynth.EffectiveReferenceFrames);
+                Assert.Equal(72, defaultSynth.EffectiveCoreFrames);
+                var w1 = defaultSynth.Push(Enumerable.Range(1, 21).Select(i => (long)i).ToArray(), finished: false);
+                Assert.Single(w1);
+                Assert.Single(cfmCond.RecordedFrames);
+                Assert.Equal(324, cfmCond.RecordedFrames[0]);
+                Assert.True(cfmCond.RecordedFrames[0] < 350);
+                Assert.All(cfmStep.RecordedFrames, f => Assert.Equal(324, f));
+
+                // 2) Custom override: 500 ref frames -> 500 + 72 + 12 = 584.
+                cfmCond.RecordedFrames.Clear();
+                cfmStep.RecordedFrames.Clear();
+                var fullRefSynth = engine.CreateV5Streaming(
+                    new long[] { 20, 21, 22 },
+                    new V5StreamOptions { V5StreamReferenceFrames = 500 },
+                    longPrompt);
+                Assert.Equal(500, fullRefSynth.EffectiveReferenceFrames);
+                _ = fullRefSynth.Push(Enumerable.Range(1, 21).Select(i => (long)i).ToArray(), finished: false);
+                Assert.Equal(584, cfmCond.RecordedFrames[0]);
+
+                // 3) Below RollingTailFrames (32) -> clamped to 32.
+                var minRefSynth = engine.CreateV5Streaming(
+                    new long[] { 20, 21, 22 },
+                    new V5StreamOptions { V5StreamReferenceFrames = 8 },
+                    longPrompt);
+                Assert.Equal(32, minRefSynth.EffectiveReferenceFrames);
+
+                // 4) Offline synthesis still uses up to 500 reference frames.
+                cfmCond.RecordedFrames.Clear();
+                var offlineAudio = engine.RunSoVITS(
+                    Enumerable.Range(1, 10).Select(i => (long)i).ToArray(),
+                    new long[] { 20, 21, 22 },
+                    new float[1025, 4],
+                    svEmb: null,
+                    v5Prompt: longPrompt);
+                Assert.NotEmpty(offlineAudio);
+                // 500 ref frames + 10*4 target frames = 540 frames.
+                Assert.Single(cfmCond.RecordedFrames);
+                Assert.Equal(540, cfmCond.RecordedFrames[0]);
             }
         }
 
@@ -512,6 +594,112 @@ namespace AstraTTS.Tests
                 float[] syncAudio = syncChunks.SelectMany(c => c).ToArray();
                 Assert.Equal(totalTokens * 4 * 480, vkAudio.Length);
                 Assert.Equal(syncAudio, vkAudio);
+        }
+
+        [Fact]
+        public async Task InferStream_VulkanActive_CompletedWindow1YieldsBeforeBlockedNextGptStepReturns()
+        {
+            const int totalTokens = 20;
+            using var nextGptStepEntered = new ManualResetEventSlim(false);
+            using var allowNextGptStepReturn = new ManualResetEventSlim(false);
+            int nextGptStepReturned = 0;
+
+            var (vkEngine, _, vkPrompt) = CreateEngine(
+                vulkanAcoustic: true,
+                streamPipeline: true,
+                totalNonEosTokens: totalTokens,
+                coreFrames: 8,
+                maxCoreFrames: 8,
+                holdbackFrames: 8,
+                lookaheadFrames: 4,
+                overlapFrames: 2,
+                leftContextFrames: 4,
+                onGptStep: idx =>
+                {
+                    // Token 1 comes from GptEncoder; idx=0 -> token 2, idx=1 -> token 3 (dispatches Window 1 PushAsync).
+                    // idx=2 is the active gpt_step right after Window 1 dispatch; block it until the consumer
+                    // has actually received Window 1 audio from InferStream.
+                    if (idx == 2)
+                    {
+                        nextGptStepEntered.Set();
+                        Assert.True(allowNextGptStepReturn.Wait(TimeSpan.FromSeconds(5)),
+                            "Timed out waiting for Window 1 to yield before blocked gpt_step returned");
+                        Volatile.Write(ref nextGptStepReturned, 1);
+                    }
+                });
+
+            var refPhones = new long[] { 1, 2 };
+            var targetPhones = new long[] { 3, 4, 5 };
+            var bert = new float[1024, targetPhones.Length];
+            var refBert = new float[1024, refPhones.Length];
+            var referSpec2d = new float[1025, 4];
+            var promptCodes = new long[] { 1, 2, 3, 4 };
+
+            var chunks = new List<float[]>();
+            using (vkEngine)
+            {
+                await foreach (var chunk in vkEngine.InferStream(
+                    targetPhones, bert, refPhones, refBert, promptCodes, referSpec2d, svEmb: null,
+                    v5Prompt: vkPrompt))
+                {
+                    if (chunks.Count == 0)
+                    {
+                        // Consumer received Window 1 while idx=2 gpt_step is still blocked!
+                        Assert.True(nextGptStepEntered.Wait(TimeSpan.FromSeconds(5)),
+                            "Expected next gpt_step to be entered while Window 1 was dispatched");
+                        Assert.Equal(0, Volatile.Read(ref nextGptStepReturned));
+                        allowNextGptStepReturn.Set();
+                    }
+                    chunks.Add(chunk);
+                }
+            }
+
+            Assert.Equal(1, Volatile.Read(ref nextGptStepReturned));
+            Assert.NotEmpty(chunks);
+            Assert.Equal(totalTokens * 4 * 480, chunks.Sum(c => c.Length));
+        }
+
+        [Fact]
+        public async Task InferStream_V5_CancellationPropagatesAndStopsProducerCleanly()
+        {
+            const int totalTokens = 40;
+            using var cts = new CancellationTokenSource();
+
+            var (vkEngine, _, vkPrompt) = CreateEngine(
+                vulkanAcoustic: true,
+                streamPipeline: true,
+                totalNonEosTokens: totalTokens,
+                coreFrames: 8,
+                maxCoreFrames: 8,
+                holdbackFrames: 8,
+                lookaheadFrames: 4,
+                overlapFrames: 2,
+                leftContextFrames: 4);
+
+            var refPhones = new long[] { 1, 2 };
+            var targetPhones = new long[] { 3, 4, 5 };
+            var bert = new float[1024, targetPhones.Length];
+            var refBert = new float[1024, refPhones.Length];
+            var referSpec2d = new float[1025, 4];
+            var promptCodes = new long[] { 1, 2, 3, 4 };
+
+            int received = 0;
+            using (vkEngine)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                {
+                    await foreach (var chunk in vkEngine.InferStream(
+                        targetPhones, bert, refPhones, refBert, promptCodes, referSpec2d, svEmb: null,
+                        cancellationToken: cts.Token,
+                        v5Prompt: vkPrompt))
+                    {
+                        received++;
+                        cts.Cancel();
+                    }
+                });
+            }
+
+            Assert.Equal(1, received);
         }
 
         [Fact]
