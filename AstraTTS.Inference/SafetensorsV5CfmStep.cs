@@ -44,6 +44,26 @@ public interface IV5CfmStep
     /// <summary>Unregisters a completed CFM Euler loop.</summary>
     void EndCfmSession() { }
 
+    /// <summary>Whether this backend supports GPU-resident multi-step Euler ODE execution.</summary>
+    bool SupportsGpuOde => false;
+
+    /// <summary>
+    /// Runs a full multi-step CFM Euler ODE integration on-device, keeping the latent tensor
+    /// resident across steps and downloading only the final latent.
+    /// </summary>
+    float[] RunOde(
+        float[] initialX,
+        int frames,
+        int promptLen,
+        int steps,
+        float stepSize,
+        float cfg,
+        float[] positiveCond,
+        float[]? negativeCond,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+        => throw new NotSupportedException($"{ComputeBackend} does not support GPU-resident ODE stepping.");
+
     /// <summary>
     /// Runs a CFG positive/negative DiT step pair sharing the same (x, frames, t).
     /// Defaults to two sequential <see cref="Step"/> calls for backends without native batching.

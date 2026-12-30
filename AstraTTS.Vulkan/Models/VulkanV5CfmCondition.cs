@@ -264,11 +264,8 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IVulkanMemoryTracked
             _staging.StageUpload(_condIn, MemoryMarshal.AsBytes(condition.AsSpan()));
             _staging.StageUpload(_melT, MemoryMarshal.AsBytes(melT.AsSpan()));
 
-            using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-            lock (ctx.SyncRoot)
+            _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
             {
-                var rec = _recorder;
-                rec.Begin();
                 _staging.FlushUploads(rec);
                 VulkanCfmOps.CfmPosAdd(rec, _condIn, _posEmbed, _x, (uint)frames);
                 var x = _x;
@@ -297,8 +294,7 @@ public sealed class VulkanV5CfmCondition : IV5CfmCondition, IVulkanMemoryTracked
                 _staging.Download(rec, _negative, frames * Hidden * 4);
                 _staging.Download(rec, _staticOut, frames * Hidden * 4);
                 _staging.FlushDownloads(rec);
-                rec.EndAndWait();
-            }
+            });
 
             _staging.ReadDownload(MemoryMarshal.AsBytes(negative.AsSpan()), 0);
             _staging.ReadDownload(MemoryMarshal.AsBytes(staticOut.AsSpan()), 1);

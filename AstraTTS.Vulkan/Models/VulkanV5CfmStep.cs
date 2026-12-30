@@ -205,6 +205,20 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
     private readonly int[] _staticFrames = new int[2];
     private int _staticNext;
 
+    // Reusable device-local buffer for multi-step ODE time embeddings [steps, TimeIn].
+    private VulkanBuffer? _odeTimeBuffer;
+    private int _odeTimeMaxSteps;
+
+    public const int DefaultNormalOdeStepsPerChunk = 4;
+    public const int DefaultHighCancellableOdeStepsPerChunk = 8;
+    internal int? OdeStepsPerChunkOverride { get; set; }
+    internal Action<int>? OnOdeChunkBoundary { get; set; }
+    internal int LastOdeSubmitCount { get; private set; }
+    internal int LastOdeDownloadCount { get; private set; }
+    internal int LastOdeYieldCount { get; private set; }
+
+    public bool SupportsGpuOde => _runtime != null;
+
     // Multi-entry device-local LRU static-condition cache for StepBatchCore (+ _bStatic ordered-layout fast path).
     private readonly StaticCondLruCache<VulkanBuffer>? _batchStaticCache;
 
@@ -1209,48 +1223,45 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                 if (copyStatic)
                     MemoryMarshal.AsBytes(staticCond.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + staticUpOff, (int)hiddenBytes));
 
-                using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-                lock (ctx.SyncRoot)
+                // Exact-sized [T, C] views (safe for high-water-mark workspace & padded FP16 outputs).
+                var xTView = Sub(_xT, 0, melBytes);
+                var hidden = Sub(_hidden, 0, hiddenBytes);
+                var hiddenAlt = Sub(_hiddenAlt, 0, hiddenBytes);
+                var conv1View = Sub(_conv1, 0, hiddenBytes);
+                var normModView = Sub(_normMod, 0, hiddenBytes);
+                var qView = Sub(_q, 0, hiddenBytes);
+                var kView = Sub(_k, 0, hiddenBytes);
+                var vView = Sub(_v, 0, hiddenBytes);
+                var attnView = Sub(_attn, 0, hiddenBytes);
+                var projView = Sub(_proj, 0, hiddenBytes);
+                var interView = Sub(_inter, 0, ffnBytes);
+                var inter2View = Sub(_inter2, 0, ffnBytes);
+                var ffOutView = Sub(_ffOut, 0, hiddenBytes);
+                var velTView = Sub(_velT, 0, melBytes);
+                var velOutView = Sub(_velOut, 0, melBytes);
+
+                VulkanBufferSlice qCm = default, kCm = default, vCm = default, projCm = default, interCm = default, ffOutCm = default;
+                VulkanBufferSlice aLow1024 = default, aLow2048 = default;
+                if (_useFp16)
                 {
-                    // Exact-sized [T, C] views (safe for high-water-mark workspace & padded FP16 outputs).
-                    var xTView = Sub(_xT, 0, melBytes);
-                    var hidden = Sub(_hidden, 0, hiddenBytes);
-                    var hiddenAlt = Sub(_hiddenAlt, 0, hiddenBytes);
-                    var conv1View = Sub(_conv1, 0, hiddenBytes);
-                    var normModView = Sub(_normMod, 0, hiddenBytes);
-                    var qView = Sub(_q, 0, hiddenBytes);
-                    var kView = Sub(_k, 0, hiddenBytes);
-                    var vView = Sub(_v, 0, hiddenBytes);
-                    var attnView = Sub(_attn, 0, hiddenBytes);
-                    var projView = Sub(_proj, 0, hiddenBytes);
-                    var interView = Sub(_inter, 0, ffnBytes);
-                    var inter2View = Sub(_inter2, 0, ffnBytes);
-                    var ffOutView = Sub(_ffOut, 0, hiddenBytes);
-                    var velTView = Sub(_velT, 0, melBytes);
-                    var velOutView = Sub(_velOut, 0, melBytes);
+                    ulong padHiddenBytes = (ulong)tPad * Hidden * 4UL;
+                    ulong padFfnBytes = (ulong)tPad * Ffn * 4UL;
+                    qCm = Sub(_q, 0, padHiddenBytes);
+                    kCm = Sub(_k, 0, padHiddenBytes);
+                    vCm = Sub(_v, 0, padHiddenBytes);
+                    projCm = Sub(_proj, 0, padHiddenBytes);
+                    interCm = Sub(_inter, 0, padFfnBytes);
+                    ffOutCm = Sub(_ffOut, 0, padHiddenBytes);
+                    aLow1024 = Sub(_aLow1024, 0, (ulong)tPad * Hidden * 2UL);
+                    aLow2048 = Sub(_aLow2048, 0, (ulong)tPad * Ffn * 2UL);
+                }
 
-                    VulkanBufferSlice qCm = default, kCm = default, vCm = default, projCm = default, interCm = default, ffOutCm = default;
-                    VulkanBufferSlice aLow1024 = default, aLow2048 = default;
-                    if (_useFp16)
-                    {
-                        ulong padHiddenBytes = (ulong)tPad * Hidden * 4UL;
-                        ulong padFfnBytes = (ulong)tPad * Ffn * 4UL;
-                        qCm = Sub(_q, 0, padHiddenBytes);
-                        kCm = Sub(_k, 0, padHiddenBytes);
-                        vCm = Sub(_v, 0, padHiddenBytes);
-                        projCm = Sub(_proj, 0, padHiddenBytes);
-                        interCm = Sub(_inter, 0, padFfnBytes);
-                        ffOutCm = Sub(_ffOut, 0, padHiddenBytes);
-                        aLow1024 = Sub(_aLow1024, 0, (ulong)tPad * Hidden * 2UL);
-                        aLow2048 = Sub(_aLow2048, 0, (ulong)tPad * Ffn * 2UL);
-                    }
-
-                    var rec = _recorder;
-                    rec.Begin();
-                    var cmd = ctx.CommandBuffer;
+                _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
+                {
+                    var cmd = rec.CommandBuffer;
 
                     // H2D copies in the same command buffer (single vkQueueSubmit per Step).
-                    ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                    rec.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
                         VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
                     var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = melBytes };
                     var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = _timeIn.Offset, size = timeBytes };
@@ -1261,103 +1272,24 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                         var upStatic = new VkBufferCopy { srcOffset = staticUpOff, dstOffset = staticSlice.Offset, size = hiddenBytes };
                         api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticSlice.Buffer.Buffer, 1, &upStatic);
                     }
-                    ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
                         VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
 
-                    // GPU time_mlp: 256 -> 1024 SiLU -> 1024 SiLU.
-                    VulkanCfmOps.CfmMatVecBias(rec, _timeW0, _timeIn, _timeB0, _timeH, Hidden, TimeIn, applySilu: true, _subgroupSize);
-                    VulkanCfmOps.CfmMatVecBias(rec, _timeW2, _timeH, _timeB2, _timeEmb, Hidden, Hidden, applySilu: true, _subgroupSize);
-
-                    // Input projection (always F32) + staticCond + 2x SLM-tiled grouped Conv1d k=31.
-                    RecordLinearF32(rec, xTView, _inputProjW, hidden, uT, Hidden, Mel);
-                    VulkanCfmOps.Axpy(rec, hidden, staticSlice, hiddenAlt, hiddenCount);
-                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
-
-                    VulkanCfmOps.CfmGroupedConv31(rec, hidden, _conv0W, _conv0B, hidden, conv1View, uT, hasResidual: false);
-                    VulkanCfmOps.CfmGroupedConv31(rec, conv1View, _conv2W, _conv2B, hidden, hiddenAlt, uT, hasResidual: true);
-                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
-
-                    for (int n = 0; n < Blocks; n++)
-                    {
-                        var block = _blocks[n];
-                        if (_useFp16)
-                            VulkanCfmOps.CfmMatVecBiasFp16W(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
-                        else
-                            VulkanCfmOps.CfmMatVecBias(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
-                        if (_useFp16)
-                        {
-                            VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
-                                aLow1024, uT, tPad, LayerNormEps);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
-                        }
-                        else
-                        {
-                            VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
-                                normModView, uT, LayerNormEps);
-                            RecordLinearF32(rec, normModView, block.QWeight, qView, uT, Hidden, Hidden, barrierAfter: false);
-                            RecordLinearF32(rec, normModView, block.KWeight, kView, uT, Hidden, Hidden, barrierAfter: false);
-                            RecordLinearF32(rec, normModView, block.VWeight, vView, uT, Hidden, Hidden, barrierAfter: true);
-                        }
-                        VulkanCfmOps.CfmBiasRope(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
-                        if (_useFp16)
-                        {
-                            VulkanCfmOps.CfmAttentionFp16(rec, qView, kView, vView, aLow1024, uT, tPad, _useSubgroupClusteredAttn);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
-                        }
-                        else
-                        {
-                            VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn, _useSubgroupClusteredAttn);
-                            RecordLinearF32(rec, attnView, block.OutWeight, projView, uT, Hidden, Hidden);
-                        }
-                        VulkanCfmOps.CfmGateResidual(rec, projView, block.OutBias, Sub(_mod, 2 * modBytes, modBytes),
-                            hidden, hiddenAlt, uT, Hidden);
-                        (hidden, hiddenAlt) = (hiddenAlt, hidden);
-
-                        if (_useFp16)
-                        {
-                            VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
-                                aLow1024, uT, tPad, LayerNormEps);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
-                        }
-                        else
-                        {
-                            VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
-                                normModView, uT, LayerNormEps);
-                            RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uT, Ffn, Hidden);
-                        }
-                        if (_useFp16)
-                        {
-                            VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uT, tPad);
-                            VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
-                        }
-                        else
-                        {
-                            VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uT);
-                            RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uT, Hidden, Ffn);
-                        }
-                        VulkanCfmOps.CfmGateResidual(rec, ffOutView, block.Ff2Bias, Sub(_mod, 5 * modBytes, modBytes),
-                            hidden, hiddenAlt, uT, Hidden);
-                        (hidden, hiddenAlt) = (hiddenAlt, hidden);
-                    }
-
-                    VulkanCfmOps.CfmMatVecBias(rec, _normOutW, _timeEmb, _normOutB, _modOut, 2 * Hidden, Hidden, applySilu: false, _subgroupSize);
-                    VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_modOut, modBytes, modBytes), Sub(_modOut, 0, modBytes),
-                        normModView, uT, LayerNormEps);
-                    RecordLinearF32(rec, normModView, _projOutW, velTView, uT, Mel, Hidden);
-                    VulkanCfmOps.BiasAct(rec, velTView, _projOutB, velOutView, uT, Mel, VulkanActivation.None);
+                    RecordSingleDiTForward(rec, xTView, _timeIn, staticSlice,
+                        hidden, hiddenAlt, conv1View, normModView,
+                        qView, kView, vView, attnView, projView, interView, inter2View, ffOutView,
+                        velTView, velOutView,
+                        qCm, kCm, vCm, projCm, interCm, ffOutCm, aLow1024, aLow2048,
+                        uT, tPad, hiddenCount, modBytes);
 
                     // D2H copy in the same command buffer.
-                    ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                    rec.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
                         VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
                     var dlVel = new VkBufferCopy { srcOffset = velOutView.Offset, dstOffset = 0, size = melBytes };
                     api.vkCmdCopyBuffer(cmd, velOutView.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlVel);
-                    ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
                         VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
-
-                    rec.EndAndWait();
-                }
+                });
 
                 if (copyStatic)
                 {
@@ -1593,10 +1525,6 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                     }
                 }
 
-                using (_runtime.Scheduler.Acquire(priority, cancellationToken))
-                lock (ctx.SyncRoot)
-                {
-
                 var xTView = Sub(_xT, 0, melBytes);
                 var staticView = Sub(_bStatic, 0, hiddenBytes);
                 var metaView = Sub(_bMeta, 0, metaBytes);
@@ -1637,161 +1565,76 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                     aLow2048 = Sub(_aLow2048, 0, (ulong)tPad * Ffn * 2UL);
                 }
 
-                var rec = _recorder;
-                rec.Begin();
-                var cmd = ctx.CommandBuffer;
-
-                ctx.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
-                    VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
-                var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = melBytes };
-                var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = timeInView.Offset, size = timeBytes };
-                var upMeta = new VkBufferCopy { srcOffset = metaUpOff, dstOffset = metaView.Offset, size = metaBytes };
-                api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, xTView.Buffer.Buffer, 1, &upX);
-                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, timeInView.Buffer.Buffer, 1, &upTime);
-                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, metaView.Buffer.Buffer, 1, &upMeta);
-                if (!staticPlan.ExactBStaticMatch)
+                var metaHostCopy = batchMetaHost.Slice(0, batch * 4).ToArray();
+                _recorder.ExecuteScheduled(_runtime.Scheduler, priority, cancellationToken, rec =>
                 {
-                    for (int b = 0; b < batch; b++)
+                    var cmd = rec.CommandBuffer;
+
+                    rec.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                    var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = melBytes };
+                    var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = timeInView.Offset, size = timeBytes };
+                    var upMeta = new VkBufferCopy { srcOffset = metaUpOff, dstOffset = metaView.Offset, size = metaBytes };
+                    api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, xTView.Buffer.Buffer, 1, &upX);
+                    api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, timeInView.Buffer.Buffer, 1, &upTime);
+                    api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, metaView.Buffer.Buffer, 1, &upMeta);
+                    if (!staticPlan.ExactBStaticMatch)
                     {
-                        var slot = staticPlan.Slots[b];
-                        int baseT = (int)batchMetaHost[b * 4 + 0];
-                        ulong bStaticDstOff = staticView.Offset + (ulong)baseT * Hidden * 4UL;
-                        ulong entryBytes = slot.ByteSize;
-                        if (slot.Action == StaticSlotCopyAction.UploadToCacheAndBStatic)
+                        for (int b = 0; b < batch; b++)
                         {
-                            ulong srcOff = staticUpOff + slot.StagingOffset;
-                            var toCache = new VkBufferCopy { srcOffset = srcOff, dstOffset = 0, size = entryBytes };
-                            var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
-                            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, slot.CacheBuffer!.Buffer, 1, &toCache);
-                            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
+                            var slot = staticPlan.Slots[b];
+                            int baseT = (int)metaHostCopy[b * 4 + 0];
+                            ulong bStaticDstOff = staticView.Offset + (ulong)baseT * Hidden * 4UL;
+                            ulong entryBytes = slot.ByteSize;
+                            if (slot.Action == StaticSlotCopyAction.UploadToCacheAndBStatic)
+                            {
+                                ulong srcOff = staticUpOff + slot.StagingOffset;
+                                var toCache = new VkBufferCopy { srcOffset = srcOff, dstOffset = 0, size = entryBytes };
+                                var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
+                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, slot.CacheBuffer!.Buffer, 1, &toCache);
+                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
+                            }
+                            else if (slot.Action == StaticSlotCopyAction.CopyFromStagingToBStatic)
+                            {
+                                ulong srcOff = staticUpOff + slot.StagingOffset;
+                                var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
+                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
+                            }
+                            else if (slot.Action == StaticSlotCopyAction.CopyFromCacheToBStatic)
+                            {
+                                var d2d = new VkBufferCopy { srcOffset = 0, dstOffset = bStaticDstOff, size = entryBytes };
+                                api.vkCmdCopyBuffer(cmd, slot.CacheBuffer!.Buffer, staticView.Buffer.Buffer, 1, &d2d);
+                            }
                         }
-                        else if (slot.Action == StaticSlotCopyAction.CopyFromStagingToBStatic)
-                        {
-                            ulong srcOff = staticUpOff + slot.StagingOffset;
-                            var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
-                            api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
-                        }
-                        else if (slot.Action == StaticSlotCopyAction.CopyFromCacheToBStatic)
-                        {
-                            var d2d = new VkBufferCopy { srcOffset = 0, dstOffset = bStaticDstOff, size = entryBytes };
-                            api.vkCmdCopyBuffer(cmd, slot.CacheBuffer!.Buffer, staticView.Buffer.Buffer, 1, &d2d);
-                        }
                     }
-                }
-                if (_useFp16 && tPad > uSum)
-                {
-                    // Zero-initialize tail padding rows [uSum, tPad) of aLow1024 once before the 22-block loop
-                    // so ragged batched attention only needs to write valid rows [0, uSum).
-                    ulong tailOffset = aLow1024.Offset + (ulong)uSum * Hidden * 2UL;
-                    ulong tailBytes = (ulong)(tPad - uSum) * Hidden * 2UL;
-                    api.vkCmdFillBuffer(cmd, aLow1024.Buffer!.Buffer, tailOffset, tailBytes, 0u);
-                }
-                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                    VkPipelineStageFlags.ComputeShader,
-                    _useFp16 && tPad > uSum
-                        ? VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite
-                        : VkAccessFlags.ShaderRead);
-
-                // GPU time_mlp per distinct t (reads time_mlp weights ONCE).
-                VulkanCfmOps.CfmMatVecBiasBatch(rec, _timeW0, timeInView, _timeB0, timeHView, Hidden, TimeIn, uU, applySilu: true, _subgroupSize);
-                VulkanCfmOps.CfmMatVecBiasBatch(rec, _timeW2, timeHView, _timeB2, timeEmbView, Hidden, Hidden, uU, applySilu: true, _subgroupSize);
-
-                // Input projection (flattened [sumFrames, 100] x [100, 1024]) + staticCond + 2x isolated grouped Conv1d k=31.
-                RecordLinearF32(rec, xTView, _inputProjW, hidden, uSum, Hidden, Mel);
-                VulkanCfmOps.Axpy(rec, hidden, staticView, hiddenAlt, hiddenCount);
-                (hidden, hiddenAlt) = (hiddenAlt, hidden);
-
-                VulkanCfmOps.CfmGroupedConv31Batch(rec, hidden, _conv0W, _conv0B, hidden, conv1View, metaView, uMax, uB, hasResidual: false);
-                VulkanCfmOps.CfmGroupedConv31Batch(rec, conv1View, _conv2W, _conv2B, hidden, hiddenAlt, metaView, uMax, uB, hasResidual: true);
-                (hidden, hiddenAlt) = (hiddenAlt, hidden);
-
-                const uint ModStride = 6u * Hidden;
-                for (int n = 0; n < Blocks; n++)
-                {
-                    var block = _blocks[n];
-                    // Reads attn_norm weights ONCE (FP16 in FP16-mixed mode, F32 in F32 mode) even when U > 1 distinct time steps.
-                    if (_useFp16)
-                        VulkanCfmOps.CfmMatVecBiasBatchFp16W(rec, block.AttnNormWeight, timeEmbView, block.AttnNormBias,
-                            modView, 6 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
-                    else
-                        VulkanCfmOps.CfmMatVecBiasBatch(rec, block.AttnNormWeight, timeEmbView, block.AttnNormBias,
-                            modView, 6 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
-                    if (_useFp16)
+                    if (_useFp16 && tPad > uSum)
                     {
-                        VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
-                            uSum, tPad, uB, ModStride, 0u, Hidden, LayerNormEps);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
+                        // Zero-initialize tail padding rows [uSum, tPad) of aLow1024 once before the 22-block loop
+                        // so ragged batched attention only needs to write valid rows [0, uSum).
+                        ulong tailOffset = aLow1024.Offset + (ulong)uSum * Hidden * 2UL;
+                        ulong tailBytes = (ulong)(tPad - uSum) * Hidden * 2UL;
+                        api.vkCmdFillBuffer(cmd, aLow1024.Buffer!.Buffer, tailOffset, tailBytes, 0u);
                     }
-                    else
-                    {
-                        VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
-                            uSum, uB, ModStride, 0u, Hidden, LayerNormEps);
-                        RecordLinearF32(rec, normModView, block.QWeight, qView, uSum, Hidden, Hidden, barrierAfter: false);
-                        RecordLinearF32(rec, normModView, block.KWeight, kView, uSum, Hidden, Hidden, barrierAfter: false);
-                        RecordLinearF32(rec, normModView, block.VWeight, vView, uSum, Hidden, Hidden, barrierAfter: true);
-                    }
-                    VulkanCfmOps.CfmBiasRopeBatch(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias,
-                        _ropeFreq, metaView, uSum, uB);
-                    if (_useFp16)
-                    {
-                        VulkanCfmOps.CfmAttentionBatchFp16(rec, qView, kView, vView, aLow1024, metaView, uMax, uB, _useSubgroupClusteredAttn);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
-                    }
-                    else
-                    {
-                        VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn, _useSubgroupClusteredAttn);
-                        RecordLinearF32(rec, attnView, block.OutWeight, projView, uSum, Hidden, Hidden);
-                    }
-                    VulkanCfmOps.CfmGateResidualBatch(rec, projView, block.OutBias, modView, hidden, hiddenAlt,
-                        metaView, uSum, Hidden, uB, ModStride, 2u * Hidden);
-                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
+                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                        VkPipelineStageFlags.ComputeShader,
+                        _useFp16 && tPad > uSum
+                            ? VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite
+                            : VkAccessFlags.ShaderRead);
 
-                    if (_useFp16)
-                    {
-                        VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
-                            uSum, tPad, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
-                    }
-                    else
-                    {
-                        VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
-                            uSum, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
-                        RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uSum, Ffn, Hidden);
-                    }
-                    if (_useFp16)
-                    {
-                        VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uSum, tPad);
-                        VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
-                    }
-                    else
-                    {
-                        VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uSum);
-                        RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uSum, Hidden, Ffn);
-                    }
-                    VulkanCfmOps.CfmGateResidualBatch(rec, ffOutView, block.Ff2Bias, modView, hidden, hiddenAlt,
-                        metaView, uSum, Hidden, uB, ModStride, 5u * Hidden);
-                    (hidden, hiddenAlt) = (hiddenAlt, hidden);
-                }
+                    RecordBatchDiTForward(rec, xTView, staticView, metaView, timeInView, timeHView, timeEmbView,
+                        modView, modOutView, hidden, hiddenAlt, conv1View, normModView,
+                        qView, kView, vView, attnView, projView, interView, inter2View, ffOutView,
+                        velTView, velOutView,
+                        qCm, kCm, vCm, projCm, interCm, ffOutCm, aLow1024, aLow2048,
+                        uSum, uMax, uB, uU, tPad, hiddenCount);
 
-                // Note norm_out layout: scale at offset 0, shift at offset Hidden.
-                VulkanCfmOps.CfmMatVecBiasBatch(rec, _normOutW, timeEmbView, _normOutB, modOutView,
-                    2 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
-                VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modOutView, metaView, normModView,
-                    uSum, uB, 2u * Hidden, Hidden, 0u, LayerNormEps);
-                RecordLinearF32(rec, normModView, _projOutW, velTView, uSum, Mel, Hidden);
-                VulkanCfmOps.BiasAct(rec, velTView, _projOutB, velOutView, uSum, Mel, VulkanActivation.None);
-
-                ctx.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
-                    VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
-                var dlVel = new VkBufferCopy { srcOffset = velOutView.Offset, dstOffset = 0, size = melBytes };
-                api.vkCmdCopyBuffer(cmd, velOutView.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlVel);
-                ctx.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                    VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
-
-                rec.EndAndWait();
-                }
+                    rec.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                    var dlVel = new VkBufferCopy { srcOffset = velOutView.Offset, dstOffset = 0, size = melBytes };
+                    api.vkCmdCopyBuffer(cmd, velOutView.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlVel);
+                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                        VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+                });
 
                 _batchStaticCache.CommitBatch(inputs, staticPlan);
 
@@ -1823,6 +1666,728 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
         {
             ArrayPool<float>.Shared.Return(xT);
             ArrayPool<float>.Shared.Return(velT);
+        }
+    }
+
+    private void RecordSingleDiTForward(
+        VulkanGraphRecorder rec,
+        VulkanBufferSlice xTView,
+        VulkanBufferSlice timeInSlice,
+        VulkanBufferSlice staticSlice,
+        VulkanBufferSlice hidden,
+        VulkanBufferSlice hiddenAlt,
+        VulkanBufferSlice conv1View,
+        VulkanBufferSlice normModView,
+        VulkanBufferSlice qView,
+        VulkanBufferSlice kView,
+        VulkanBufferSlice vView,
+        VulkanBufferSlice attnView,
+        VulkanBufferSlice projView,
+        VulkanBufferSlice interView,
+        VulkanBufferSlice inter2View,
+        VulkanBufferSlice ffOutView,
+        VulkanBufferSlice velTView,
+        VulkanBufferSlice velOutView,
+        VulkanBufferSlice qCm,
+        VulkanBufferSlice kCm,
+        VulkanBufferSlice vCm,
+        VulkanBufferSlice projCm,
+        VulkanBufferSlice interCm,
+        VulkanBufferSlice ffOutCm,
+        VulkanBufferSlice aLow1024,
+        VulkanBufferSlice aLow2048,
+        uint uT,
+        uint tPad,
+        uint hiddenCount,
+        ulong modBytes)
+    {
+        // GPU time_mlp: 256 -> 1024 SiLU -> 1024 SiLU.
+        VulkanCfmOps.CfmMatVecBias(rec, _timeW0, timeInSlice, _timeB0, _timeH, Hidden, TimeIn, applySilu: true, _subgroupSize);
+        VulkanCfmOps.CfmMatVecBias(rec, _timeW2, _timeH, _timeB2, _timeEmb, Hidden, Hidden, applySilu: true, _subgroupSize);
+
+        // Input projection (always F32) + staticCond + 2x SLM-tiled grouped Conv1d k=31.
+        RecordLinearF32(rec, xTView, _inputProjW, hidden, uT, Hidden, Mel);
+        VulkanCfmOps.Axpy(rec, hidden, staticSlice, hiddenAlt, hiddenCount);
+        (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+        VulkanCfmOps.CfmGroupedConv31(rec, hidden, _conv0W, _conv0B, hidden, conv1View, uT, hasResidual: false);
+        VulkanCfmOps.CfmGroupedConv31(rec, conv1View, _conv2W, _conv2B, hidden, hiddenAlt, uT, hasResidual: true);
+        (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+        for (int n = 0; n < Blocks; n++)
+        {
+            var block = _blocks[n];
+            if (_useFp16)
+                VulkanCfmOps.CfmMatVecBiasFp16W(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
+            else
+                VulkanCfmOps.CfmMatVecBias(rec, block.AttnNormWeight, _timeEmb, block.AttnNormBias, _mod, 6 * Hidden, Hidden, applySilu: false, _subgroupSize);
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
+                    aLow1024, uT, tPad, LayerNormEps);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
+            }
+            else
+            {
+                VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 0, modBytes), Sub(_mod, modBytes, modBytes),
+                    normModView, uT, LayerNormEps);
+                RecordLinearF32(rec, normModView, block.QWeight, qView, uT, Hidden, Hidden, barrierAfter: false);
+                RecordLinearF32(rec, normModView, block.KWeight, kView, uT, Hidden, Hidden, barrierAfter: false);
+                RecordLinearF32(rec, normModView, block.VWeight, vView, uT, Hidden, Hidden, barrierAfter: true);
+            }
+            VulkanCfmOps.CfmBiasRope(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias, _ropeFreq, uT);
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmAttentionFp16(rec, qView, kView, vView, aLow1024, uT, tPad, _useSubgroupClusteredAttn);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
+            }
+            else
+            {
+                VulkanCfmOps.CfmAttention(rec, qView, kView, vView, attnView, uT, _useSubgroup32Attn, _useSubgroupClusteredAttn);
+                RecordLinearF32(rec, attnView, block.OutWeight, projView, uT, Hidden, Hidden);
+            }
+            VulkanCfmOps.CfmGateResidual(rec, projView, block.OutBias, Sub(_mod, 2 * modBytes, modBytes),
+                hidden, hiddenAlt, uT, Hidden);
+            (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmLayerNormModulateFp16(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
+                    aLow1024, uT, tPad, LayerNormEps);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
+            }
+            else
+            {
+                VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_mod, 3 * modBytes, modBytes), Sub(_mod, 4 * modBytes, modBytes),
+                    normModView, uT, LayerNormEps);
+                RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uT, Ffn, Hidden);
+            }
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uT, tPad);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
+            }
+            else
+            {
+                VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uT);
+                RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uT, Hidden, Ffn);
+            }
+            VulkanCfmOps.CfmGateResidual(rec, ffOutView, block.Ff2Bias, Sub(_mod, 5 * modBytes, modBytes),
+                hidden, hiddenAlt, uT, Hidden);
+            (hidden, hiddenAlt) = (hiddenAlt, hidden);
+        }
+
+        VulkanCfmOps.CfmMatVecBias(rec, _normOutW, _timeEmb, _normOutB, _modOut, 2 * Hidden, Hidden, applySilu: false, _subgroupSize);
+        VulkanCfmOps.CfmLayerNormModulate(rec, hidden, Sub(_modOut, modBytes, modBytes), Sub(_modOut, 0, modBytes),
+            normModView, uT, LayerNormEps);
+        RecordLinearF32(rec, normModView, _projOutW, velTView, uT, Mel, Hidden);
+        VulkanCfmOps.BiasAct(rec, velTView, _projOutB, velOutView, uT, Mel, VulkanActivation.None);
+    }
+
+    private void RecordBatchDiTForward(
+        VulkanGraphRecorder rec,
+        VulkanBufferSlice xTView,
+        VulkanBufferSlice staticView,
+        VulkanBufferSlice metaView,
+        VulkanBufferSlice timeInView,
+        VulkanBufferSlice timeHView,
+        VulkanBufferSlice timeEmbView,
+        VulkanBufferSlice modView,
+        VulkanBufferSlice modOutView,
+        VulkanBufferSlice hidden,
+        VulkanBufferSlice hiddenAlt,
+        VulkanBufferSlice conv1View,
+        VulkanBufferSlice normModView,
+        VulkanBufferSlice qView,
+        VulkanBufferSlice kView,
+        VulkanBufferSlice vView,
+        VulkanBufferSlice attnView,
+        VulkanBufferSlice projView,
+        VulkanBufferSlice interView,
+        VulkanBufferSlice inter2View,
+        VulkanBufferSlice ffOutView,
+        VulkanBufferSlice velTView,
+        VulkanBufferSlice velOutView,
+        VulkanBufferSlice qCm,
+        VulkanBufferSlice kCm,
+        VulkanBufferSlice vCm,
+        VulkanBufferSlice projCm,
+        VulkanBufferSlice interCm,
+        VulkanBufferSlice ffOutCm,
+        VulkanBufferSlice aLow1024,
+        VulkanBufferSlice aLow2048,
+        uint uSum,
+        uint uMax,
+        uint uB,
+        uint uU,
+        uint tPad,
+        uint hiddenCount)
+    {
+        // GPU time_mlp per distinct t (reads time_mlp weights ONCE).
+        VulkanCfmOps.CfmMatVecBiasBatch(rec, _timeW0, timeInView, _timeB0, timeHView, Hidden, TimeIn, uU, applySilu: true, _subgroupSize);
+        VulkanCfmOps.CfmMatVecBiasBatch(rec, _timeW2, timeHView, _timeB2, timeEmbView, Hidden, Hidden, uU, applySilu: true, _subgroupSize);
+
+        // Input projection (flattened [sumFrames, 100] x [100, 1024]) + staticCond + 2x isolated grouped Conv1d k=31.
+        RecordLinearF32(rec, xTView, _inputProjW, hidden, uSum, Hidden, Mel);
+        VulkanCfmOps.Axpy(rec, hidden, staticView, hiddenAlt, hiddenCount);
+        (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+        VulkanCfmOps.CfmGroupedConv31Batch(rec, hidden, _conv0W, _conv0B, hidden, conv1View, metaView, uMax, uB, hasResidual: false);
+        VulkanCfmOps.CfmGroupedConv31Batch(rec, conv1View, _conv2W, _conv2B, hidden, hiddenAlt, metaView, uMax, uB, hasResidual: true);
+        (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+        const uint ModStride = 6u * Hidden;
+        for (int n = 0; n < Blocks; n++)
+        {
+            var block = _blocks[n];
+            if (_useFp16)
+                VulkanCfmOps.CfmMatVecBiasBatchFp16W(rec, block.AttnNormWeight, timeEmbView, block.AttnNormBias,
+                    modView, 6 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
+            else
+                VulkanCfmOps.CfmMatVecBiasBatch(rec, block.AttnNormWeight, timeEmbView, block.AttnNormBias,
+                    modView, 6 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
+                    uSum, tPad, uB, ModStride, 0u, Hidden, LayerNormEps);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.QWeight, qCm, tPad, Hidden, Hidden, barrierAfter: false);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.KWeight, kCm, tPad, Hidden, Hidden, barrierAfter: false);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.VWeight, vCm, tPad, Hidden, Hidden, barrierAfter: true);
+            }
+            else
+            {
+                VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
+                    uSum, uB, ModStride, 0u, Hidden, LayerNormEps);
+                RecordLinearF32(rec, normModView, block.QWeight, qView, uSum, Hidden, Hidden, barrierAfter: false);
+                RecordLinearF32(rec, normModView, block.KWeight, kView, uSum, Hidden, Hidden, barrierAfter: false);
+                RecordLinearF32(rec, normModView, block.VWeight, vView, uSum, Hidden, Hidden, barrierAfter: true);
+            }
+            VulkanCfmOps.CfmBiasRopeBatch(rec, qView, kView, vView, block.QBias, block.KBias, block.VBias,
+                _ropeFreq, metaView, uSum, uB);
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmAttentionBatchFp16(rec, qView, kView, vView, aLow1024, metaView, uMax, uB, _useSubgroupClusteredAttn);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.OutWeight, projCm, tPad, Hidden, Hidden);
+            }
+            else
+            {
+                VulkanCfmOps.CfmAttentionBatch(rec, qView, kView, vView, attnView, metaView, uMax, uB, _useSubgroup32Attn, _useSubgroupClusteredAttn);
+                RecordLinearF32(rec, attnView, block.OutWeight, projView, uSum, Hidden, Hidden);
+            }
+            VulkanCfmOps.CfmGateResidualBatch(rec, projView, block.OutBias, modView, hidden, hiddenAlt,
+                metaView, uSum, Hidden, uB, ModStride, 2u * Hidden);
+            (hidden, hiddenAlt) = (hiddenAlt, hidden);
+
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmLayerNormModulateBatchFp16(rec, hidden, modView, metaView, aLow1024,
+                    uSum, tPad, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow1024, block.Ff1Weight, interCm, tPad, Ffn, Hidden);
+            }
+            else
+            {
+                VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modView, metaView, normModView,
+                    uSum, uB, ModStride, 3u * Hidden, 4u * Hidden, LayerNormEps);
+                RecordLinearF32(rec, normModView, block.Ff1Weight, interView, uSum, Ffn, Hidden);
+            }
+            if (_useFp16)
+            {
+                VulkanCfmOps.CfmBiasGeluFp16(rec, interView, block.Ff1Bias, aLow2048, uSum, tPad);
+                VulkanCfmOps.GemmFp16Cm(rec, aLow2048, block.Ff2Weight, ffOutCm, tPad, Hidden, Ffn);
+            }
+            else
+            {
+                VulkanCfmOps.CfmBiasGeluF32(rec, interView, block.Ff1Bias, inter2View, uSum);
+                RecordLinearF32(rec, inter2View, block.Ff2Weight, ffOutView, uSum, Hidden, Ffn);
+            }
+            VulkanCfmOps.CfmGateResidualBatch(rec, ffOutView, block.Ff2Bias, modView, hidden, hiddenAlt,
+                metaView, uSum, Hidden, uB, ModStride, 5u * Hidden);
+            (hidden, hiddenAlt) = (hiddenAlt, hidden);
+        }
+
+        // Note norm_out layout: scale at offset 0, shift at offset Hidden.
+        VulkanCfmOps.CfmMatVecBiasBatch(rec, _normOutW, timeEmbView, _normOutB, modOutView,
+            2 * Hidden, Hidden, uU, applySilu: false, _subgroupSize);
+        VulkanCfmOps.CfmLayerNormModulateBatch(rec, hidden, modOutView, metaView, normModView,
+            uSum, uB, 2u * Hidden, Hidden, 0u, LayerNormEps);
+        RecordLinearF32(rec, normModView, _projOutW, velTView, uSum, Mel, Hidden);
+        VulkanCfmOps.BiasAct(rec, velTView, _projOutB, velOutView, uSum, Mel, VulkanActivation.None);
+    }
+
+    private void EnsureOdeTimeBuffer(int steps)
+    {
+        if (_odeTimeBuffer != null && _odeTimeMaxSteps >= steps) return;
+        _odeTimeBuffer?.Dispose();
+        int capSteps = Math.Max(steps, 32);
+        ulong bytes = checked((ulong)capSteps * TimeIn * 4UL);
+        _odeTimeBuffer = _runtime.Context.CreateBuffer(bytes, VkBufferUsageFlags.StorageBuffer, VkMemoryPropertyFlags.DeviceLocal);
+        _odeTimeMaxSteps = capSteps;
+    }
+
+    /// <summary>
+    /// Runs a full multi-step CFM Euler ODE integration on the GPU, keeping the latent tensor
+    /// resident in device memory across steps and downloading only the final latent once per session.
+    /// Executes CFG combination, Euler updates, and prompt-frame masking on the GPU, while honoring
+    /// cooperative cancellation and Normal-priority preemption between bounded step chunks.
+    /// </summary>
+    public float[] RunOde(
+        float[] initialX,
+        int frames,
+        int promptLen,
+        int steps,
+        float stepSize,
+        float cfg,
+        float[] positiveCond,
+        float[]? negativeCond,
+        CancellationToken cancellationToken = default,
+        BatchPriority priority = BatchPriority.Normal)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanV5CfmStep));
+        if (_runtime == null) throw new NotSupportedException("GPU ODE requires a live VulkanRuntime.");
+        cancellationToken.ThrowIfCancellationRequested();
+        if (frames <= 0) throw new ArgumentOutOfRangeException(nameof(frames));
+        if (promptLen < 0 || promptLen > frames) throw new ArgumentOutOfRangeException(nameof(promptLen));
+        if (steps < 0) throw new ArgumentOutOfRangeException(nameof(steps));
+        if (initialX == null) throw new ArgumentNullException(nameof(initialX));
+        if (positiveCond == null) throw new ArgumentNullException(nameof(positiveCond));
+        if (initialX.Length != Mel * frames)
+            throw new ArgumentException($"x expects [100,{frames}] = {Mel * frames}, got {initialX.Length}");
+        if (positiveCond.Length != frames * Hidden)
+            throw new ArgumentException($"positiveCond expects [{frames},1024] = {frames * Hidden}, got {positiveCond.Length}");
+        bool hasCfg = cfg > 1e-5f;
+        if (hasCfg)
+        {
+            if (negativeCond == null) throw new ArgumentNullException(nameof(negativeCond));
+            if (negativeCond.Length != frames * Hidden)
+                throw new ArgumentException($"negativeCond expects [{frames},1024] = {frames * Hidden}, got {negativeCond.Length}");
+        }
+
+        if (steps == 0)
+        {
+            var copy = (float[])initialX.Clone();
+            for (int c = 0; c < Mel; c++) Array.Clear(copy, c * frames, promptLen);
+            return copy;
+        }
+
+        int singleMelElems = checked(frames * Mel);
+        int sumFrames = hasCfg ? checked(frames * 2) : frames;
+        int totalMelElems = checked(sumFrames * Mel);
+        float[] xT = ArrayPool<float>.Shared.Rent(totalMelElems);
+        float[] outT = ArrayPool<float>.Shared.Rent(singleMelElems);
+        float[] allTimeSinCos = ArrayPool<float>.Shared.Rent(checked(steps * TimeIn));
+        try
+        {
+            for (int i = 0; i < frames; i++)
+            {
+                int row = i * Mel;
+                if (i < promptLen)
+                {
+                    Array.Clear(xT, row, Mel);
+                }
+                else
+                {
+                    for (int c = 0; c < Mel; c++)
+                        xT[row + c] = initialX[c * frames + i];
+                }
+            }
+            if (hasCfg)
+                Array.Copy(xT, 0, xT, singleMelElems, singleMelElems);
+
+            for (int s = 0; s < steps; s++)
+                FillTimeSinCos(s * stepSize, allTimeSinCos.AsSpan(s * TimeIn, TimeIn));
+
+            int stepsPerChunk = OdeStepsPerChunkOverride ?? (priority == BatchPriority.Normal
+                ? DefaultNormalOdeStepsPerChunk
+                : (cancellationToken.CanBeCanceled ? DefaultHighCancellableOdeStepsPerChunk : steps));
+            stepsPerChunk = Math.Clamp(stepsPerChunk, 1, steps);
+
+            uint uFrames = (uint)frames;
+            uint uSum = (uint)sumFrames;
+            uint tPad = (uint)PadUp64(sumFrames);
+            uint hiddenCount = checked(uSum * Hidden);
+            ulong singleMelBytes = checked((ulong)uFrames * Mel * 4UL);
+            ulong totalMelBytes = checked((ulong)uSum * Mel * 4UL);
+            ulong allTimeBytes = checked((ulong)steps * TimeIn * 4UL);
+            ulong hiddenBytes = (ulong)hiddenCount * 4UL;
+            ulong ffnBytes = checked((ulong)uSum * Ffn * 4UL);
+            ulong modBytes = Hidden * 4UL;
+
+            var ctx = _runtime.Context;
+            var api = ctx.DeviceApi;
+            var output = new float[singleMelElems];
+
+            lock (_modelLock)
+            {
+                LastOdeSubmitCount = 0;
+                LastOdeDownloadCount = 0;
+                LastOdeYieldCount = 0;
+                EnsureOdeTimeBuffer(steps);
+                var odeTimeSlice = new VulkanBufferSlice(_odeTimeBuffer!, 0, allTimeBytes);
+
+                if (hasCfg)
+                {
+                    EnsureBatchWorkspace(sumFrames);
+                    var inputs = new V5CfmStepInput[]
+                    {
+                        new(initialX, frames, 0f, positiveCond),
+                        new(initialX, frames, 0f, negativeCond!),
+                    };
+                    var staticPlan = _batchStaticCache!.PrepareBatch(inputs, Hidden * 4UL, Align);
+                    ulong metaBytes = 2UL * 16UL;
+                    ulong timeUpOff = Align(totalMelBytes);
+                    ulong metaUpOff = timeUpOff + Align(allTimeBytes);
+                    ulong staticUpOff = metaUpOff + Align(metaBytes);
+                    ulong upNeed = staticUpOff + staticPlan.StagingBytes;
+                    EnsureBatchStaging(upNeed, Align(singleMelBytes));
+
+                    var metaHost = new uint[]
+                    {
+                        0u, uFrames, 0u, 0u,
+                        uFrames, uFrames, 0u, 0u,
+                    };
+
+                    MemoryMarshal.AsBytes(xT.AsSpan(0, totalMelElems)).CopyTo(new Span<byte>(_uploadPtr, (int)totalMelBytes));
+                    MemoryMarshal.AsBytes(allTimeSinCos.AsSpan(0, steps * TimeIn)).CopyTo(new Span<byte>((byte*)_uploadPtr + timeUpOff, (int)allTimeBytes));
+                    MemoryMarshal.AsBytes(metaHost.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + metaUpOff, (int)metaBytes));
+                    if (!staticPlan.ExactBStaticMatch)
+                    {
+                        for (int b = 0; b < 2; b++)
+                        {
+                            var slot = staticPlan.Slots[b];
+                            if (slot.Action == StaticSlotCopyAction.UploadToCacheAndBStatic)
+                            {
+                                var cond = inputs[b].StaticCond;
+                                ulong dstOff = staticUpOff + slot.StagingOffset;
+                                MemoryMarshal.AsBytes(cond.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + dstOff, cond.Length * 4));
+                            }
+                        }
+                    }
+
+                    var xTView = Sub(_xT, 0, totalMelBytes);
+                    var staticView = Sub(_bStatic, 0, hiddenBytes);
+                    var metaView = Sub(_bMeta, 0, metaBytes);
+                    var timeHView = Sub(_bTimeH, 0, Hidden * 4UL);
+                    var timeEmbView = Sub(_bTimeEmb, 0, Hidden * 4UL);
+                    var modView = Sub(_bMod, 0, 6UL * Hidden * 4UL);
+                    var modOutView = Sub(_bModOut, 0, 2UL * Hidden * 4UL);
+                    var hidden = Sub(_hidden, 0, hiddenBytes);
+                    var hiddenAlt = Sub(_hiddenAlt, 0, hiddenBytes);
+                    var conv1View = Sub(_conv1, 0, hiddenBytes);
+                    var normModView = Sub(_normMod, 0, hiddenBytes);
+                    var qView = Sub(_q, 0, hiddenBytes);
+                    var kView = Sub(_k, 0, hiddenBytes);
+                    var vView = Sub(_v, 0, hiddenBytes);
+                    var attnView = Sub(_attn, 0, hiddenBytes);
+                    var projView = Sub(_proj, 0, hiddenBytes);
+                    var interView = Sub(_inter, 0, ffnBytes);
+                    var inter2View = Sub(_inter2, 0, ffnBytes);
+                    var ffOutView = Sub(_ffOut, 0, hiddenBytes);
+                    var velTView = Sub(_velT, 0, totalMelBytes);
+                    var velOutView = Sub(_velOut, 0, totalMelBytes);
+
+                    VulkanBufferSlice qCm = default, kCm = default, vCm = default, projCm = default, interCm = default, ffOutCm = default;
+                    VulkanBufferSlice aLow1024 = default, aLow2048 = default;
+                    if (_useFp16)
+                    {
+                        ulong padHiddenBytes = (ulong)tPad * Hidden * 4UL;
+                        ulong padFfnBytes = (ulong)tPad * Ffn * 4UL;
+                        qCm = Sub(_q, 0, padHiddenBytes);
+                        kCm = Sub(_k, 0, padHiddenBytes);
+                        vCm = Sub(_v, 0, padHiddenBytes);
+                        projCm = Sub(_proj, 0, padHiddenBytes);
+                        interCm = Sub(_inter, 0, padFfnBytes);
+                        ffOutCm = Sub(_ffOut, 0, padHiddenBytes);
+                        aLow1024 = Sub(_aLow1024, 0, (ulong)tPad * Hidden * 2UL);
+                        aLow2048 = Sub(_aLow2048, 0, (ulong)tPad * Ffn * 2UL);
+                    }
+
+                    bool committedStatic = false;
+                    var lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                    try
+                    {
+                        int chunkIdx = 0;
+                        for (int stepStart = 0; stepStart < steps; stepStart += stepsPerChunk)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int stepEnd = Math.Min(steps, stepStart + stepsPerChunk);
+                            bool isFirst = stepStart == 0;
+                            bool isLast = stepEnd == steps;
+
+                            var rec = _recorder;
+                            rec.Begin(cancellationToken);
+                            try
+                            {
+                                var cmd = rec.CommandBuffer;
+                                if (isFirst)
+                                {
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                                    var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = totalMelBytes };
+                                    var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = odeTimeSlice.Offset, size = allTimeBytes };
+                                    var upMeta = new VkBufferCopy { srcOffset = metaUpOff, dstOffset = metaView.Offset, size = metaBytes };
+                                    api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, xTView.Buffer.Buffer, 1, &upX);
+                                    api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, odeTimeSlice.Buffer.Buffer, 1, &upTime);
+                                    api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, metaView.Buffer.Buffer, 1, &upMeta);
+                                    if (!staticPlan.ExactBStaticMatch)
+                                    {
+                                        for (int b = 0; b < 2; b++)
+                                        {
+                                            var slot = staticPlan.Slots[b];
+                                            int baseT = (int)metaHost[b * 4 + 0];
+                                            ulong bStaticDstOff = staticView.Offset + (ulong)baseT * Hidden * 4UL;
+                                            ulong entryBytes = slot.ByteSize;
+                                            if (slot.Action == StaticSlotCopyAction.UploadToCacheAndBStatic)
+                                            {
+                                                ulong srcOff = staticUpOff + slot.StagingOffset;
+                                                var toCache = new VkBufferCopy { srcOffset = srcOff, dstOffset = 0, size = entryBytes };
+                                                var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
+                                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, slot.CacheBuffer!.Buffer, 1, &toCache);
+                                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
+                                            }
+                                            else if (slot.Action == StaticSlotCopyAction.CopyFromStagingToBStatic)
+                                            {
+                                                ulong srcOff = staticUpOff + slot.StagingOffset;
+                                                var toBatch = new VkBufferCopy { srcOffset = srcOff, dstOffset = bStaticDstOff, size = entryBytes };
+                                                api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticView.Buffer.Buffer, 1, &toBatch);
+                                            }
+                                            else if (slot.Action == StaticSlotCopyAction.CopyFromCacheToBStatic)
+                                            {
+                                                var d2d = new VkBufferCopy { srcOffset = 0, dstOffset = bStaticDstOff, size = entryBytes };
+                                                api.vkCmdCopyBuffer(cmd, slot.CacheBuffer!.Buffer, staticView.Buffer.Buffer, 1, &d2d);
+                                            }
+                                        }
+                                    }
+                                    if (_useFp16 && tPad > uSum)
+                                    {
+                                        ulong tailOffset = aLow1024.Offset + (ulong)uSum * Hidden * 2UL;
+                                        ulong tailBytes = (ulong)(tPad - uSum) * Hidden * 2UL;
+                                        api.vkCmdFillBuffer(cmd, aLow1024.Buffer!.Buffer, tailOffset, tailBytes, 0u);
+                                    }
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                        VkPipelineStageFlags.ComputeShader,
+                                        _useFp16 && tPad > uSum
+                                            ? VkAccessFlags.ShaderRead | VkAccessFlags.ShaderWrite
+                                            : VkAccessFlags.ShaderRead);
+                                }
+
+                                for (int s = stepStart; s < stepEnd; s++)
+                                {
+                                    var timeInStep = Sub(odeTimeSlice, (ulong)s * TimeIn * 4UL, TimeIn * 4UL);
+                                    RecordBatchDiTForward(rec, xTView, staticView, metaView, timeInStep, timeHView, timeEmbView,
+                                        modView, modOutView, hidden, hiddenAlt, conv1View, normModView,
+                                        qView, kView, vView, attnView, projView, interView, inter2View, ffOutView,
+                                        velTView, velOutView,
+                                        qCm, kCm, vCm, projCm, interCm, ffOutCm, aLow1024, aLow2048,
+                                        uSum, uFrames, 2u, 1u, tPad, hiddenCount);
+                                    VulkanCfmOps.CfmEulerStep(rec, xTView, velOutView, uFrames, Mel, (uint)promptLen, stepSize, cfg, hasCfg: true);
+                                }
+
+                                if (isLast)
+                                {
+                                    rec.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                                    var dlX = new VkBufferCopy { srcOffset = xTView.Offset, dstOffset = 0, size = singleMelBytes };
+                                    api.vkCmdCopyBuffer(cmd, xTView.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlX);
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                        VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+                                    LastOdeDownloadCount++;
+                                }
+
+                                rec.EndAndWait();
+                                LastOdeSubmitCount++;
+                                if (isFirst && !committedStatic)
+                                {
+                                    _batchStaticCache.CommitBatch(inputs, staticPlan);
+                                    committedStatic = true;
+                                }
+                            }
+                            catch
+                            {
+                                if (rec.IsRecording) rec.Abort();
+                                throw;
+                            }
+
+                            if (!isLast)
+                            {
+                                OnOdeChunkBoundary?.Invoke(chunkIdx++);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (priority == BatchPriority.Normal && _runtime.Scheduler.HighQueueDepth > 0)
+                                {
+                                    lease.Dispose();
+                                    lease = null;
+                                    LastOdeYieldCount++;
+                                    lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        lease?.Dispose();
+                    }
+                }
+                else
+                {
+                    EnsureWorkspace(frames);
+                    var (staticSlice, copyStatic, staticSlot) = PrepareStaticSlot(positiveCond, frames);
+                    ulong timeUpOff = Align(singleMelBytes);
+                    ulong staticUpOff = timeUpOff + Align(allTimeBytes);
+                    ulong upNeed = staticUpOff + (copyStatic ? Align(hiddenBytes) : 0UL);
+                    EnsureBatchStaging(upNeed, Align(singleMelBytes));
+
+                    MemoryMarshal.AsBytes(xT.AsSpan(0, singleMelElems)).CopyTo(new Span<byte>(_uploadPtr, (int)singleMelBytes));
+                    MemoryMarshal.AsBytes(allTimeSinCos.AsSpan(0, steps * TimeIn)).CopyTo(new Span<byte>((byte*)_uploadPtr + timeUpOff, (int)allTimeBytes));
+                    if (copyStatic)
+                        MemoryMarshal.AsBytes(positiveCond.AsSpan()).CopyTo(new Span<byte>((byte*)_uploadPtr + staticUpOff, (int)hiddenBytes));
+
+                    var xTView = Sub(_xT, 0, singleMelBytes);
+                    var hidden = Sub(_hidden, 0, hiddenBytes);
+                    var hiddenAlt = Sub(_hiddenAlt, 0, hiddenBytes);
+                    var conv1View = Sub(_conv1, 0, hiddenBytes);
+                    var normModView = Sub(_normMod, 0, hiddenBytes);
+                    var qView = Sub(_q, 0, hiddenBytes);
+                    var kView = Sub(_k, 0, hiddenBytes);
+                    var vView = Sub(_v, 0, hiddenBytes);
+                    var attnView = Sub(_attn, 0, hiddenBytes);
+                    var projView = Sub(_proj, 0, hiddenBytes);
+                    var interView = Sub(_inter, 0, ffnBytes);
+                    var inter2View = Sub(_inter2, 0, ffnBytes);
+                    var ffOutView = Sub(_ffOut, 0, hiddenBytes);
+                    var velTView = Sub(_velT, 0, singleMelBytes);
+                    var velOutView = Sub(_velOut, 0, singleMelBytes);
+
+                    VulkanBufferSlice qCm = default, kCm = default, vCm = default, projCm = default, interCm = default, ffOutCm = default;
+                    VulkanBufferSlice aLow1024 = default, aLow2048 = default;
+                    if (_useFp16)
+                    {
+                        ulong padHiddenBytes = (ulong)tPad * Hidden * 4UL;
+                        ulong padFfnBytes = (ulong)tPad * Ffn * 4UL;
+                        qCm = Sub(_q, 0, padHiddenBytes);
+                        kCm = Sub(_k, 0, padHiddenBytes);
+                        vCm = Sub(_v, 0, padHiddenBytes);
+                        projCm = Sub(_proj, 0, padHiddenBytes);
+                        interCm = Sub(_inter, 0, padFfnBytes);
+                        ffOutCm = Sub(_ffOut, 0, padHiddenBytes);
+                        aLow1024 = Sub(_aLow1024, 0, (ulong)tPad * Hidden * 2UL);
+                        aLow2048 = Sub(_aLow2048, 0, (ulong)tPad * Ffn * 2UL);
+                    }
+
+                    bool committedStatic = false;
+                    var lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                    try
+                    {
+                        int chunkIdx = 0;
+                        for (int stepStart = 0; stepStart < steps; stepStart += stepsPerChunk)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int stepEnd = Math.Min(steps, stepStart + stepsPerChunk);
+                            bool isFirst = stepStart == 0;
+                            bool isLast = stepEnd == steps;
+
+                            var rec = _recorder;
+                            rec.Begin(cancellationToken);
+                            try
+                            {
+                                var cmd = rec.CommandBuffer;
+                                if (isFirst)
+                                {
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Host, VkAccessFlags.HostWrite,
+                                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                                    var upX = new VkBufferCopy { srcOffset = 0, dstOffset = xTView.Offset, size = singleMelBytes };
+                                    var upTime = new VkBufferCopy { srcOffset = timeUpOff, dstOffset = odeTimeSlice.Offset, size = allTimeBytes };
+                                    api.vkCmdCopyBuffer(cmd, _uploadStaging!.Buffer, xTView.Buffer.Buffer, 1, &upX);
+                                    api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, odeTimeSlice.Buffer.Buffer, 1, &upTime);
+                                    if (copyStatic)
+                                    {
+                                        var upStatic = new VkBufferCopy { srcOffset = staticUpOff, dstOffset = staticSlice.Offset, size = hiddenBytes };
+                                        api.vkCmdCopyBuffer(cmd, _uploadStaging.Buffer, staticSlice.Buffer.Buffer, 1, &upStatic);
+                                    }
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                        VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderRead);
+                                }
+
+                                for (int s = stepStart; s < stepEnd; s++)
+                                {
+                                    var timeInStep = Sub(odeTimeSlice, (ulong)s * TimeIn * 4UL, TimeIn * 4UL);
+                                    RecordSingleDiTForward(rec, xTView, timeInStep, staticSlice,
+                                        hidden, hiddenAlt, conv1View, normModView,
+                                        qView, kView, vView, attnView, projView, interView, inter2View, ffOutView,
+                                        velTView, velOutView,
+                                        qCm, kCm, vCm, projCm, interCm, ffOutCm, aLow1024, aLow2048,
+                                        uFrames, tPad, hiddenCount, modBytes);
+                                    VulkanCfmOps.CfmEulerStep(rec, xTView, velOutView, uFrames, Mel, (uint)promptLen, stepSize, 0f, hasCfg: false);
+                                }
+
+                                if (isLast)
+                                {
+                                    rec.MemoryBarrier(VkPipelineStageFlags.ComputeShader, VkAccessFlags.ShaderWrite,
+                                        VkPipelineStageFlags.Transfer, VkAccessFlags.TransferRead);
+                                    var dlX = new VkBufferCopy { srcOffset = xTView.Offset, dstOffset = 0, size = singleMelBytes };
+                                    api.vkCmdCopyBuffer(cmd, xTView.Buffer.Buffer, _downloadStaging!.Buffer, 1, &dlX);
+                                    rec.MemoryBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                        VkPipelineStageFlags.Host, VkAccessFlags.HostRead);
+                                    LastOdeDownloadCount++;
+                                }
+
+                                rec.EndAndWait();
+                                LastOdeSubmitCount++;
+                                if (isFirst && copyStatic && !committedStatic)
+                                {
+                                    _staticRefs[staticSlot] = positiveCond;
+                                    _staticFrames[staticSlot] = frames;
+                                    committedStatic = true;
+                                }
+                            }
+                            catch
+                            {
+                                if (rec.IsRecording) rec.Abort();
+                                throw;
+                            }
+
+                            if (!isLast)
+                            {
+                                OnOdeChunkBoundary?.Invoke(chunkIdx++);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (priority == BatchPriority.Normal && _runtime.Scheduler.HighQueueDepth > 0)
+                                {
+                                    lease.Dispose();
+                                    lease = null;
+                                    LastOdeYieldCount++;
+                                    lease = _runtime.Scheduler.Acquire(priority, cancellationToken);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        lease?.Dispose();
+                    }
+                }
+
+                new ReadOnlySpan<float>(_downloadPtr, singleMelElems).CopyTo(outT.AsSpan(0, singleMelElems));
+                if (_workspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                    _wsMaxFrames = 0;
+                if (_batchWorkspace != null && _batchWorkspace.Trim(WorkspaceTrimTargetBytes, WorkspaceHighWaterThresholdBytes))
+                {
+                    _wsMaxBatchFrames = 0;
+                    InvalidateBatchStaticCache();
+                }
+            }
+
+            for (int i = 0; i < frames; i++)
+            {
+                int row = i * Mel;
+                for (int c = 0; c < Mel; c++) output[c * frames + i] = outT[row + c];
+            }
+            return output;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(xT);
+            ArrayPool<float>.Shared.Return(outT);
+            ArrayPool<float>.Shared.Return(allTimeSinCos);
         }
     }
 
@@ -1887,6 +2452,13 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
                     trimmed = true;
                 }
             }
+            if (_odeTimeBuffer != null)
+            {
+                _odeTimeBuffer.Dispose();
+                _odeTimeBuffer = null;
+                _odeTimeMaxSteps = 0;
+                trimmed = true;
+            }
         }
         return trimmed;
     }
@@ -1920,6 +2492,7 @@ public sealed unsafe class VulkanV5CfmStep : IV5CfmStep, IVulkanMemoryTracked, I
         }
         catch { }
         foreach (var b in _staticSlots) { try { b?.Dispose(); } catch { } }
+        try { _odeTimeBuffer?.Dispose(); _odeTimeBuffer = null; _odeTimeMaxSteps = 0; } catch { }
         try { _batchStaticCache?.Dispose(); } catch { }
         try { _batchWorkspace?.Dispose(); } catch { }
         try { _workspace.Dispose(); } catch { }

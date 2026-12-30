@@ -110,6 +110,23 @@ public sealed unsafe class VulkanStaging : IDisposable
         _retired.Clear();
     }
 
+    /// <summary>
+    /// Transfers any retired staging buffers onto <paramref name="slot"/> so they are freed
+    /// only after that slot's fence signals.
+    /// </summary>
+    internal void AttachRetiredTo(VulkanCommandSlot? slot)
+    {
+        if (slot == null || _retired.Count == 0) return;
+        for (int i = 0; i < _retired.Count; i++)
+        {
+            var (buf, ptr) = _retired[i];
+            slot.DeferRelease(() => DisposeBuffer(buf, ptr));
+        }
+        _retired.Clear();
+    }
+
+    internal int RetiredCount => _retired.Count;
+
     public void Begin(ulong reserveUploadBytes = 0, ulong reserveDownloadBytes = 0)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(VulkanStaging));
@@ -286,6 +303,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         UploadBarrierCount++;
 
         _pendingUploads.Clear();
+        AttachRetiredTo(rec?.ActiveSlot);
     }
 
     public void Upload(VulkanGraphRecorder rec, VulkanBufferSlice dst, ReadOnlySpan<byte> data)
@@ -347,6 +365,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         DownloadBarrierCount++;
 
         _pendingDownloads.Clear();
+        AttachRetiredTo(rec?.ActiveSlot);
     }
 
     private void RecordBarrier(
@@ -368,7 +387,7 @@ public sealed unsafe class VulkanStaging : IDisposable
             srcAccessMask = srcAccess,
             dstAccessMask = dstAccess,
         };
-        ctx.DeviceApi.vkCmdPipelineBarrier(ctx.CommandBuffer, srcStage, dstStage,
+        ctx.DeviceApi.vkCmdPipelineBarrier(rec.CommandBuffer, srcStage, dstStage,
             0, 1, &barrier, 0, null, 0, null);
     }
 
@@ -381,7 +400,7 @@ public sealed unsafe class VulkanStaging : IDisposable
         }
         var ctx = rec!.Context;
         var copy = new VkBufferCopy { srcOffset = item.SrcOffset, dstOffset = item.DstOffset, size = item.Size };
-        ctx.DeviceApi.vkCmdCopyBuffer(ctx.CommandBuffer, item.SrcBuffer, item.DstBuffer, 1, &copy);
+        ctx.DeviceApi.vkCmdCopyBuffer(rec.CommandBuffer, item.SrcBuffer, item.DstBuffer, 1, &copy);
     }
 
     public void ReadDownload(Span<byte> destination, int index = 0)

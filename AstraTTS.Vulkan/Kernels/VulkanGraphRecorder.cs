@@ -1,8 +1,13 @@
+using AstraTTS.Inference;
+using Vortice.Vulkan;
+
 namespace AstraTTS.Vulkan;
 
 /// <summary>
-/// Records multiple compute dispatches into one command buffer with compute memory barriers,
-/// then submits once. Requires VK_KHR_push_descriptor for multi-dispatch graphs (A770 supports it);
+/// Records multiple compute dispatches into a leased <see cref="VulkanCommandSlot"/> with compute memory barriers,
+/// then submits once. Recording and fence waits run outside <see cref="VulkanContext.SyncRoot"/>;
+/// <see cref="VulkanContext.SyncRoot"/> is acquired only for <c>vkQueueSubmit</c>.
+/// Requires VK_KHR_push_descriptor for multi-dispatch graphs (A770 supports it);
 /// on devices without push descriptors only a single dispatch per submit is allowed.
 /// </summary>
 public sealed class VulkanGraphRecorder
@@ -11,8 +16,11 @@ public sealed class VulkanGraphRecorder
     public VulkanOperatorLibrary Ops { get; }
     public int DispatchCount { get; private set; }
     public bool IsRecording => _recording;
+    public VkCommandBuffer CommandBuffer => _slotLease != null ? _slotLease.Slot.CommandBuffer : Context.CommandBuffer;
+    internal VulkanCommandSlot? ActiveSlot => _slotLease?.Slot;
     internal Action<string>? DispatchObserver { get; set; }
     private bool _recording;
+    private VulkanCommandSlotLease? _slotLease;
 
     internal delegate void DispatchSpanCallback(
         string shader,
@@ -53,7 +61,9 @@ public sealed class VulkanGraphRecorder
         _onEndAndWait = onEndAndWait;
     }
 
-    public void Begin()
+    public void Begin() => Begin(default);
+
+    public void Begin(CancellationToken cancellationToken)
     {
         if (_recording) throw new InvalidOperationException("Graph already recording");
         DispatchCount = 0;
@@ -63,10 +73,48 @@ public sealed class VulkanGraphRecorder
         }
         else if (Context != null)
         {
-            Context.ResetCommandBuffer();
-            Context.BeginCommandBuffer();
+            var lease = Context.AcquireCommandSlot(cancellationToken);
+            try
+            {
+                Context.ResetAndBeginCommandBuffer(lease.Slot);
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
+            _slotLease = lease;
         }
         _recording = true;
+    }
+
+    internal void BeginWithSlot(VulkanCommandSlotLease slotLease)
+    {
+        if (_recording) throw new InvalidOperationException("Graph already recording");
+        DispatchCount = 0;
+        try
+        {
+            Context.ResetAndBeginCommandBuffer(slotLease.Slot);
+        }
+        catch
+        {
+            slotLease.Dispose();
+            throw;
+        }
+        _slotLease = slotLease;
+        _recording = true;
+    }
+
+    public void MemoryBarrier(VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
+    {
+        if (!_recording) throw new InvalidOperationException("Call Begin first");
+        Context.MemoryBarrier(CommandBuffer, srcStage, srcAccess, dstStage, dstAccess);
+    }
+
+    public void ComputeBarrier()
+    {
+        if (!_recording) throw new InvalidOperationException("Call Begin first");
+        Context.ComputeBarrier(CommandBuffer);
     }
 
     public void Dispatch(string shader, uint pushConstantSize, int bindingCount,
@@ -93,37 +141,156 @@ public sealed class VulkanGraphRecorder
             else
             {
                 var pipe = Ops.GetPipeline(shader, pushConstantSize, bindingCount);
-                pipe.RecordWithSlices(Context.CommandBuffer, slices, pushConstants, gx, gy, gz);
+                pipe.RecordWithSlices(CommandBuffer, slices, pushConstants, gx, gy, gz);
             }
             DispatchObserver?.Invoke(shader);
             DispatchCount++;
-            if (barrierAfter && _onDispatch == null && _onDispatchSpan == null) Context.ComputeBarrier();
+            if (barrierAfter && _onDispatch == null && _onDispatchSpan == null) Context.ComputeBarrier(CommandBuffer);
         }
         catch
         {
-            _recording = false;
+            Abort();
             throw;
         }
     }
 
-    public void EndAndWait()
+    /// <summary>
+    /// Ends recording and submits the command buffer on the leased slot, returning a handle
+    /// that can be waited on outside <see cref="VulkanContext.SyncRoot"/>.
+    /// </summary>
+    public VulkanSubmission Submit()
     {
         if (!_recording) throw new InvalidOperationException("Not recording");
+        var lease = _slotLease ?? throw new InvalidOperationException("No active command slot lease.");
+        _slotLease = null;
+        _recording = false;
         try
         {
-            if (_onEndAndWait != null)
+            Context.EndCommandBuffer(lease.Slot);
+            Context.Submit(lease.Slot);
+            return new VulkanSubmission(Context, lease);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    public void EndAndWait() => EndAndWait(30_000_000_000UL);
+
+    public void EndAndWait(ulong timeoutNs)
+    {
+        if (!_recording) throw new InvalidOperationException("Not recording");
+        if (_onEndAndWait != null)
+        {
+            try
             {
                 _onEndAndWait();
             }
-            else
+            finally
             {
-                Context.EndCommandBuffer();
-                Context.SubmitAndWait();
+                _recording = false;
+            }
+            return;
+        }
+
+        var lease = _slotLease ?? throw new InvalidOperationException("No active command slot lease.");
+        _slotLease = null;
+        _recording = false;
+        try
+        {
+            Context.EndCommandBuffer(lease.Slot);
+            Context.Submit(lease.Slot);
+            Context.WaitForSlot(lease.Slot, timeoutNs);
+        }
+        finally
+        {
+            lease.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Ends recording without submitting and submits/waits only after acquiring
+    /// <paramref name="scheduler"/>, enabling CPU command recording to overlap with
+    /// in-flight GPU execution.
+    /// </summary>
+    public void EndScheduleSubmitAndWait(
+        VulkanExecutionScheduler scheduler,
+        BatchPriority priority,
+        CancellationToken cancellationToken = default,
+        ulong timeoutNs = 30_000_000_000UL)
+    {
+        if (!_recording) throw new InvalidOperationException("Not recording");
+        var lease = _slotLease ?? throw new InvalidOperationException("No active command slot lease.");
+        _slotLease = null;
+        _recording = false;
+        try
+        {
+            Context.EndCommandBuffer(lease.Slot);
+            using (scheduler.Acquire(priority, cancellationToken))
+            {
+                Context.Submit(lease.Slot);
+                Context.WaitForSlot(lease.Slot, timeoutNs);
             }
         }
         finally
         {
-            _recording = false;
+            lease.Dispose();
+        }
+    }
+
+    /// <summary>Aborts an active recording without submitting and returns the leased slot.</summary>
+    public void Abort()
+    {
+        _recording = false;
+        var lease = _slotLease;
+        _slotLease = null;
+        lease?.Dispose();
+    }
+
+    /// <summary>
+    /// Executes a single-submission recorded graph under <paramref name="scheduler"/>.
+    /// High-priority callers pre-record into an available command slot on the CPU before
+    /// acquiring the scheduler so recording overlaps with in-flight GPU work; Normal-priority
+    /// callers (or High callers when all slots are busy) acquire the scheduler first to avoid
+    /// slot starvation or priority inversion.
+    /// </summary>
+    internal void ExecuteScheduled(
+        VulkanExecutionScheduler scheduler,
+        BatchPriority priority,
+        CancellationToken cancellationToken,
+        Action<VulkanGraphRecorder> record)
+    {
+        if (priority == BatchPriority.High && Context != null && Context.TryAcquireCommandSlot(out var preSlot))
+        {
+            BeginWithSlot(preSlot!);
+            try
+            {
+                record(this);
+                EndScheduleSubmitAndWait(scheduler, priority, cancellationToken);
+            }
+            catch
+            {
+                if (_recording) Abort();
+                throw;
+            }
+            return;
+        }
+
+        using (scheduler.Acquire(priority, cancellationToken))
+        {
+            Begin(cancellationToken);
+            try
+            {
+                record(this);
+                EndAndWait();
+            }
+            catch
+            {
+                if (_recording) Abort();
+                throw;
+            }
         }
     }
 }

@@ -159,6 +159,15 @@ public static class VulkanCfmOps
             AsPushBytes(stackalloc uint[] { count, F32Bits(alpha) }), (count + 255) / 256);
     }
 
+    public static void CfmEulerStep(VulkanGraphRecorder r, VulkanBufferSlice x, VulkanBufferSlice vel,
+        uint frames, uint mel, uint promptLen, float stepSize, float cfg, bool hasCfg)
+    {
+        uint total = checked(frames * mel);
+        r.Dispatch("cfm_euler_step_f32", 24, 2, [x, vel],
+            AsPushBytes(stackalloc uint[] { frames, mel, promptLen, F32Bits(stepSize), F32Bits(cfg), hasCfg ? 1u : 0u }),
+            (total + 255) / 256);
+    }
+
     public static void MatVecBias(VulkanGraphRecorder r, VulkanBufferSlice w, VulkanBufferSlice x,
         VulkanBufferSlice bias, VulkanBufferSlice y, uint n, uint k)
     {

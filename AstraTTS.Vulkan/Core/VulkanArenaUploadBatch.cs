@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using AstraTTS.Inference;
 using Vortice.Vulkan;
 
 namespace AstraTTS.Vulkan;
@@ -145,10 +146,11 @@ public sealed unsafe class VulkanArenaUploadBatch : IDisposable
         var dst = _dstBuffer ?? throw new InvalidOperationException("No destination buffer for staged copies.");
         var staging = _staging ?? throw new InvalidOperationException("Staging buffer not initialized.");
 
-        lock (ctx.SyncRoot)
+        using (ctx.AcquireScheduler(BatchPriority.Normal))
+        using (var slotLease = ctx.AcquireCommandSlot())
         {
-            ctx.ResetCommandBuffer();
-            ctx.BeginCommandBuffer();
+            var slot = slotLease.Slot;
+            ctx.ResetAndBeginCommandBuffer(slot);
 
             var hostToTransfer = new VkMemoryBarrier
             {
@@ -156,14 +158,14 @@ public sealed unsafe class VulkanArenaUploadBatch : IDisposable
                 srcAccessMask = VkAccessFlags.HostWrite,
                 dstAccessMask = VkAccessFlags.TransferRead,
             };
-            api.vkCmdPipelineBarrier(ctx.CommandBuffer,
+            api.vkCmdPipelineBarrier(slot.CommandBuffer,
                 VkPipelineStageFlags.Host, VkPipelineStageFlags.Transfer,
                 0, 1, &hostToTransfer, 0, null, 0, null);
 
             var copySpan = CollectionsMarshal.AsSpan(_copies);
             fixed (VkBufferCopy* pCopies = copySpan)
             {
-                api.vkCmdCopyBuffer(ctx.CommandBuffer, staging.Buffer, dst.Buffer, (uint)copySpan.Length, pCopies);
+                api.vkCmdCopyBuffer(slot.CommandBuffer, staging.Buffer, dst.Buffer, (uint)copySpan.Length, pCopies);
             }
 
             var transferToShader = new VkMemoryBarrier
@@ -172,12 +174,13 @@ public sealed unsafe class VulkanArenaUploadBatch : IDisposable
                 srcAccessMask = VkAccessFlags.TransferWrite,
                 dstAccessMask = VkAccessFlags.ShaderRead,
             };
-            api.vkCmdPipelineBarrier(ctx.CommandBuffer,
+            api.vkCmdPipelineBarrier(slot.CommandBuffer,
                 VkPipelineStageFlags.Transfer, VkPipelineStageFlags.ComputeShader,
                 0, 1, &transferToShader, 0, null, 0, null);
 
-            ctx.EndCommandBuffer();
-            ctx.SubmitAndWait();
+            ctx.EndCommandBuffer(slot);
+            ctx.Submit(slot);
+            ctx.WaitForSlot(slot);
         }
 
         _copies.Clear();
