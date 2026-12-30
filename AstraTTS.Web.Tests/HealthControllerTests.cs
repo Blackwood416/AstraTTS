@@ -110,7 +110,8 @@ namespace AstraTTS.Web.Tests
                     initialized: false,
                     availableEngines: 0,
                     activeLeases: 0,
-                    startupError: "model weights missing"));
+                    startupError: "model weights missing",
+                    includeStartupErrorDetails: true));
 
             Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
             var root = SerializeResult(result);
@@ -118,6 +119,24 @@ namespace AstraTTS.Web.Tests
             Assert.False(root.GetProperty("initialized").GetBoolean());
             Assert.Equal("model weights missing", root.GetProperty("startupError").GetString());
             Assert.Contains("model weights missing", root.GetProperty("reason").GetString());
+        }
+
+        [Fact]
+        public void Readyz_NonDevelopment_RedactsStartupErrorDetails()
+        {
+            var result = Assert.IsType<ObjectResult>(
+                HealthController.EvaluateReadiness(
+                    initialized: false,
+                    availableEngines: 0,
+                    activeLeases: 0,
+                    startupError: "sensitive model path /app/secret missing"));
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+            var root = SerializeResult(result);
+            Assert.Equal("not_ready", root.GetProperty("status").GetString());
+            Assert.False(root.TryGetProperty("startupError", out _));
+            Assert.Equal("engine pool warmup failed", root.GetProperty("reason").GetString());
+            Assert.DoesNotContain("secret", root.GetRawText());
         }
 
         [Fact]

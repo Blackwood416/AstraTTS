@@ -89,7 +89,7 @@ fi
 if [ -d "tools" ]; then
     echo "📦 正在复制工具目录 (converter)..."
     mkdir -p "$PublishDir/tools/converter"
-    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} "$PublishDir/tools/converter/" \;
+    find tools/converter -maxdepth 1 -type f -name '*.py' ! -name 'test_*.py' -exec cp {} "$PublishDir/tools/converter/" \;
     if [ -d "tools/converter/templates" ]; then
         cp -r tools/converter/templates "$PublishDir/tools/converter/templates"
     fi

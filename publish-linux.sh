@@ -73,8 +73,8 @@ fi
 if [ -d "tools" ]; then
     echo "📦 正在复制工具目录..."
     mkdir -p "$PublishDir/tools/converter"
-    # 复制全部转换脚本（v1 + v2ProPlus/v5 ONNX + native safetensors 编排器）
-    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} "$PublishDir/tools/converter/" \;
+    # 复制运行时转换脚本（排除测试脚本与 CI requirements）
+    find tools/converter -maxdepth 1 -type f -name '*.py' ! -name 'test_*.py' -exec cp {} "$PublishDir/tools/converter/" \;
     if [ -d "tools/converter/templates" ]; then
         cp -r tools/converter/templates "$PublishDir/tools/converter/templates"
     fi

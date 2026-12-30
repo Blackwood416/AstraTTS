@@ -27,7 +27,7 @@ RUN cp config.template.yaml /app/publish/config.template.yaml && \
     cp config.template.v1.yaml /app/publish/config.template.v1.yaml && \
     cp config.template.v1.yaml /app/publish/config.yaml && \
     mkdir -p /app/publish/tools/converter && \
-    find tools/converter -maxdepth 1 -type f -name '*.py' -exec cp {} /app/publish/tools/converter/ \; && \
+    find tools/converter -maxdepth 1 -type f -name '*.py' ! -name 'test_*.py' -exec cp {} /app/publish/tools/converter/ \; && \
     cp -r tools/converter/templates /app/publish/tools/converter/
 
 # ==========================================
@@ -126,7 +126,10 @@ RUN PIP_ARGS="--no-cache-dir"; \
         esac; \
     else \
         pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
-    fi
+    fi && \
+    pip install ${PIP_ARGS} --no-deps \
+        x_transformers loguru rotary_embedding_torch einx frozendict torch_einops_utils && \
+    /opt/venv/bin/python3 -c "import torch, onnx, onnxruntime, numpy, safetensors, transformers, librosa, soundfile, x_transformers, loguru, rotary_embedding_torch, einx, frozendict, torch_einops_utils; assert torch.version.cuda is None"
 
 USER app
 
@@ -167,7 +170,10 @@ RUN PIP_ARGS="--no-cache-dir"; \
         esac; \
     else \
         pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
-    fi
+    fi && \
+    pip install ${PIP_ARGS} --no-deps \
+        x_transformers loguru rotary_embedding_torch einx frozendict torch_einops_utils && \
+    /opt/venv/bin/python3 -c "import torch, onnx, onnxruntime, numpy, safetensors, transformers, librosa, soundfile, x_transformers, loguru, rotary_embedding_torch, einx, frozendict, torch_einops_utils; assert torch.version.cuda is None"
 
 USER app
 

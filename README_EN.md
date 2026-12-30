@@ -152,9 +152,9 @@ Supports Apple Silicon (M1/M2/M3/M4) and Intel Macs; both V1 and V2 CPU inferenc
 ### 2. Docker Deployment (Recommended for Servers)
 The project includes a multi-stage `Dockerfile` with four runtime targets:
 - **`slim` (default)**: Built on `.NET 10` runtime with `ffmpeg` (for OpenAI `/v1/audio/speech` default MP3 output) and `curl` (for the built-in `/healthz` `HEALTHCHECK`), without Python/PyTorch or GPU drivers. Compact and recommended for CPU-only production serving.
-- **`full` (optional, `--target full`)**: Extends `slim` with `python3` and `/opt/venv` converter dependencies (including CPU `torch`) for running the WebUI model converter inside a CPU container.
+- **`full` (optional, `--target full`)**: Extends `slim` with `python3` and `/opt/venv` converter dependencies (CPU `torch` plus the V5 packages `x_transformers`, `loguru`, `rotary_embedding_torch`, `einx`, `frozendict`, and `torch_einops_utils`) for running the WebUI model converter inside a CPU container; V5 export still requires mounting the upstream GPT-SoVITS source directory.
 - **`vulkan` (optional, `--target vulkan`)**: Extends `slim` with `libvulkan1` and `mesa-vulkan-drivers`, pre-creates a UID `1654`-writable `/app/vk_cache` shader cache directory, and sets `ASTRATTS_VK_CACHE_DIR=/app/vk_cache` for Intel, AMD, and NVIDIA Vulkan GPU inference on Linux hosts.
-- **`full-vulkan` (optional, `--target full-vulkan`)**: Combines `vulkan` with `python3` and `/opt/venv` converter dependencies for hosts that need both Vulkan GPU serving and in-container WebUI model conversion.
+- **`full-vulkan` (optional, `--target full-vulkan`)**: Combines `vulkan` with `python3`, `/opt/venv`, and the V5 converter dependencies above for hosts that need both Vulkan GPU serving and in-container WebUI model conversion.
 
 The container runs as the **non-root `app` user (UID `1654`)** and does not bake model weights into the image; mount your host model directory via `-v` at runtime:
 

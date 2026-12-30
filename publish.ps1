@@ -120,6 +120,7 @@ if (Test-Path "tools/converter") {
     Get-ChildItem -Path "tools/converter" -Force | Where-Object {
         $_.Name -ne "seed_eval" -and
         $_.Name -ne "__pycache__" -and
+        $_.Name -ne "requirements-ci.txt" -and
         $_.Name -notlike "test_*.py" -and
         $_.Name -notlike "*.pyc"
     } | ForEach-Object {

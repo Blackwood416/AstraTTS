@@ -154,9 +154,9 @@ AstraTTS v1.2.1 带来了全面的部署优化和体验升级，特别是针对 
 ### 2. Docker 部署 (推荐服务器使用)
 项目内置了多阶段构建的 `Dockerfile`，提供四个运行目标：
 - **`slim`（默认）**：基于 `.NET 10` 运行时，内置 `ffmpeg`（支持 OpenAI `/v1/audio/speech` 默认 MP3 输出）与 `curl`（内置 `/healthz` 健康检查），不含 Python/PyTorch 及 GPU 驱动，镜像体积最小，适合纯 CPU 生产推理部署。
-- **`full`（可选，`--target full`）**：在 `slim` 基础上额外安装 `python3` 与 `/opt/venv` 转换依赖（含 CPU 版 `torch`），适合需要在 CPU 容器内使用 WebUI 模型转换的场景。
+- **`full`（可选，`--target full`）**：在 `slim` 基础上额外安装 `python3` 与 `/opt/venv` 转换依赖（含 CPU 版 `torch` 及 V5 转换所需的 `x_transformers`/`loguru`/`rotary_embedding_torch`/`einx`/`frozendict`/`torch_einops_utils`），适合需要在 CPU 容器内使用 WebUI 模型转换的场景；导出 V5 模型时仍需挂载上游 GPT-SoVITS 源码目录。
 - **`vulkan`（可选，`--target vulkan`）**：在 `slim` 基础上额外安装 `libvulkan1` 与 `mesa-vulkan-drivers`，预创建 UID `1654` 可写的着色器缓存目录 `/app/vk_cache` 并默认设置 `ASTRATTS_VK_CACHE_DIR=/app/vk_cache`，适合 Linux 服务器上的 Intel / AMD / NVIDIA Vulkan GPU 推理部署。
-- **`full-vulkan`（可选，`--target full-vulkan`）**：在 `vulkan` 基础上叠加 `python3` 与 `/opt/venv` 模型转换依赖，适合同时需要 GPU Vulkan 推理与容器内 WebUI 模型转换的场景。
+- **`full-vulkan`（可选，`--target full-vulkan`）**：在 `vulkan` 基础上叠加 `python3`、`/opt/venv` 与上述 V5 转换依赖，适合同时需要 GPU Vulkan 推理与容器内 WebUI 模型转换的场景。
 
 容器默认以**非 root 用户 `app`（UID `1654`）**运行，且镜像不再内置模型文件，需在运行时通过 `-v` 挂载宿主机资源目录：
 

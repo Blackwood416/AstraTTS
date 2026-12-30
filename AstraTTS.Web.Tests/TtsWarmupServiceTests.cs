@@ -4,6 +4,8 @@ using AstraTTS.Core.Core;
 using AstraTTS.Web.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -11,6 +13,15 @@ namespace AstraTTS.Web.Tests
 {
     public class TtsWarmupServiceTests
     {
+        private sealed class FakeHostEnvironment : IHostEnvironment
+        {
+            public FakeHostEnvironment(string environmentName) => EnvironmentName = environmentName;
+            public string EnvironmentName { get; set; }
+            public string ApplicationName { get; set; } = "AstraTTS.Web.Tests";
+            public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        }
+
         private sealed class DelegateEngine : ITtsEngine
         {
             private readonly Func<TTSConfig, Task> _loadAsync;
@@ -128,7 +139,8 @@ namespace AstraTTS.Web.Tests
                 throw new InvalidOperationException("model weights missing")));
 
             using var warmup = new TtsWarmupService(sdk, NullLogger<TtsWarmupService>.Instance);
-            var healthController = new HealthController(sdk, warmup);
+            var healthController = new HealthController(
+                sdk, warmup, null, new FakeHostEnvironment(Environments.Development));
 
             await warmup.StartAsync(CancellationToken.None);
             await warmup.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
@@ -141,7 +153,7 @@ namespace AstraTTS.Web.Tests
             var healthResult = Assert.IsType<OkObjectResult>(healthController.GetHealth());
             Assert.Equal(StatusCodes.Status200OK, healthResult.StatusCode);
 
-            // /readyz returns 503 with startupError details.
+            // /readyz returns 503 with startupError details in Development.
             var readyResult = Assert.IsType<ObjectResult>(healthController.GetReady());
             Assert.Equal(StatusCodes.Status503ServiceUnavailable, readyResult.StatusCode);
 
@@ -149,6 +161,16 @@ namespace AstraTTS.Web.Tests
             Assert.Equal("not_ready", root.GetProperty("status").GetString());
             Assert.False(root.GetProperty("initialized").GetBoolean());
             Assert.Equal("model weights missing", root.GetProperty("startupError").GetString());
+
+            // Production redacts raw startup errors.
+            var productionController = new HealthController(
+                sdk, warmup, null, new FakeHostEnvironment(Environments.Production));
+            var productionResult = Assert.IsType<ObjectResult>(productionController.GetReady());
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, productionResult.StatusCode);
+            var productionRoot = SerializeResult(productionResult);
+            Assert.False(productionRoot.TryGetProperty("startupError", out _));
+            Assert.Equal("engine pool warmup failed", productionRoot.GetProperty("reason").GetString());
+            Assert.DoesNotContain("model weights missing", productionRoot.GetRawText());
         }
 
         [Fact]

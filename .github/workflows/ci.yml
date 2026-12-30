@@ -188,6 +188,12 @@ jobs:
             test -x "$dir/astra-server"
             test -x "$dir/astra-cli"
             test -f "$dir/config.yaml"
+            test ! -d "$dir/tools/seed_eval"
+            test ! -f "$dir/tools/converter/requirements-ci.txt"
+            if find "$dir/tools/converter" -maxdepth 1 -name 'test_*.py' -print -quit | grep -q .; then
+              echo "converter test files leaked into $dir"
+              exit 1
+            fi
             for lib in libopenjtalk-lang.so libtokenizers_proto.so libonnxruntime.so; do
               if ! find "$dir" -name "$lib" -print -quit | grep -q .; then
                 echo "missing native library in $dir: $lib"
@@ -423,6 +429,10 @@ jobs:
               throw "missing native library in publish-win-x64: $lib"
             }
           }
+          if (Test-Path 'publish-win-x64/tools/seed_eval') { throw 'tools/seed_eval leaked into publish-win-x64' }
+          if (Test-Path 'publish-win-x64/tools/converter/requirements-ci.txt') { throw 'requirements-ci.txt leaked into publish-win-x64' }
+          $leakedTests = @(Get-ChildItem -Path 'publish-win-x64/tools/converter' -Filter 'test_*.py' -File -ErrorAction SilentlyContinue)
+          if ($leakedTests.Count -gt 0) { throw "converter test files leaked into publish-win-x64: $($leakedTests.Name -join ', ')" }
           & './publish-win-x64/astra-cli.exe' --help
           if ($LASTEXITCODE -ne 0) {
             throw "astra-cli.exe --help failed with exit code $LASTEXITCODE"
@@ -473,6 +483,10 @@ jobs:
               throw "missing published file: $f"
             }
           }
+          if (Test-Path 'publish-win-arm64/tools/seed_eval') { throw 'tools/seed_eval leaked into publish-win-arm64' }
+          if (Test-Path 'publish-win-arm64/tools/converter/requirements-ci.txt') { throw 'requirements-ci.txt leaked into publish-win-arm64' }
+          $leakedArm64Tests = @(Get-ChildItem -Path 'publish-win-arm64/tools/converter' -Filter 'test_*.py' -File -ErrorAction SilentlyContinue)
+          if ($leakedArm64Tests.Count -gt 0) { throw "converter test files leaked into publish-win-arm64: $($leakedArm64Tests.Name -join ', ')" }
 
       - name: Publish and verify macOS (arm64 + x64)
         if: runner.os == 'macOS'
@@ -481,6 +495,15 @@ jobs:
           set -euo pipefail
           ./publish-mac.sh arm64
           ./publish-mac.sh x64
+
+          for dir in publish-mac-arm64 publish-mac-x64; do
+            test ! -d "$dir/tools/seed_eval"
+            test ! -f "$dir/tools/converter/requirements-ci.txt"
+            if find "$dir/tools/converter" -maxdepth 1 -name 'test_*.py' -print -quit | grep -q .; then
+              echo "converter test files leaked into $dir"
+              exit 1
+            fi
+          done
 
           test -x publish-mac-arm64/astra-server
           test -x publish-mac-arm64/astra-cli
@@ -731,6 +754,18 @@ jobs:
           fi
           if docker exec astratts-ci grep -Fq "${admin_key}" /app/config.yaml; then
             echo "Admin API key from environment must not be persisted to /app/config.yaml"
+            exit 1
+          fi
+          if docker exec astratts-ci test -d /app/tools/seed_eval; then
+            echo "tools/seed_eval leaked into Docker image"
+            exit 1
+          fi
+          if docker exec astratts-ci test -f /app/tools/converter/requirements-ci.txt; then
+            echo "requirements-ci.txt leaked into Docker image"
+            exit 1
+          fi
+          if docker exec astratts-ci sh -ec 'find /app/tools/converter -maxdepth 1 -name "test_*.py" | grep -q .'; then
+            echo "converter test files leaked into Docker image"
             exit 1
           fi
 

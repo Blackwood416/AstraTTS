@@ -833,36 +833,15 @@ namespace AstraTTS.Web.Controllers
             if (ValidateRequestOptions(request) is { } validationError)
                 return BadRequest(new { error = validationError });
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
-
-            var ct = linkedCts.Token;
-            int sampleRate;
-            try
+            if (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, ct);
-
-            }
-            catch (OperationCanceledException)
-            {
-
-                if (!Response.HasStarted)
-                {
-                    if (HttpContext.RequestAborted.IsCancellationRequested)
-                    {
-                        Response.StatusCode = 499;
-                        return new EmptyResult();
-                    }
-
-                    Response.Headers.RetryAfter = StreamRetryAfterSeconds;
-                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
-                    {
-                        error = "Server is shutting down. Please retry on another instance."
-                    });
-                }
+                Response.StatusCode = 499;
                 return new EmptyResult();
-
             }
 
+            // Reserve the stream slot before resolving sampling rate: resolving may cold-load a
+            // model pool (and LRU-evict idle pools), which must not happen for requests that will
+            // be rejected by capacity/shutdown admission.
             if (!_sessionManager.TryCreateSession(
                     request.Text,
                     request.AvatarId,
@@ -895,6 +874,39 @@ namespace AstraTTS.Web.Controllers
                 {
                     error = "Too many active stream sessions. Please retry later."
                 });
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted, DrainExpiredToken);
+
+            var ct = linkedCts.Token;
+            int sampleRate;
+            try
+            {
+                sampleRate = await _sdk.GetSamplingRateAsync(request.AvatarId, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                _sessionManager.RemoveSession(created.SessionId);
+                if (!Response.HasStarted)
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        Response.StatusCode = 499;
+                        return new EmptyResult();
+                    }
+
+                    Response.Headers.RetryAfter = StreamRetryAfterSeconds;
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                    {
+                        error = "Server is shutting down. Please retry on another instance."
+                    });
+                }
+                return new EmptyResult();
+            }
+            catch
+            {
+                _sessionManager.RemoveSession(created.SessionId);
+                throw;
             }
 
             var streamUrl = Url?.Action(nameof(GetStream), new { sessionId = created.SessionId })
