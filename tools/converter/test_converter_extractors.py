@@ -545,27 +545,66 @@ class GptEncoderExtractorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _build_graph(self, path: Path, *, hidden: int, ffn: int, vocab: int, max_pos: int, include_pos: bool = True) -> Path:
+    def _build_graph(
+        self,
+        path: Path,
+        *,
+        hidden: int,
+        ffn: int,
+        vocab: int,
+        max_pos: int,
+        include_pos: bool = True,
+        dtype=np.float32,
+        wrap_cast: bool = False,
+        fp16_suffix_named: bool = False,
+        bad_dtype_target: str | None = None,
+        non_finite_target: str | None = None,
+    ) -> Path:
         inits = []
         nodes = []
 
-        def add_init(name: str, shape: tuple[int, ...]) -> None:
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=name))
+        def add_init(name: str, shape: tuple[int, ...], *, fill_value: float = 0.0) -> None:
+            t_dtype = dtype
+            if bad_dtype_target == "named_int64" and name == "t2s_model.model.bert_proj.bias":
+                t_dtype = np.int64
+            elif bad_dtype_target == "named_float64" and name == "t2s_model.model.bert_proj.bias":
+                t_dtype = np.float64
+            arr = np.full(shape, fill_value, dtype=t_dtype)
+            if non_finite_target == "named" and name == "t2s_model.model.bert_proj.bias":
+                arr = np.full(shape, np.inf, dtype=dtype)
+            init_name = f"{name}__fp16" if (fp16_suffix_named and name == "t2s_model.model.bert_proj.bias") else name
+            inits.append(numpy_helper.from_array(arr, name=init_name))
+            if wrap_cast and init_name != name:
+                nodes.append(helper.make_node("Cast", [init_name], [name], to=TensorProto.FLOAT))
+            elif wrap_cast and name == "t2s_model.model.ar_text_position.alpha":
+                nodes.append(helper.make_node("Cast", [init_name], [f"{init_name}_f32"], to=TensorProto.FLOAT))
 
         def add_mm(node_name: str, shape: tuple[int, ...]) -> None:
             w_name = f"onnx::MatMul_{node_name}"
-            add_init(w_name, shape)
-            nodes.append(helper.make_node("MatMul", ["x", w_name], [f"out_{node_name}"], name=node_name))
+            w_dtype = dtype
+            if bad_dtype_target == "matmul_int64" and node_name == "/bert_proj/MatMul":
+                w_dtype = np.int64
+            elif bad_dtype_target == "matmul_float64" and node_name == "/bert_proj/MatMul":
+                w_dtype = np.float64
+            arr = np.full(shape, 1.5, dtype=w_dtype)
+            if non_finite_target == "matmul" and node_name == "/bert_proj/MatMul":
+                arr = np.full(shape, np.nan, dtype=dtype)
+            inits.append(numpy_helper.from_array(arr, name=w_name))
+            mm_in = w_name
+            if wrap_cast:
+                mm_in = f"{w_name}_f32"
+                nodes.append(helper.make_node("Cast", [w_name], [mm_in], to=TensorProto.FLOAT))
+            nodes.append(helper.make_node("MatMul", ["x", mm_in], [f"out_{node_name}"], name=node_name))
 
         if include_pos:
             nodes.append(_const_node("/ar_text_position/Constant_2", "pos_out", np.zeros((1, max_pos, hidden), dtype=np.float32)))
 
-        add_init("t2s_model.model.ar_text_position.alpha", (1,))
-        add_init("t2s_model.model.ar_audio_position.alpha", (1,))
+        add_init("t2s_model.model.ar_text_position.alpha", (1,), fill_value=0.5)
+        add_init("t2s_model.model.ar_audio_position.alpha", (1,), fill_value=0.25)
         add_init("t2s_model.model.ar_text_embedding.word_embeddings.weight", (vocab, hidden))
         add_init("t2s_model.model.ar_audio_embedding.word_embeddings.weight", (vocab, hidden))
         add_mm("/bert_proj/MatMul", (1024, hidden))
-        add_init("t2s_model.model.bert_proj.bias", (hidden,))
+        add_init("t2s_model.model.bert_proj.bias", (hidden,), fill_value=0.75)
         add_mm("/ar_predict_layer/MatMul", (hidden, vocab))
 
         for n in range(gpt_encoder_safetensors.LAYERS):
@@ -608,6 +647,58 @@ class GptEncoderExtractorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "position table"):
                 _run_cli(gpt_encoder_safetensors, bad_src, self.root / "bad.safetensors")
 
+    def test_accepts_fp16_cast_and_rejects_bad_dtypes_and_non_finite(self) -> None:
+        with mock.patch.multiple(
+            gpt_encoder_safetensors, HIDDEN=4, FFN=8, TEXT_VOCAB=8, AUDIO_VOCAB=8, PREDICT_VOCAB=8, MAX_POS=8
+        ):
+            src_fp16 = self._build_graph(
+                self.root / "gpt_enc_fp16_cast.onnx",
+                hidden=4,
+                ffn=8,
+                vocab=8,
+                max_pos=8,
+                dtype=np.float16,
+                wrap_cast=True,
+                fp16_suffix_named=True,
+            )
+            out_fp16 = self.root / "gpt_enc_fp16_cast.safetensors"
+            self.assertEqual(_run_cli(gpt_encoder_safetensors, src_fp16, out_fp16), 0)
+            loaded = st_load_file(str(out_fp16))
+            self.assertEqual(len(loaded), 296)
+            self.assertTrue(all(arr.dtype == np.float32 for arr in loaded.values()))
+            np.testing.assert_allclose(loaded["bert_proj.weight"], 1.5, rtol=1e-5)
+            np.testing.assert_allclose(loaded["bert_proj.bias"], 0.75, rtol=1e-5)
+
+            for target in ("named_int64", "named_float64", "matmul_int64", "matmul_float64"):
+                with self.subTest(bad_dtype=target):
+                    bad = self._build_graph(
+                        self.root / f"gpt_enc_bad_{target}.onnx",
+                        hidden=4,
+                        ffn=8,
+                        vocab=8,
+                        max_pos=8,
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        bad_dtype_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
+                        _run_cli(gpt_encoder_safetensors, bad, self.root / f"bad_{target}.safetensors")
+
+            for target in ("named", "matmul"):
+                with self.subTest(non_finite=target):
+                    bad = self._build_graph(
+                        self.root / f"gpt_enc_nonfinite_{target}.onnx",
+                        hidden=4,
+                        ffn=8,
+                        vocab=8,
+                        max_pos=8,
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        non_finite_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        _run_cli(gpt_encoder_safetensors, bad, self.root / f"bad_nf_{target}.safetensors")
+
 
 class GptStepExtractorTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -618,13 +709,42 @@ class GptStepExtractorTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _build_graph(
-        self, path: Path, *, quantized: bool, hidden: int, ffn: int, vocab: int, max_pos: int, nonzero_zp: bool = False
+        self,
+        path: Path,
+        *,
+        quantized: bool,
+        hidden: int,
+        ffn: int,
+        vocab: int,
+        max_pos: int,
+        nonzero_zp: bool = False,
+        dtype=np.float32,
+        wrap_cast: bool = False,
+        fp16_suffix_named: bool = False,
+        bad_dtype_target: str | None = None,
+        non_finite_target: str | None = None,
     ) -> Path:
         inits = []
         nodes = []
+        bias_inputs: dict[str, str] = {}
 
         def add_f32(name: str, shape: tuple[int, ...]) -> None:
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=np.float32), name=name))
+            t_dtype = dtype
+            if bad_dtype_target == "named_int64" and name == "t2s_model.model.ar_audio_position.alpha":
+                t_dtype = np.int64
+            elif bad_dtype_target == "named_float64" and name == "t2s_model.model.ar_audio_position.alpha":
+                t_dtype = np.float64
+            arr = np.zeros(shape, dtype=t_dtype)
+            if non_finite_target == "named" and name == "t2s_model.model.ar_audio_position.alpha":
+                arr = np.full(shape, np.inf, dtype=dtype)
+            init_name = f"{name}__fp16" if (fp16_suffix_named and name.endswith("in_proj_bias")) else name
+            inits.append(numpy_helper.from_array(arr, name=init_name))
+            if wrap_cast:
+                cast_out = f"{init_name}_f32"
+                nodes.append(helper.make_node("Cast", [init_name], [cast_out], to=TensorProto.FLOAT))
+                bias_inputs[name] = cast_out
+            else:
+                bias_inputs[name] = init_name
 
         def add_weight(node_name: str, in_dim: int, out_dim: int, bias_name: str | None = None) -> None:
             base = f"w_{node_name}"
@@ -637,11 +757,22 @@ class GptStepExtractorTests(unittest.TestCase):
                 inits.append(numpy_helper.from_array(zp, name=base + "_zero_point"))
                 nodes.append(helper.make_node("MatMulInteger", ["x", base + "_quantized"], [out], name=node_name))
             else:
-                w = np.arange(in_dim * out_dim, dtype=np.float32).reshape(in_dim, out_dim)
+                w_dtype = dtype
+                if bad_dtype_target == "matmul_int64" and node_name == "/MatMul":
+                    w_dtype = np.int64
+                elif bad_dtype_target == "matmul_float64" and node_name == "/MatMul":
+                    w_dtype = np.float64
+                w = np.arange(in_dim * out_dim, dtype=w_dtype).reshape(in_dim, out_dim)
+                if non_finite_target == "matmul" and node_name == "/MatMul":
+                    w = np.full((in_dim, out_dim), np.nan, dtype=dtype)
                 inits.append(numpy_helper.from_array(w, name=base))
-                nodes.append(helper.make_node("MatMul", ["x", base], [out], name=node_name))
+                w_in = base
+                if wrap_cast:
+                    w_in = f"{base}_f32"
+                    nodes.append(helper.make_node("Cast", [base], [w_in], to=TensorProto.FLOAT))
+                nodes.append(helper.make_node("MatMul", ["x", w_in], [out], name=node_name))
             if bias_name is not None:
-                nodes.append(helper.make_node("Add", [out, bias_name], [out + "_add"], name=node_name + "_add"))
+                nodes.append(helper.make_node("Add", [out, bias_inputs[bias_name]], [out + "_add"], name=node_name + "_add"))
             else:
                 nodes.append(helper.make_node("Identity", [out], [out + "_used"], name=node_name + "_used"))
 
@@ -656,10 +787,6 @@ class GptStepExtractorTests(unittest.TestCase):
             mm_base = 6 * n
             suffix = "_quant" if quantized else ""
             in_node = f"/MatMul{suffix}" if n == 0 else f"/MatMul_{mm_base}{suffix}"
-            add_weight(in_node, hidden, 3 * hidden, f"{base}.self_attn.in_proj_bias")
-            add_weight(f"/MatMul_{mm_base + 3}{suffix}", hidden, hidden, f"{base}.self_attn.out_proj.bias")
-            add_weight(f"/MatMul_{mm_base + 4}{suffix}", hidden, ffn, f"{base}.linear1.bias")
-            add_weight(f"/MatMul_{mm_base + 5}{suffix}", ffn, hidden, f"{base}.linear2.bias")
             add_f32(f"{base}.self_attn.in_proj_bias", (3 * hidden,))
             add_f32(f"{base}.self_attn.out_proj.bias", (hidden,))
             add_f32(f"{base}.linear1.bias", (ffn,))
@@ -668,6 +795,10 @@ class GptStepExtractorTests(unittest.TestCase):
             add_f32(f"{base}.norm1.bias", (hidden,))
             add_f32(f"{base}.norm2.weight", (hidden,))
             add_f32(f"{base}.norm2.bias", (hidden,))
+            add_weight(in_node, hidden, 3 * hidden, f"{base}.self_attn.in_proj_bias")
+            add_weight(f"/MatMul_{mm_base + 3}{suffix}", hidden, hidden, f"{base}.self_attn.out_proj.bias")
+            add_weight(f"/MatMul_{mm_base + 4}{suffix}", hidden, ffn, f"{base}.linear1.bias")
+            add_weight(f"/MatMul_{mm_base + 5}{suffix}", ffn, hidden, f"{base}.linear2.bias")
 
         add_weight("/ar_predict_layer/MatMul_quant" if quantized else "/ar_predict_layer/MatMul", hidden, vocab, None)
         return _save_onnx(path, nodes, inits)
@@ -703,6 +834,80 @@ class GptStepExtractorTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "symmetric"):
                 _run_cli(gpt_step_safetensors, bad_zp, self.root / "bad.safetensors")
+
+    def test_accepts_fp16_cast_and_rejects_bad_dtypes_and_non_finite(self) -> None:
+        with mock.patch.multiple(
+            gpt_step_safetensors, HIDDEN=4, FFN=8, AUDIO_VOCAB=8, PREDICT_VOCAB=8, MAX_POS=8
+        ):
+            dense_fp16 = self._build_graph(
+                self.root / "gpt_step_dense_fp16_cast.onnx",
+                quantized=False,
+                hidden=4,
+                ffn=8,
+                vocab=8,
+                max_pos=8,
+                dtype=np.float16,
+                wrap_cast=True,
+                fp16_suffix_named=True,
+            )
+            dense_out = self.root / "gpt_step_dense_fp16_cast.safetensors"
+            self.assertEqual(_run_cli(gpt_step_safetensors, dense_fp16, dense_out), 0)
+            loaded = st_load_file(str(dense_out))
+            self.assertEqual(len(loaded), 292)
+            self.assertTrue(all(arr.dtype == np.float32 for arr in loaded.values()))
+            self.assertEqual(loaded["predict.weight"].shape, (8, 4))
+            expected_pred = np.arange(4 * 8, dtype=np.float16).reshape(4, 8).astype(np.float32).T
+            np.testing.assert_array_equal(loaded["predict.weight"], expected_pred)
+
+            quant_cast_bias = self._build_graph(
+                self.root / "gpt_step_quant_fp16_bias.onnx",
+                quantized=True,
+                hidden=4,
+                ffn=8,
+                vocab=8,
+                max_pos=8,
+                dtype=np.float16,
+                wrap_cast=True,
+                fp16_suffix_named=True,
+            )
+            quant_out = self.root / "gpt_step_quant_fp16_bias.safetensors"
+            self.assertEqual(_run_cli(gpt_step_safetensors, quant_cast_bias, quant_out), 0)
+            q_loaded = st_load_file(str(quant_out))
+            self.assertEqual(len(q_loaded), 389)
+            self.assertEqual(q_loaded["predict.weight"].dtype, np.int8)
+            self.assertEqual(q_loaded["layers.0.in_proj.bias"].dtype, np.float32)
+
+            for target in ("named_int64", "named_float64", "matmul_int64", "matmul_float64"):
+                with self.subTest(bad_dtype=target):
+                    bad = self._build_graph(
+                        self.root / f"gpt_step_bad_{target}.onnx",
+                        quantized=False,
+                        hidden=4,
+                        ffn=8,
+                        vocab=8,
+                        max_pos=8,
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        bad_dtype_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
+                        _run_cli(gpt_step_safetensors, bad, self.root / f"bad_{target}.safetensors")
+
+            for target in ("named", "matmul"):
+                with self.subTest(non_finite=target):
+                    bad = self._build_graph(
+                        self.root / f"gpt_step_nf_{target}.onnx",
+                        quantized=False,
+                        hidden=4,
+                        ffn=8,
+                        vocab=8,
+                        max_pos=8,
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        non_finite_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        _run_cli(gpt_step_safetensors, bad, self.root / f"bad_nf_{target}.safetensors")
 
 
 class SslExtractorTests(unittest.TestCase):
@@ -798,7 +1003,10 @@ class SovitsExtractorTests(unittest.TestCase):
         *,
         zero_wn: bool = False,
         dtype=np.float32,
+        wrap_cast: bool = False,
+        fp16_suffix_named: bool = False,
         bad_dtype_target: str | None = None,
+        non_finite_target: str | None = None,
     ) -> Path:
         H = sovits_safetensors.HIDDEN
         HD = sovits_safetensors.HEAD_DIM
@@ -817,15 +1025,20 @@ class SovitsExtractorTests(unittest.TestCase):
 
         def add_named(short_name: str, shape: tuple[int, ...]) -> None:
             t_dtype = np.int64 if (bad_dtype_target == "named" and short_name == "enc_p.ssl_proj.bias") else dtype
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=t_dtype), name=f"vq_model.{short_name}"))
+            arr = np.zeros(shape, dtype=t_dtype)
+            if non_finite_target == "named" and short_name == "enc_p.ssl_proj.bias":
+                arr = np.full(shape, np.inf, dtype=dtype)
+            suffix = "__fp16" if (fp16_suffix_named and short_name == "enc_p.ssl_proj.bias") else ""
+            inits.append(numpy_helper.from_array(arr, name=f"vq_model.{short_name}{suffix}"))
 
         def add_wn(short_base: str, shape: tuple[int, int, int]) -> None:
             g_dtype = np.int64 if bad_dtype_target == "weight_g" else dtype
             v_dtype = np.float64 if bad_dtype_target == "weight_v" else dtype
             g = np.full((shape[0], 1, 1), 2, dtype=g_dtype)
             v = np.zeros(shape, dtype=v_dtype) if zero_wn else np.ones(shape, dtype=v_dtype)
-            inits.append(numpy_helper.from_array(g, name=f"vq_model.{short_base}.weight_g"))
-            inits.append(numpy_helper.from_array(v, name=f"vq_model.{short_base}.weight_v"))
+            suffix = "__fp16" if fp16_suffix_named else ""
+            inits.append(numpy_helper.from_array(g, name=f"vq_model.{short_base}.weight_g{suffix}"))
+            inits.append(numpy_helper.from_array(v, name=f"vq_model.{short_base}.weight_v{suffix}"))
 
         matmul_shapes = {
             "/ref_enc/spectral/spectral.0/fc/MatMul": (704, 128),
@@ -840,11 +1053,26 @@ class SovitsExtractorTests(unittest.TestCase):
         for idx, (node_name, shape) in enumerate(matmul_shapes.items()):
             w_name = f"onnx::MatMul_{idx}"
             w_dtype = np.int64 if (bad_dtype_target == "matmul" and idx == 0) else dtype
-            inits.append(numpy_helper.from_array(np.zeros(shape, dtype=w_dtype), name=w_name))
-            nodes.append(helper.make_node("MatMul", ["x", w_name], [f"mm_out_{idx}"], name=node_name))
+            arr = np.full(shape, 0.5, dtype=w_dtype)
+            if non_finite_target == "matmul" and idx == 0:
+                arr = np.full(shape, np.nan, dtype=dtype)
+            inits.append(numpy_helper.from_array(arr, name=w_name))
+            w_in = w_name
+            if wrap_cast:
+                w_in = f"{w_name}_f32"
+                nodes.append(helper.make_node("Cast", [w_name], [w_in], to=TensorProto.FLOAT))
+            nodes.append(helper.make_node("MatMul", ["x", w_in], [f"mm_out_{idx}"], name=node_name))
 
-        inits.append(numpy_helper.from_array(np.zeros((GIN, 1), dtype=dtype), name="onnx::PRelu_0"))
-        nodes.append(helper.make_node("PRelu", ["x", "onnx::PRelu_0"], ["prelu_out"], name="/prelu/PRelu"))
+        prelu_dtype = np.float64 if bad_dtype_target == "prelu" else dtype
+        prelu_arr = np.full((GIN, 1), 0.25, dtype=prelu_dtype)
+        if non_finite_target == "prelu":
+            prelu_arr = np.full((GIN, 1), np.inf, dtype=dtype)
+        inits.append(numpy_helper.from_array(prelu_arr, name="onnx::PRelu_0"))
+        prelu_in = "onnx::PRelu_0"
+        if wrap_cast:
+            prelu_in = "onnx::PRelu_0_f32"
+            nodes.append(helper.make_node("Cast", ["onnx::PRelu_0"], [prelu_in], to=TensorProto.FLOAT))
+        nodes.append(helper.make_node("PRelu", ["x", prelu_in], ["prelu_out"], name="/prelu/PRelu"))
 
         named_shapes = {
             "quantizer.vq.layers.0._codebook.embed": (1024, 768),
@@ -1000,11 +1228,62 @@ class SovitsExtractorTests(unittest.TestCase):
             expected_val = 2.0 / np.sqrt(4 * 7)
             np.testing.assert_allclose(loaded["dec.conv_pre.weight"], expected_val, rtol=1e-3)
 
-            for target in ("named", "matmul", "weight_g", "weight_v"):
+            for target in ("named", "matmul", "prelu", "weight_g", "weight_v"):
                 with self.subTest(target=target):
                     bad = self._build_graph(self.root / f"sovits_bad_{target}.onnx", bad_dtype_target=target)
                     with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
                         _run_cli(sovits_safetensors, bad, self.root / f"bad_{target}.safetensors")
+
+    def test_accepts_cast_wrapped_fp16_matmul_and_prelu(self) -> None:
+        with mock.patch.multiple(
+            sovits_safetensors,
+            HIDDEN=4,
+            HEAD_DIM=2,
+            FFN=8,
+            TEXT_VOCAB=8,
+            REF_STYLE_DIM=8,
+            SV_DIM=8,
+            GIN_CHANNELS=4,
+            FLOW_HIDDEN=4,
+            DEC_CHANNELS=32,
+        ):
+            src = self._build_graph(
+                self.root / "sovits_fp16_cast.onnx",
+                dtype=np.float16,
+                wrap_cast=True,
+                fp16_suffix_named=True,
+            )
+            out = self.root / "sovits_fp16_cast.safetensors"
+            self.assertEqual(_run_cli(sovits_safetensors, src, out), 0)
+            loaded = st_load_file(str(out))
+            self.assertEqual(len(loaded), 543)
+            self.assertTrue(all(arr.dtype == np.float32 for arr in loaded.values()))
+            np.testing.assert_allclose(loaded["ref_enc.spectral.0.fc.weight"], 0.5, rtol=1e-5)
+            np.testing.assert_allclose(loaded["prelu.weight"], 0.25, rtol=1e-5)
+            expected_val = 2.0 / np.sqrt(4 * 7)
+            np.testing.assert_allclose(loaded["dec.conv_pre.weight"], expected_val, rtol=1e-3)
+
+            for target in ("matmul", "prelu"):
+                with self.subTest(bad_cast_dtype=target):
+                    bad = self._build_graph(
+                        self.root / f"sovits_cast_bad_{target}.onnx",
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        bad_dtype_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "expected FP16/FP32"):
+                        _run_cli(sovits_safetensors, bad, self.root / f"bad_cast_{target}.safetensors")
+
+            for target in ("named", "matmul", "prelu"):
+                with self.subTest(non_finite=target):
+                    bad = self._build_graph(
+                        self.root / f"sovits_nf_{target}.onnx",
+                        dtype=np.float16,
+                        wrap_cast=True,
+                        non_finite_target=target,
+                    )
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        _run_cli(sovits_safetensors, bad, self.root / f"bad_nf_{target}.safetensors")
 
 
 class V5EncpExtractorTests(unittest.TestCase):

@@ -98,9 +98,9 @@ def sha256_file(path: Path) -> str:
 
 def to_f32(tensor: onnx.TensorProto, name: str) -> np.ndarray:
     array = numpy_helper.to_array(tensor)
-    if array.dtype != np.float32:
-        raise ValueError(f"{name}: expected FP32, got {array.dtype}")
-    converted = np.ascontiguousarray(array)
+    if array.dtype not in (np.float16, np.float32):
+        raise ValueError(f"{name}: expected FP16/FP32, got {array.dtype}")
+    converted = np.ascontiguousarray(array.astype(np.float32, copy=False))
     if not np.isfinite(converted).all():
         raise ValueError(f"{name}: non-finite values")
     return converted
@@ -125,25 +125,43 @@ def main() -> int:
     model = onnx.load(str(source), load_external_data=False)
     graph = model.graph
     initializers = {tensor.name: tensor for tensor in graph.initializer}
+    cast_source = {
+        node.output[0]: node.input[0]
+        for node in graph.node
+        if node.op_type == "Cast" and node.input and node.output and node.input[0] in initializers
+    }
 
     tensors: dict[str, np.ndarray] = {}
     used: set[str] = set()
 
+    def resolve_init(name: str) -> str | None:
+        if name in initializers:
+            return name
+        if name in cast_source:
+            return cast_source[name]
+        fp16_name = name + "__fp16"
+        if fp16_name in initializers:
+            return fp16_name
+        return None
+
     def take(init_name: str, out_name: str, expected_shape: tuple[int, ...]) -> None:
-        if init_name not in initializers:
+        resolved = resolve_init(init_name)
+        if resolved is None:
             raise ValueError(f"{out_name}: missing initializer {init_name}")
-        tensor = initializers[init_name]
+        tensor = initializers[resolved]
         if tuple(tensor.dims) != expected_shape:
             raise ValueError(f"{out_name}: expected {expected_shape}, got {tuple(tensor.dims)}")
-        used.add(init_name)
-        tensors[out_name] = to_f32(tensor, init_name)
+        used.add(resolved)
+        tensors[out_name] = to_f32(tensor, resolved)
 
     def matmul_weight(node_name: str, expected_shape: tuple[int, ...], out_name: str) -> None:
         for node in graph.node:
             if node.op_type == "MatMul" and node.name == node_name:
-                if len(node.input) < 2 or node.input[1] not in initializers:
+                raw_w = node.input[1] if len(node.input) >= 2 else ""
+                resolved = raw_w if raw_w in initializers else cast_source.get(raw_w)
+                if resolved is None:
                     raise ValueError(f"{node_name}: second input is not an initializer")
-                take(node.input[1], out_name, expected_shape)
+                take(resolved, out_name, expected_shape)
                 return
         raise ValueError(f"MatMul node not found: {node_name}")
 
