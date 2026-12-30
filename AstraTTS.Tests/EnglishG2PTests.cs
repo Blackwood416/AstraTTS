@@ -438,6 +438,41 @@ namespace AstraTTS.Tests
         }
 
         [Fact]
+        public void Process_HyphenatedTokens_UseWholeWordDictionariesAndSubwordFallback()
+        {
+            using var temp = new TempTestDir();
+            string cmuPath = temp.WriteFile("cmudict.dict", string.Join("\n", new[]
+            {
+                "e-mail IY1 M EY1 L",
+                "state S T EY1 T",
+                "of AH1 V",
+                "the DH AH0",
+                "art AA1 R T",
+                "hello HH AH0 L OW1",
+                "world W ER1 L D"
+            }));
+            string customPath = temp.WriteFile("custom_dict.txt", "en\twi-fi\tW AY1 F AY1\n");
+            string specialPath = temp.WriteFile("en_special_words.txt", "co-op\tK OW1 AA1 P\n");
+
+            var g2p = new EnglishG2P(cmuPath, customDictPath: customPath, specialDictPath: specialPath);
+
+            Assert.Equal(new[] { "W", "AY1", "F", "AY1" }, g2p.Process("Wi-Fi").Phones);
+            Assert.Equal(new[] { "W", "AY1", "F", "AY1", "Z" }, g2p.Process("Wi-Fi's").Phones);
+            Assert.Equal(new[] { "K", "OW1", "AA1", "P" }, g2p.Process("co-op").Phones);
+            Assert.Equal(new[] { "IY1", "M", "EY1", "L" }, g2p.Process("e-mail").Phones);
+            Assert.Equal(new[] { "S", "T", "EY1", "T", "AH1", "V", "DH", "AH0", "AA1", "R", "T" },
+                g2p.Process("state-of-the-art").Phones);
+
+            var expectedHelloWorld = new[] { "HH", "AH0", "L", "OW1", "W", "ER1", "L", "D" };
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello world").Phones);
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello-world").Phones);
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello - world").Phones);
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello--world").Phones);
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello–world").Phones);
+            Assert.Equal(expectedHelloWorld, g2p.Process("hello—world").Phones);
+        }
+
+        [Fact]
         public void Process_SlashJoinedWordsAndAcronyms_SplitIntoSeparateDictionaryTokens()
         {
             using var temp = new TempTestDir();
