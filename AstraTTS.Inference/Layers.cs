@@ -75,6 +75,7 @@ internal sealed class Conv1d
 
     public int InChannels => _inChannels;
     public int OutChannels => _outChannels;
+    public int Padding => _padding;
     public bool SupportsTimeMajor => _packedK1 != null || _packedTaps != null;
 
     /// <summary>

@@ -56,7 +56,7 @@ namespace AstraTTS.Core.Core
     /// CFM 从随机噪声出发，所以流式结果与整句合成不可能逐样本相同；两边的声学帧划分一致。
     /// </para>
     /// </summary>
-    public sealed class V5StreamingSynthesizer
+    public sealed class V5StreamingSynthesizer : IDisposable
     {
         private readonly InferenceEngineV2 _engine;
         private readonly V5PromptState _prompt;
@@ -97,6 +97,8 @@ namespace AstraTTS.Core.Core
         private float[]? _pending;
         private int _cursor;
         private int _previousTokens;
+        private IV5EncpTargetContext? _targetContext;
+        private bool _disposed;
 
         internal V5StreamingSynthesizer(InferenceEngineV2 engine, long[] targetPhones, V5StreamOptions options, V5PromptState prompt)
         {
@@ -259,6 +261,8 @@ namespace AstraTTS.Core.Core
             bool finished,
             CancellationToken cancellationToken = default)
         {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(V5StreamingSynthesizer));
             cancellationToken.ThrowIfCancellationRequested();
             var emitted = new List<float[]>();
             int n = tokensSoFar.Count;
@@ -309,11 +313,15 @@ namespace AstraTTS.Core.Core
             long expectedTotal = (long)stretchedCount * _framesPerToken;
             if (_cursor >= expectedTotal)
             {
-                if (finished && _pending != null)
+                if (finished)
                 {
-                    emitted.Add(_pending);
-                    EmittedSamples += _pending.Length;
-                    _pending = null;
+                    if (_pending != null)
+                    {
+                        emitted.Add(_pending);
+                        EmittedSamples += _pending.Length;
+                        _pending = null;
+                    }
+                    ReleaseTargetContext();
                 }
                 return emitted;
             }
@@ -329,16 +337,39 @@ namespace AstraTTS.Core.Core
                 for (int i = 0; i < n; i++) targetTokens[i] = tokensSoFar[i];
             }
 
+            int expectedTotalFrames = checked(targetTokens.Length * _framesPerToken);
+            int initialTail = _cursor == 0
+                ? 0
+                : Math.Min(Math.Min(_engine.V5Config.RollingTailFrames, _refCount), _historyFrames);
+            int sliceStart = _cursor - initialTail;
+            int sliceEnd = ComputeRequiredSliceEnd(expectedTotalFrames, finished);
+            if (sliceEnd <= _cursor)
+            {
+                if (finished)
+                    ReleaseTargetContext();
+                return emitted;
+            }
+            int requestedSliceFrames = sliceEnd - sliceStart;
+
             cancellationToken.ThrowIfCancellationRequested();
-            var (feaTodo, feaTodoFrames) = _engine.RunV5EncpTarget(
+            _targetContext ??= _engine.PrepareV5EncpTargetContext(
                 _prompt.PromptSemantic, _prompt.PromptPhones,
-                targetTokens, _targetPhones,
+                _targetPhones,
                 _prompt.ReferSpec, _prompt.ReferSpecLen,
                 _prompt.EncpCacheKey,
                 cancellationToken,
                 BatchPriority.High);
 
-            int total = feaTodoFrames;
+            var (feaTodoSlice, feaTodoSliceFrames, total) = _engine.RunV5EncpTargetSlice(
+                _prompt.PromptSemantic, _prompt.PromptPhones,
+                targetTokens, _targetPhones,
+                _prompt.ReferSpec, _prompt.ReferSpecLen,
+                sliceStart, requestedSliceFrames,
+                _prompt.EncpCacheKey,
+                _targetContext,
+                cancellationToken,
+                BatchPriority.High);
+
             int SafeEndForNextWindow() =>
                 finished ? total : Math.Max(0, total - _futureFrames - HoldbackFramesForNextWindow);
 
@@ -368,7 +399,7 @@ namespace AstraTTS.Core.Core
                         InferenceEngineV2.TakeFrames(_historyMel, _historyFrames, _historyFrames - tail, tail), tail);
                     features = InferenceEngineV2.ConcatFrames(
                         InferenceEngineV2.TakeFrames(_refFeatures, _refCount, 0, prefix), prefix,
-                        InferenceEngineV2.TakeFrames(feaTodo, total, _cursor - tail, tail), tail);
+                        InferenceEngineV2.TakeFrames(feaTodoSlice, feaTodoSliceFrames, (_cursor - tail) - sliceStart, tail), tail);
                 }
 
                 int segEnd = Math.Min(end + _futureFrames, total);
@@ -376,7 +407,7 @@ namespace AstraTTS.Core.Core
                 int muFrames = _refCount + segFrames;
 
                 // mu = cat((features, target[cursor:segEnd]), -1) → [512, T]，再用 [T, 512] 送 cfm_step
-                var targetChunk = InferenceEngineV2.TakeFrames(feaTodo, total, _cursor, segFrames);
+                var targetChunk = InferenceEngineV2.TakeFrames(feaTodoSlice, feaTodoSliceFrames, _cursor - sliceStart, segFrames);
                 var muChannelsFirst = InferenceEngineV2.ConcatFrames(features, _refCount, targetChunk, segFrames);
                 var condition = InferenceEngineV2.ChannelsToFrames(muChannelsFirst, 512, muFrames);
 
@@ -489,9 +520,46 @@ namespace AstraTTS.Core.Core
                     EmittedSamples += _pending.Length;
                     _pending = null;
                 }
+                ReleaseTargetContext();
             }
 
             return emitted;
+        }
+
+        private int ComputeRequiredSliceEnd(int total, bool finished)
+        {
+            int simCursor = _cursor;
+            int sliceEnd = _cursor;
+            while (simCursor < total)
+            {
+                int simCore = simCursor == 0 ? _coreFrames : _coreFramesMax;
+                int simHoldback = simCursor == 0 ? _firstWindowHoldbackFrames : _holdbackFrames;
+                int simSafeEnd = finished ? total : Math.Max(0, total - _futureFrames - simHoldback);
+                if (!finished && simCursor + simCore > simSafeEnd)
+                    break;
+                int simEnd = Math.Min(simCursor + simCore, total);
+                if (finished && total - simCursor <= simCore + _futureFrames)
+                    simEnd = total;
+                int simSegEnd = Math.Min(simEnd + _futureFrames, total);
+                if (simSegEnd > sliceEnd)
+                    sliceEnd = simSegEnd;
+                simCursor = simEnd;
+            }
+            return sliceEnd;
+        }
+
+        private void ReleaseTargetContext()
+        {
+            var ctx = _targetContext;
+            _targetContext = null;
+            ctx?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            ReleaseTargetContext();
         }
 
         private float[] RunVocoder(float[] mel, int frames, CancellationToken cancellationToken)

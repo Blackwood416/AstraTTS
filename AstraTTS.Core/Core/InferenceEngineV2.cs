@@ -2150,6 +2150,7 @@ namespace AstraTTS.Core.Core
                         try { await pendingBlocks.ConfigureAwait(false); } catch { }
                         pendingBlocks = null;
                     }
+                    v5Stream?.Dispose();
                     sovitsStream?.Dispose();
                     gptKvCache?.Dispose();
                 }
@@ -2564,6 +2565,49 @@ namespace AstraTTS.Core.Core
             Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             DebugLog($"[V5] encp target 输出（native）: fea_todo=[1,512,{nFeaTodoFrames}]");
             return (nFeaTodo, nFeaTodoFrames);
+        }
+
+        internal IV5EncpTargetContext? PrepareV5EncpTargetContext(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            V5PromptKey? cacheKey = null,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var ctx = _v5EncpBackend.PrepareTargetContext(
+                promptSemantic, promptPhones, targetPhones, referSpec, referSpecLen, cacheKey,
+                cancellationToken, priority);
+            if (ctx != null)
+                Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return ctx;
+        }
+
+        internal (float[] FeaTodoSlice, int SliceFrames, int TotalFrames) RunV5EncpTargetSlice(
+            long[] promptSemantic, long[] promptPhones,
+            long[] targetSemantic, long[] targetPhones,
+            float[] referSpec, int referSpecLen,
+            int sliceStart, int sliceFrames,
+            V5PromptKey? cacheKey = null,
+            IV5EncpTargetContext? targetContext = null,
+            CancellationToken cancellationToken = default,
+            BatchPriority priority = BatchPriority.Normal)
+        {
+            if (_v5EncpBackend == null)
+                throw new InvalidOperationException("V5 条件编码器 (v5_encp.safetensors) 未加载");
+
+            long t0 = Stopwatch.GetTimestamp();
+            var (slice, outSliceFrames, totalFrames) = _v5EncpBackend.ComputeTargetSlice(
+                promptSemantic, promptPhones, targetSemantic, targetPhones, referSpec, referSpecLen,
+                sliceStart, sliceFrames, cacheKey, targetContext, cancellationToken, priority);
+            Stats.EncpCalls++;
+            Stats.EncpMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            DebugLog($"[V5] encp target slice 输出（native）: slice=[{sliceStart}..{sliceStart + outSliceFrames})/{totalFrames}");
+            return (slice, outSliceFrames, totalFrames);
         }
 
         /// <summary>
