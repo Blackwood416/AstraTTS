@@ -589,6 +589,190 @@ namespace AstraTTS.Web.Tests
             Assert.All(all, entry => Assert.NotNull(entry));
         }
 
+        [Fact]
+        public async Task GetModelAsync_ClearDuringInFlightVerification_PreventsStaleCacheWriteback()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var cache = new ModelCatalogCache();
+            var calls = 0;
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: async (_, ct) =>
+                {
+                    var call = Interlocked.Increment(ref calls);
+                    if (call == 1)
+                    {
+                        entered.TrySetResult(true);
+                        await release.Task.WaitAsync(ct);
+                        return new ModelVerificationResult
+                        {
+                            Valid = false,
+                            Format = "v2",
+                            Errors = new[] { "stale verification result" }
+                        };
+                    }
+
+                    return ValidV2Result();
+                },
+                cache: cache);
+
+            var inFlight = service.GetModelAsync("m1", false, CancellationToken.None);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            cache.Clear();
+            release.TrySetResult(true);
+
+            var staleEntry = await inFlight;
+            Assert.NotNull(staleEntry);
+            Assert.False(staleEntry!.Valid);
+            Assert.Empty(cache.Entries);
+
+            var freshEntry = await service.GetModelAsync("m1", false, CancellationToken.None);
+            Assert.NotNull(freshEntry);
+            Assert.True(freshEntry!.Valid);
+            Assert.Equal(2, calls);
+
+            var cachedFreshEntry = await service.GetModelAsync("m1", false, CancellationToken.None);
+            Assert.NotNull(cachedFreshEntry);
+            Assert.True(cachedFreshEntry!.Valid);
+            Assert.Equal(2, calls);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_InvalidateTargetDuringInFlightVerification_PreventsStaleCacheWriteback()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var cache = new ModelCatalogCache();
+            var calls = 0;
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: async (_, ct) =>
+                {
+                    var call = Interlocked.Increment(ref calls);
+                    if (call == 1)
+                    {
+                        entered.TrySetResult(true);
+                        await release.Task.WaitAsync(ct);
+                        return new ModelVerificationResult
+                        {
+                            Valid = false,
+                            Format = "v2",
+                            Errors = new[] { "stale verification result" }
+                        };
+                    }
+
+                    return ValidV2Result();
+                },
+                cache: cache);
+
+            var inFlight = service.GetModelAsync("m1", false, CancellationToken.None);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            service.Invalidate("m1");
+            release.TrySetResult(true);
+
+            var staleEntry = await inFlight;
+            Assert.NotNull(staleEntry);
+            Assert.False(staleEntry!.Valid);
+            Assert.Empty(cache.Entries);
+
+            var freshEntry = await service.GetModelAsync("m1", false, CancellationToken.None);
+            Assert.NotNull(freshEntry);
+            Assert.True(freshEntry!.Valid);
+            Assert.Equal(2, calls);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_InvalidateBlankDuringInFlightVerification_PreventsStaleCacheWriteback()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            var cache = new ModelCatalogCache();
+            var calls = 0;
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: async (_, ct) =>
+                {
+                    var call = Interlocked.Increment(ref calls);
+                    if (call == 1)
+                    {
+                        entered.TrySetResult(true);
+                        await release.Task.WaitAsync(ct);
+                        return new ModelVerificationResult
+                        {
+                            Valid = false,
+                            Format = "v2",
+                            Errors = new[] { "stale verification result" }
+                        };
+                    }
+
+                    return ValidV2Result();
+                },
+                cache: cache);
+
+            var inFlight = service.GetModelAsync("m1", false, CancellationToken.None);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            service.Invalidate("   ");
+            release.TrySetResult(true);
+
+            var staleEntry = await inFlight;
+            Assert.NotNull(staleEntry);
+            Assert.False(staleEntry!.Valid);
+            Assert.Empty(cache.Entries);
+
+            var freshEntry = await service.GetModelAsync("m1", false, CancellationToken.None);
+            Assert.NotNull(freshEntry);
+            Assert.True(freshEntry!.Valid);
+            Assert.Equal(2, calls);
+        }
+
+        [Fact]
+        public async Task GetModelAsync_InvalidateOtherModelDuringInFlightVerification_StillCachesTargetModel()
+        {
+            using var temp = new TempResources();
+            temp.WriteV2Model("m1");
+            temp.WriteV2Model("m2");
+            var cache = new ModelCatalogCache();
+            var calls = 0;
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = new ModelCatalogService(
+                temp.Config,
+                verifier: async (_, ct) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    entered.TrySetResult(true);
+                    await release.Task.WaitAsync(ct);
+                    return ValidV2Result();
+                },
+                cache: cache);
+
+            var inFlight = service.GetModelAsync("m1", false, CancellationToken.None);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            service.Invalidate("m2");
+            release.TrySetResult(true);
+
+            var entry = await inFlight;
+            Assert.NotNull(entry);
+            Assert.True(entry!.Valid);
+            Assert.Single(cache.Entries);
+
+            var cachedEntry = await service.GetModelAsync("m1", false, CancellationToken.None);
+            Assert.NotNull(cachedEntry);
+            Assert.True(cachedEntry!.Valid);
+            Assert.Equal(1, calls);
+        }
+
 
         [Fact]
         public async Task GetCatalogAsync_WithCollidingV1AndV2Ids_ReturnsBothEntries()
