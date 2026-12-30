@@ -177,6 +177,141 @@ jobs:
           DOTNET_EnableFMA: '0'
         run: dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo --filter "Category=PortableCpu" --blame-hang-timeout 5m --blame-hang-dump-type mini --logger "trx;LogFileName=portable-cpu.trx" --results-directory TestResults
 
+      # Install Mesa Lavapipe strictly after CPU/core test steps so Test core and
+      # VulkanPushDescriptorAndFallbackTests continue exercising driverless Linux fallback.
+      - name: Install Mesa Lavapipe Vulkan driver
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools
+
+      - name: Test Vulkan runtime (Lavapipe)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ASTRATTS_VK_ALLOW_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          lvp_icd=""
+          for candidate in /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/share/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "$candidate" ]; then
+              lvp_icd="$candidate"
+              break
+            fi
+          done
+          if [ -z "$lvp_icd" ]; then
+            lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit || true)"
+          fi
+          if [ -z "$lvp_icd" ] || [ ! -f "$lvp_icd" ]; then
+            echo "ERROR: Lavapipe ICD manifest not found under /usr/share/vulkan/icd.d" >&2
+            ls -la /usr/share/vulkan/icd.d >&2 || true
+            exit 1
+          fi
+          # Scope VK_ICD_FILENAMES strictly to this step (do not export to GITHUB_ENV).
+          export VK_ICD_FILENAMES="$lvp_icd"
+          echo "Using Lavapipe ICD: $VK_ICD_FILENAMES"
+
+          summary="$(vulkaninfo --summary)"
+          echo "$summary"
+          if ! printf '%s\n' "$summary" | grep -qi 'llvmpipe'; then
+            echo "ERROR: vulkaninfo --summary did not report llvmpipe" >&2
+            exit 1
+          fi
+
+          dotnet test AstraTTS.Tests/AstraTTS.Tests.csproj -c Release --no-build --nologo \
+            --filter "FullyQualifiedName~Vulkan" \
+            --blame-hang-timeout 5m --blame-hang-dump-type mini \
+            --logger "trx;LogFileName=vulkan-lavapipe.trx" \
+            --results-directory TestResults
+
+          python3 - TestResults/vulkan-lavapipe.trx <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          trx_path = sys.argv[1]
+          tree = ET.parse(trx_path)
+          root = tree.getroot()
+          ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+
+          test_meta = {}
+          for ut in root.findall(".//t:TestDefinitions/t:UnitTest", ns):
+              tid = ut.attrib.get("id")
+              tm = ut.find("t:TestMethod", ns)
+              if tid and tm is not None:
+                  cls = tm.attrib.get("className", "")
+                  short_cls = cls.split(".")[-1] if cls else ""
+                  test_meta[tid] = (short_cls, tm.attrib.get("name", ""))
+
+          runtime_classes = {
+              "VulkanM0Tests",
+              "VulkanOperatorTests",
+              "VulkanCfmFp16ProducerTests",
+              "VulkanStagingTests",
+              "VulkanStagingUploadAndTrimTests",
+              "VulkanSovitsTests",
+              "VulkanEncpTests",
+              "VulkanVocoderTests",
+          }
+          forbidden_skip_markers = (
+              "vkCreateInstance",
+              "Vulkan context unavailable",
+              "Vulkan runtime unavailable",
+              "Vulkan device unavailable",
+              "Vulkan unavailable:",
+          )
+
+          outcomes = Counter()
+          runtime_passed_by_class = Counter()
+          bad_skips = []
+          failed_tests = []
+
+          for res in root.findall(".//t:Results/t:UnitTestResult", ns):
+              outcome = res.attrib.get("outcome", "")
+              outcomes[outcome] += 1
+              tid = res.attrib.get("testId", "")
+              short_cls, method_name = test_meta.get(tid, ("", res.attrib.get("testName", "")))
+              display_name = f"{short_cls}.{method_name}" if short_cls else method_name
+
+              if outcome == "Failed":
+                  failed_tests.append(display_name)
+              elif outcome == "Passed":
+                  if short_cls in runtime_classes:
+                      runtime_passed_by_class[short_cls] += 1
+              elif outcome == "NotExecuted":
+                  msg_el = res.find(".//t:Output/t:ErrorInfo/t:Message", ns)
+                  msg = msg_el.text.strip() if msg_el is not None and msg_el.text else ""
+                  for marker in forbidden_skip_markers:
+                      if marker in msg:
+                          bad_skips.append((display_name, msg))
+                          break
+
+          runtime_passed_total = sum(runtime_passed_by_class.values())
+          print(f"Lavapipe Vulkan TRX summary ({trx_path}): {dict(outcomes)}")
+          print(f"Weight-free Vulkan runtime test classes passed: {runtime_passed_total}")
+          for cls in sorted(runtime_classes):
+              print(f"  {cls}: {runtime_passed_by_class[cls]}")
+
+          errors = []
+          if failed_tests:
+              errors.append(f"Failed Vulkan tests: {', '.join(failed_tests)}")
+          if bad_skips:
+              details = "; ".join(f"{name}: {msg}" for name, msg in bad_skips)
+              errors.append(f"Vulkan tests skipped with driver/device creation error: {details}")
+          missing_classes = sorted(cls for cls in runtime_classes if runtime_passed_by_class[cls] == 0)
+          if missing_classes:
+              errors.append(f"Expected passing Lavapipe tests in all runtime classes, 0 passed in: {', '.join(missing_classes)}")
+          if runtime_passed_total < 30:
+              errors.append(f"Expected at least 30 weight-free Vulkan runtime tests to pass, got {runtime_passed_total}")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Publish and verify Linux (x64 + arm64)
         if: runner.os == 'Linux'
         shell: bash
