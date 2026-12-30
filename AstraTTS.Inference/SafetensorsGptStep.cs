@@ -84,11 +84,13 @@ public interface IGptStep
 
     /// <summary>
     /// Runs one decoding step with optional caller-owned K/V and full-logits output buffers
-    /// (<c>1025</c> floats), pre-run cancellation, and scheduling priority.
+    /// (<c>1025</c> floats), pre-run cancellation, scheduling priority, and an optional flag
+    /// to skip Top-50 extraction when the caller samples directly from full logits.
     /// </summary>
     GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
-        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+        bool computeTopK = true)
     {
         return Step(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, cancellationToken, priority);
     }
@@ -477,7 +479,7 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
     }
 
     private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null)
+        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null, bool computeTopK = true)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -508,8 +510,8 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
         var kNew = kNewDest ?? new float[expectedNew];
         var vNew = vNewDest ?? new float[expectedNew];
         var logits = logitsDest ?? new float[PredictVocab];
-        var topkValues = new float[TopK];
-        var topkIndices = new long[TopK];
+        var topkValues = computeTopK ? new float[TopK] : Array.Empty<float>();
+        var topkIndices = computeTopK ? new long[TopK] : Array.Empty<long>();
 
         lock (_stepLock)
         {
@@ -535,25 +537,28 @@ public sealed partial class SafetensorsGptStep : IGptStep, IDisposable
 
             Array.Copy(_logits, 0, logits, 0, PredictVocab);
 
-            // 3. Top-50 selection (exact tie-breaking semantics).
-            Array.Clear(_used, 0, PredictVocab);
-            for (int k = 0; k < TopK; k++)
+            if (computeTopK)
             {
-                float best = float.NegativeInfinity;
-                int bestIdx = 0;
-                for (int j = 0; j < PredictVocab; j++)
+                // 3. Top-50 selection (exact tie-breaking semantics).
+                Array.Clear(_used, 0, PredictVocab);
+                for (int k = 0; k < TopK; k++)
                 {
-                    if (_used[j]) continue;
-                    float v = _logits[j];
-                    if (v > best)
+                    float best = float.NegativeInfinity;
+                    int bestIdx = 0;
+                    for (int j = 0; j < PredictVocab; j++)
                     {
-                        best = v;
-                        bestIdx = j;
+                        if (_used[j]) continue;
+                        float v = _logits[j];
+                        if (v > best)
+                        {
+                            best = v;
+                            bestIdx = j;
+                        }
                     }
+                    _used[bestIdx] = true;
+                    topkValues[k] = best;
+                    topkIndices[k] = bestIdx;
                 }
-                _used[bestIdx] = true;
-                topkValues[k] = best;
-                topkIndices[k] = bestIdx;
             }
         }
 

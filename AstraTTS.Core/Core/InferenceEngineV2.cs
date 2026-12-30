@@ -1291,40 +1291,69 @@ namespace AstraTTS.Core.Core
                     return bestIdx >= 0 ? bestIdx : eosToken;
                 }
 
-                Span<float> selVals = k <= 64 ? stackalloc float[k] : new float[k];
-                Span<long> selIdxs = k <= 64 ? stackalloc long[k] : new long[k];
-                Span<bool> used = vocab <= 1025 ? stackalloc bool[vocab] : new bool[vocab];
-                for (int i = 0; i < k; i++)
+                if (k <= 64)
                 {
-                    float best = float.NegativeInfinity;
-                    int bestIdx = -1;
-                    for (int j = 0; j < vocab; j++)
+                    Span<float> selVals = stackalloc float[k];
+                    Span<long> selIdxs = stackalloc long[k];
+                    Span<bool> used = vocab <= 1025 ? stackalloc bool[vocab] : new bool[vocab];
+                    for (int i = 0; i < k; i++)
                     {
-                        if (used[j]) continue;
-                        float v = work[j];
-                        if (bestIdx < 0 || v > best)
+                        float best = float.NegativeInfinity;
+                        int bestIdx = -1;
+                        for (int j = 0; j < vocab; j++)
                         {
-                            best = v;
-                            bestIdx = j;
+                            if (used[j]) continue;
+                            float v = work[j];
+                            if (bestIdx < 0 || v > best)
+                            {
+                                best = v;
+                                bestIdx = j;
+                            }
                         }
+                        if (bestIdx < 0)
+                        {
+                            k = i;
+                            break;
+                        }
+                        used[bestIdx] = true;
+                        selVals[i] = best;
+                        selIdxs[i] = bestIdx;
                     }
-                    if (bestIdx < 0)
+
+                    if (k == 0)
                     {
-                        k = i;
-                        break;
+                        info = new TopKSamplingInfo(1f, 0f, false, -1);
+                        return eosToken;
                     }
-                    used[bestIdx] = true;
-                    selVals[i] = best;
-                    selIdxs[i] = bestIdx;
-                }
 
-                if (k == 0)
+                    return SampleFromSortedTopK(selVals, selIdxs, k, temperature, topP, eosRank, out info);
+                }
+                else
                 {
-                    info = new TopKSamplingInfo(1f, 0f, false, -1);
-                    return eosToken;
-                }
+                    Span<LogitCandidate> candidates = vocab <= 1025 ? stackalloc LogitCandidate[vocab] : new LogitCandidate[vocab];
+                    for (int j = 0; j < vocab; j++)
+                        candidates[j] = new LogitCandidate(work[j], j);
+                    candidates.Sort(default(LogitCandidateComparer));
 
-                return SampleFromSortedTopK(selVals, selIdxs, k, temperature, topP, eosRank, out info);
+                    Span<long> selIdxs = k <= 1025 ? stackalloc long[k] : new long[k];
+                    int validK = 0;
+                    for (int i = 0; i < k; i++)
+                    {
+                        float v = candidates[i].Value;
+                        if (float.IsNaN(v)) break;
+                        work[validK] = v;
+                        selIdxs[validK] = candidates[i].Index;
+                        validK++;
+                    }
+
+                    if (validK == 0)
+                    {
+                        info = new TopKSamplingInfo(1f, 0f, false, -1);
+                        return candidates[0].Index;
+                    }
+
+                    return SampleFromSortedTopK(work[..validK], selIdxs[..validK], validK, temperature, topP, eosRank, out info);
+                }
             }
 
             // 回退路径（自定义/Mock 后端未返回 fullLogits）：对返回的 Top-50 切片做惩罚并重排
@@ -1460,12 +1489,67 @@ namespace AstraTTS.Core.Core
             return indices[sampleCount - 1];
         }
 
+        private readonly struct LogitCandidate
+        {
+            public readonly float Value;
+            public readonly int Index;
+
+            public LogitCandidate(float value, int index)
+            {
+                Value = value;
+                Index = index;
+            }
+        }
+
+        private readonly struct LogitCandidateComparer : IComparer<LogitCandidate>
+        {
+            public int Compare(LogitCandidate a, LogitCandidate b)
+            {
+                bool aNaN = float.IsNaN(a.Value);
+                bool bNaN = float.IsNaN(b.Value);
+                if (aNaN || bNaN)
+                {
+                    if (aNaN != bNaN) return aNaN ? 1 : -1;
+                    return a.Index.CompareTo(b.Index);
+                }
+                int cmp = b.Value.CompareTo(a.Value);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            }
+        }
+
+        private static bool NeedsTopKForStep(float repetitionPenalty, int priorTokenCount, float topP)
+        {
+            bool wantPenalty = float.IsFinite(repetitionPenalty) && repetitionPenalty > 1.0f && priorTokenCount > 0;
+            bool applyTopP = float.IsFinite(topP) && topP > 0f && topP < 1.0f;
+            return !wantPenalty && !applyTopP;
+        }
+
         /// <summary>在 SampleTopK 之前对 EOS 候选做温和偏置，避免超长/复读时一直不触发 EOS。</summary>
-        private static void ApplySoftEosNudge(float[] topkValues, long[] topkIndices, int generatedCount, int minExpectedTokens, int softMaxTokens, float[]? fullLogits = null)
+        internal static void ApplySoftEosNudge(float[] topkValues, long[] topkIndices, int generatedCount, int minExpectedTokens, int softMaxTokens, float[]? fullLogits = null)
         {
             if (generatedCount < minExpectedTokens || generatedCount < softMaxTokens) return;
-            int eosIndex = -1;
             int available = Math.Min(topkValues.Length, topkIndices.Length);
+            if (available == 0)
+            {
+                if (fullLogits == null || fullLogits.Length <= 1024) return;
+                float eosVal = fullLogits[1024];
+                if (float.IsNaN(eosVal)) return;
+                int higherCount = 0;
+                for (int j = 0; j < fullLogits.Length; j++)
+                {
+                    if (j == 1024) continue;
+                    float v = fullLogits[j];
+                    if (v > eosVal || (v == eosVal && j < 1024))
+                    {
+                        higherCount++;
+                        if (higherCount >= 50) return;
+                    }
+                }
+                float fullBias = MathF.Min(5.0f, 0.1f * (generatedCount - softMaxTokens + 1));
+                fullLogits[1024] += fullBias;
+                return;
+            }
+            int eosIndex = -1;
             for (int i = 0; i < available; i++)
             {
                 if (topkIndices[i] >= 1024)
@@ -1723,7 +1807,8 @@ namespace AstraTTS.Core.Core
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
                                 // 一步 gpt_step（整份 cache 往返 或 slot 版由缓存自己打补丁）
-                                var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High);
+                                bool computeTopK = NeedsTopKForStep(effRepetitionPenalty, validTokens.Count, effTopP);
+                                var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.High, computeTopK);
 
                                 if (qualityGuards)
                                     ApplySoftEosNudge(topkValuesNext, topkIndicesNext, generatedTokens.Count, minExpectedTokens, softMaxTokens, logitsNext);
@@ -2321,7 +2406,8 @@ namespace AstraTTS.Core.Core
                         for (int step = 0; step < maxSteps; step++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal);
+                            bool computeTopK = NeedsTopKForStep(effRepetitionPenalty, generatedTokens.Count, effTopP);
+                            var (topkValuesNext, topkIndicesNext, logitsNext) = gptKvCache.Step(currentToken, xLen, yLen, step, cancellationToken, BatchPriority.Normal, computeTopK);
 
                             if (qualityGuards)
                                 ApplySoftEosNudge(topkValuesNext, topkIndicesNext, generatedTokens.Count, minExpectedTokens, softMaxTokens, logitsNext);
@@ -3463,8 +3549,9 @@ namespace AstraTTS.Core.Core
             }
 
             public (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
-                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
-                => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority);
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+                bool computeTopK = true)
+                => _nativeCache.Step(token, xLen, yLen, step, cancellationToken, priority, computeTopK);
 
             public SessionPauseScope PauseSession(bool resumeOnDispose = true)
                 => _nativeCache.PauseSession(resumeOnDispose);
@@ -3556,14 +3643,15 @@ namespace AstraTTS.Core.Core
             }
 
             public (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
-                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+                bool computeTopK = true)
             {
                 var k = _k ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 var v = _v ?? throw new ObjectDisposedException(nameof(GPT_KV_NativeSlotCache));
                 long xl = xLen.Length > 0 ? xLen[0] : 0;
                 long yl = yLen.Length > 0 ? yLen[0] : 0;
                 long t0 = Stopwatch.GetTimestamp();
-                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, _logits, cancellationToken, priority);
+                var output = _step.Step(token, k, v, xl, yl, step, _kNew, _vNew, _logits, cancellationToken, priority, computeTopK);
                 _owner.Stats.GptStepMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 _owner.Stats.GptSteps++;
 
@@ -3709,7 +3797,8 @@ namespace AstraTTS.Core.Core
         {
             /// <summary>跑一步 gpt_step 并更新 KV cache，返回下一步的 topk 分布及可选全词表 logits。</summary>
             (float[] Values, long[] Indices, float[]? Logits) Step(long token, long[] xLen, long[] yLen, int step,
-                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal);
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+                bool computeTopK = true);
 
             /// <summary>Temporarily pauses the active decode session until the returned scope is disposed.</summary>
             SessionPauseScope PauseSession(bool resumeOnDispose = true);

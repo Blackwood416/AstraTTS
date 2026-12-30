@@ -301,7 +301,7 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
     }
 
     private GptStepOutput StepSingleCore(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
-        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null)
+        float[]? kNewDest = null, float[]? vNewDest = null, float[]? logitsDest = null, bool computeTopK = true)
     {
         if (kCache == null) throw new ArgumentNullException(nameof(kCache));
         if (vCache == null) throw new ArgumentNullException(nameof(vCache));
@@ -332,8 +332,8 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
         var kNew = kNewDest ?? new float[expectedNew];
         var vNew = vNewDest ?? new float[expectedNew];
         var logits = logitsDest ?? new float[PredictVocab];
-        var topkValues = new float[TopK];
-        var topkIndices = new long[TopK];
+        var topkValues = computeTopK ? new float[TopK] : Array.Empty<float>();
+        var topkIndices = computeTopK ? new long[TopK] : Array.Empty<long>();
 
         lock (_stepLock)
         {
@@ -357,24 +357,27 @@ public sealed partial class SafetensorsGptStepF32 : IGptStep, IDisposable
 
             Array.Copy(_logits, 0, logits, 0, PredictVocab);
 
-            Array.Clear(_used, 0, PredictVocab);
-            for (int k = 0; k < TopK; k++)
+            if (computeTopK)
             {
-                float best = float.NegativeInfinity;
-                int bestIdx = 0;
-                for (int j = 0; j < PredictVocab; j++)
+                Array.Clear(_used, 0, PredictVocab);
+                for (int k = 0; k < TopK; k++)
                 {
-                    if (_used[j]) continue;
-                    float v = _logits[j];
-                    if (v > best)
+                    float best = float.NegativeInfinity;
+                    int bestIdx = 0;
+                    for (int j = 0; j < PredictVocab; j++)
                     {
-                        best = v;
-                        bestIdx = j;
+                        if (_used[j]) continue;
+                        float v = _logits[j];
+                        if (v > best)
+                        {
+                            best = v;
+                            bestIdx = j;
+                        }
                     }
+                    _used[bestIdx] = true;
+                    topkValues[k] = best;
+                    topkIndices[k] = bestIdx;
                 }
-                _used[bestIdx] = true;
-                topkValues[k] = best;
-                topkIndices[k] = bestIdx;
             }
         }
 

@@ -273,7 +273,8 @@ namespace AstraTTS.Tests
 
             public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
                 float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
-                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+                CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+                bool computeTopK = true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 OnStep?.Invoke();

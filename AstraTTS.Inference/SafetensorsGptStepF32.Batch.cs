@@ -252,17 +252,18 @@ public sealed partial class SafetensorsGptStepF32
 
     public GptStepOutput Step(long token, float[] kCache, float[] vCache, long xLen, long yLen, int idx,
         float[]? kNewDest, float[]? vNewDest, float[]? logitsDest,
-        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal)
+        CancellationToken cancellationToken = default, BatchPriority priority = BatchPriority.Normal,
+        bool computeTopK = true)
     {
         ValidateStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest, out _, out _, out _);
         cancellationToken.ThrowIfCancellationRequested();
         if (!_batchEnabled)
-            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest);
+            return StepSingleCore(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest, computeTopK);
 
         if (Volatile.Read(ref _batchDisposed) != 0)
             throw new ObjectDisposedException(nameof(SafetensorsGptStepF32));
 
-        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest), priority);
+        var pending = new PendingStep(new GptStepInput(token, kCache, vCache, xLen, yLen, idx, kNewDest, vNewDest, logitsDest, computeTopK), priority);
         lock (_batchLock)
         {
             if (Volatile.Read(ref _batchDisposed) != 0)
@@ -442,7 +443,7 @@ public sealed partial class SafetensorsGptStepF32
                 var p = batch[0];
                 var input = p.Input;
                 var output = StepSingleCore(input.Token, input.KCache, input.VCache, input.XLen, input.YLen, input.Idx,
-                    input.KNewDest, input.VNewDest, input.LogitsDest);
+                    input.KNewDest, input.VNewDest, input.LogitsDest, input.ComputeTopK);
                 lock (_batchLock)
                 {
                     p.Result = output;
@@ -517,7 +518,7 @@ public sealed partial class SafetensorsGptStepF32
         if (inputs.Count == 1)
         {
             var x = inputs[0];
-            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx, x.KNewDest, x.VNewDest, x.LogitsDest) };
+            return new[] { StepSingleCore(x.Token, x.KCache, x.VCache, x.XLen, x.YLen, x.Idx, x.KNewDest, x.VNewDest, x.LogitsDest, x.ComputeTopK) };
         }
         if (inputs.Count > _maxBatchSize || inputs.Count > 4)
             throw new ArgumentOutOfRangeException(nameof(inputs), $"batch size {inputs.Count} exceeds supported maximum ({Math.Min(_maxBatchSize, 4)})");
@@ -651,29 +652,39 @@ public sealed partial class SafetensorsGptStepF32
                     for (int b = tid; b < B; b += threads)
                     {
                         int logBase = b * PredictVocab;
-                        int usedBase = b * PredictVocab;
                         var logitsOut = ws.LogitsDests[b];
                         Array.Copy(ws.LogitsBuf, logBase, logitsOut, 0, PredictVocab);
-                        Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
-                        var topkValues = new float[TopK];
-                        var topkIndices = new long[TopK];
-                        for (int k = 0; k < TopK; k++)
+                        float[] topkValues;
+                        long[] topkIndices;
+                        if (inputs[b].ComputeTopK)
                         {
-                            float best = float.NegativeInfinity;
-                            int bestIdx = 0;
-                            for (int j = 0; j < PredictVocab; j++)
+                            int usedBase = b * PredictVocab;
+                            Array.Clear(ws.UsedBuf, usedBase, PredictVocab);
+                            topkValues = new float[TopK];
+                            topkIndices = new long[TopK];
+                            for (int k = 0; k < TopK; k++)
                             {
-                                if (ws.UsedBuf[usedBase + j]) continue;
-                                float v = ws.LogitsBuf[logBase + j];
-                                if (v > best)
+                                float best = float.NegativeInfinity;
+                                int bestIdx = 0;
+                                for (int j = 0; j < PredictVocab; j++)
                                 {
-                                    best = v;
-                                    bestIdx = j;
+                                    if (ws.UsedBuf[usedBase + j]) continue;
+                                    float v = ws.LogitsBuf[logBase + j];
+                                    if (v > best)
+                                    {
+                                        best = v;
+                                        bestIdx = j;
+                                    }
                                 }
+                                ws.UsedBuf[usedBase + bestIdx] = true;
+                                topkValues[k] = best;
+                                topkIndices[k] = bestIdx;
                             }
-                            ws.UsedBuf[usedBase + bestIdx] = true;
-                            topkValues[k] = best;
-                            topkIndices[k] = bestIdx;
+                        }
+                        else
+                        {
+                            topkValues = Array.Empty<float>();
+                            topkIndices = Array.Empty<long>();
                         }
                         results[b] = new GptStepOutput
                         {
