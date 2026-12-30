@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -18,7 +19,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
         private static readonly string[] Tens = { "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety" };
         private static readonly string[] Thousands = { "", "thousand", "million", "billion", "trillion", "quadrillion", "quintillion" };
 
-        private static readonly Dictionary<string, (string singular, string plural)> MeasurementMap = new Dictionary<string, (string, string)>
+        private static readonly Dictionary<string, (string singular, string plural)> MeasurementMap = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase)
         {
             { "km/h", ("kilometer per hour", "kilometers per hour") },
             { "mph", ("mile per hour", "miles per hour") },
@@ -31,6 +32,13 @@ namespace AstraTTS.Core.Frontend.TextNorm
             { "min", ("minute", "minutes") },
             { "ft", ("foot", "feet") },
             { "cm", ("centimeter", "centimeters") },
+            { "mm", ("millimeter", "millimeters") },
+            { "mg", ("milligram", "milligrams") },
+            { "ml", ("milliliter", "milliliters") },
+            { "GHz", ("gigahertz", "gigahertz") },
+            { "MHz", ("megahertz", "megahertz") },
+            { "Hz", ("hertz", "hertz") },
+            { "kW", ("kilowatt", "kilowatts") },
             { "m", ("meter", "meters") },
             { "L", ("liter", "liters") },
             { "h", ("hour", "hours") },
@@ -76,7 +84,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
             "king", "queen", "pope", "prince", "princess", "emperor", "empress", "duke", "duchess", "saint", "st"
         };
 
-        private static readonly string MeasurementUnitsRegexPart = string.Join("|", MeasurementMap.Keys);
+        private static readonly string MeasurementUnitsRegexPart = string.Join("|", MeasurementMap.Keys.OrderByDescending(k => k.Length).Select(Regex.Escape));
 
         /// <summary>
         /// 全量正规化：处理缩写、货币、手机号、日期、时间、度量衡、数字等。
@@ -438,7 +446,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 string unit = m.Groups[4].Value;
 
                 // Require whitespace before bare "s" so tokens like "iPhone 5s" or "5-10s" do not become seconds.
-                if (unit == "s" && whitespace.Length == 0) return m.Value;
+                if (unit.Equals("s", StringComparison.OrdinalIgnoreCase) && whitespace.Length == 0) return m.Value;
 
                 string cleanEnd = endRaw.Replace(",", "");
                 string startWord = ConvertDecimalOrInt(startRaw);
@@ -447,7 +455,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
                 var (singular, plural) = MeasurementMap[unit];
                 return $"{startWord} to {endWord} {(isPlural ? plural : singular)}";
-            });
+            }, RegexOptions.IgnoreCase);
 
             // (?<!\w)(-?(?:\d+/\d+|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?))(\s*)({units})\b
             string pattern = $@"(?<!\w)(-?(?:\d+/\d+|(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d+)?))(\s*)({MeasurementUnitsRegexPart})\b";
@@ -458,7 +466,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 string unit = m.Groups[3].Value;
 
                 // Require whitespace before bare "s" so tokens like "iPhone 5s" or "80s" do not become seconds.
-                if (unit == "s" && whitespace.Length == 0) return m.Value;
+                if (unit.Equals("s", StringComparison.OrdinalIgnoreCase) && whitespace.Length == 0) return m.Value;
 
                 bool isNeg = numStr.StartsWith("-");
                 if (isNeg) numStr = numStr.Substring(1);
@@ -480,7 +488,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 var (singular, plural) = MeasurementMap[unit];
                 string result = $"{numWord} {(isPlural ? plural : singular)}";
                 return isNeg ? "minus " + result : result;
-            });
+            }, RegexOptions.IgnoreCase);
         }
 
         private static string ExpandFractions(string text)
@@ -722,7 +730,7 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
         private static string ConvertFullNumber(string numStr)
         {
-            if (numStr.StartsWith("-")) return "minus " + ConvertNumberPositive(numStr.Substring(1));
+            if (numStr.StartsWith("-")) return "minus " + ConvertNumber(numStr.Substring(1));
             return ConvertNumberPositive(numStr);
         }
 
@@ -742,7 +750,14 @@ namespace AstraTTS.Core.Frontend.TextNorm
             return ConvertNumber(numStr);
         }
 
-        private static string ConvertYear(string yearStr) => ConvertNumberPositive(yearStr);
+        private static string ConvertYear(string yearStr)
+        {
+            if (long.TryParse(yearStr, out long year) && year >= 1100 && year <= 1999 && year % 100 == 0)
+            {
+                return ConvertNumber((year / 100).ToString()) + " hundred";
+            }
+            return ConvertNumberPositive(yearStr);
+        }
 
         private static string ConvertOrdinal(string numStr)
         {

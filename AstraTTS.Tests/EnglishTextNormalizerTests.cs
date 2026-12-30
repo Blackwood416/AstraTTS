@@ -49,6 +49,9 @@ namespace AstraTTS.Tests
         [InlineData("07/04/05", "July fourth, two thousand and five")]
         [InlineData("1990s", "nineteen nineties")]
         [InlineData("1980s", "nineteen eighties")]
+        [InlineData("1900s", "nineteen hundreds")]
+        [InlineData("1800s", "eighteen hundreds")]
+        [InlineData("2000s", "two thousands")]
         [InlineData("80s", "eighties")]
         [InlineData("20s", "twenties")]
         public void Normalize_ExpandsDatesAndDecades(string input, string expected)
@@ -78,6 +81,14 @@ namespace AstraTTS.Tests
         [InlineData("5 s", "five seconds")]
         [InlineData("1 s", "one second")]
         [InlineData("1,000 km", "one thousand kilometers")]
+        [InlineData("5 mL", "five milliliters")]
+        [InlineData("3 mm", "three millimeters")]
+        [InlineData("2 MG", "two milligrams")]
+        [InlineData("2 GHz", "two gigahertz")]
+        [InlineData("10 MHz", "ten megahertz")]
+        [InlineData("50 Hz", "fifty hertz")]
+        [InlineData("5 KW", "five kilowatts")]
+        [InlineData("10-20 ML", "ten to twenty milliliters")]
         [InlineData("iPhone 5s", "iPhone five s")]
         public void Normalize_ExpandsMeasurements(string input, string expected)
         {
@@ -145,6 +156,7 @@ namespace AstraTTS.Tests
         [Theory]
         [InlineData("0", "zero")]
         [InlineData("-42", "minus forty two")]
+        [InlineData("-1984", "minus one thousand nine hundred eighty four")]
         [InlineData("1984", "nineteen eighty four")]
         [InlineData("2005", "two thousand and five")]
         [InlineData("1000000000000000", "one quadrillion")]

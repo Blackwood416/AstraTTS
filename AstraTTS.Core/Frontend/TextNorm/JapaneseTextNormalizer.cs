@@ -30,9 +30,9 @@ namespace AstraTTS.Core.Frontend.TextNorm
         // 千分位分隔数字 (如 1,000 / 12,345,678)
         private static readonly Regex ThousandsNumberRegex = new Regex(@"(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)", RegexOptions.Compiled);
 
-        // 日期 YYYY/MM/DD 与 YYYY/MM (校验月日范围，避免误匹配非法日期)
-        private static readonly Regex SlashDateRegex = new Regex(@"(?<![\d/.])(\d{4})/(\d{1,2})/(\d{1,2})(?![\d/]|\.\d)", RegexOptions.Compiled);
-        private static readonly Regex SlashYearMonthRegex = new Regex(@"(?<![\d/.])((?:19|20)\d{2})/(0[1-9]|1[0-2])(?![\d/]|\.\d)", RegexOptions.Compiled);
+        // 日期 YYYY/MM/DD 与 YYYY/MM，也支持 ISO YYYY-MM-DD / YYYY-MM (校验月日范围，避免误匹配非法日期)
+        private static readonly Regex SlashDateRegex = new Regex(@"(?<![\d/.])(\d{4})([/\-])(\d{1,2})\2(\d{1,2})(?![\d/]|\.\d)", RegexOptions.Compiled);
+        private static readonly Regex SlashYearMonthRegex = new Regex(@"(?<![\d/.])((?:19|20)\d{2})([/\-])(0[1-9]|1[0-2])(?![\d/]|\.\d|-\d{1,2}(?![\d/]))", RegexOptions.Compiled);
 
         // 分数 (如 1/2 -> 2分の1，在日期规则之后执行并排除多段斜杠如 2024/13/45；跳过 0 分母)
         private static readonly Regex FractionRegex = new Regex(@"(?<![\d./])(\d+)\s*/\s*(\d+)(?![\d/]|\.\d)", RegexOptions.Compiled);
@@ -43,6 +43,11 @@ namespace AstraTTS.Core.Frontend.TextNorm
         // 货币 (￥ / ¥ / $)
         private static readonly Regex YenCurrencyRegex = new Regex(@"[￥¥]\s*(-?\d+(?:\.\d+)?)円?", RegexOptions.Compiled);
         private static readonly Regex DollarCurrencyRegex = new Regex(@"\$\s*(-?\d+(?:\.\d+)?)", RegexOptions.Compiled);
+
+        // ASCII 公制/频率单位（混合语种路由到日语后展开；case-sensitive 区分 m/M 与 L/l）
+        private static readonly Regex AsciiUnitRegex = new Regex(
+            @"(?<=\d)\s*(km/h|GHz|MHz|kg|mg|km|cm|mm|mL|ml|kW|Hz|L|l|m|M)(?![A-Za-z])",
+            RegexOptions.Compiled);
 
         // 温度单位 (华氏温度按日语语序输出 華氏<number>度 / 華氏マイナス<number>度，并避免吞掉范围连字符)
         private static readonly Regex CelsiusRegex = new Regex(@"(?<=\d)\s*(?:℃|°C|°c)", RegexOptions.Compiled);
@@ -79,18 +84,18 @@ namespace AstraTTS.Core.Frontend.TextNorm
             // 2a. 千分位逗号移除 (先于货币与小数规则，避免 ￥1,000 或 1,000円 残留逗号)
             text = ThousandsNumberRegex.Replace(text, m => m.Value.Replace(",", ""));
 
-            // 2b. 日期 YYYY/MM/DD 与 YYYY/MM (先于分数规则，避免日期被拆成分数)
+            // 2b. 日期 YYYY/MM/DD 与 YYYY/MM (兼容 ISO YYYY-MM-DD / YYYY-MM；先于分数规则)
             text = SlashDateRegex.Replace(text, m =>
             {
-                int month = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
-                int day = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                int month = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                int day = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
                 if (month < 1 || month > 12 || day < 1 || day > 31)
                     return m.Value;
                 return $"{m.Groups[1].Value}年{month}月{day}日";
             });
             text = SlashYearMonthRegex.Replace(text, m =>
             {
-                int month = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                int month = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
                 return $"{m.Groups[1].Value}年{month}月";
             });
 
@@ -131,6 +136,26 @@ namespace AstraTTS.Core.Frontend.TextNorm
                     ? $"華氏マイナス{m.Groups[2].Value}度"
                     : $"華氏{m.Groups[2].Value}度");
 
+            // 2f-2. ASCII 单位展开（混合语种路由到日语的 km/h 与 NumericUnitSuffixes）
+            text = AsciiUnitRegex.Replace(text, m => m.Groups[1].Value switch
+            {
+                "km/h" => "キロメートル毎時",
+                "kg" => "キログラム",
+                "mg" => "ミリグラム",
+                "km" => "キロメートル",
+                "cm" => "センチメートル",
+                "mm" => "ミリメートル",
+                "ml" or "mL" => "ミリリットル",
+                "L" or "l" => "リットル",
+                "m" => "メートル",
+                "M" => "メガ",
+                "GHz" => "ギガヘルツ",
+                "MHz" => "メガヘルツ",
+                "Hz" => "ヘルツ",
+                "kW" => "キロワット",
+                _ => m.Groups[1].Value
+            });
+
             // 2g. 数值与单位范围 (先于负数规则，防止 10:00-12:00 / 10℃-20℃ / ¥100-¥500 / 10%-20% / 10月-12月 触发 マイナス)
             text = RangeRegex.Replace(text, "から");
 
@@ -139,6 +164,9 @@ namespace AstraTTS.Core.Frontend.TextNorm
 
             // 2i. 小数 (不破坏多点版本号如 1.2.3)
             text = DecimalNumberRegex.Replace(text, "$1点$2");
+
+            // 3. 保留 ASCII 省略号，避免被后续逐字符转成单个句号后折叠
+            text = Regex.Replace(text, @"\.{3,}", "…");
 
             // 3. 汉字变体转换 (简中 -> 日文汉字) 和 标点还原 (全角，跳过数字之间的 . , :)
             // 使用 StringBuilder 减少分配

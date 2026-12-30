@@ -302,6 +302,8 @@ namespace AstraTTS.Tests
         [InlineData("2024/01/05", "2024年1月5日")]
         [InlineData("2024/05", "2024年5月")]
         [InlineData("2024/12", "2024年12月")]
+        [InlineData("2024-10-01", "2024年10月1日")]
+        [InlineData("2024-05", "2024年5月")]
         [InlineData("1/2", "2分の1")]
         [InlineData("-3/4", "マイナス4分の3")]
         [InlineData("答えは-3/4です。", "答えはマイナス4分の3です。")]
@@ -321,6 +323,32 @@ namespace AstraTTS.Tests
         {
             var result = JapaneseTextNormalizer.Normalize(input);
             Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData("5kg", "5キログラム")]
+        [InlineData("10 km/h", "10キロメートル毎時")]
+        [InlineData("2M", "2メガ")]
+        [InlineData("2m", "2メートル")]
+        [InlineData("2L", "2リットル")]
+        [InlineData("2l", "2リットル")]
+        [InlineData("10MHz", "10メガヘルツ")]
+        [InlineData("5kW", "5キロワット")]
+        [InlineData("2min", "2min")]
+        [InlineData("10kg-20kg", "10キログラムから20キログラム")]
+        [InlineData("そう...", "そう…")]
+        [InlineData("そう...ね", "そう…ね")]
+        public void Normalize_AsciiUnitsAndEllipses_ExpandedToJapanese(string input, string expected)
+        {
+            var result = JapaneseTextNormalizer.Normalize(input);
+            Assert.Equal(expected, result);
+        }
+
+        [Fact]
+        public void Normalize_InvalidIsoDate_DoesNotPartiallyConvertYearMonth()
+        {
+            var result = JapaneseTextNormalizer.Normalize("2024-02-32");
+            Assert.DoesNotContain("2024年2月", result);
         }
     }
 
