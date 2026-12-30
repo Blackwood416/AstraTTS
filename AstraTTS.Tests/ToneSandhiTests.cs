@@ -345,5 +345,199 @@ namespace AstraTTS.Tests
             Assert.True(boundaries[3].IsCustom);
             Assert.Equal("一次", boundaries[4].Word);
         }
+
+        [Theory]
+        [InlineData("吃", "v", "chi1", "吃不吃", "chi1 bu5 chi1")]
+        [InlineData("买", "v", "mai3", "买不买", "mai3 bu5 mai3")]
+        [InlineData("用", "v", "yong4", "用不用", "yong4 bu5 yong4")]
+        [InlineData("走", "v", "zou3", "走不走", "zou3 bu5 zou3")]
+        [InlineData("好", "a", "hao3", "好不好", "hao3 bu5 hao3")]
+        public void TestPreMerge_MergesThreeTokenANotA_AndAppliesBu5(
+            string token,
+            string pos,
+            string tokenPinyin,
+            string expectedWord,
+            string expectedFinals)
+        {
+            var tupleMerged = _sandhi.PreMergeForModify(new List<(string word, string pos)>
+            {
+                (token, pos),
+                ("不", "d"),
+                (token, pos),
+            });
+            Assert.Single(tupleMerged);
+            Assert.Equal(expectedWord, tupleMerged[0].word);
+            Assert.Equal(pos, tupleMerged[0].pos);
+
+            var segmentMerged = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment(token, pos, new List<string> { tokenPinyin }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment(token, pos, new List<string> { tokenPinyin }),
+            });
+            Assert.Single(segmentMerged);
+            Assert.Equal(expectedWord, segmentMerged[0].Word);
+            Assert.Equal(pos, segmentMerged[0].Pos);
+            Assert.Equal(
+                expectedFinals.Split(' '),
+                _sandhi.ModifyTones(segmentMerged[0].Word, segmentMerged[0].Pos, segmentMerged[0].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_BuControlCases_PreservesTwoTokenSandhi()
+        {
+            // 不 + 怕 -> 不怕 (bu2 pa4)
+            var buPa = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("怕", "v", new List<string> { "pa4" }),
+            });
+            Assert.Single(buPa);
+            Assert.Equal("不怕", buPa[0].Word);
+            Assert.Equal(new[] { "bu2", "pa4" }, _sandhi.ModifyTones(buPa[0].Word, buPa[0].Pos, buPa[0].Pinyins));
+
+            // 不 + 是 -> 不是 (bu2 shi4)
+            var buShi = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("是", "v", new List<string> { "shi4" }),
+            });
+            Assert.Single(buShi);
+            Assert.Equal("不是", buShi[0].Word);
+            Assert.Equal(new[] { "bu2", "shi4" }, _sandhi.ModifyTones(buShi[0].Word, buShi[0].Pos, buShi[0].Pinyins));
+
+            // 不 + 错 -> 不错 (bu2 cuo4)
+            var buCuo = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("错", "a", new List<string> { "cuo4" }),
+            });
+            Assert.Single(buCuo);
+            Assert.Equal("不错", buCuo[0].Word);
+            Assert.Equal(new[] { "bu2", "cuo4" }, _sandhi.ModifyTones(buCuo[0].Word, buCuo[0].Pos, buCuo[0].Pinyins));
+
+            // 我 | 不 | 知道 -> 我 + 不知道 (wo3, bu4 zhi1 dao4)
+            var woBuZhiDao = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("我", "r", new List<string> { "wo3" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("知道", "v", new List<string> { "zhi1", "dao4" }),
+            });
+            Assert.Equal(2, woBuZhiDao.Count);
+            Assert.Equal("我", woBuZhiDao[0].Word);
+            Assert.Equal("不知道", woBuZhiDao[1].Word);
+            Assert.Equal(new[] { "wo3" }, _sandhi.ModifyTones(woBuZhiDao[0].Word, woBuZhiDao[0].Pos, woBuZhiDao[0].Pinyins));
+            Assert.Equal(new[] { "bu4", "zhi1", "dao4" }, _sandhi.ModifyTones(woBuZhiDao[1].Word, woBuZhiDao[1].Pos, woBuZhiDao[1].Pinyins));
+        }
+
+        [Fact]
+        public void TestPreMerge_BuThreeTokenGuards_SkipsMultiCharNonVerbAdjCustomAndBoundaries()
+        {
+            // Multi-character flanking tokens: 喜欢 | 不 | 喜欢 -> 喜欢 + 不喜欢
+            var xiHuan = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("喜欢", "v", new List<string> { "xi3", "huan1" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("喜欢", "v", new List<string> { "xi3", "huan1" }),
+            });
+            Assert.Equal(2, xiHuan.Count);
+            Assert.Equal("喜欢", xiHuan[0].Word);
+            Assert.Equal("不喜欢", xiHuan[1].Word);
+            Assert.Equal(new[] { "xi3", "huan5" }, _sandhi.ModifyTones(xiHuan[0].Word, xiHuan[0].Pos, xiHuan[0].Pinyins));
+            Assert.Equal(new[] { "bu4", "xi3", "huan5" }, _sandhi.ModifyTones(xiHuan[1].Word, xiHuan[1].Pos, xiHuan[1].Pinyins));
+
+            // Non-verb/adjective flanking tokens: 人 | 不 | 人 -> 人 + 不人
+            var nonVerbAdj = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("人", "n", new List<string> { "ren2" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("人", "n", new List<string> { "ren2" }),
+            });
+            Assert.Equal(2, nonVerbAdj.Count);
+            Assert.Equal("人", nonVerbAdj[0].Word);
+            Assert.Equal("不人", nonVerbAdj[1].Word);
+
+            // Repeated 不 tokens never 3-token merge
+            var repeatedBu = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("不", "v", new List<string> { "bu4" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("不", "v", new List<string> { "bu4" }),
+            });
+            Assert.DoesNotContain(repeatedBu, s => s.Word == "不不不");
+
+            // Custom dictionary segments on any of the 3 positions block 3-token merge
+            var customFirst = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }, isCustom: true),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+            });
+            Assert.Equal(2, customFirst.Count);
+            Assert.Equal("吃", customFirst[0].Word);
+            Assert.True(customFirst[0].IsCustom);
+            Assert.Equal("不吃", customFirst[1].Word);
+
+            var customMiddle = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }, isCustom: true),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+            });
+            Assert.Equal(3, customMiddle.Count);
+            Assert.Equal("吃", customMiddle[0].Word);
+            Assert.Equal("不", customMiddle[1].Word);
+            Assert.True(customMiddle[1].IsCustom);
+            Assert.Equal("吃", customMiddle[2].Word);
+
+            var customThird = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }, isCustom: true),
+            });
+            Assert.Equal(3, customThird.Count);
+            Assert.Equal("吃", customThird[0].Word);
+            Assert.Equal("不", customThird[1].Word);
+            Assert.Equal("吃", customThird[2].Word);
+            Assert.True(customThird[2].IsCustom);
+
+            // Punctuation boundaries block 3-token merge
+            var puncBeforeBu = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+                new ToneSandhiSegment(",", "x", new List<string>(), isPunctuation: true),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+            });
+            Assert.Equal(3, puncBeforeBu.Count);
+            Assert.Equal("吃", puncBeforeBu[0].Word);
+            Assert.Equal(",", puncBeforeBu[1].Word);
+            Assert.Equal("不吃", puncBeforeBu[2].Word);
+
+            var puncAfterBu = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment(",", "x", new List<string>(), isPunctuation: true),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+            });
+            Assert.Equal(4, puncAfterBu.Count);
+            Assert.Equal("吃", puncAfterBu[0].Word);
+            Assert.Equal("不", puncAfterBu[1].Word);
+            Assert.Equal(",", puncAfterBu[2].Word);
+            Assert.Equal("吃", puncAfterBu[3].Word);
+
+            // SP pinyin boundary blocks 3-token merge
+            var spBoundary = _sandhi.PreMergeForModify(new List<ToneSandhiSegment>
+            {
+                new ToneSandhiSegment("吃", "v", new List<string> { "SP" }),
+                new ToneSandhiSegment("不", "d", new List<string> { "bu4" }),
+                new ToneSandhiSegment("吃", "v", new List<string> { "chi1" }),
+            });
+            Assert.Equal(2, spBoundary.Count);
+            Assert.Equal("吃", spBoundary[0].Word);
+            Assert.Equal("不吃", spBoundary[1].Word);
+        }
     }
 }
