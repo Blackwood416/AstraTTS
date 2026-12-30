@@ -449,8 +449,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
         {
             if (string.IsNullOrEmpty(text)) return text;
             var sb = new System.Text.StringBuilder(text.Length);
-            foreach (char c in text)
+            for (int i = 0; i < text.Length; i++)
             {
+                char c = text[i];
                 switch (c)
                 {
                     case '“': case '”': case '「': case '」': case '『': case '』': case '"': case '«': case '»':
@@ -473,7 +474,15 @@ namespace AstraTTS.Core.Frontend.G2P.English
                     case '（': case '）': case '【': case '】': case '《': case '》': case '(': case ')': case '[': case ']':
                         sb.Append(' ');
                         break;
-                    case '—': case '–': case '-': case '/': case '／':
+                    case '-':
+                        // 保留词内连字符（两侧均为 ASCII 字母），让 POS 标注与词典查询看到完整词形；
+                        // 其余连字符、破折号与斜杠仍按空格处理。
+                        if (i > 0 && i + 1 < text.Length && char.IsAsciiLetter(text[i - 1]) && char.IsAsciiLetter(text[i + 1]))
+                            sb.Append('-');
+                        else
+                            sb.Append(' ');
+                        break;
+                    case '—': case '–': case '/': case '／':
                         sb.Append(' ');
                         break;
                     default:
@@ -600,8 +609,8 @@ namespace AstraTTS.Core.Frontend.G2P.English
             // 2. Lookup in Special Dictionary (Technical terms, abbreviations)
             if (_specialDict.TryGetValue(lower, out var specialPhones)) return specialPhones.ToList();
 
-            // 3. Model-First Mode optimization (skip when digits are present since NeuralG2P only encodes a-z)
-            if (priorityMode == 2 && _neuralG2P != null && !hasAsciiDigit)
+            // 3. Model-First Mode optimization (skip when digits or word-internal hyphens are present since NeuralG2P only encodes a-z)
+            if (priorityMode == 2 && _neuralG2P != null && !hasAsciiDigit && !lower.Contains('-'))
             {
                 var modelPhones = _neuralG2P.Predict(lower);
                 if (modelPhones.Count > 0) return modelPhones;
@@ -754,6 +763,23 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
+            // 6.6 Hyphenated compound fallback: resolve each sub-word without inserting pauses.
+            // Dictionary hits above still win for whole hyphenated keys (e.g. Wi-Fi, co-op, e-mail).
+            if (lower.Contains('-'))
+            {
+                var hyphenParts = word.Split('-', StringSplitOptions.RemoveEmptyEntries);
+                if (hyphenParts.Length > 1)
+                {
+                    var combinedPhones = new List<string>();
+                    foreach (var part in hyphenParts)
+                    {
+                        var partPhones = QueryWord(part, null, priorityMode);
+                        combinedPhones.AddRange(partPhones.Where(p => p != "SP"));
+                    }
+                    if (combinedPhones.Count > 0) return combinedPhones;
+                }
+            }
+
             // 7. CamelCase Fallback (e.g. "OpenAI" -> "Open", "AI")
             // Try only if the word actually contains camelCase patterns
             string split = Regex.Replace(word, @"([a-z])([A-Z])", "$1 $2");
@@ -795,9 +821,9 @@ namespace AstraTTS.Core.Frontend.G2P.English
                 }
             }
 
-            // 9. Neural G2P or Spell-out (skip NeuralG2P when digits are present so spell-out emits digit phonemes)
+            // 9. Neural G2P or Spell-out (skip NeuralG2P when digits or word-internal hyphens are present so spell-out emits digit/hyphen phonemes)
             List<string> oovPhones = new List<string>();
-            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null && !hasAsciiDigit)
+            if (priorityMode != 1 && priorityMode != 2 && _neuralG2P != null && !hasAsciiDigit && !lower.Contains('-'))
             {
                 oovPhones = _neuralG2P.Predict(lower);
             }

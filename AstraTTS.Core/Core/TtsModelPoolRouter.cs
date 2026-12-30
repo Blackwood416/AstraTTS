@@ -950,7 +950,7 @@ namespace AstraTTS.Core.Core
                 LockFreeBufferSize = source.LockFreeBufferSize,
 
                 DebugMode = source.DebugMode,
-                Inference = CloneInference(source.Inference),
+                Inference = source.Inference?.Clone() ?? new TTSConfig.InferenceConfig(),
                 G2P = CloneG2P(source.G2P),
 
                 EnableAdminEndpoints = source.EnableAdminEndpoints,
@@ -981,23 +981,6 @@ namespace AstraTTS.Core.Core
                     Text = r.Text,
                     Language = r.Language,
                 }).ToList() ?? new List<ReferenceAudio>(),
-            };
-        }
-
-        private static TTSConfig.InferenceConfig CloneInference(TTSConfig.InferenceConfig? source)
-        {
-            if (source == null) return new TTSConfig.InferenceConfig();
-            return new TTSConfig.InferenceConfig
-            {
-                MaxRetries = source.MaxRetries,
-                MinTokenMultiplierChinese = source.MinTokenMultiplierChinese,
-                MinTokenMultiplierJapanese = source.MinTokenMultiplierJapanese,
-                MinTokenMultiplierEnglish = source.MinTokenMultiplierEnglish,
-                MinTokenMultiplierOther = source.MinTokenMultiplierOther,
-                SampleSteps = source.SampleSteps,
-                CfgRate = source.CfgRate,
-                V5StreamCoreFrames = source.V5StreamCoreFrames,
-                V5StreamCoreFramesMax = source.V5StreamCoreFramesMax,
             };
         }
 

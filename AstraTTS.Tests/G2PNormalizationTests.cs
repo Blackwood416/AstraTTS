@@ -132,6 +132,27 @@ namespace AstraTTS.Tests
         [InlineData("10M~20m", "十兆~二十米")]
         [InlineData("2.4MHz", "二点四兆赫兹")]
         [InlineData("500mg", "五百毫克")]
+        // 日期/时间/中文单位范围展开（Steps 2/3 之后、Step 4 之前）
+        [InlineData("10:30-12:00", "十点三十分到十二点")]
+        [InlineData("10:30~12:00", "十点三十分到十二点")]
+        [InlineData("10:30-12点", "十点三十分到十二点")]
+        [InlineData("2024年1月-2024年3月", "二零二四年一月到二零二四年三月")]
+        [InlineData("2024年1月~2024年3月", "二零二四年一月到二零二四年三月")]
+        [InlineData("3月1日-5日", "三月一日到五日")]
+        [InlineData("2024年10月-12月", "二零二四年十月到十二月")]
+        [InlineData("2024-10-01-7日", "二零二四年十月一日到七日")]
+        [InlineData("十元-20元", "十元到二十元")]
+        // 右侧单位范围（左侧单位可省略），2 在量词前读“两”
+        [InlineData("10 - 20天", "十到二十天")]
+        [InlineData("3 - 5个", "三到五个")]
+        [InlineData("10 - 20分钟", "十到二十分钟")]
+        [InlineData("10 - 20元", "十到二十元")]
+        [InlineData("5 - 10米", "五到十米")]
+        [InlineData("1-2个", "一到两个")]
+        [InlineData("1-2天", "一到两天")]
+        // 对照：负数、减法、标签与不匹配单位保持原语义
+        [InlineData("今天-5度", "今天负五度")]
+        [InlineData("10 - 3 = 7", "十 减 三 等于 七")]
         public void Normalize_HandlesStructuredChineseText(string input, string expected)
         {
             Assert.Equal(expected, ChineseTextNormalizer.Normalize(input));

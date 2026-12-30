@@ -46,6 +46,19 @@ namespace AstraTTS.Core.Frontend.TextNorm
             "个|只|位|名|天|年|周|秒|元|块|角|分|斤|克|米|次|遍|本|张|台|辆|架|双|对|杯|瓶|碗|盘|件|套|条|根|支|把|间|家|所|座|层|楼|页|岁|点|" +
             "月|日|号|万|亿|度|升|吨|兆";
 
+        // 已转换为中文的日期/时间/单位范围：用于 Steps 2/3 之后、Step 4 之前的范围展开。
+        private const string ChineseNumeralPattern = @"[零一二三四五六七八九十百千万亿两]+";
+        private const string ChineseDateRangePattern =
+            $@"(?:{ChineseNumeralPattern}年(?:{ChineseNumeralPattern}月(?:{ChineseNumeralPattern}[日号])?)?|{ChineseNumeralPattern}月(?:{ChineseNumeralPattern}[日号])?|{ChineseNumeralPattern}[日号])";
+        private const string ChineseTimeRangePattern =
+            $@"{ChineseNumeralPattern}点(?:{ChineseNumeralPattern}分(?:{ChineseNumeralPattern}秒)?|{ChineseNumeralPattern}秒)?";
+        private const string ChineseNumericUnitRangePattern =
+            $@"(?:{ChineseNumeralPattern}|\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?(?:{ChineseRangeUnitsPattern})";
+        private static readonly Regex ConvertedChineseRangeRegex = new Regex(
+            $@"(?<left>{ChineseDateRangePattern}|{ChineseTimeRangePattern}|{ChineseNumericUnitRangePattern})\s*(?<sep>[-~—–])\s*(?<right>{ChineseDateRangePattern}|{ChineseTimeRangePattern}|{ChineseNumericUnitRangePattern})",
+            RegexOptions.Compiled);
+        private static readonly Regex TrailingChineseUnitRegex = new Regex($"({ChineseRangeUnitsPattern})$", RegexOptions.Compiled);
+
         // 支持千分位逗号或普通数字（含可选小数部分），避免匹配非千分位逗号如 1,2,3。
         private const string UnsignedNumberPattern = @"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?";
         private const string SignedNumberPattern = @"-?" + UnsignedNumberPattern;
@@ -100,6 +113,16 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, @"(?<!\d)(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?(?!\d)",
                 m => ConvertTime(m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Success ? m.Groups[3].Value : null) ?? m.Value);
 
+            // 3b. 展开已转为中文的日期/时间/单位范围（如 10:30-12:00、2024年1月-2024年3月、3月1日-5日、十元-20元）。
+            // 须在 Step 5 减法与 Step 13 负数规则之前，避免分隔符被读成“减”或“负”。
+            text = ConvertedChineseRangeRegex.Replace(text, m =>
+            {
+                string left = m.Groups["left"].Value;
+                string right = m.Groups["right"].Value;
+                if (!AreCompatibleConvertedRange(left, right)) return m.Value;
+                return left + "到" + right;
+            });
+
             // 4. 带后缀单位/百分比/温度/货币的范围（先于减法与单值单位规则，避免 "10 - 20%" 被误判为减法或右侧单位先消耗右操作数）。
             text = Regex.Replace(text, $@"(?<![\d.])({SignedNumberPattern})\s*[%％]?{RangeSepAndRight}\s*[%％]",
                 m => ConvertPercent(m.Groups[1].Value, "百分之") + "到" + ConvertPercent(GetRangeRight(m), "百分之"));
@@ -132,15 +155,19 @@ namespace AstraTTS.Core.Frontend.TextNorm
                 $@"[¥￥]\s*({UnsignedNumberPattern})(?:\s*元)?(?:\s*(?:~|～|—|–)\s*[¥￥]?\s*(?<rangeRightSigned>{SignedNumberPattern})|\s*-\s*[¥￥]?\s*(?<rangeRightUnsigned>{UnsignedNumberPattern}))(?:\s*元)?",
                 m => ConvertNumber(m.Groups[1].Value) + "到" + ConvertNumber(GetRangeRight(m)) + "元");
             text = Regex.Replace(text,
-                $@"(?<![\d.])({SignedNumberPattern})\s*(?<leftUnit>{ChineseRangeUnitsPattern}){RangeSepAndRight}\s*(?<rightUnit>{ChineseRangeUnitsPattern})",
+                $@"(?<![\d.])({SignedNumberPattern})\s*(?<leftUnit>{ChineseRangeUnitsPattern})?{RangeSepAndRight}\s*(?<rightUnit>{ChineseRangeUnitsPattern})",
                 m =>
                 {
+                    bool hasLeftUnit = m.Groups["leftUnit"].Success;
                     string leftUnit = m.Groups["leftUnit"].Value;
                     string rightUnit = m.Groups["rightUnit"].Value;
-                    if (leftUnit != rightUnit)
+                    if (hasLeftUnit && leftUnit != rightUnit)
                         return m.Value;
                     bool precededByOrdinal = m.Index > 0 && text[m.Index - 1] == '第';
-                    return ConvertNumberWithChineseUnit(m.Groups[1].Value, leftUnit, precededByOrdinal)
+                    string leftText = hasLeftUnit
+                        ? ConvertNumberWithChineseUnit(m.Groups[1].Value, leftUnit, precededByOrdinal)
+                        : ConvertNumber(m.Groups[1].Value);
+                    return leftText
                         + "到"
                         + ConvertNumberWithChineseUnit(GetRangeRight(m), rightUnit, false);
                 });
@@ -198,8 +225,8 @@ namespace AstraTTS.Core.Frontend.TextNorm
             text = Regex.Replace(text, @"(?<!\d)\d+(?:\.\d+){2,}(?!\d)",
                 m => string.Join("点", m.Value.Split('.').Select(ConvertCardinal)));
 
-            // 13. 负数（排除紧跟字母/数字、数字+中文单位及常见标签前缀的连字符，避免 "步骤-1"、"10月-20日" 误读为负号，同时保留 "最低-5度"）。
-            text = Regex.Replace(text, $@"(?<![\dA-Za-z])(?<!(?:{LabelPrefixPattern}))(?<!\d(?:{ChineseRangeUnitsPattern}))-({UnsignedNumberPattern})",
+            // 13. 负数（排除紧跟字母/数字、数字或中文数字+中文单位及常见标签前缀的连字符，避免 "步骤-1"、"10月-20日" 误读为负号，同时保留 "最低-5度"）。
+            text = Regex.Replace(text, $@"(?<![\dA-Za-z])(?<!(?:{LabelPrefixPattern}))(?<!(?:\d|[零一二三四五六七八九十百千万亿两])(?:{ChineseRangeUnitsPattern}))-({UnsignedNumberPattern})",
                 m => "负" + ConvertNumber(m.Groups[1].Value));
 
             // 14. 数学符号。
@@ -236,6 +263,25 @@ namespace AstraTTS.Core.Frontend.TextNorm
             return m.Groups["rangeRightSigned"].Success
                 ? m.Groups["rangeRightSigned"].Value
                 : m.Groups["rangeRightUnsigned"].Value;
+        }
+
+        private static bool AreCompatibleConvertedRange(string left, string right)
+        {
+            bool leftIsTime = IsConvertedTime(left);
+            bool rightIsTime = IsConvertedTime(right);
+            if (leftIsTime && rightIsTime) return true;
+
+            var leftUnit = TrailingChineseUnitRegex.Match(left);
+            var rightUnit = TrailingChineseUnitRegex.Match(right);
+            return leftUnit.Success && rightUnit.Success && leftUnit.Groups[1].Value == rightUnit.Groups[1].Value;
+        }
+
+        private static bool IsConvertedTime(string value)
+        {
+            if (!value.Contains('点')) return false;
+            return value.EndsWith("点", StringComparison.Ordinal)
+                || value.EndsWith("分", StringComparison.Ordinal)
+                || value.EndsWith("秒", StringComparison.Ordinal);
         }
 
         private static string MapSingleLetterUnit(string unit)
