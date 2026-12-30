@@ -599,6 +599,7 @@ namespace AstraTTS.Tests
             config.Inference.CfgRate = 1.3f;
             config.Inference.V5StreamCoreFrames = 160;
             config.Inference.V5StreamCoreFramesMax = 568;
+            config.Inference.V5StreamReferenceFrames = 240;
             config.Avatars[0].References.Add(new ReferenceAudio { Id = "ref0", AudioPath = "ref0.wav", Text = "hi" });
 
             var loaded = new List<TTSConfig>();
@@ -620,6 +621,7 @@ namespace AstraTTS.Tests
             config.AllowedBrowseRoots!.Add("elsewhere");
             config.Inference.V5StreamCoreFrames = 320;
             config.Inference.V5StreamCoreFramesMax = 400;
+            config.Inference.V5StreamReferenceFrames = 360;
 
             Assert.Equal(res.Root, poolConfig.ResourcesDir);
             Assert.Equal(3, poolConfig.PoolCapacity);
@@ -634,6 +636,7 @@ namespace AstraTTS.Tests
             Assert.Equal(1.3f, poolConfig.Inference.CfgRate);
             Assert.Equal(160, poolConfig.Inference.V5StreamCoreFrames);
             Assert.Equal(568, poolConfig.Inference.V5StreamCoreFramesMax);
+            Assert.Equal(240, poolConfig.Inference.V5StreamReferenceFrames);
             Assert.Equal(new[] { "cfm", "vocoder" }, poolConfig.VulkanModules);
             Assert.Equal(new[] { res.Root }, poolConfig.AllowedBrowseRoots);
             Assert.Equal("default", poolConfig.Avatars.Single().Id);
@@ -1122,6 +1125,7 @@ namespace AstraTTS.Tests
                     CfgRate = 1.5f,
                     V5StreamCoreFrames = 120,
                     V5StreamCoreFramesMax = 480,
+                    V5StreamReferenceFrames = 240,
                     EnableQualityGuards = false,
                     QualityGuardMaxSilenceMs = 1234,
                     QualityGuardMaxIdenticalTokens = 42,

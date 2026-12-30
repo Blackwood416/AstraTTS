@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using AstraTTS.Core.Config;
 using AstraTTS.Core.Frontend.G2P.Common;
 using AstraTTS.Inference;
@@ -1615,9 +1616,6 @@ namespace AstraTTS.Core.Core
                 }
 
                 V5StreamingSynthesizer? v5Stream = null;
-                // V5 流式管线：声学窗口（encp/CFM/声码器）放后台线程，与语义 token 生成重叠。
-                // 窗口之间共享游标状态，所以同一时刻只允许一个在途任务（队列深度 1）。
-                Task<IReadOnlyList<float[]>>? pendingBlocks = null;
                 bool streamPipeline = _config?.StreamPipeline ?? true;
                 if (useV5NativeStream)
                 {
@@ -1625,15 +1623,355 @@ namespace AstraTTS.Core.Core
                     {
                         CoreFrames = options.V5StreamCoreFrames,
                         MaxCoreFrames = options.V5StreamCoreFramesMax,
+                        V5StreamReferenceFrames = options.V5StreamReferenceFrames,
                         SampleSteps = options.SampleSteps,
                         CfgRate = options.CfgRate,
                         Speed = speed
                     }, v5PromptState);
-                    DebugLog($"[V5] 窗口流式: core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
+                    DebugLog($"[V5] 窗口流式: ref={v5Stream.EffectiveReferenceFrames} core={v5Stream.EffectiveCoreFrames} max_core={v5Stream.EffectiveMaxCoreFrames} " +
                              $"future={_v5Config.StreamLookaheadFrames} overlap={_v5Config.StreamOverlapFrames} " +
                              $"first_holdback={v5Stream.EffectiveFirstWindowHoldbackFrames} holdback={v5Stream.EffectiveHoldbackFrames}，首块需 ~{v5Stream.MinimumTokensForFirstBlock} 个语义 token");
-                }
 
+                    // 使用有界 Channel<float[]> 解耦 V5 异步声学窗口产出与 AR gpt_step 循环：
+                    // - Vulkan 启用管线时从 step 0 即进入生产者-消费者通道，Window 1 PushAsync 完成后直接写入通道，
+                    //   消费者可立即 yield 首块音频，无需等待正在执行的 gpt_step 返回。
+                    // - 纯 CPU 启用管线时，Window 1 在调用线程同步满线程解码并直接 yield（零线程切换开销），
+                    //   随后将剩余 AR 步与 Window 2+ 移交至有界通道生产者异步重叠。
+                    // - 无论哪条路径，生产者侧都严格维持 V5StreamingSynthesizer.Push 单飞（游标与历史 mel 非线程安全）。
+                    int stepThreads = _gptStepBackend?.StepThreads
+                        ?? (int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_GPT_STEP_THREADS"), out int gst) && gst > 0 ? gst : 8);
+                    int v5OverlapThreads = int.TryParse(Environment.GetEnvironmentVariable("ASTRATTS_V5_OVERLAP_THREADS"), out int v5t) && v5t >= 0
+                        ? v5t
+                        : Math.Max(1, Environment.ProcessorCount - stepThreads);
+
+                    long currentToken = SampleTopK((float[])topkValues.Clone(), topkIndices, temperature, topK, validTokens, effRepetitionPenalty, encoderLogits, effTopP);
+                    int maxSteps = GetMaxArSteps((int)xLen[0], (int)yLen[0]);
+                    int softMaxTokens = Math.Max(150, (int)(minExpectedTokens * 3.8));
+                    int hardMaxTokens = Math.Min(maxSteps, Math.Max(250, (int)(minExpectedTokens * 5.5)));
+                    SemanticTokenGuard? tokenGuard = null;
+                    if (qualityGuards)
+                    {
+                        int stopRun = qualityMaxIdentical > 0 ? qualityMaxIdentical : int.MaxValue;
+                        int warnRun = Math.Min(SemanticTokenGuard.DefaultIdenticalRunWarn, stopRun);
+                        tokenGuard = new SemanticTokenGuard(identicalRunWarn: warnRun, identicalRunStop: stopRun);
+                    }
+                    bool qualityStopRequested = false;
+                    string? qualityStopReason = null;
+                    int lowEntropyStreak = 0;
+                    if (currentToken < EOS_TOKEN && tokenGuard != null)
+                    {
+                        var initialDecision = tokenGuard.Observe(currentToken);
+                        if (initialDecision.Stop)
+                        {
+                            qualityStopRequested = true;
+                            qualityStopReason = initialDecision.Reason.ToString();
+                        }
+                    }
+                    generatedTokens.Add(currentToken);
+                    if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
+
+                    bool AdvanceV5ArStep(GptStepCache cache, int step, CancellationToken ct, out bool isEos)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var (topkValuesNext, topkIndicesNext, logitsNext) = cache.Step(currentToken, xLen, yLen, step, ct, BatchPriority.High);
+
+                        if (qualityGuards)
+                            ApplySoftEosNudge(topkValuesNext, topkIndicesNext, generatedTokens.Count, minExpectedTokens, softMaxTokens, logitsNext);
+                        currentToken = SampleTopK(topkValuesNext, topkIndicesNext, temperature, topK, out var samplingInfo, validTokens, effRepetitionPenalty, logitsNext, effTopP);
+                        if (qualityGuards && currentToken < EOS_TOKEN)
+                        {
+                            bool eosNear = samplingInfo.EosRank >= 0 && samplingInfo.EosRank < 5;
+                            bool lowEntropy = samplingInfo.NormalizedEntropy < 0.15f || samplingInfo.Top1Probability > 0.97f;
+                            if (generatedTokens.Count >= softMaxTokens && lowEntropy && !eosNear)
+                                lowEntropyStreak++;
+                            else
+                                lowEntropyStreak = 0;
+
+                            if (tokenGuard != null)
+                            {
+                                var decision = tokenGuard.Observe(currentToken);
+                                if (decision.Warn && !decision.Stop)
+                                    DebugLog($"[V2] ⚠️ 质量守护告警: {decision.Reason} run={decision.RunLength}");
+                                if (decision.Stop)
+                                {
+                                    qualityStopRequested = true;
+                                    qualityStopReason = decision.Reason.ToString();
+                                }
+                            }
+                            if (!qualityStopRequested && lowEntropyStreak >= 50)
+                            {
+                                qualityStopRequested = true;
+                                qualityStopReason = "LowEntropyNoEos";
+                            }
+                            if (!qualityStopRequested && generatedTokens.Count + 1 >= hardMaxTokens)
+                            {
+                                qualityStopRequested = true;
+                                qualityStopReason = "LengthBudgetExceeded";
+                            }
+                        }
+                        if (qualityStopRequested)
+                        {
+                            Console.WriteLine($"[V2] ⚠️ 质量门禁早停: reason={qualityStopReason}, step={step}, tokens={generatedTokens.Count}, maxSteps={maxSteps}");
+                            isEos = false;
+                            return false;
+                        }
+                        generatedTokens.Add(currentToken);
+                        if (currentToken < EOS_TOKEN) validTokens.Add(currentToken);
+                        isEos = currentToken >= EOS_TOKEN;
+                        return true;
+                    }
+
+                    GptStepCache? gptKvCache = null;
+                    try
+                    {
+                        bool arFinished = currentToken >= EOS_TOKEN || qualityStopRequested;
+                        int nextStep = 0;
+
+                        if (!arFinished)
+                        {
+                            gptKvCache = new GptStepCache(this, kCache, vCache, topkValues.Length, ownsBuffers: kvBuffersOwned);
+                            kvBuffersOwned = false;
+
+                            bool useChannelImmediately = streamPipeline && HasActiveVulkanV5AcousticModules;
+                            if (!useChannelImmediately)
+                            {
+                                // 非管线模式全同步执行；纯 CPU 管线模式先在调用线程同步满线程完成 Window 1，再移交异步通道。
+                                for (int step = 0; step < maxSteps; step++)
+                                {
+                                    nextStep = step + 1;
+                                    if (!AdvanceV5ArStep(gptKvCache, step, cancellationToken, out bool isEOS))
+                                    {
+                                        arFinished = true;
+                                        break;
+                                    }
+
+                                    if (validTokens.Count > 0 && validTokens.Count >= v5Stream.TokensNeededToEmit)
+                                    {
+                                        var tokensForVocoder = validTokens.ToArray();
+                                        IReadOnlyList<float[]> blocks;
+                                        using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
+                                        {
+                                            blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
+                                        }
+                                        foreach (var block in blocks)
+                                        {
+                                            if (block.Length > 0)
+                                            {
+                                                emittedAnyAudio = true;
+                                                yield return block;
+                                            }
+                                        }
+                                    }
+
+                                    if (isEOS)
+                                    {
+                                        arFinished = true;
+                                        break;
+                                    }
+
+                                    if (streamPipeline && v5Stream.Cursor > 0)
+                                    {
+                                        // CPU Window 1 已在调用线程同步吐出，后续窗口移交至有界通道生产者异步重叠。
+                                        break;
+                                    }
+                                }
+
+                                if (nextStep >= maxSteps)
+                                    arFinished = true;
+                            }
+                        }
+
+                        if (arFinished)
+                        {
+                            gptKvCache?.Dispose();
+                            gptKvCache = null;
+
+                            if (generatedTokens.Count >= maxSteps && !generatedTokens.Any(t => t >= 1024))
+                            {
+                                Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
+                                                  $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
+                                                  "可用更大的 cache_len 或拆分文本。");
+                            }
+
+                            if (validTokens.Count > 0)
+                            {
+                                var tailTokens = validTokens.ToArray();
+                                foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
+                                {
+                                    if (block.Length > 0)
+                                    {
+                                        emittedAnyAudio = true;
+                                        yield return block;
+                                    }
+                                }
+                            }
+
+                            DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
+                                     $"{v5Stream.Cursor} 声学帧, {v5Stream.EmittedSamples} 采样");
+                            if (DebugMode)
+                                DebugLog($"[V5] 流式占比: {Stats.Summary} | " +
+                                         $"overlap_wait={Stats.StreamOverlapWaitMs:F0}ms/{Stats.StreamOverlapWindows} 窗口");
+                            if (generatedTokens.Count < minExpectedTokens && DebugMode)
+                                DebugLog($"[InferStream] V5 token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
+                            success = true;
+                        }
+                        else
+                        {
+                            var v5Channel = Channel.CreateBounded<float[]>(new BoundedChannelOptions(16)
+                            {
+                                SingleReader = true,
+                                SingleWriter = false,
+                                FullMode = BoundedChannelFullMode.Wait
+                            });
+                            using var producerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            var producerToken = producerCts.Token;
+                            var handedOffCache = gptKvCache!;
+                            gptKvCache = null;
+                            int producerStartStep = nextStep;
+
+                            Task producerTask = Task.Factory.StartNew(async () =>
+                            {
+                                GptStepCache? localCache = handedOffCache;
+                                Task? pendingWindow = null;
+                                Exception? producerError = null;
+                                try
+                                {
+                                    async Task RunAndEmitWindowAsync(long[] tokensSnapshot, bool finishedFlag, int overlapMaxThreads)
+                                    {
+                                        var blocks = await v5Stream.PushAsync(tokensSnapshot, finishedFlag, overlapMaxThreads, producerToken).ConfigureAwait(false);
+                                        foreach (var block in blocks)
+                                        {
+                                            if (block.Length > 0)
+                                                await v5Channel.Writer.WriteAsync(block, producerToken).ConfigureAwait(false);
+                                        }
+                                    }
+
+                                    for (int step = producerStartStep; step < maxSteps; step++)
+                                    {
+                                        if (!AdvanceV5ArStep(localCache, step, producerToken, out bool isEOS))
+                                            break;
+
+                                        if (validTokens.Count > 0)
+                                        {
+                                            // 已完成的后台窗口已直接向通道吐出音频块；此处仅收口任务异常并释放单飞槽位。
+                                            if (pendingWindow != null && pendingWindow.IsCompleted)
+                                            {
+                                                await pendingWindow.ConfigureAwait(false);
+                                                pendingWindow = null;
+                                            }
+
+                                            // 上一个窗口还在跑时不要压新的（游标状态非线程安全）；
+                                            // 也不要把“还凑不满一个窗口”的 Push 丢到后台，那是纯开销。
+                                            if (pendingWindow == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
+                                            {
+                                                var tokensForVocoder = validTokens.ToArray();
+                                                bool vulkanV5Acoustic = HasActiveVulkanV5AcousticModules;
+                                                bool allVulkanV5Acoustic = AllV5AcousticModulesUseVulkan;
+                                                if (ShouldDispatchV5WindowAsync(streamPipeline, v5Stream.Cursor, vulkanV5Acoustic))
+                                                {
+                                                    // 仅当全部 V5 声学模块都在 GPU 上时才跳过 CPU BLAS 线程上限；混合 Vulkan/CPU
+                                                    // fallback 仍有 CPU 模块参与，必须限流避免抢占 gpt_step 线程。
+                                                    int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, allVulkanV5Acoustic);
+                                                    pendingWindow = RunAndEmitWindowAsync(tokensForVocoder, isEOS, overlapMaxThreads);
+                                                    Stats.StreamOverlapWindows++;
+                                                }
+                                                else
+                                                {
+                                                    IReadOnlyList<float[]> blocks;
+                                                    using (localCache.PauseSession(resumeOnDispose: !isEOS))
+                                                    {
+                                                        blocks = v5Stream.Push(tokensForVocoder, isEOS, producerToken);
+                                                    }
+                                                    foreach (var block in blocks)
+                                                    {
+                                                        if (block.Length > 0)
+                                                            await v5Channel.Writer.WriteAsync(block, producerToken).ConfigureAwait(false);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (isEOS) break;
+                                    }
+
+                                    // 解码循环结束即注销活跃会话，避免同批其他请求在后续声学收尾期间空转等待
+                                    localCache.Dispose();
+                                    localCache = null;
+
+                                    if (generatedTokens.Count >= maxSteps && !generatedTokens.Any(t => t >= 1024))
+                                    {
+                                        Console.WriteLine($"[V2] ⚠️ 语义 token 达到 KV Cache 上限 {maxSteps}" +
+                                                          $"（cache={GetKvCacheShape()[2]}），文本可能被截断；" +
+                                                          "可用更大的 cache_len 或拆分文本。");
+                                    }
+
+                                    // 先把在途窗口等回来（顺序不能乱），再冲出剩余声学帧
+                                    if (pendingWindow != null)
+                                    {
+                                        await DrainOverlapTaskAsync(pendingWindow).ConfigureAwait(false);
+                                        pendingWindow = null;
+                                    }
+
+                                    // EOS / 步数耗尽后把剩余声学帧冲出来（若已经在 Push 中冲完则为空操作）
+                                    if (validTokens.Count > 0)
+                                    {
+                                        var tailTokens = validTokens.ToArray();
+                                        foreach (var block in v5Stream.Push(tailTokens, true, producerToken))
+                                        {
+                                            if (block.Length > 0)
+                                                await v5Channel.Writer.WriteAsync(block, producerToken).ConfigureAwait(false);
+                                        }
+                                    }
+
+                                    DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
+                                             $"{v5Stream.Cursor} 声学帧, {v5Stream.EmittedSamples} 采样");
+                                    if (DebugMode)
+                                        DebugLog($"[V5] 流式占比: {Stats.Summary} | " +
+                                                 $"overlap_wait={Stats.StreamOverlapWaitMs:F0}ms/{Stats.StreamOverlapWindows} 窗口");
+                                    if (generatedTokens.Count < minExpectedTokens && DebugMode)
+                                        DebugLog($"[InferStream] V5 token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
+                                }
+                                catch (Exception ex)
+                                {
+                                    producerError = ex;
+                                }
+                                finally
+                                {
+                                    if (pendingWindow != null)
+                                    {
+                                        // 后台声学窗口必须在本租约归还前结束，避免池引擎被下一请求复用时踩到旧状态。
+                                        try { await pendingWindow.ConfigureAwait(false); } catch { }
+                                        pendingWindow = null;
+                                    }
+                                    localCache?.Dispose();
+                                    v5Channel.Writer.TryComplete(producerError);
+                                }
+                            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+
+                            try
+                            {
+                                await foreach (var block in v5Channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    emittedAnyAudio = true;
+                                    yield return block;
+                                }
+                                await producerTask.ConfigureAwait(false);
+                                success = true;
+                            }
+                            finally
+                            {
+                                producerCts.Cancel();
+                                try { await producerTask.ConfigureAwait(false); } catch { }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        gptKvCache?.Dispose();
+                    }
+                }
+                else
                 while (retryCount < maxRetries)
                 {
                     retryCount++;
@@ -1778,61 +2116,7 @@ namespace AstraTTS.Core.Core
 
                         if ((shouldEmit || isEOS))
                         {
-                            if (validTokens.Count > 0 && v5Stream != null)
-                            {
-                                // 先把已完成的后台窗口吐出去（不阻塞）：语义 token 生成越往后走，
-                                // 就越不该停下来等 GPU。
-                                if (pendingBlocks != null && pendingBlocks.IsCompleted)
-                                {
-                                    var done = await DrainOverlapAsync(pendingBlocks);
-                                    pendingBlocks = null;
-                                    foreach (var block in done)
-                                    {
-                                        if (block.Length > 0)
-                                        {
-                                            emittedAnyAudio = true;
-                                            yield return block;
-                                        }
-                                    }
-                                }
-
-                                // 上一个窗口还在跑时不要压新的（游标状态非线程安全）；
-                                // 也不要把“还凑不满一个窗口”的 Push 丢到后台，那是纯开销。
-                                if (pendingBlocks == null && validTokens.Count >= v5Stream.TokensNeededToEmit)
-                                {
-                                    var tokensForVocoder = validTokens.ToArray();
-                                    bool vulkanV5Acoustic = HasActiveVulkanV5AcousticModules;
-                                    bool allVulkanV5Acoustic = AllV5AcousticModulesUseVulkan;
-                                    if (ShouldDispatchV5WindowAsync(streamPipeline, v5Stream.Cursor, vulkanV5Acoustic))
-                                    {
-                                        // 仅当全部 V5 声学模块都在 GPU 上时才跳过 CPU BLAS 线程上限；混合 Vulkan/CPU
-                                        // fallback 仍有 CPU 模块参与，必须限流避免抢占 gpt_step 线程。
-                                        int overlapMaxThreads = ResolveV5OverlapMaxThreads(isEOS, v5OverlapThreads, allVulkanV5Acoustic);
-                                        pendingBlocks = v5Stream.PushAsync(tokensForVocoder, isEOS, overlapMaxThreads, cancellationToken);
-                                        Stats.StreamOverlapWindows++;
-                                    }
-                                    else
-                                    {
-                                        // 纯 CPU Window 1 (Cursor == 0) 或未启用管线时同步满线程解码（对齐 native SoVITS chunk 1 策略），
-                                        // 避免首窗被 v5OverlapThreads 限流导致首音延迟飙升。
-                                        IReadOnlyList<float[]> blocks;
-                                        using (gptKvCache.PauseSession(resumeOnDispose: !isEOS))
-                                        {
-                                            blocks = v5Stream.Push(tokensForVocoder, isEOS, cancellationToken);
-                                        }
-                                        foreach (var block in blocks)
-                                        {
-                                            if (block.Length > 0)
-                                            {
-                                                emittedAnyAudio = true;
-                                                yield return block;
-                                            }
-                                        }
-                                    }
-                                }
-                                lastEmitPosition = generatedTokens.Count;
-                            }
-                            else if (sovitsStream != null)
+                            if (sovitsStream != null)
                             {
                                 if (sovitsResampler != null)
                                 {
@@ -2083,47 +2367,6 @@ namespace AstraTTS.Core.Core
                         break;
                     }
 
-                    if (v5Stream != null)
-                    {
-                        // 先把在途窗口等回来（顺序不能乱），再冲出剩余声学帧
-                        if (pendingBlocks != null)
-                        {
-                            var done = await DrainOverlapAsync(pendingBlocks);
-                            pendingBlocks = null;
-                            foreach (var block in done)
-                            {
-                                if (block.Length > 0)
-                                {
-                                    emittedAnyAudio = true;
-                                    yield return block;
-                                }
-                            }
-                        }
-
-                        // EOS / 步数耗尽后把剩余声学帧冲出来（若已经在 Push 中冲完则为空操作）
-                        if (validTokens.Count > 0)
-                        {
-                            var tailTokens = validTokens.ToArray();
-                            foreach (var block in v5Stream.Push(tailTokens, true, cancellationToken))
-                            {
-                                if (block.Length > 0)
-                                {
-                                    emittedAnyAudio = true;
-                                    yield return block;
-                                }
-                            }
-                        }
-                        DebugLog($"[V5] 流式完成: {generatedTokens.Count} tokens, " +
-                                 $"{v5Stream.Cursor} 声学帧, {v5Stream.EmittedSamples} 采样");
-                        if (DebugMode)
-                            DebugLog($"[V5] 流式占比: {Stats.Summary} | " +
-                                     $"overlap_wait={Stats.StreamOverlapWaitMs:F0}ms/{Stats.StreamOverlapWindows} 窗口");
-                        if (generatedTokens.Count < minExpectedTokens && DebugMode)
-                            DebugLog($"[InferStream] V5 token 数 {generatedTokens.Count} < 预期 {minExpectedTokens}（流式不做重试）");
-                        success = true;
-                        break;
-                    }
-
                     if (generatedTokens.Count >= minExpectedTokens)
                     {
                         success = true;
@@ -2143,12 +2386,6 @@ namespace AstraTTS.Core.Core
                     {
                         try { await pendingSovits.ConfigureAwait(false); } catch { }
                         pendingSovits = null;
-                    }
-                    if (pendingBlocks != null)
-                    {
-                        // 后台声学窗口必须在本租约归还前结束，避免池引擎被下一请求复用时踩到旧状态。
-                        try { await pendingBlocks.ConfigureAwait(false); } catch { }
-                        pendingBlocks = null;
                     }
                     sovitsStream?.Dispose();
                     gptKvCache?.Dispose();
@@ -2187,16 +2424,16 @@ namespace AstraTTS.Core.Core
         }
 
         /// <summary>等在途的声学窗口落地，并记下“停下来等它”的时间。</summary>
-        private async Task<IReadOnlyList<float[]>> DrainOverlapAsync(Task<IReadOnlyList<float[]>> pending)
+        private async Task DrainOverlapTaskAsync(Task pending)
         {
             if (!pending.IsCompleted)
             {
                 long t0 = Stopwatch.GetTimestamp();
-                var blocks = await pending.ConfigureAwait(false);
+                await pending.ConfigureAwait(false);
                 Stats.StreamOverlapWaitMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-                return blocks;
+                return;
             }
-            return await pending.ConfigureAwait(false);
+            await pending.ConfigureAwait(false);
         }
 
         /// <summary>
@@ -3171,11 +3408,17 @@ namespace AstraTTS.Core.Core
             return pair;
         }
 
-        /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动首窗核心帧数。</summary>
-        internal const int VulkanDefaultV5StreamCoreFrames = 120;
+        /// <summary>V5 流式合成未显式覆盖时的统一低延迟首窗核心帧数（CPU 与 Vulkan 共用，0.72s → 21 语义 token）。</summary>
+        internal const int DefaultV5StreamCoreFrames = 72;
+
+        /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动首窗核心帧数（与统一低延迟默认值保持一致）。</summary>
+        internal const int VulkanDefaultV5StreamCoreFrames = DefaultV5StreamCoreFrames;
 
         /// <summary>Vulkan V5 声学模块启用且未显式覆盖时的自动后续最大核心窗口帧数。</summary>
         internal const int VulkanDefaultV5StreamCoreFramesMax = 568;
+
+        /// <summary>V5 流式合成未显式覆盖时的默认参考音频上下文帧数上限（2.4s，取尾部帧；非流式仍保持 500 帧）。</summary>
+        internal const int DefaultV5StreamReferenceFrames = 240;
 
         /// <summary>所有 V5 声学模块是否都在 Vulkan 上执行（用于决定是否跳过 CPU BLAS 线程上限）。</summary>
         internal bool AllV5AcousticModulesUseVulkan =>
@@ -3246,9 +3489,64 @@ namespace AstraTTS.Core.Core
                     "V5 流式最大核心窗口帧数 (V5StreamCoreFramesMax) 必须大于 0");
         }
 
+        /// <summary>校验 V5 流式参考帧上限：非空时必须为正整数。</summary>
+        internal static void ValidateV5StreamReferenceFrames(int? streamReferenceFrames)
+        {
+            if (streamReferenceFrames.HasValue && streamReferenceFrames.Value <= 0)
+                throw new ArgumentOutOfRangeException(nameof(streamReferenceFrames), streamReferenceFrames.Value,
+                    "V5 流式参考帧上限 (V5StreamReferenceFrames) 必须大于 0");
+        }
+
+        /// <summary>
+        /// 解析 V5 流式参考帧上限，严格保持优先级：
+        /// 显式 V5StreamOptions / 单次 TtsOptions &gt; TTSConfig.Inference &gt; 模型 config.json stream_reference_frames &gt; 引擎默认值 (240)。
+        /// </summary>
+        internal static int ResolveV5StreamReferenceFrames(
+            int? optionReferenceFrames,
+            int? configReferenceFrames,
+            int? modelStreamReferenceFrames)
+        {
+            ValidateV5StreamReferenceFrames(optionReferenceFrames);
+            ValidateV5StreamReferenceFrames(configReferenceFrames);
+            ValidateV5StreamReferenceFrames(modelStreamReferenceFrames);
+
+            return optionReferenceFrames
+                ?? configReferenceFrames
+                ?? modelStreamReferenceFrames
+                ?? DefaultV5StreamReferenceFrames;
+        }
+
+        /// <summary>
+        /// 将解析后的 V5 流式参考帧上限截断至合法区间：
+        /// 不超过可用参考帧与模型 <c>ReferenceFrames</c> 上限，保证 <c>TotalChunkFrames - refCount - futureFrames &gt; 0</c>，
+        /// 且在可用参考帧足够时不低于 <c>RollingTailFrames</c> 以保障跨窗续接。
+        /// </summary>
+        internal static int ClampV5StreamReferenceFrames(
+            int requestedReferenceFrames,
+            int availableRefFrames,
+            int modelMaxReferenceFrames,
+            int rollingTailFrames,
+            int totalChunkFrames,
+            int futureFrames)
+        {
+            ValidateV5StreamReferenceFrames(requestedReferenceFrames);
+            if (availableRefFrames <= 0)
+                throw new InvalidOperationException($"V5 参考特征为空 (availableRefFrames={availableRefFrames})");
+
+            int maxAllowedByContext = totalChunkFrames - futureFrames - 1;
+            if (maxAllowedByContext <= 0)
+                throw new InvalidOperationException(
+                    $"前视 {futureFrames} 帧已达到或超过 V5 上下文上限 {totalChunkFrames}");
+
+            int modelCap = modelMaxReferenceFrames > 0 ? modelMaxReferenceFrames : availableRefFrames;
+            int upperBound = Math.Min(Math.Min(availableRefFrames, modelCap), maxAllowedByContext);
+            int minRef = Math.Min(Math.Max(1, rollingTailFrames), upperBound);
+            return Math.Clamp(requestedReferenceFrames, minRef, upperBound);
+        }
+
         /// <summary>
         /// 解析 V5 流式窗口覆盖值，严格保持优先级：
-        /// 显式 V5StreamOptions / 单次 TtsOptions &gt; TTSConfig.Inference &gt; Vulkan 160/568 自动选择 &gt; 模型 config.json（返回 null）。
+        /// 显式 V5StreamOptions / 单次 TtsOptions &gt; TTSConfig.Inference &gt; 统一低延迟首窗默认 (72) 与 Vulkan 稳态默认 (568) / CPU 模型稳态默认（返回 null）。
         /// </summary>
         internal static (int? CoreFrames, int? MaxCoreFrames) ResolveV5StreamWindowOptions(
             int? optionCoreFrames,
@@ -3262,7 +3560,7 @@ namespace AstraTTS.Core.Core
 
             int? coreFrames = optionCoreFrames
                 ?? configCoreFrames
-                ?? (hasActiveVulkanV5AcousticModules ? VulkanDefaultV5StreamCoreFrames : null);
+                ?? DefaultV5StreamCoreFrames;
             int? maxCoreFrames = optionMaxCoreFrames
                 ?? configMaxCoreFrames
                 ?? (hasActiveVulkanV5AcousticModules ? VulkanDefaultV5StreamCoreFramesMax : null);
@@ -3293,7 +3591,7 @@ namespace AstraTTS.Core.Core
             int requestedCore = resolvedCoreFrames ?? modelCoreFrames;
             int coreFrames = Math.Min(Math.Max(1, requestedCore), maxCoreCap);
 
-            int requestedMaxCore = resolvedMaxCoreFrames ?? modelMaxCoreFrames ?? coreFrames;
+            int requestedMaxCore = resolvedMaxCoreFrames ?? modelMaxCoreFrames ?? modelCoreFrames;
             int maxCoreFrames = Math.Max(coreFrames, Math.Min(Math.Max(1, requestedMaxCore), maxCoreCap));
 
             return (coreFrames, maxCoreFrames);
@@ -3428,10 +3726,12 @@ namespace AstraTTS.Core.Core
         {
             options ??= TtsOptions.Default;
             ValidateV5StreamWindow(options.V5StreamCoreFrames, options.V5StreamCoreFramesMax);
+            ValidateV5StreamReferenceFrames(options.V5StreamReferenceFrames);
             if (_config == null) return options;
 
             var inference = _config.Inference ?? new AstraTTS.Core.Config.TTSConfig.InferenceConfig();
             ValidateV5StreamWindow(inference.V5StreamCoreFrames, inference.V5StreamCoreFramesMax);
+            ValidateV5StreamReferenceFrames(inference.V5StreamReferenceFrames);
 
             options.DebugMode ??= _config.DebugMode;
             options.MaxRetries ??= inference.MaxRetries;
@@ -3443,6 +3743,7 @@ namespace AstraTTS.Core.Core
             options.CfgRate ??= inference.CfgRate;
             options.V5StreamCoreFrames ??= inference.V5StreamCoreFrames;
             options.V5StreamCoreFramesMax ??= inference.V5StreamCoreFramesMax;
+            options.V5StreamReferenceFrames ??= inference.V5StreamReferenceFrames;
 
             // 同步 DebugMode 实例状态，以便 DebugLog 工作
             this.DebugMode = options.DebugMode.Value;

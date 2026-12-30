@@ -20,6 +20,9 @@ namespace AstraTTS.Core.Core
         /// <summary>首窗后的窗口帧数上限；缺省取模型配置，DML 固定桶模式下自动维持单形状。</summary>
         public int? MaxCoreFrames { get; set; }
 
+        /// <summary>流式合成参考音频上下文上限帧数（取尾部帧）；留空时采用全局配置、模型配置或默认 240 帧。</summary>
+        public int? V5StreamReferenceFrames { get; set; }
+
         /// <summary>前视帧数：为编码器非因果注意力提供的尾部上下文。</summary>
         public int? LookaheadFrames { get; set; }
 
@@ -105,8 +108,12 @@ namespace AstraTTS.Core.Core
             _prompt = prompt ?? throw new ArgumentNullException(nameof(prompt));
 
             InferenceEngineV2.ValidateV5StreamWindow(options.CoreFrames, options.MaxCoreFrames);
-
             var v5 = engine.V5Config;
+            int requestedRefFrames = InferenceEngineV2.ResolveV5StreamReferenceFrames(
+                options.V5StreamReferenceFrames,
+                configReferenceFrames: null,
+                v5.StreamReferenceFrames);
+
             _melCh = v5.MelChannels;
             _vocoderUpsample = v5.VocoderUpsample;
             _framesPerToken = Math.Max(1, v5.SemanticFramesPerToken);
@@ -130,7 +137,13 @@ namespace AstraTTS.Core.Core
                 throw new InvalidOperationException(
                     $"V5 参考特征为空 (fea_ref={feaRefFrames}, refer_mel={referMelFrames})");
 
-            _refCount = Math.Min(v5.ReferenceFrames, refFrames);
+            _refCount = InferenceEngineV2.ClampV5StreamReferenceFrames(
+                requestedRefFrames,
+                refFrames,
+                v5.ReferenceFrames,
+                v5.RollingTailFrames,
+                v5.TotalChunkFrames,
+                _futureFrames);
             int start = refFrames - _refCount;
             _refFeatures = InferenceEngineV2.TakeFrames(feaRef, feaRefFrames, start, _refCount);
             _refMel = InferenceEngineV2.TakeFrames(_prompt.ReferMel, referMelFrames, start, _refCount);
@@ -183,6 +196,9 @@ namespace AstraTTS.Core.Core
 
         /// <summary>首窗之后实际使用的核心窗口上限（帧）。</summary>
         public int EffectiveMaxCoreFrames => _coreFramesMax;
+
+        /// <summary>流式合成实际保留的参考音频帧数。</summary>
+        public int EffectiveReferenceFrames => _refCount;
 
         /// <summary>首窗实际使用的提前量帧数。</summary>
         public int EffectiveFirstWindowHoldbackFrames => _firstWindowHoldbackFrames;
@@ -538,11 +554,16 @@ namespace AstraTTS.Core.Core
                 _config?.Inference?.V5StreamCoreFrames,
                 _config?.Inference?.V5StreamCoreFramesMax,
                 HasActiveVulkanV5AcousticModules);
+            int resolvedRefFrames = ResolveV5StreamReferenceFrames(
+                opts.V5StreamReferenceFrames,
+                _config?.Inference?.V5StreamReferenceFrames,
+                _v5Config.StreamReferenceFrames);
 
             var resolvedOpts = new V5StreamOptions
             {
                 CoreFrames = resolvedCore,
                 MaxCoreFrames = resolvedMaxCore,
+                V5StreamReferenceFrames = resolvedRefFrames,
                 LookaheadFrames = opts.LookaheadFrames,
                 OverlapFrames = opts.OverlapFrames,
                 FirstWindowHoldbackFrames = opts.FirstWindowHoldbackFrames,

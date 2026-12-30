@@ -120,6 +120,9 @@ namespace AstraTTS.Core.Config
         /// <summary>参考音频上下文最多保留的帧数。</summary>
         public int ReferenceFrames { get; set; } = 500;
 
+        /// <summary>流式合成参考音频上下文最多保留的帧数（留空时使用引擎默认低延迟上限 240 帧）。</summary>
+        public int? StreamReferenceFrames { get; set; }
+
         /// <summary>分块续接时保留的滚动帧数。</summary>
         public int RollingTailFrames { get; set; } = 32;
 
